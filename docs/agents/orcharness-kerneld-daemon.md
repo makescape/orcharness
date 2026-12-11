@@ -31,6 +31,37 @@ Tested by `tests/rpc_protocol_flag.rs` (alone, after `--orcharness-kerneld`, aft
 Verified on Windows 11 on 30/11/2026 by `tests/orcharness_kerneld_stdio.rs` (calls and errors, end at stdin's end, shutdown, second daemon refused) and by hand: `harness_status` reports `sandbox: appcontainer`. **Not verified**: a real turn with a model through `--stdio` on Windows, and the death of kernels and engines when the daemon is killed there (the Unix test of the socket daemon covers it on macOS and Linux only).
 
 
+## Ephemeral one-shot sessions
+
+Check `harness_status.ephemeralSessionProtocol` for version `1` before sending a
+prompt with `ephemeral: true` to `harness_start`. Older daemons and the Bash
+harness can ignore the field. Omission, null and false select ordinary storage.
+Use a fresh task ID. Resume, preparation and subsequent sends cannot opt in,
+and an ephemeral start cannot reuse a prepared session or enable writing workers.
+
+The daemon keeps the turn journal in memory from the first task event. Live
+updates and task-specific journal and transcript reads use that journal, while
+session listings, subscription snapshots and machine-wide journal reads omit
+it. The engine and kernel stop after the turn. Read the result and call
+`harness_close` on success, failure and cancellation to release the in-memory
+events. A daemon exit also drops them. The task cannot be resumed, including
+while its result is still available for the one-shot caller.
+
+This setting controls the Orcharness journal, transcript, durable turn queue
+and resumable kernel state. The selected engine, account, permission mode,
+project trust and normal workspace writes still apply. Files explicitly written
+by the caller or the agent and worktree or checkpoint data follow the usual
+workspace rules.
+
+### Engine and provider logs
+
+Engine launch and provider configuration follow their regular settings.
+Codex starts threads under its configured `CODEX_HOME` and can report a native
+thread path. Claude's `--no-session-persistence` follows its existing account
+and engine settings. ACP agents manage their own logs and history. Remote
+provider retention and daemon diagnostics or client RPC debug logs have separate
+lifecycles.
+
 ## Approval payloads
 
 `harness_status.cardPayloadProtocol` is `1`. Call `harness_card_payload` with

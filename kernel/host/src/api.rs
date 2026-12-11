@@ -30,6 +30,8 @@ pub struct StatusView {
     pub agents: orcharness_rpc::session::AgentCapabilities,
     #[serde(flatten)]
     pub workers: orcharness_rpc::session::WorkerCapabilities,
+    #[serde(flatten)]
+    pub retention: orcharness_rpc::session::SessionRetentionCapabilities,
     /// Checkpoint-backed turn undo and redo.
     pub turn_edit_protocol: u32,
     /// Manual compaction of an idle runtime context, when built.

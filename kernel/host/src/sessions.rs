@@ -506,6 +506,9 @@ impl HarnessHost {
         if let Some(other) = held.get(task_id) {
             return Err(other.refusal(task_id));
         }
+        if hold != Hold::Deletion && sessions.get(task_id).is_some_and(Session::ephemeral) {
+            return Err("this operation is unavailable on an ephemeral session".into());
+        }
         check(sessions.get(task_id))?;
         held.insert(task_id.to_owned(), hold);
         Ok(Held {
@@ -579,6 +582,7 @@ impl HarnessHost {
             None,
             None,
             &[],
+            false,
         )
     }
 
@@ -597,10 +601,14 @@ impl HarnessHost {
         system: Option<&str>,
         system_digest: Option<&str>,
         mcp_disabled: &[String],
+        ephemeral: bool,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         turn.check_output_schema(engine.id(), permission_mode, ready.harness.goal_enabled())?;
         let _work = ready.reset.enter()?;
+        if ephemeral && workers {
+            return Err("ephemeral sessions cannot start writing workers".into());
+        }
         let wanted = New {
             task_id: &task_id,
             repo,
@@ -618,19 +626,38 @@ impl HarnessHost {
         for _ in 0..2 {
             let mut sessions = self.sessions()?;
             let prepared = ready.prepared.get(&task_id);
-            if prepared.is_none() && sessions.contains_key(&task_id) {
+            if (ephemeral && prepared.is_some())
+                || (prepared.is_none() && sessions.contains_key(&task_id))
+            {
                 return Err(format!("task {task_id} already exists"));
             }
             let (mut spec, print) =
                 self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
             let Some(prepared) = prepared else {
                 spec.mcp_disabled = mcp_disabled.to_vec();
+                if ephemeral {
+                    ready
+                        .harness
+                        .journal()
+                        .begin_ephemeral(&task_id)
+                        .map_err(|e| e.to_string())?;
+                    spec.postman = None;
+                }
                 let session = Session::spawn(
                     Arc::clone(&ready.harness),
                     Arc::clone(&ready.hub),
                     spec,
                     turn,
-                )?;
+                );
+                let session = match session {
+                    Ok(session) => session,
+                    Err(error) => {
+                        if ephemeral {
+                            ready.harness.journal().end_ephemeral(&task_id);
+                        }
+                        return Err(error);
+                    }
+                };
                 let view = session.view();
                 sessions.insert(task_id, session);
                 return Ok(view);
@@ -893,6 +920,9 @@ impl HarnessHost {
         let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
         self.refuse_held(&task_id)?;
+        if ready.harness.journal().is_ephemeral(&task_id) {
+            return Err("an ephemeral session cannot be resumed".into());
+        }
         self.refuse_during_update(engine.id())?;
         // Before anything is journaled: a task that cannot reopen leaves no admission.
         refuse_native_opencode(ready.harness.journal(), &task_id)?;
@@ -1453,6 +1483,9 @@ impl HarnessHost {
     /// and the coordinator reopened finds them in its journal.
     pub fn close(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
+        if ready.harness.journal().is_ephemeral(task_id) {
+            return self.close_ephemeral(task_id);
+        }
         let closed = self.with_session(task_id, |s| {
             s.interrupt();
             s.close();
@@ -1466,6 +1499,9 @@ impl HarnessHost {
     /// task stays held throughout: another window cannot bring it back halfway.
     pub fn delete(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
+        if ready.harness.journal().is_ephemeral(task_id) {
+            return self.close_ephemeral(task_id);
+        }
         // Prepared and not used yet: its engine may still be starting, which its own
         // removal waits for. Claimed meanwhile, it is left to the deletion below.
         if ready.prepared.hides(task_id) {
@@ -1502,6 +1538,42 @@ impl HarnessHost {
         // A prepared task deleted before its first message: nothing of it is left.
         ready.prepared.forget(task_id);
         Ok(())
+    }
+
+    fn close_ephemeral(&self, task_id: &str) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _held = self.hold(task_id, Hold::Deletion, |session| {
+            if let Some(session) = session.filter(|session| session.ephemeral()) {
+                session.close();
+                session.stop_turn("the ephemeral session was closed");
+                session.interrupt();
+            }
+            Ok(())
+        })?;
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        loop {
+            ready
+                .approver
+                .deny_task(task_id, "the ephemeral session was closed");
+            let mut sessions = self.sessions()?;
+            let Some(session) = sessions
+                .get_mut(task_id)
+                .filter(|session| session.ephemeral())
+            else {
+                return Ok(());
+            };
+            if session.join_if_finished()? {
+                ready.harness.journal().end_ephemeral(task_id);
+                ready.hub.forget_task(task_id);
+                sessions.remove(task_id);
+                return Ok(());
+            }
+            drop(sessions);
+            if Instant::now() >= deadline {
+                return Err("the ephemeral session is still closing".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn answer(

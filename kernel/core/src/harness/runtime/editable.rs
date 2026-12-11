@@ -105,6 +105,7 @@ impl Harness {
     ) -> bool {
         self.config.flags.on(Flag::RuntimeEditableContext)
             && task.runtime.context
+            && !self.journal.is_ephemeral(&task.id)
             && engine.supports_runtime()
             && !engine.supports_native_resume()
             && !engine.loads_sessions()

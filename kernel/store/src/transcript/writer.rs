@@ -52,6 +52,9 @@ impl Transcripts {
     /// Never fails the caller: the journal is already committed. A failure is
     /// kept in [`Self::last_error`] and `journal check` reports the gap.
     pub fn append(&self, journal: &Journal, event: &Event) {
+        if journal.is_ephemeral(&event.task_id) {
+            return;
+        }
         if let Err(error) = self.try_append(journal, event) {
             if let Ok(mut open) = self.open.lock() {
                 open.remove(&event.task_id);

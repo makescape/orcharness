@@ -131,6 +131,10 @@ impl Hub {
     pub fn send(&self, update: Update) {
         lock(&self.channels).retain(|(_, open)| open(update.clone()));
     }
+
+    pub(crate) fn forget_task(&self, task_id: &str) {
+        lock(&self.projectors).remove(task_id);
+    }
 }
 
 impl EventSink for Hub {
