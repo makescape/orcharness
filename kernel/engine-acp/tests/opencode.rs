@@ -432,9 +432,9 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
     );
 }
 
-/// The model is only given orcharness's tools; the cell runs in the kernel, under its card,
-/// and the turn ends on a checkpoint. The title of the session, by a hidden agent of
-/// OpenCode, comes with no tool at all.
+/// The model is only given orcharness's tools. In Auto, the cell runs in the kernel
+/// without a card and the turn ends on a checkpoint. The title of the session, by a
+/// hidden agent of OpenCode, comes with no tool at all.
 #[test]
 fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     let Some(mut opencode) = OpenCode::new(json!({})) else {
@@ -465,7 +465,10 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
         std::fs::read_to_string(task.worktree.path.join("hello.txt")).unwrap(),
         "bonjour\n"
     );
-    assert_eq!(cards.seen.lock().unwrap()[0].name, "run_code");
+    assert!(
+        cards.seen.lock().unwrap().is_empty(),
+        "routine Auto cell requested an approval card"
+    );
     assert!(events(&harness, "oc-1", "checkpoint.created")[0]["commit"].is_string());
 
     let tool_sets = opencode.provider.tool_sets();
