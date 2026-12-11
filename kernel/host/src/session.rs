@@ -196,6 +196,7 @@ struct Admission {
     job_wakes: bool,
     /// Prepared ahead of its first message, which has not come ([`Session::first_turn`]).
     prepared: bool,
+    ephemeral: bool,
 }
 
 impl Shared {
@@ -454,13 +455,15 @@ impl Session {
                 .map(|system| system.id),
         };
         let shared = Arc::new(Shared::new(view, hub, worker));
+        let ephemeral = harness.journal().is_ephemeral(&spec.task_id);
         {
             let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
-            admission.job_wakes = harness.jobs_enabled();
+            admission.ephemeral = ephemeral;
+            admission.job_wakes = !ephemeral && harness.jobs_enabled();
             admission.queued = 1;
             admission.prepared = prepared.is_some();
         }
-        let queue = Some(queue::Queue {
+        let queue = (!ephemeral).then(|| queue::Queue {
             harness: Arc::clone(&harness),
             dir: spec.data_dir.clone(),
         });
@@ -588,6 +591,10 @@ impl Session {
         self.shared.view().clone()
     }
 
+    pub(crate) fn ephemeral(&self) -> bool {
+        self.admission().ephemeral
+    }
+
     /// Prepared ahead ([`Self::prepare`]) and still waiting for its first message.
     pub(crate) fn unclaimed(&self) -> bool {
         self.shared.unclaimed()
@@ -680,6 +687,9 @@ impl Session {
         identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<bool, String> {
         let mut view = self.shared.view();
+        if admission.ephemeral {
+            return Err("an ephemeral session runs only its first turn".into());
+        }
         if let Some(identity) = identity {
             let queue = self.queue.as_ref().ok_or("durable queue unavailable")?;
             if queue.lookup(&view.task_id, identity)?.is_some() {
@@ -828,7 +838,7 @@ impl Session {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         // A wake already queued must not run a turn ahead of the close.
-        if admission.job_wakes {
+        if admission.job_wakes || admission.ephemeral {
             admission.closing = true;
         }
         drop(admission);
@@ -1062,6 +1072,7 @@ fn run(
     inbox: Receiver<Command>,
     warm: Option<Warm>,
 ) {
+    let ephemeral = harness.journal().is_ephemeral(&spec.task_id);
     if spec.origin == Origin::New && spec.placement == Placement::Folder {
         if let Err(error) = workspace::check_size(&spec.repo) {
             return shared.set(TaskState::Failed, Some(error));
@@ -1270,6 +1281,7 @@ fn run(
     });
     // The window closing ends the channel: the task closes like on `Close`.
     let mut admission_error = None;
+    let mut one_shot_result = None;
     // The goal loop (`runtime.goal`): the turn its last decision asked for, and how long to
     // wait before asking again (`Some(None)`: until no background command runs).
     let mut goal_prompt: Option<String> = None;
@@ -1560,6 +1572,10 @@ fn run(
         };
         // The turn is over: a stop from now on finds none, and the goal loop below is not cut.
         drop(admitted);
+        if ephemeral {
+            one_shot_result = Some(error);
+            break;
+        }
         let error = match (admission_id.as_deref(), error) {
             (Some(id), Some(error)) => match harness.fail_queued_turn(&task.id, id, &error) {
                 Ok(()) => Some(error),
@@ -1593,6 +1609,12 @@ fn run(
     let error = harness.close_task(task).err().map(|e| e.to_string());
     let error = admission_error.or(error);
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    if let Some(result) = one_shot_result {
+        // The usual terminal turn status lets the caller read the result, even though
+        // the engine and kernel have already stopped. Close discards the in-memory view.
+        shared.end_turn(result.or(error));
+        return;
+    }
     if shared.unclaimed() {
         // Prepared and never used: no session closes for a client, and a task started
         // cold under the same id meanwhile must not read this as its own end.
@@ -1891,6 +1913,91 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(all(not(windows), not(feature = "server")))]
+    #[test]
+    fn ephemeral_close_discards_only_the_memory_journal() {
+        use crate::rpc::dispatch;
+        use orcharness_kernel_store::journal::Journal;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let host = crate::HarnessHost::open(data.clone());
+        let ready = host.ready_ref().unwrap();
+        let journal = ready.harness.journal();
+        let write = |task, kind, payload| {
+            let event = journal.append(task, Some(1), kind, payload).unwrap();
+            ready.harness.transcripts().append(journal, &event);
+        };
+        let durable = "desk-ephemeral-test-durable";
+        write(
+            durable,
+            "task.created",
+            json!({"engine":"codex","repo":dir.path()}),
+        );
+        write(
+            durable,
+            "turn.started",
+            json!({"consigne":"keep this prompt"}),
+        );
+        let disk = Journal::open_query_only(data.join("journal.sqlite3")).unwrap();
+        let expected = disk.events_after(0, 100).unwrap();
+        let durable_transcript = data.join("transcripts").join(format!("{durable}.jsonl"));
+        let transcript = std::fs::read(&durable_transcript).unwrap();
+
+        for (task, state, end) in [
+            ("desk-succeeded", TaskState::Idle, "turn.finished"),
+            ("desk-failed", TaskState::Failed, "turn.failed"),
+            ("desk-cancelled", TaskState::Running, "turn.failed"),
+        ] {
+            journal.begin_ephemeral(task).unwrap();
+            let session = Session::reset_fixture(data.clone(), task, None);
+            session.admission().ephemeral = true;
+            session.shared.set(state, None);
+            host.sessions().unwrap().insert(task.into(), session);
+            write(
+                task,
+                "task.created",
+                json!({"engine":"codex","repo":dir.path()}),
+            );
+            write(
+                task,
+                "turn.started",
+                json!({"consigne":"memory-only marker"}),
+            );
+            write(task, end, json!({}));
+            assert!(disk.task_events(task).unwrap().is_empty());
+            assert!(!data
+                .join("transcripts")
+                .join(format!("{task}.jsonl"))
+                .exists());
+            assert!(host
+                .list_sessions(true)
+                .unwrap()
+                .iter()
+                .all(|row| row.task_id != task));
+            assert!(dispatch(
+                &host,
+                "harness_resume",
+                json!({
+                    "taskId": task, "consigne": "again", "attachments": []
+                })
+            )
+            .is_err());
+            assert!(host.transcript(task).unwrap().iter().any(|entry| {
+                serde_json::to_string(entry)
+                    .unwrap()
+                    .contains("memory-only marker")
+            }));
+            dispatch(&host, "harness_close", json!({"taskId": task})).unwrap();
+            assert!(!journal.is_ephemeral(task));
+            assert!(host.transcript(task).unwrap().is_empty());
+            assert!(!host.sessions().unwrap().contains_key(task));
+        }
+        assert_eq!(disk.events_after(0, 100).unwrap(), expected);
+        assert_eq!(std::fs::read(durable_transcript).unwrap(), transcript);
+    }
 
     /// The images of a turn that failed before its engine sent them are taken back: the
     /// engine never keeps them for a later turn, whoever calls it next.

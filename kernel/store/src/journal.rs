@@ -1,10 +1,11 @@
-//! Append-only SQLite WAL journal. Every event is redacted and committed before
-//! it is published to the UI: what the UI shows always exists on disk. No event
-//! ever changes; only the user deleting a task removes its events.
+//! Append-only SQLite journal. Every event is redacted and committed before
+//! publication. Durable sessions use WAL on disk. An ephemeral task has its
+//! own in-memory connection and does not participate in machine-wide reads.
 use crate::redact;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -39,6 +40,10 @@ pub enum JournalError {
     TaskMissing,
     #[error("invalid plan intent")]
     InvalidPlanIntent,
+    #[error("a journal batch cannot mix ephemeral and other streams")]
+    MixedRetention,
+    #[error("the task already has a journal")]
+    TaskExists,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -54,20 +59,47 @@ pub struct Event {
 
 /// The connection, and whether `events_by_kind_ts` is known to exist: an index made
 /// after version 1, which a busy or long journal may not have yet ([`create_kind_index`]).
-pub struct Journal(Mutex<Option<Connection>>, AtomicBool);
+pub struct Journal(Mutex<Connections>, AtomicBool);
 
-struct OpenConnection<'a>(std::sync::MutexGuard<'a, Option<Connection>>);
+#[derive(Default)]
+struct Connections {
+    durable: Option<Connection>,
+    ephemeral: HashMap<String, Connection>,
+}
+
+struct OpenConnection<'a> {
+    connections: std::sync::MutexGuard<'a, Connections>,
+    ephemeral: Option<&'a str>,
+}
 
 impl std::ops::Deref for OpenConnection<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        self.0.as_ref().expect("checked under lock")
+        match self.ephemeral {
+            Some(task) => &self.connections.ephemeral[task],
+            None => self
+                .connections
+                .durable
+                .as_ref()
+                .expect("checked under lock"),
+        }
     }
 }
 
 impl std::ops::DerefMut for OpenConnection<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
-        self.0.as_mut().expect("checked under lock")
+        match self.ephemeral {
+            Some(task) => self
+                .connections
+                .ephemeral
+                .get_mut(task)
+                .expect("checked under lock"),
+            None => self
+                .connections
+                .durable
+                .as_mut()
+                .expect("checked under lock"),
+        }
     }
 }
 
@@ -125,23 +157,74 @@ fn searchable(kind: &str, payload: &Value) -> String {
 
 impl Journal {
     fn connection(&self) -> Result<OpenConnection<'_>, JournalError> {
-        let connection = self.0.lock().map_err(|_| JournalError::Lock)?;
-        if connection.is_none() {
+        self.task_connection(None)
+    }
+
+    fn task_connection<'a>(
+        &'a self,
+        task: Option<&'a str>,
+    ) -> Result<OpenConnection<'a>, JournalError> {
+        let connections = self.0.lock().map_err(|_| JournalError::Lock)?;
+        if connections.durable.is_none() {
             return Err(JournalError::Closed);
         }
-        Ok(OpenConnection(connection))
+        let ephemeral = task.filter(|task| connections.ephemeral.contains_key(*task));
+        Ok(OpenConnection {
+            connections,
+            ephemeral,
+        })
+    }
+
+    /// Reserve a fresh task before its first write. Even its search index is in memory.
+    pub fn begin_ephemeral(&self, task: &str) -> Result<(), JournalError> {
+        let mut connection = self.connection()?;
+        if connection.connections.ephemeral.contains_key(task)
+            || connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE task_id = ?1)",
+                [task],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(JournalError::TaskExists);
+        }
+        let mut memory = Connection::open_in_memory()?;
+        memory.pragma_update(None, "temp_store", "MEMORY")?;
+        Self::initialize(&mut memory)?;
+        connection
+            .connections
+            .ephemeral
+            .insert(task.to_owned(), memory);
+        Ok(())
+    }
+
+    pub fn is_ephemeral(&self, task: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ephemeral
+            .contains_key(task)
+    }
+
+    /// Drop the memory journal once all writers for this task have stopped.
+    pub fn end_ephemeral(&self, task: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ephemeral
+            .remove(task);
     }
 
     /// Releases SQLite and its WAL before a factory reset moves the data directory.
     /// All future access fails explicitly. A failed close keeps the connection usable.
     pub fn close(&self) -> Result<(), JournalError> {
         let mut guard = self.0.lock().map_err(|_| JournalError::Lock)?;
-        if let Some(connection) = guard.take() {
+        if let Some(connection) = guard.durable.take() {
             if let Err((connection, error)) = connection.close() {
-                *guard = Some(connection);
+                guard.durable = Some(connection);
                 return Err(error.into());
             }
         }
+        guard.ephemeral.clear();
         Ok(())
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
@@ -163,9 +246,27 @@ impl Journal {
         // A deleted task's text is zeroed in the pages it leaves, not just unlinked.
         connection.pragma_update(None, "secure_delete", true)?;
         if version == 0 {
-            let tx = connection.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE events (
+            Self::initialize(&mut connection)?;
+        }
+        let kind_index = create_kind_index(&connection);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            restrict(Path::new(&sidecar))?;
+        }
+        Ok(Self(
+            Mutex::new(Connections {
+                durable: Some(connection),
+                ..Connections::default()
+            }),
+            AtomicBool::new(kind_index),
+        ))
+    }
+
+    fn initialize(connection: &mut Connection) -> Result<(), JournalError> {
+        let tx = connection.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE events (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts_ms INTEGER NOT NULL,
                     task_id TEXT NOT NULL,
@@ -175,19 +276,9 @@ impl Journal {
                  CREATE INDEX events_by_task ON events(task_id, seq);
                  CREATE VIRTUAL TABLE events_fts USING fts5(body);
                  PRAGMA user_version = 1;",
-            )?;
-            tx.commit()?;
-        }
-        let kind_index = create_kind_index(&connection);
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = path.as_os_str().to_owned();
-            sidecar.push(suffix);
-            restrict(Path::new(&sidecar))?;
-        }
-        Ok(Self(
-            Mutex::new(Some(connection)),
-            AtomicBool::new(kind_index),
-        ))
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Opens an existing journal for reading only: `query_only` makes SQLite
@@ -211,7 +302,13 @@ impl Journal {
         }
         connection.pragma_update(None, "query_only", true)?;
         // Never written here: its readers do without the index if it is missing.
-        Ok(Self(Mutex::new(Some(connection)), AtomicBool::new(true)))
+        Ok(Self(
+            Mutex::new(Connections {
+                durable: Some(connection),
+                ..Connections::default()
+            }),
+            AtomicBool::new(true),
+        ))
     }
 
     /// Redacts then commits. The returned event is what may be published.
@@ -235,7 +332,7 @@ impl Journal {
         request_digest: &str,
         mut payload: Value,
     ) -> Result<(Event, bool), JournalError> {
-        let mut connection = self.connection()?;
+        let mut connection = self.task_connection(Some(task_id))?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE task_id = ?1 AND kind = 'task.created')",
@@ -306,7 +403,7 @@ impl Journal {
         {
             return Err(JournalError::InvalidPlanIntent);
         }
-        let mut connection = self.connection()?;
+        let mut connection = self.task_connection(Some(task_id))?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE task_id = ?1 AND kind = 'task.created')",
@@ -364,11 +461,28 @@ impl Journal {
         &self,
         records: impl IntoIterator<Item = (&'a str, Option<u32>, &'a str, Value)>,
     ) -> Result<Vec<Event>, JournalError> {
-        let mut connection = self.connection()?;
+        let mut records = records.into_iter();
+        let first = records.next();
+        let mut connection = self.task_connection(first.as_ref().map(|record| record.0))?;
+        // Most writes have one event. Check batch routing before borrowing the connection
+        // for its transaction, so no event can fall back to another store.
+        let rest = records
+            .map(|record| {
+                let stream = connection
+                    .connections
+                    .ephemeral
+                    .contains_key(record.0)
+                    .then_some(record.0);
+                if stream != connection.ephemeral {
+                    return Err(JournalError::MixedRetention);
+                }
+                Ok(record)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let tx = connection.transaction()?;
         let ts_ms = now_ms();
         let mut events = Vec::new();
-        for (task_id, turn, kind, mut payload) in records {
+        for (task_id, turn, kind, mut payload) in first.into_iter().chain(rest) {
             redact::strip_images(&mut payload);
             redact::redact_value(&mut payload);
             tx.execute(
@@ -395,7 +509,7 @@ impl Journal {
 
     /// Removes every event of a task, on the user's request. `seq` keeps growing.
     pub fn delete_task(&self, task_id: &str) -> Result<(), JournalError> {
-        let mut connection = self.connection()?;
+        let mut connection = self.task_connection(Some(task_id))?;
         let tx = connection.transaction()?;
         tx.execute(
             "DELETE FROM events_fts WHERE rowid IN (SELECT seq FROM events WHERE task_id = ?1)",
@@ -420,7 +534,8 @@ impl Journal {
         rollup: impl FnOnce(&[Event]) -> Option<Value>,
     ) -> Result<Option<Event>, JournalError> {
         let kind = "usage.retained";
-        let mut connection = self.connection()?;
+        let mut connection = self.task_connection(Some(task_id))?;
+        let ephemeral = connection.ephemeral.is_some();
         // Written from the start: no other connection appends between the read and the delete.
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let events: Vec<Event> = {
@@ -432,7 +547,7 @@ impl Journal {
             rows.map(|row| Self::decode(row?))
                 .collect::<Result<_, _>>()?
         };
-        let retained = match rollup(&events) {
+        let retained = match (!ephemeral).then(|| rollup(&events)).flatten() {
             Some(mut retained) => {
                 redact::strip_images(&mut retained);
                 redact::redact_value(&mut retained);
@@ -474,7 +589,7 @@ impl Journal {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<Event>, JournalError> {
-        let connection = self.connection()?;
+        let connection = self.task_connection(Some(task_id))?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE task_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
@@ -494,7 +609,7 @@ impl Journal {
         task_id: &str,
         kind: &str,
     ) -> Result<Vec<Event>, JournalError> {
-        let connection = self.connection()?;
+        let connection = self.task_connection(Some(task_id))?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
              WHERE task_id = ?1 AND kind GLOB ?2 ORDER BY seq",
@@ -537,6 +652,23 @@ impl Journal {
         values.extend(kinds.iter().map(|kind| kind as &dyn rusqlite::ToSql));
         let rows = query.query_map(values.as_slice(), Self::row)?;
         rows.map(|row| Self::decode(row?)).collect()
+    }
+
+    /// Placement and cleanup must account for running ephemeral tasks too.
+    /// Only creation records are needed, never any conversation events.
+    pub fn task_creations(&self) -> Result<Vec<Event>, JournalError> {
+        let connection = self.connection()?;
+        let mut events = Vec::new();
+        for db in std::iter::once(&*connection).chain(connection.connections.ephemeral.values()) {
+            let mut query = db.prepare(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+                 WHERE kind = 'task.created' ORDER BY seq",
+            )?;
+            for row in query.query_map([], Self::row)? {
+                events.push(Self::decode(row?)?);
+            }
+        }
+        Ok(events)
     }
 
     /// Events of these kinds recorded in `[since_ms, until_ms)`, by `seq`. One indexed
@@ -667,7 +799,11 @@ impl Journal {
         task_ids: &[&str],
         kinds: &[&str],
     ) -> Result<Vec<Event>, JournalError> {
-        let raw = Self::raw_task_kinds(&*self.connection()?, task_ids, kinds, None)?;
+        let task = match task_ids {
+            [task] => Some(*task),
+            _ => None,
+        };
+        let raw = Self::raw_task_kinds(&*self.task_connection(task)?, task_ids, kinds, None)?;
         raw.into_iter().map(Self::decode).collect()
     }
 
@@ -1562,5 +1698,49 @@ mod tests {
         std::fs::rename(&path, &renamed).unwrap();
         let reopened = Journal::open_query_only(renamed).unwrap();
         assert_eq!(reopened.task_events("task").unwrap().len(), 1);
+    }
+    #[test]
+    fn ephemeral_batch_writes_cannot_cross_the_durable_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
+        let durable = journal
+            .append("durable", None, "task.created", serde_json::json!({}))
+            .unwrap();
+        assert!(matches!(
+            journal.begin_ephemeral("durable"),
+            Err(JournalError::TaskExists)
+        ));
+        journal.begin_ephemeral("one-shot").unwrap();
+        journal.begin_ephemeral("other-one-shot").unwrap();
+        let record = |id| {
+            (
+                id,
+                Some(1),
+                "turn.started",
+                serde_json::json!({"consigne":"marker"}),
+            )
+        };
+        for (first, second) in [
+            ("one-shot", "durable"),
+            ("durable", "one-shot"),
+            ("one-shot", "other-one-shot"),
+        ] {
+            assert!(matches!(
+                journal.append_batch([record(first), record(second)]),
+                Err(JournalError::MixedRetention)
+            ));
+        }
+        let events = journal
+            .append_batch([record("one-shot"), record("one-shot")])
+            .unwrap();
+        assert_eq!(journal.task_events("one-shot").unwrap(), events);
+        assert_eq!(
+            journal.task_events("durable").unwrap(),
+            vec![durable.clone()]
+        );
+        assert_eq!(journal.events_after(0, 100).unwrap(), vec![durable]);
+        assert!(journal.search("marker", 100).unwrap().is_empty());
+        journal.end_ephemeral("one-shot");
+        assert!(journal.task_events("one-shot").unwrap().is_empty());
     }
 }

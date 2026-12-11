@@ -117,6 +117,9 @@ impl HarnessHost {
                     workers: orcharness_rpc::session::WorkerCapabilities {
                         workers_protocol: u32::from(cfg!(feature = "orchestration")),
                     },
+                    retention: orcharness_rpc::session::SessionRetentionCapabilities {
+                        ephemeral_session_protocol: Some(1),
+                    },
                     turn_edit_protocol: 1,
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                     session_metadata_protocol: 1,
@@ -169,6 +172,7 @@ impl HarnessHost {
                 workers: orcharness_rpc::session::WorkerCapabilities {
                     workers_protocol: 0,
                 },
+                retention: Default::default(),
                 turn_edit_protocol: 1,
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                 session_metadata_protocol: 1,
@@ -291,7 +295,7 @@ impl HarnessHost {
         let tasks: Vec<_> = self
             .sessions()?
             .values()
-            .filter(|session| !session.unclaimed())
+            .filter(|session| !session.unclaimed() && !session.ephemeral())
             .map(Session::view)
             .collect();
         let ids: Vec<_> = tasks.iter().map(|task| task.task_id.as_str()).collect();

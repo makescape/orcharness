@@ -109,7 +109,7 @@ impl Harness {
 
     /// Whether another task of the journal keeps its checkpoints in this history.
     fn history_in_use(&self, name: &OsStr, task_id: &str) -> Result<bool, HarnessError> {
-        let created = self.journal.kinds_since(i64::MIN, &["task.created"])?;
+        let created = self.journal.task_creations()?;
         Ok(created
             .iter()
             .any(|e| e.task_id != task_id && history_name(e).as_deref() == Some(name)))

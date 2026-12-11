@@ -475,6 +475,27 @@ pub struct Idempotency {
     pub idempotency_key: Option<String>,
 }
 
+/// Optional retention for a fresh `harness_start`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct StartRetention {
+    /// Run one turn with a memory-only journal. Requires `ephemeralSessionProtocol: 1`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub ephemeral: Option<bool>,
+}
+
+/// Retention supported by the host in `harness_status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRetentionCapabilities {
+    /// Version 1 accepts `harness_start.ephemeral`. Check before sending a prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub ephemeral_session_protocol: Option<u32>,
+}
+
 /// The engine a message of `harness_send` goes on with, optional: the same session (its id,
 /// worktree, kernel, transcript) switches to that engine between two turns, the new engine
 /// starting from a bounded recap of the earlier turns. Absent, or naming the session's own

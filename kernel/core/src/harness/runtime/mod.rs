@@ -264,7 +264,10 @@ impl Harness {
         engine: &dyn Engine,
         complete: bool,
     ) -> Result<(), HarnessError> {
-        if !task.runtime.context || !engine.supports_runtime() {
+        if !task.runtime.context
+            || !engine.supports_runtime()
+            || self.journal.is_ephemeral(&task.id)
+        {
             return Ok(());
         }
         let Some(session) = engine.runtime_session() else {

@@ -1050,7 +1050,7 @@ impl Harness {
         let dir = canonical(dir);
         let mut held = Held::default();
         let mut commons = Vec::new();
-        for created in self.journal.kinds_since(0, &["task.created"])? {
+        for created in self.journal.task_creations()? {
             let p = &created.payload;
             // A worktree task: no private history, and not run in place.
             let worktree = p["gitDir"].as_str().is_none_or(str::is_empty)
@@ -1546,11 +1546,11 @@ impl Harness {
             helpers,
             retained_outputs: None,
         });
-        kernel.keep_state(self.kernel_state_dir(task_id));
-        let outputs = self
-            .config
-            .flags
-            .on(Flag::KernelKeepOutputs)
+        let ephemeral = self.journal.is_ephemeral(task_id);
+        if !ephemeral {
+            kernel.keep_state(self.kernel_state_dir(task_id));
+        }
+        let outputs = (!ephemeral && self.config.flags.on(Flag::KernelKeepOutputs))
             .then(|| {
                 super::outputs::OutputStore::open(&self.config.data_dir, task_id, &worktree.path)
             })

@@ -340,6 +340,24 @@ export type WorkerCapabilities = {
 workersProtocol: number, };
 
 /**
+ * Retention supported by the host in `harness_status`.
+ */
+export type SessionRetentionCapabilities = {
+/**
+ * Version 1 accepts `harness_start.ephemeral`. Check before sending a prompt.
+ */
+ephemeralSessionProtocol?: number | null, };
+
+/**
+ * Optional retention for a fresh `harness_start`.
+ */
+export type StartRetention = {
+/**
+ * Run one turn with a memory-only journal. Requires `ephemeralSessionProtocol: 1`.
+ */
+ephemeral?: boolean | null, };
+
+/**
  * One child task as seen from its coordinator.
  */
 export type WorkerSession = {

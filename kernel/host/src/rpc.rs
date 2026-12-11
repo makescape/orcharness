@@ -371,6 +371,8 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 #[serde(default)]
                 mcp_disabled: Vec<String>,
                 #[serde(flatten)]
+                retention: orcharness_rpc::session::StartRetention,
+                #[serde(flatten)]
                 turn: TurnFields,
             }
             let call: Call = args(params)?;
@@ -397,6 +399,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 call.system.as_deref(),
                 call.system_digest.as_deref(),
                 &mcp_disabled,
+                call.retention.ephemeral.unwrap_or_default(),
             )?)
         }
         // A session about to start: set up now, so that `harness_start` on the same task
@@ -1346,6 +1349,32 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
     } else {
         None
     };
+    if matches!(
+        method,
+        "harness_resume" | "harness_prepare" | "harness_send"
+    ) && params["ephemeral"].as_bool() == Some(true)
+    {
+        return Err("ephemeral is only available when starting a new task".into());
+    }
+    if let Some(task) = params["taskId"].as_str() {
+        if !matches!(
+            method,
+            "harness_start"
+                | "harness_close"
+                | "harness_delete"
+                | "harness_stop"
+                | "harness_interrupt"
+                | "harness_interrupt_agent"
+                | "harness_journal"
+                | "harness_transcript"
+                | "harness_session_folder"
+        ) && host
+            .ready_ref()
+            .is_ok_and(|ready| ready.harness.journal().is_ephemeral(task))
+        {
+            return Err("this operation is unavailable on an ephemeral session".into());
+        }
+    }
     match method {
         "harness_factory_reset" => factory_reset(host, method, params),
         "harness_system_import"
@@ -2108,6 +2137,208 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_one_shots_keep_the_live_result_off_disk() {
+        use crate::engines::{self, AccountId};
+        use crate::workspace::Placement;
+        use orcharness_kernel_store::journal::Journal;
+        use std::time::{Duration, Instant};
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        if orcharness_kernel_python::find_python().is_none() {
+            orcharness_kernel_sandbox::testing::skip("the scripted engine needs Python 3");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        engines::unsandboxed(&data);
+        let host = HarnessHost::open(data.clone());
+        assert_eq!(
+            dispatch(&host, "harness_status", json!(null)).unwrap()["ephemeralSessionProtocol"],
+            1
+        );
+        assert_eq!(
+            dispatch(
+                &host,
+                "harness_start",
+                json!({
+                    "taskId": "desk-ephemeral-workers",
+                    "repo": repo,
+                    "engine": "codex",
+                    "placement": "folder",
+                    "permissionMode": "auto",
+                    "workers": true,
+                    "ephemeral": true,
+                    "consigne": "do not admit this prompt",
+                    "attachments": []
+                })
+            )
+            .unwrap_err(),
+            "ephemeral sessions cannot start writing workers"
+        );
+        let on_disk = Journal::open_query_only(data.join("journal.sqlite3")).unwrap();
+        let list = || {
+            host.list_sessions(true)
+                .unwrap()
+                .into_iter()
+                .map(|session| session.task_id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let start = |task: &str, behavior, ephemeral| {
+            let log = dir.path().join(format!("{task}.log"));
+            let mut turn = bonjour();
+            turn.consigne = format!("prompt-marker-{task}");
+            host.start_with_system(
+                task.into(),
+                &repo,
+                engines::scripted(behavior, &log),
+                AccountId::default(),
+                None,
+                Placement::Folder,
+                PermissionMode::Auto,
+                turn,
+                false,
+                None,
+                None,
+                &[],
+                ephemeral,
+            )
+        };
+        let durable = ["desk-durable-one", "desk-durable-two"];
+        for task in durable {
+            start(task, "text", false).unwrap();
+            idle(&host, task);
+            dispatch(&host, "harness_close", json!({"taskId": task})).unwrap();
+            let mut sessions = host.sessions().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !sessions.get_mut(task).unwrap().join_if_finished().unwrap() {
+                assert!(Instant::now() < deadline, "durable task did not close");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let expected = durable.map(str::to_owned).into_iter().collect();
+        assert_eq!(list(), expected);
+        let durable_before = on_disk.events_after(0, u32::MAX).unwrap();
+        for task in durable {
+            assert!(durable_before
+                .iter()
+                .any(|event| { event.task_id == task && event.kind == "turn.started" }));
+        }
+        assert!(start(durable[0], "text", true).is_err());
+        assert_eq!(
+            dispatch(
+                &host,
+                "harness_resume",
+                json!({
+                    "taskId": durable[0], "ephemeral": true, "consigne": "again", "attachments": []
+                })
+            )
+            .unwrap_err(),
+            "ephemeral is only available when starting a new task"
+        );
+
+        for (task, behavior, terminal_kind) in [
+            ("desk-ephemeral-success", "tool", "turn.finished"),
+            ("desk-ephemeral-failure", "crash", "turn.failed"),
+            ("desk-ephemeral-cancelled", "wait", "turn.failed"),
+        ] {
+            start(task, behavior, true).unwrap();
+            if behavior == "wait" {
+                let log = dir.path().join(format!("{task}.log"));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !std::fs::read_to_string(&log)
+                    .is_ok_and(|text| text.contains("session/prompt"))
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the engine did not get its prompt"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(on_disk.task_events(task).unwrap().is_empty());
+                assert_eq!(
+                    dispatch(&host, "harness_stop", json!({"taskId": task})).unwrap(),
+                    true
+                );
+            }
+            idle(&host, task);
+            let journal = host.ready_ref().unwrap().harness.journal();
+            let events = journal.task_events(task).unwrap();
+            assert!(events.iter().any(|event| event.kind == terminal_kind));
+            if behavior == "wait" {
+                assert!(events
+                    .iter()
+                    .any(|event| event.payload["reason"] == "interrupted"));
+            }
+            let transcript = dispatch(&host, "harness_transcript", json!({"taskId":task})).unwrap();
+            assert!(transcript
+                .to_string()
+                .contains(&format!("prompt-marker-{task}")));
+            if behavior == "tool" {
+                let entries = transcript.as_array().unwrap();
+                assert!(
+                    entries.iter().any(|entry| {
+                        entry["role"] == "assistant"
+                            && entry["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.starts_with("Result: status: ok ("))
+                    }),
+                    "{transcript}"
+                );
+                assert!(
+                    entries.iter().any(|entry| {
+                        entry["role"] == "tool" && entry["content"][0]["output"] == "42\n"
+                    }),
+                    "{transcript}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+                    "bonjour\n"
+                );
+            }
+            assert_eq!(list(), expected);
+            assert!(host
+                .subscribe(|_| true)
+                .unwrap()
+                .tasks
+                .iter()
+                .all(|row| row.task.task_id != task));
+            let resume =
+                json!({"taskId": task, "engine": "codex", "consigne": "again", "attachments": []});
+            assert!(dispatch(&host, "harness_resume", resume.clone()).is_err());
+            assert!(on_disk.task_events(task).unwrap().is_empty());
+            assert!(!data
+                .join("transcripts")
+                .join(format!("{task}.jsonl"))
+                .exists());
+            dispatch(&host, "harness_close", json!({"taskId": task})).unwrap();
+            assert!(journal.task_events(task).unwrap().is_empty());
+            assert!(!host.sessions().unwrap().contains_key(task));
+            assert!(dispatch(&host, "harness_resume", resume).is_err());
+        }
+        assert_eq!(list(), expected);
+        assert_eq!(on_disk.events_after(0, u32::MAX).unwrap(), durable_before);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "bonjour\n"
+        );
+        for name in [
+            "journal.sqlite3",
+            "journal.sqlite3-wal",
+            "journal.sqlite3-shm",
+        ] {
+            assert!(
+                !String::from_utf8_lossy(&std::fs::read(data.join(name)).unwrap())
+                    .contains("prompt-marker-desk-ephemeral")
+            );
+        }
+    }
+
     /// A host whose user's file declares the remote server `docs` at `url`, and `task`
     /// started on the scripted agent, its first turn over (`docs` not reached yet).
     /// `None` when it cannot run here, said by a `SKIPPED` line.
@@ -2249,6 +2480,7 @@ mod tests {
             None,
             None,
             &off,
+            false,
         )
         .unwrap();
         idle(host, task);
