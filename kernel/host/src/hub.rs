@@ -85,6 +85,10 @@ pub enum Update {
 fn is_activity(kind: &str) -> bool {
     kind == "budget.usage"
         || kind == "tool.requested"
+        || matches!(
+            kind,
+            "worker.spawned" | "plan.declared" | "plan.node" | "plan.held"
+        )
         || (kind.starts_with("engine.") && kind.ends_with(".usage"))
 }
 

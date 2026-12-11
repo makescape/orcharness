@@ -159,9 +159,9 @@ pub use trust::{
     SkippedDeclaration, TrustRecord, TrustState,
 };
 pub use turn::TurnSummary;
-pub use workers::{WorkerRecord, WorkerSource, WorkerStart, WorkerState};
 #[cfg(feature = "orchestration")]
-pub use workers::{WorkerStatus, WorkerStep};
+pub use workers::{worker_status, WorkerStatus, WorkerStep};
+pub use workers::{WorkerRecord, WorkerSource, WorkerStart, WorkerState};
 
 use crate::permissions::Approver;
 use orcharness_kernel_sandbox as sandbox;

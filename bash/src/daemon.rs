@@ -426,6 +426,13 @@ impl Daemon {
     }
 
     fn request(self: &Arc<Self>, method: &str, params: &Value, writer: &Arc<Writer>) -> Answer {
+        if matches!(
+            method,
+            "harness_start" | "harness_prepare" | "harness_resume" | "harness_send"
+        ) && params["workers"] == true
+        {
+            return Err("Writing workers are unavailable in Orcharness Bash".into());
+        }
         match method {
             "server_version" => Ok(json!(VERSION)),
             "server_shutdown" | "server_shutdown_for_update" => Ok(Value::Null),
@@ -436,6 +443,7 @@ impl Daemon {
                     .is_ok_and(|status| status.success());
                 Ok(
                     json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
+                    "workersProtocol": 0,
                     "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
                     "sandboxReason": (!ready).then_some("Bubblewrap or user namespaces unavailable")}),
                 )

@@ -33,7 +33,7 @@ pub(in crate::harness) use spawn::{check_coordinator, launch, PlanSlot, Spawn};
 #[cfg(feature = "orchestration")]
 pub(in crate::harness) use status::pending_card;
 #[cfg(feature = "orchestration")]
-pub use status::{WorkerStatus, WorkerStep};
+pub use status::{worker_status, WorkerStatus, WorkerStep};
 
 use super::{Harness, HarnessError, Task};
 use crate::engine::ModelChoice;
@@ -154,6 +154,24 @@ pub(super) fn journaled_coordinator_of(worker: &Value) -> Option<String> {
 }
 
 impl Harness {
+    /// The latest writing-worker opt-in for this coordinator. Old sessions are solo.
+    pub fn workers_enabled(&self, task_id: &str) -> Result<bool, HarnessError> {
+        let events = self.journal.task_events(task_id)?;
+        Ok(events
+            .iter()
+            .rev()
+            .find(|event| event.kind == "task.workers")
+            .is_some_and(|event| event.payload["enabled"] == true))
+    }
+
+    /// Persist the effective preference before a coordinator's first turn in this session.
+    pub fn record_workers_enabled(&self, task_id: &str, enabled: bool) -> Result<(), HarnessError> {
+        if self.workers_enabled(task_id)? != enabled {
+            self.record(task_id, None, "task.workers", json!({"enabled": enabled}))?;
+        }
+        Ok(())
+    }
+
     /// The workers `coordinator` started, oldest first, from its journal: a reopened
     /// coordinator finds them again.
     pub fn workers_of(&self, coordinator: &str) -> Result<Vec<WorkerRecord>, HarnessError> {

@@ -266,6 +266,50 @@ pub struct AgentCapabilities {
     pub agent_interrupt_protocol: u32,
 }
 
+/// Writing-worker support, announced in `harness_status`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerCapabilities {
+    /// Zero when unavailable. Version 1 accepts explicit worker options and serves
+    /// `harness_workers`; a missing value from an older daemon also means unavailable.
+    pub workers_protocol: u32,
+}
+
+/// Writing workers attached to a coordinator and its saved opt-in.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerSessions {
+    /// The coordinator's saved opt-in.
+    pub enabled: bool,
+    /// Registered child tasks, oldest first.
+    pub workers: Vec<WorkerSession>,
+    /// Plan controls and diagnostic holds, if the coordinator declared a plan.
+    pub plan: Option<PlanControlState>,
+}
+
+/// One child task as seen from its coordinator.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerSession {
+    /// The child task's durable identity.
+    pub task_id: String,
+    /// The title chosen by the coordinator.
+    pub title: String,
+    /// The engine that the worker runs on.
+    pub engine: String,
+    /// One of starting, working, queued, waiting_for_user, done, failed or interrupted.
+    pub state: String,
+    /// The isolated checkout, when recorded in the journal.
+    pub worktree: Option<String>,
+    /// The last recorded checkpoint, if any.
+    pub checkpoint: Option<String>,
+    /// An error, pending request or queue detail when available.
+    pub detail: Option<String>,
+}
+
 /// A checklist Codex shows, as its plan update sends it.
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
