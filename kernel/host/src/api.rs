@@ -23,6 +23,8 @@ pub struct StatusView {
     #[serde(flatten)]
     pub steering: orcharness_rpc::session::SteeringCapabilities,
     #[serde(flatten)]
+    pub output_schema: orcharness_rpc::session::OutputSchemaCapabilities,
+    #[serde(flatten)]
     pub shell: orcharness_rpc::session::ShellCapabilities,
     #[serde(flatten)]
     pub agents: orcharness_rpc::session::AgentCapabilities,
@@ -161,6 +163,7 @@ pub fn turn(
         runtime: None,
         review: None,
         request_review: false,
+        output_schema: None,
         consigne,
         attachments,
         images,

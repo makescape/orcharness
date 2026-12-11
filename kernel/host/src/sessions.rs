@@ -599,6 +599,7 @@ impl HarnessHost {
         mcp_disabled: &[String],
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
+        turn.check_output_schema(engine.id(), permission_mode, ready.harness.goal_enabled())?;
         let _work = ready.reset.enter()?;
         let wanted = New {
             task_id: &task_id,
@@ -888,6 +889,7 @@ impl HarnessHost {
         identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
+        check_existing_output_schema(&ready.harness, &task_id, &turn, engine.id())?;
         let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
         self.refuse_held(&task_id)?;
@@ -1192,13 +1194,15 @@ impl HarnessHost {
     }
 
     pub fn send(&self, task_id: &str, turn: Turn) -> Result<(), String> {
-        let _work = self.ready_ref()?.reset.enter()?;
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
         let sessions = self.sessions()?;
         self.refuse_held(task_id)?;
         self.refuse_prepared(task_id)?;
         let session = sessions
             .get(task_id)
             .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
+        check_existing_output_schema(&ready.harness, task_id, &turn, session.view().engine)?;
         self.refuse_during_update(session.view().engine)?;
         session.send(turn)
     }
@@ -1224,6 +1228,7 @@ impl HarnessHost {
         let session = sessions
             .get(task_id)
             .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
+        check_existing_output_schema(&ready.harness, task_id, &turn, session.view().engine)?;
         self.refuse_during_update(session.view().engine)?;
         session.send_keyed(turn, identity)
     }
@@ -1257,6 +1262,7 @@ impl HarnessHost {
         self.refuse_prepared(task_id)?;
         let running = self.with_session(task_id, Session::view)?;
         let engine = target.engine;
+        check_existing_output_schema(&ready.harness, task_id, &turn, engine.id())?;
         let current = running.engine == engine.id()
             && match (&target.instance, &target.account) {
                 (None, None) => true,
@@ -1532,6 +1538,24 @@ struct New<'a> {
     system_digest: Option<&'a str>,
 }
 
+fn check_existing_output_schema(
+    harness: &orcharness_kernel_core::harness::Harness,
+    task: &str,
+    turn: &Turn,
+    engine: &str,
+) -> Result<(), String> {
+    if turn.output_schema.is_none() {
+        return Ok(());
+    }
+    let mode = match turn.permission_mode {
+        Some(mode) => mode,
+        None => harness
+            .task_permission_mode(task)
+            .map_err(|error| error.to_string())?,
+    };
+    turn.check_output_schema(engine, mode, harness.goal_enabled())
+}
+
 /// Removes an unused prepared task from a thread of the host's own: the removal waits
 /// for the session to stop, which neither a call nor the session's thread should.
 fn release_later(
@@ -1703,6 +1727,7 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             consigne: "suite".into(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -1746,6 +1771,7 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             consigne: "suite".into(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -1905,6 +1931,7 @@ mod tests {
                     runtime: None,
                     review: None,
                     request_review: false,
+                    output_schema: None,
                     consigne: "suite".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
@@ -1966,6 +1993,7 @@ mod tests {
                             runtime: None,
                             review: None,
                             request_review: false,
+                            output_schema: None,
                             consigne: "suite".into(),
                             attachments: Vec::new(),
                             images: Vec::new(),

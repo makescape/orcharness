@@ -68,7 +68,7 @@ held = []
 def run_turn(thread, turn, prompt):
     if scenario == "quota" and refuse_for_quota(thread, turn):
         return
-    if scenario == "hang_once":
+    if scenario in ("hang_once", "structured"):
         # The scripted app-server's own: the first turn says nothing until interrupted.
         original_turn(thread, turn, prompt)
         return

@@ -84,6 +84,60 @@ fn the_installed_codex_is_the_expected_version_and_starts_with_orcharness_kernel
 }
 
 #[test]
+#[ignore = "requires a supported Codex CLI, a signed-in account and provider network access"]
+fn live_caller_output_schema_is_validated_through_codex() {
+    use orcharness_kernel_core::engine::Engine;
+    use orcharness_kernel_core::flags::{write_file, Flag};
+    use orcharness_kernel_core::output_schema::OutputSchema;
+    use orcharness_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
+    use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
+    use orcharness_kernel_engine_codex::engine::CodexEngine;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let Some(config) = codex(&data) else { return };
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(data),
+        Arc::new(StaticApprover(Decision::Deny {
+            reason: "Fixture uses no tools".into(),
+        })),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "codex-structured", PermissionMode::Auto, None)
+        .unwrap();
+    let mut engine =
+        CodexEngine::connect(config.with_cli_login(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(folder);
+    let schema = OutputSchema::parse(json!({
+        "type":"object", "properties":{"verdict":{"type":"string","enum":["pass"]}},
+        "required":["verdict"], "additionalProperties":false
+    }))
+    .unwrap();
+    engine.set_output_schema(Some(schema)).unwrap();
+    let summary = harness
+        .run_turn(
+            &mut task,
+            "Report a passing verdict. No tools are needed.",
+            &mut engine,
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(summary.messages.last().unwrap()).unwrap(),
+        json!({"verdict":"pass"})
+    );
+    harness.close_task(task).unwrap();
+}
+
+#[test]
 #[ignore = "uses the Codex CLI account and a real web search with a declared MCP server"]
 fn live_web_search_through_codex_with_mcp_configured() {
     use orcharness_kernel_core::engine::{Engine, EngineError, ScriptedEngine};

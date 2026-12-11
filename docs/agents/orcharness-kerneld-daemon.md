@@ -224,3 +224,42 @@ Clients can refresh their listings on either update.
 The experimental `session.auto_title` flag defaults to off. After the first successful turn it
 uses the existing read-only auxiliary path, when the engine and build support it. It reads the
 masked user prompt from the journal and commits a title only while no explicit title exists.
+## Caller-defined final replies
+
+`harness_status` announces `outputSchemaProtocol: 1`. A client checks this before
+sending `outputSchema` with `harness_start`, `harness_send` or `harness_resume`.
+The field is the schema object, not a path or a JSON string. Omission or null
+keeps the existing text reply. Each schema applies to a single turn, including
+any provider continuations. Codex is the only supported engine. Plan mode and
+active `/goal` commands are refused. The web search helper keeps its own schema.
+
+Version 1 accepts a strict subset of JSON Schema. The root is an object. Each
+object must declare `properties`, list each of those keys once in `required`,
+and set `additionalProperties: false`. Arrays declare one `items` schema.
+Scalar types are `string`, `integer`, `number`, `boolean` and `null`.
+A nested type may be paired with `null` in a type array. Nested `anyOf` and
+string `enum` (including null for a nullable string) are supported.
+`title`, `description` and the draft 2020-12 `$schema` annotation are optional.
+References and other keywords are refused. The compact schema is limited to
+64 KiB, 10 levels and 1,000 enum values. An enum with more than 250 values allows
+up to 15,000 UTF-8 bytes of string values. For example:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "verdict": { "type": "string", "enum": ["pass", "fail"] },
+    "findings": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["verdict", "findings"],
+  "additionalProperties": false
+}
+```
+
+An invalid schema or an unsupported engine returns an RPC error before the
+requested work is admitted. On a completed provider reply, Orcharness checks
+the final text and publishes the compact JSON as `engine.message` with `final: true` and
+`source: "outputSchema"`, followed by `turn.finished`. Partial answer text is
+withheld. If the reply is missing, malformed, incompatible with the schema, or
+contains masked data, the journal records `turn.failed` without a final
+message. Clients should map the RPC error and `turn.failed` to a nonzero exit.

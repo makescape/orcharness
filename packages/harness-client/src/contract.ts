@@ -841,6 +841,25 @@ name?: string,
  */
 content: string, };
 
+/**
+ * Optional caller-defined final reply for `harness_start`, `harness_send` and `harness_resume`.
+ */
+export type OutputSchemaFields = {
+/**
+ * Ask Codex to produce one JSON object. The host checks it before publishing the final
+ * message. Omission or null preserves an ordinary turn.
+ */
+outputSchema?: Record<string, unknown> | null, };
+
+/**
+ * Caller-defined final replies, announced in `harness_status`.
+ */
+export type OutputSchemaCapabilities = {
+/**
+ * Version 1 accepts the documented Codex schema subset. Absent on older hosts.
+ */
+outputSchemaProtocol?: number, };
+
 // ---------- approvals ----------
 
 /**

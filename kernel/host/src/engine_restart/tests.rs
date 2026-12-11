@@ -46,6 +46,7 @@ fn turn(consigne: &str) -> Turn {
         runtime: None,
         review: None,
         request_review: false,
+        output_schema: None,
         consigne: consigne.into(),
         attachments: Vec::new(),
         images: Vec::new(),

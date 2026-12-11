@@ -441,6 +441,29 @@ pub struct ImageInput {
     pub content: String,
 }
 
+/// Optional caller-defined final reply for `harness_start`, `harness_send` and `harness_resume`.
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSchemaFields {
+    /// Ask Codex to produce one JSON object. The host checks it before publishing the final
+    /// message. Omission or null preserves an ordinary turn.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable, type = "Record<string, unknown> | null"))]
+    pub output_schema: Option<serde_json::Value>,
+}
+
+/// Caller-defined final replies, announced in `harness_status`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OutputSchemaCapabilities {
+    /// Version 1 accepts the documented Codex schema subset. Absent on older hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub output_schema_protocol: Option<u32>,
+}
+
 /// Optional request key for `harness_send` and `harness_resume`.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

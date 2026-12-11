@@ -92,6 +92,7 @@ impl WorkerSource for HostWorkers {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             consigne: start.prompt.clone(),
             attachments: Vec::new(),
             images: Vec::new(),

@@ -213,6 +213,33 @@ def run_turn(thread_id, turn_id, prompt):
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     mode = os.environ.get("FAKE_TURN", "tool")
+    if mode == "structured":
+        context = {"threadId": thread_id, "turnId": turn_id}
+        send({"method": "item/agentMessage/delta", "params": {
+            **context, "itemId": "progress", "delta": "Progress only."}})
+        send({"method": "item/completed", "params": {
+            **context, "item": {"type": "agentMessage", "id": "progress",
+                                "phase": "commentary", "text": "Progress only."}}})
+        if "Missing structured response" in prompt:
+            send({"method": "item/completed", "params": {
+                **context, "item": {"type": "agentMessage", "id": "partial",
+                                    "phase": "partial_answer",
+                                    "text": '{"verdict":"pass","findings":[]}'}}})
+        if "Missing structured response" not in prompt:
+            if "Malformed structured response" in prompt:
+                reply = '{"verdict":'
+            elif "Mismatched structured response" in prompt:
+                reply = '{"verdict":true,"findings":[]}'
+            elif "Plain response" in prompt:
+                reply = "Ordinary reply."
+            else:
+                reply = '{"verdict":"pass","findings":[]}'
+            send({"method": "item/completed", "params": {
+                **context, "item": {"type": "agentMessage", "id": "final",
+                                    "phase": "final_answer", "text": reply}}})
+        send({"method": "turn/completed", "params": {
+            "threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if mode == "plan":
         context = {"threadId": thread_id, "turnId": turn_id}
         options = [{"label": label, "description": label} for label in ("Fast", "Thorough", "Other")]

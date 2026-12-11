@@ -4,6 +4,10 @@
 // The local daemon refuses to start when the server feature enables the SSH host backend.
 #![cfg(not(feature = "server"))]
 
+#[cfg(unix)]
+#[path = "../../cli/tests/support/executable.rs"]
+mod executable_fixture;
+
 use orcharness_kernel_host::daemon::client::{Client, CALL_LIMIT};
 use orcharness_kernel_host::daemon::local;
 use serde_json::{json, Value};
@@ -66,7 +70,11 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(data: &Path) -> Self {
-        let mut child = Command::new(ORCHARNESS_KERNELD)
+        Self::spawn(data, Command::new(ORCHARNESS_KERNELD))
+    }
+
+    fn spawn(data: &Path, mut command: Command) -> Self {
+        let mut child = command
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(data)
@@ -215,4 +223,189 @@ fn a_second_daemon_on_the_same_data_is_refused() {
     assert!(error.contains("already open"), "{error}");
     // The first one never noticed.
     assert!(first.call("harness_status", Value::Null).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn caller_schema_is_checked_before_work_and_applies_to_one_codex_turn() {
+    use orcharness_kernel_core::flags::{write_file, Flag};
+    use orcharness_kernel_sandbox::testing::{backend_or_skip, skip};
+    use orcharness_kernel_store::journal::Journal;
+    if backend_or_skip().is_none() {
+        return;
+    }
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        skip("the scripted Codex needs Python 3");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    write_file(&data, Flag::EngineSandbox, Some(false)).unwrap();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let log = dir.path().join("codex.log");
+    let agent = dir.path().join("codex");
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/daemon_codex.py"
+    );
+    executable_fixture::write(
+        &agent,
+        format!("#!/bin/sh\nexec '{}' '{fake}' FAKE_VERSION={} FAKE_TURN=structured 'FAKE_LOG={}' \"$@\"\n",
+            python.display(), orcharness_kernel_engine_codex::CODEX_VERSION, log.display()),
+        0o700,
+    );
+    let mut command = Command::new(ORCHARNESS_KERNELD);
+    command.env("ORCHARNESS_KERNEL_CODEX", agent);
+    let window = Daemon::spawn(&data, command);
+    let task = "desk-output-schema";
+    let events = || {
+        Journal::open_query_only(data.join("journal.sqlite3"))
+            .unwrap()
+            .task_events(task)
+            .unwrap()
+    };
+    let turn_ends = || {
+        events()
+            .into_iter()
+            .filter(|event| matches!(event.kind.as_str(), "turn.finished" | "turn.failed"))
+            .map(|event| event.kind)
+            .collect::<Vec<_>>()
+    };
+    let wait_idle = |count| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snapshot = window.call("subscribe", Value::Null).unwrap();
+            if snapshot["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["taskId"] == task && entry["state"] == "idle")
+                && turn_ends().len() == count
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "turn {count} did not end: {snapshot}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let schema = json!({
+        "type":"object", "required":["verdict", "findings"], "additionalProperties":false,
+        "properties":{
+            "verdict":{"type":"string", "enum":["pass","fail"]},
+            "findings":{"type":"array", "items":{"type":"string"}}
+        }
+    });
+    let mut start = json!({
+        "taskId": task, "repo": folder, "engine": "codex", "placement": "folder",
+        "permissionMode": "auto", "consigne": "Structured response", "attachments": [],
+        "outputSchema": {"type":"object"},
+    });
+    let status = window.call("harness_status", Value::Null).unwrap();
+    assert_eq!(status["outputSchemaProtocol"], 1);
+    let error = window.call("harness_start", start.clone()).unwrap_err();
+    assert!(
+        error.contains("object schemas require a properties object"),
+        "{error}"
+    );
+    start["outputSchema"] = schema.clone();
+    start["engine"] = json!("claude");
+    let error = window.call("harness_start", start.clone()).unwrap_err();
+    assert!(
+        error.contains("outputSchema requires the Codex engine"),
+        "{error}"
+    );
+    start["engine"] = json!("codex");
+    start["permissionMode"] = json!("plan");
+    let error = window.call("harness_start", start.clone()).unwrap_err();
+    assert!(
+        error.contains("outputSchema is unavailable in Plan mode"),
+        "{error}"
+    );
+    assert!(events().is_empty());
+    assert!(!log.exists());
+
+    start["permissionMode"] = json!("auto");
+    window.call("harness_start", start).unwrap();
+    wait_idle(1);
+    let messages = |turn| {
+        events()
+            .into_iter()
+            .filter(|event| event.turn == Some(turn) && event.kind == "engine.message")
+            .map(|event| event.payload)
+            .collect::<Vec<_>>()
+    };
+    let first = messages(1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["final"], true);
+    assert_eq!(first[0]["source"], "outputSchema");
+    let reply: Value = serde_json::from_str(first[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply, json!({"verdict":"pass","findings":[]}));
+    assert_eq!(turn_ends()[0], "turn.finished");
+
+    for (index, (prompt, reason)) in [
+        ("Malformed structured response", "not valid JSON"),
+        (
+            "Mismatched structured response",
+            "does not match outputSchema",
+        ),
+        (
+            "Missing structured response",
+            "Missing structured final response",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn = u32::try_from(index).unwrap() + 2;
+        window
+            .call(
+                "harness_send",
+                json!({
+                    "taskId": task, "consigne": prompt, "attachments": [], "outputSchema": schema,
+                    "idempotencyKey": format!("structured-response-{index}"),
+                }),
+            )
+            .unwrap();
+        wait_idle(index + 2);
+        let failed = events()
+            .into_iter()
+            .find(|event| event.turn == Some(turn) && event.kind == "turn.failed")
+            .unwrap();
+        assert!(
+            failed.payload["error"].as_str().unwrap().contains(reason),
+            "{failed:?}"
+        );
+        assert!(messages(turn).is_empty());
+    }
+
+    window
+        .call(
+            "harness_send",
+            json!({
+                "taskId": task, "consigne": "Plain response", "attachments": [],
+            }),
+        )
+        .unwrap();
+    wait_idle(5);
+    assert_eq!(turn_ends()[4], "turn.finished");
+    assert!(messages(5)
+        .iter()
+        .any(|message| message["text"] == "Ordinary reply."));
+
+    let starts = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame["received"]["method"] == "turn/start")
+        .map(|frame| frame["received"]["params"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 5);
+    assert!(starts[..4]
+        .iter()
+        .all(|params| params["outputSchema"] == schema));
+    assert!(starts[4].get("outputSchema").is_none());
 }
