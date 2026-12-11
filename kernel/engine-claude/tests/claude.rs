@@ -287,7 +287,7 @@ fn a_claude_turn_runs_the_tool_in_the_kernel_and_declines_claude_permissions() {
         "engine.claude.init",
         "engine.claude.declined",
         "tool.requested",
-        "permission.card",
+        "permission.decided",
         "kernel.result",
         "engine.claude.reasoning",
         "engine.message",
@@ -3565,7 +3565,7 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
     let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
     engine.set_cwd(task.worktree.path.clone());
     for mode in [
-        PermissionMode::Ask,
+        PermissionMode::Auto,
         PermissionMode::Plan,
         PermissionMode::Full,
     ] {

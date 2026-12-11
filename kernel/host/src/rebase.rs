@@ -191,7 +191,7 @@ mod tests {
         let log = dir.path().join("agent.log");
         host.resume(
             task_id.into(),
-            engines::scripted("tool", &log),
+            engines::scripted("protected", &log),
             None,
             None,
             turn("Write"),
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(changes.base, rebased.new_base, "the changes view follows");
         let mut files: Vec<String> = changes.files.iter().map(|f| f.path.clone()).collect();
         files.sort();
-        assert_eq!(files, ["hello.txt", "t.txt"]);
+        assert_eq!(files, [".github/test.txt", "hello.txt", "t.txt"]);
 
         // The next turn runs on the rebased folder.
         host.send(task_id, turn("Again")).unwrap();

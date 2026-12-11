@@ -13,13 +13,30 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
     let dir = tempdir();
     let repo = repo(dir.path());
     let sink = Arc::new(Collect::default());
-    let approver = Scripted::new(vec![Decision::Allow.into(), Decision::Allow.into()]);
+    let approver = Scripted::new(vec![Decision::Allow.into()]);
     let harness = harness(dir.path(), approver.clone(), sink.clone());
     let mut task = harness.create_task(&repo, "demo-1", "HEAD").unwrap();
 
-    let mut engine = ScriptedEngine::from_cells(&[
-        "import csv\nrows = list(csv.DictReader(open('data.csv')))\ntotal = sum(int(r['ventes']) for r in rows)\nprint('total', total)",
-        "orcharness.write_file('rapport/total.txt', f'{total}\\n')\norcharness.info()['taskId']",
+    let code = "import csv\nrows = list(csv.DictReader(open('data.csv')))\ntotal = sum(int(r['ventes']) for r in rows)\nprint('total', total)";
+    let input = json!({ "code": code });
+    let mut engine = ScriptedEngine::new(vec![
+        EngineStep::ToolPermission {
+            id: "cell-1".into(),
+            name: "run_code".into(),
+            input: input.clone(),
+        },
+        EngineStep::UseTool {
+            id: "cell-1".into(),
+            name: "run_code".into(),
+            input,
+        },
+        EngineStep::UseTool {
+            id: "cell-2".into(),
+            name: "run_code".into(),
+            input: json!({
+                "code": "orcharness.write_file('rapport/total.txt', f'{total}\\n')\norcharness.info()['taskId']"
+            }),
+        },
     ]);
     let summary = harness
         .run_turn(&mut task, "Calcule le total des ventes", &mut engine)
@@ -32,8 +49,8 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
         std::fs::read_to_string(task.worktree.path.join("rapport/total.txt")).unwrap(),
         "8\n"
     );
-    // Two run_code cards; fs.write is allowed by policy and env.info is read-only.
-    assert_eq!(approver.1.lock().unwrap().len(), 2);
+    // Only the classifier request asks. Routine code and the host write proceed in Auto.
+    assert_eq!(approver.1.lock().unwrap().len(), 1);
     // The user's checkout did not move.
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     assert!(!repo.join("rapport").exists());
@@ -73,7 +90,6 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
 
     // Second turn: same kernel, variables kept.
     let mut engine = ScriptedEngine::from_cells(&["total * 2"]);
-    approver.0.lock().unwrap().push(Decision::Allow.into());
     let again = harness.run_turn(&mut task, "Double", &mut engine).unwrap();
     assert_eq!(again.turn, 2);
     assert!(again.checkpoint.unchanged);
@@ -102,7 +118,7 @@ fn a_full_turn_runs_code_writes_through_the_host_checkpoints_and_journals_first(
             summary.cards,
             summary.closed
         ),
-        (2, 3, 3, true)
+        (2, 3, 1, true)
     );
 
     // The transcript followed the journal line by line, and reads as a conversation.

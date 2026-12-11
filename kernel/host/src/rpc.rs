@@ -1711,7 +1711,7 @@ mod tests {
         }
         assert_eq!(
             with("permissionMode", json!(payload)),
-            "invalid parameters: unknown variant (expected: one of plan, ask, auto, full)"
+            "invalid parameters: unknown variant (expected: one of plan, auto, full)"
         );
         assert_eq!(
             with("consigne", json!(7)),

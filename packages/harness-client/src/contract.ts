@@ -564,7 +564,7 @@ placement: "worktree" | "folder",
  * The mode the composer shows. `harness_start` may name another: it then comes
  * with the first message, the prepared task is kept.
  */
-permissionMode: "plan" | "ask" | "auto" | "full",
+permissionMode: "plan" | "auto" | "full",
 /**
  * Whether the coordinator may start workers.
  */

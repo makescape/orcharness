@@ -186,7 +186,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
     engines::unsandboxed(&data);
     let host = HarnessHost::open(data);
     // Its turn waits on a card: it works until the card is answered.
-    let scripted = engines::scripted("tool", &dir.path().join("agent.log"));
+    let scripted = engines::scripted("protected", &dir.path().join("agent.log"));
     let seen = dir.path().join("seen");
     let program = keg(dir.path(), scripted.id(), &seen);
     let repo = dir.path().join("repo");

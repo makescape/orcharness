@@ -25,8 +25,7 @@ repeating the plan or its questions. Native Claude Code keeps its own Plan mode.
 uses the generic Plan instructions.
 Interactive engine questions can be asked in any permission mode, including Full access, and use the separate
 [question RPC](orcharness-kerneld-daemon.md#interactive-questions) without affecting authorization.
-**Ask** (`ask`, the default for the harness and CLI): policy as is, sandboxed kernel.
-In interactive Linux sessions with a confined kernel, Ask and Auto support
+In interactive Linux sessions with a confined kernel, Auto supports
 `orcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH and Docker.
 Pass an absolute executable and individual arguments. The card identifies the work directory, arguments and
 reason. Each invocation requires its own human decision, even if an earlier cell or command was approved.
@@ -42,7 +41,7 @@ have their own lifecycle. The command receives PATH, HOME, LANG and SSH_AUTH_SOC
 The daemon exposes this operation to the primary task in orcharness mode. Plan, static approvals,
 orchestration-bound tasks and workers cannot use it. Engine-native execution requests remain disabled.
 
-**Auto** (`auto`): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
+**Auto** (`auto`, the default): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
 auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
 card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still
 refuses. `.env`, `.github`, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
@@ -61,9 +60,8 @@ containers. With `claude.sdk` off, the direct `claude -p` path uses Claude Code'
 Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
 `bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
-`Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Ask,
-`open()` or a subprocess fails there (`PermissionError`); only `orcharness.write_file` writes them, through the host, after
-its card. Auto leaves `Cargo.lock` and `bun.lock` out of the profile, so `cargo` or `bun` in a cell updates them; the
+`Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Auto, `open()` or a subprocess fails on protected paths (`PermissionError`). An approved
+`orcharness.write_file` can write them through the host. Auto leaves `Cargo.lock` and `bun.lock` out of the profile, so `cargo` or `bun` in a cell updates them; the
 other protected paths stay read-only there. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
 (no `tool.denied`): the sandbox only reports it to the cell, and `kernel.files` sees no change. Plan was already
 read-only; Full access, outside the sandbox, changes nothing here. With `.git` in `denied_paths` (the default,
@@ -85,24 +83,17 @@ top-level file. Windows applies none of it (`windows.md`). Not covered on any pl
 `tests/linux.rs` (container, Linux 7.2) `the_worktrees_git_entry_and_settings_stay_read_only_while_commits_work`,
 `a_git_entry_the_host_replaces_is_held_again_only_at_the_next_launch` and
 `the_launcher_holds_the_git_entry_it_opens_not_the_one_planned`. A session in place in a folder that holds the
-repository of a worktree task also gets, in Plan, Ask and Auto, that task's common git dir, its checkout's `.git`
+repository of a worktree task also gets, in Plan and Auto, that task's common git dir, its checkout's `.git`
 entry and the files its configuration includes in `write_denied` (06/12/2026, replacing the refusal of the folder):
 held whole, objects included, as any protected path that exists at launch, on macOS, Linux (with or without
 namespaces) and Windows. `orcharness.write_file` refuses them in every mode, a card answered yes included. Full
 access holds nothing in the kernel and opens the folder all the same ([session placement](session-placement.md)). **Codex and Claude Code remain confined in every mode while `engine.sandbox` is on under a confining backend**: it only acts through the
 kernel, so a sandbox is still required to start it. T3 Code and Synara do not isolate anything and pass the mode to the
-engine. Console side: `permission-modes.ts`. "Nouvelle session" (new session) offers the choice, with Auto as the default
-(DEV-ESC-89, decision of 08/11/2026, replacing Full access, chosen on 05/11/2026: the kernel stays sandboxed, and a
-model without Auto falls back to Ask), and the thread composer lets the user change it. Modes follow the model:
-`ModelInfo.modes` comes from the catalog (Auto only if Claude declares `supportsAutoMode`, all Codex models),
-`fitMode` falls back to Ask, and `modeName` gives each engine its own name ("Bypass permissions" for Claude). The choice
-is sent with every message, like the model (`Turn.permission_mode`, `setSessionMode`), and covers resuming a closed task:
-no dedicated host command. `Harness::set_mode` applies between turns and forgets authorizations already given. A kernel
-whose rights change (Full access, Plan, and between Ask and Auto, where the lockfiles change side of its profile)
-restarts, and its Python state is lost. The engine learns this through a note placed
-before the next message, kept in `task.mode_changed` and absent from `turn.started` (`PermissionMode::change_note`: the
-mode, then its kernel, "This replaces what you were told of the kernel before."). When a session starts in a mode other
-than Ask, `engine_notes` in `orcharness-kernel-host` passes the mode note (`PermissionMode::engine_note`). The Plan note also
+engine. The CLI defaults to Auto when the user does not select a mode. Existing sessions originally
+recorded in Ask resume in Auto. The current mode is sent with each message. A mode change
+that alters kernel rights restarts the kernel, and the engine receives the new instructions
+before the next message. This is recorded in `task.mode_changed`.
+The Plan note also
 asks the model to read the code first and give a complete plan with verification steps. In kernel sessions without a
 question tool, including ACP and OpenRouter, it asks for assumptions and open questions at the end of the plan. The
 note defers to the engine's workflow and template in engine-native Plan modes such as Codex's.
@@ -122,9 +113,9 @@ operator permission-mode note describes the current kernel:
 
 | Mode | Sandbox | `host` |
 | --- | --- | --- |
-| Ask, Auto | The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on macOS and Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
+| Auto | The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on macOS and Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
 | Plan | The same connection and home rules apply. The sandbox also prevents writes to the working directory: the kernel writes only to `$TMPDIR`. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
-| Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Ask under `host`. |
+| Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Auto under `host`. |
 
 When direct connections are unrestricted by the harness, command availability, destination reachability and
 authentication still depend on the machine and account. When available, the [public web helpers](web-access.md)
@@ -132,12 +123,12 @@ make requests through the harness under its permission policy. Plan refuses both
 
 A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`).
 The home directory on Linux (issue #179, owner decision of 09/12/2026, as Codex's `workspace-write` sandbox): a
-sandboxed kernel of a task, in Ask, Auto and Plan and its sub-agents alike, reads the user's home read-only, so that a
+sandboxed kernel of a task, in Auto and Plan and its sub-agents alike, reads the user's home read-only, so that a
 task opened in one project can read the user's other projects. The hidden paths are `taint::SECRET_STORES` and
 orcharness's data directory; `HOME` is the real home. Details in [Linux](linux.md#the-users-home). macOS (Seatbelt)
 and Windows (AppContainer) keep hiding the home: neither was run with it, and their sentence still says so. Mode notes no
 longer mention the kernel (Plan: "`run_code` runs without asking, and writing a file with `orcharness.write_file` is
-refused…"; Ask: "`run_code` needs a human's approval."; Auto: "The harness runs routine `run_code` calls, clean web
+refused…"; Auto: "The harness runs routine `run_code` calls, clean web
 searches and fetches when available and permitted, and writes to `Cargo.lock` and `bun.lock` without asking. Any other
 host call made from a cell still follows the harness permission policy."; Full access:
 "Nobody approves your commands: stay within what the request calls for."). Tests:
@@ -274,18 +265,11 @@ nested: the flag still applies only to orcharness mode.
 
 Owner decision, 08/12/2026 (issue #137): an `mcp.call`, from the kernel's `tools` or a native tool, is decided as
 OpenCode and Codex CLI decide it, by the user's MCP permission rules ([MCP servers](mcp-servers.md#calling-tools-and-permissions))
-then the mode, in place of the policy's card (`PermissionMode::apply_mcp`, applied by `Harness::authorize_mcp_call`).
-OpenCode lets an MCP tool through in every built-in mode, Plan included (its Plan only denies edits), and Codex CLI's
-Plan changes instructions only; Ask is the harness's own "ask for everything", the equivalent of a blanket `ask` rule.
+in place of the policy's card (`apply_mcp`, applied by `Harness::authorize_mcp_call`).
+Without a matching rule the call runs in every mode. A matching `ask` still requires a card
+and a matching `deny` still refuses the call.
 
-| Mode | No rule matches | `allow` | `ask` | `deny` |
-| --- | --- | --- | --- | --- |
-| Plan | runs, no card | runs | card | refused |
-| Ask | card | runs | card | refused |
-| Auto | runs, no card | runs | card | refused |
-| Full access | runs, no card | runs | card | refused |
-
-A resource read (`mcp.read`, issue #146) follows the same table, with OpenCode's action `opencode_read_mcp_resource`
+A resource read (`mcp.read`, issue #146) follows the same decision, with OpenCode's action `opencode_read_mcp_resource`
 and the resource `<server>:<uri>` ([MCP servers](mcp-servers.md#instructions-resources-and-prompts)).
 A refusal of the harness's own policy (`host:mcp.call` set to `deny` in `HarnessConfig::policy`) stands over any
 rule. A server's annotations (`readOnlyHint`) change no decision, as in OpenCode, and

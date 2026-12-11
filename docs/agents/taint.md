@@ -82,7 +82,7 @@ Auto that card is asked anyway, unless the same command was granted earlier in t
 Full access: OpenCode asks nothing (`permissions(mode)` allows every action), so no card, as documented, and nothing is
 blocked. Every call that may leave (`called` and `exit`) is journaled with `nativeExit: true`, `nativeTool` and, once the
 task is tainted, `taint` (the card label). `journal check` reads the mark: after `task.tainted`, such a call in Full
-access is a warning (`taint.exit_full_access`). In Ask and Auto, the decision of a native exit's permission carries
+access is a warning (`taint.exit_full_access`). In Auto, the decision of a native exit's permission carries
 `nativeExit: true` (`authorize.rs`, from the same `exit` the guard uses), and `taint.exit_without_card` applies to it as
 to `EXITS`: allowed by policy or by a grant after `task.tainted` is an error. A journal written before the mark has none
 and checks as it did (`a_native_exit_after_a_taint_is_reported_and_an_older_journal_stays_clean`).

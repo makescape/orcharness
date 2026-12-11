@@ -6,8 +6,8 @@ use super::grants::Grant;
 use super::project_grants::Candidate;
 use super::{Harness, HarnessError};
 use crate::permissions::{
-    Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest, RequestKind, Rule,
-    Scope,
+    apply_mcp, Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest,
+    RequestKind, Rule, Scope,
 };
 use crate::taint::TaintSource;
 use serde_json::{json, Value};
@@ -32,8 +32,8 @@ impl Harness {
         self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit, false)
     }
 
-    /// [`Self::authorize`] for an `mcp.call`, decided by the user's rules then the mode
-    /// ([`PermissionMode::apply_mcp`]). The task's taint plays no part: an MCP call is no
+    /// [`Self::authorize`] for an `mcp.call`, decided by the user's rules
+    /// ([`apply_mcp`]). The task's taint plays no part: an MCP call is no
     /// exit (owner decision, 08/12/2026, as OpenCode does). A grant covers the same tool
     /// only, by its exact server and tool: two tools of one OpenCode name never share one.
     pub(super) fn authorize_mcp_call(
@@ -148,7 +148,7 @@ impl Harness {
             }
         } else if let Some(verdict) = &mcp {
             let policy = self.config.policy.evaluate(&request);
-            mode.apply_mcp(policy, verdict.rule.as_ref())
+            apply_mcp(policy, verdict.rule.as_ref())
         } else {
             let guarded = crate::taint::guard(exit, self.config.policy.evaluate(&request), taint);
             mode.apply(&request, guarded)

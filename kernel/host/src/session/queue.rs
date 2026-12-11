@@ -179,7 +179,7 @@ impl Queue {
                 "task.mode_changed" => event.payload["to"].as_str(),
                 _ => None,
             }
-            .and_then(PermissionMode::parse)
+            .and_then(PermissionMode::recorded)
         };
         let current_mode = events
             .iter()
@@ -206,8 +206,9 @@ impl Queue {
                         .is_some_and(|id| !consumed.contains(id))
                     {
                         later_choices.insert(event.seq, (ceiling, newer_model));
-                        if let Some(mode) =
-                            p["permissionMode"].as_str().and_then(PermissionMode::parse)
+                        if let Some(mode) = p["permissionMode"]
+                            .as_str()
+                            .and_then(PermissionMode::recorded)
                         {
                             narrow(&mut ceiling, mode);
                         }
@@ -274,7 +275,11 @@ impl Queue {
         turn.runtime = decode(&p["runtime"])?;
         turn.review = decode(&p["review"])?;
         turn.request_review = decode(&p["requestReview"])?;
-        turn.permission_mode = decode(&p["permissionMode"])?;
+        turn.permission_mode = if p["permissionMode"] == "ask" {
+            PermissionMode::recorded("ask")
+        } else {
+            decode(&p["permissionMode"])?
+        };
         if !p["model"].is_null() && !newer_model {
             turn.model = Some(orcharness_kernel_core::engine::ModelChoice {
                 model: decode(&p["model"]["model"])?,

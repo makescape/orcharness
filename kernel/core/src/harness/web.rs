@@ -333,7 +333,6 @@ mod tests {
                     input,
                 };
                 for mode in [
-                    PermissionMode::Ask,
                     PermissionMode::Auto,
                     PermissionMode::Plan,
                     PermissionMode::Full,

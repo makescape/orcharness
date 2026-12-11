@@ -151,7 +151,7 @@ fn events(harness: &Harness, task: &str, kind: &str) -> Vec<Value> {
 }
 
 #[test]
-fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
+fn a_scripted_agent_runs_a_whole_turn_and_checkpoint_in_auto() {
     let Some(fake) = Fake::new(&[("FAKE_TURN", "tool")]) else {
         return;
     };
@@ -168,17 +168,12 @@ fn a_scripted_agent_runs_a_whole_turn_cell_card_and_checkpoint() {
         summary.messages
     );
     assert_eq!(engine.session_id(), Some("S1"));
-    // The cell ran in the kernel, under a card, and the turn ended on a checkpoint.
+    // The cell ran in the kernel, and the turn ended on a checkpoint.
     assert_eq!(
         std::fs::read_to_string(task.worktree.path.join("hello.txt")).unwrap(),
         "bonjour\n"
     );
-    {
-        let seen = cards.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].name, "run_code");
-        assert!(seen[0].input["code"].as_str().unwrap().contains("6 * 7"));
-    }
+    assert!(cards.seen.lock().unwrap().is_empty());
     let checkpoint = &events(&harness, "acp-1", "checkpoint.created")[0];
     assert!(checkpoint["commit"].is_string());
     let result = fake
@@ -498,9 +493,9 @@ fn files_and_commands_of_the_agent_go_through_the_kernel_and_its_policy() {
     let mut engine = fake.engine(&task.worktree.path);
     let summary = harness.run_turn(&mut task, "Note", &mut engine).unwrap();
 
-    // A write, a read and a command: three cells, three cards in Ask mode.
+    // A write, a read and a command: three sandboxed cells in Auto.
     assert_eq!(summary.executed, 3);
-    assert_eq!(cards.seen.lock().unwrap().len(), 3);
+    assert!(cards.seen.lock().unwrap().is_empty());
     assert_eq!(
         std::fs::read_to_string(task.worktree.path.join("notes/n.txt")).unwrap(),
         "été\n"
@@ -545,24 +540,21 @@ fn files_and_commands_of_the_agent_go_through_the_kernel_and_its_policy() {
 }
 
 #[test]
-fn a_refused_card_is_an_error_for_the_agent_and_nothing_is_written() {
-    let Some(fake) = Fake::new(&[("FAKE_TURN", "client")]) else {
+fn a_refused_protected_write_is_an_error_for_the_agent() {
+    let Some(fake) = Fake::new(&[("FAKE_TURN", "client"), ("FAKE_WRITE_PATH", ".env")]) else {
         return;
     };
     let repo = repo(fake.dir.path());
     let reason = "non".to_owned();
-    let (harness, _) = fake.harness(Decision::Deny { reason });
+    let (harness, cards) = fake.harness(Decision::Deny { reason });
     let mut task = harness.create_task(&repo, "acp-3", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
-    let summary = harness.run_turn(&mut task, "Note", &mut engine).unwrap();
-    assert_eq!(summary.executed, 0);
-    assert!(!task.worktree.path.join("notes").exists());
+    harness.run_turn(&mut task, "Note", &mut engine).unwrap();
+    assert!(!task.worktree.path.join(".env").exists());
+    assert_eq!(cards.seen.lock().unwrap()[0].name, "fs.write");
     let write = &fake.answers("fs/write_text_file")[0];
     assert!(
-        write["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("refused by orcharness"),
+        write["error"]["message"].as_str().unwrap().contains("non"),
         "{write}"
     );
 }
@@ -640,7 +632,7 @@ fn the_model_and_plan_mode_go_to_the_session() {
     harness
         .run_turn(&mut task, "Plan ahead", &mut engine)
         .unwrap();
-    harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
     harness.run_turn(&mut task, "Do it", &mut engine).unwrap();
     let option = &fake.received("session/set_config_option")[0];
     assert_eq!(

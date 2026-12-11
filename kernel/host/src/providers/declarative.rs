@@ -364,7 +364,6 @@ fn info(declared: &Declared, model: &DeclaredModel) -> ModelInfo {
         // Those of every kernel-isolated API engine (OpenRouter's): the instance sets no right.
         modes: vec![
             PermissionMode::Plan,
-            PermissionMode::Ask,
             PermissionMode::Auto,
             PermissionMode::Full,
         ],

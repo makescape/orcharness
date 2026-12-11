@@ -47,11 +47,10 @@ fn text(result: &ToolResult) -> String {
 
 const NOTE_END: &str = "every request that sends data out of the machine needs its own approval]";
 
-/// Turn 1 allows `run_code` and the MCP tool `db_query` for the task. Turn 2 shows
+/// Turn 1 calls the MCP tool `db_query` from an untainted task. Turn 2 shows
 /// `.env.png` under a name built at run time (the code names no secret file): the image
-/// taints the task, the model reads why, the MCP call of the same cell still runs by
-/// its grant (an MCP call is no exit), and the `web.fetch` after it takes its own card,
-/// which no grant covers.
+/// taints the task, the model reads why, the MCP call of the same cell still runs, and the web call
+/// after it receives a separate approval card.
 #[test]
 fn orcharness_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_takes_its_own_card() {
     if python().is_none() {
@@ -60,8 +59,6 @@ fn orcharness_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_tak
     let dir = tempdir();
     let repo = repo_with_shots(dir.path());
     let approver = Scripted::new(vec![
-        allow(Scope::Task), // run_code, for the task
-        allow(Scope::Task), // mcp.call, for the task
         allow(Scope::Task), // the tainted web.fetch: once, whatever was answered
     ]);
     let harness = harness_with_mcp(dir.path(), approver.clone());
@@ -99,16 +96,12 @@ fn orcharness_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_tak
         .collect();
     assert_eq!(
         asked,
-        [
-            ("run_code", true, None),
-            ("mcp.call", true, None),
-            (
-                "web.fetch",
-                false,
-                Some("context tainted by an image of `.env.png` shown to the model")
-            ),
-        ],
-        "the grant of turn 1 never covers the exit after the image"
+        [(
+            "web.fetch",
+            false,
+            Some("context tainted by an image of `.env.png` shown to the model")
+        ),],
+        "the web exit after the image takes its own approval"
     );
     let results = results.lock().unwrap();
     assert_eq!(results[0].images().len(), 1);

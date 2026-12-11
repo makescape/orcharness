@@ -20,7 +20,7 @@ Confinement does not use cgroup v2: only the `user@<uid>.service` subtree of a s
 ### The user's home
 
 Since 09/12/2026 (issue #179, owner decision, as Codex's `workspace-write` sandbox), a task's sandboxed kernel reads
-the user's home read-only on Linux, in Ask, Auto and Plan and in its sub-agents and background commands, so that a
+the user's home read-only on Linux, in Auto and Plan and in its sub-agents and background commands, so that a
 task opened in one project can read the user's other projects (`find ~/lab -iname '*autos*'`, `git -C <repo> log`).
 `build_task` (`orcharness-kernel-core/src/harness/task.rs`) takes `$HOME` out of the denied roots, sets
 `KernelConfig::home`, and denies each path of `taint::SECRET_STORES` under it, beside orcharness's data directory

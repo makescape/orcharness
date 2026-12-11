@@ -8,7 +8,7 @@
 //!   one that changes the machine without a card stops the session ([`permission::Calls`]);
 //! - its whole process tree dies with it ([`tree`]).
 //!
-//! Milestone 1 runs in Ask alone: the catalog offers no other mode, and [`Engine::set_mode`]
+//! Milestone 1 runs in Auto alone: the catalog offers no other mode, and [`Engine::set_mode`]
 //! refuses them.
 //!
 //! - [`turn`]: what the agent sends during a turn
@@ -39,7 +39,7 @@ pub fn agent(id: &str) -> Option<&'static AcpAgent> {
 }
 
 /// The modes a native agent runs in, in milestone 1.
-pub const MODES: &[PermissionMode] = &[PermissionMode::Ask];
+pub const MODES: &[PermissionMode] = &[PermissionMode::Auto];
 
 /// How long a stopped prompt may take to answer its `session/cancel` before the tree dies.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
@@ -51,13 +51,12 @@ fn err(error: impl std::fmt::Display) -> EngineError {
 /// The refusal of a mode milestone 1 does not run, in the user's language.
 pub fn mode_refusal(agent: &str, mode: PermissionMode) -> Option<String> {
     let name = match mode {
-        PermissionMode::Ask => return None,
+        PermissionMode::Auto => return None,
         PermissionMode::Plan => "Plan",
-        PermissionMode::Auto => "Auto",
         PermissionMode::Full => "Full access",
     };
     Some(format!(
-        "{name} is not supported for {agent} yet: only sessions in Ask mode \
+        "{name} is not supported for {agent} yet: only sessions in Auto mode \
          run for now."
     ))
 }
@@ -128,7 +127,7 @@ fn native(mut config: AcpConfig) -> AcpConfig {
     config
 }
 
-/// The models the agent offers, from a session opened in an empty folder; each in Ask alone.
+/// The models the agent offers, from a session opened in an empty folder; each in Auto alone.
 pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
     let config = native(config.clone());
     let cwd = config.work_dir.join("catalog");
@@ -234,7 +233,7 @@ impl NativeAcpEngine {
             cwd: None,
             session: None,
             notes: notes.filter(|n| !n.trim().is_empty()),
-            mode: PermissionMode::Ask,
+            mode: PermissionMode::Auto,
             turn_timeout,
             deadline: None,
             activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
@@ -623,13 +622,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_ask_runs_in_milestone_one() {
-        assert_eq!(mode_refusal("Antigravity", PermissionMode::Ask), None);
-        for mode in [
-            PermissionMode::Plan,
-            PermissionMode::Auto,
-            PermissionMode::Full,
-        ] {
+    fn only_auto_runs_in_milestone_one() {
+        assert_eq!(mode_refusal("Antigravity", PermissionMode::Auto), None);
+        for mode in [PermissionMode::Plan, PermissionMode::Full] {
             let refusal = mode_refusal("Antigravity", mode).unwrap();
             assert!(refusal.contains("Antigravity"), "{refusal}");
         }

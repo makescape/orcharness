@@ -297,7 +297,7 @@ mod tests {
             .collect();
         for expected in [
             "engine.opencode.init",
-            "permission.card",
+            "permission.decided",
             "kernel.result",
             "turn.finished",
         ] {
@@ -398,7 +398,7 @@ mod tests {
             .collect();
         for expected in [
             "engine.scripted.init",
-            "permission.card",
+            "permission.decided",
             "kernel.result",
             "engine.scripted.usage",
             "checkpoint.created",

@@ -72,7 +72,6 @@ fn info(id: String, name: String, description: String) -> ModelInfo {
         fast: None,
         modes: vec![
             PermissionMode::Plan,
-            PermissionMode::Ask,
             PermissionMode::Auto,
             PermissionMode::Full,
         ],
@@ -155,7 +154,14 @@ mod tests {
         assert_eq!(ids, ["m1", "m2"]);
         let infos = catalog("Agent", &answer);
         assert_eq!(infos[0].name, "Model one");
-        assert_eq!(infos[1].modes.len(), 4);
+        assert_eq!(
+            infos[1].modes,
+            [
+                PermissionMode::Plan,
+                PermissionMode::Auto,
+                PermissionMode::Full
+            ]
+        );
     }
 
     #[test]

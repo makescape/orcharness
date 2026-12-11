@@ -971,7 +971,7 @@ fn a_failed_full_admission_is_terminal_and_reopen_preserves_later_plan() {
     journal
         .append("c", Some(1), "turn.finished", json!({}))
         .unwrap();
-    // Reopening uses the current journaled mode; absent resume mode is not Ask/Full.
+    // Reopening uses the current journaled mode; absent resume mode does not change it.
     let mut resume = Turn::mail();
     resume.consigne = "Resume without changing mode".into();
     let queue = queue::Queue {

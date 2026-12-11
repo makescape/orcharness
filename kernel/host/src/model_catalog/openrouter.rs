@@ -24,7 +24,6 @@ impl Model {
             fast: None,
             modes: vec![
                 PermissionMode::Plan,
-                PermissionMode::Ask,
                 PermissionMode::Auto,
                 PermissionMode::Full,
             ],

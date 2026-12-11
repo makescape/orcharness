@@ -282,16 +282,16 @@ fn an_unasked_read_is_reported_for_taint_without_stopping() {
 }
 
 #[test]
-fn only_ask_runs_and_the_models_come_from_the_session() {
+fn only_auto_runs_and_the_models_come_from_the_session() {
     let run = Run::new();
     let mut engine = run.engine("edit");
     assert!(engine.set_mode(PermissionMode::Full).is_err());
     assert!(engine.set_mode(PermissionMode::Plan).is_err());
-    engine.set_mode(PermissionMode::Ask).unwrap();
+    engine.set_mode(PermissionMode::Auto).unwrap();
     let models = native::models(&run.config(&[])).unwrap();
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["fast", "deep"]);
-    assert!(models.iter().all(|m| m.modes == [PermissionMode::Ask]));
+    assert!(models.iter().all(|m| m.modes == [PermissionMode::Auto]));
     engine
         .set_model(&ModelChoice {
             model: Some("deep".into()),

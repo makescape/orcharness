@@ -424,15 +424,15 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
     let Some(python) = ready() else { return };
     let dir = tempfile::tempdir().unwrap();
     let data = offline_data(dir.path());
-    let agent = agent(dir.path(), &python, "tool", &[]);
+    let agent = agent(dir.path(), &python, "protected", &[]);
     let folder = folder(dir.path());
     let mut daemon = spawn(&data, &agent);
     let task = "desk-esc46-card";
 
     let (first, updates) = window(&data);
     first.call("subscribe", Value::Null).unwrap();
-    // Demander: the cell asks for its card, and the turn waits on it.
-    start_in(&first, task, &folder, "ask");
+    // Auto asks before the protected write, and the turn waits on it.
+    start_in(&first, task, &folder, "auto");
     until("the card did not come", || {
         updates.try_iter().any(|u| {
             assert!(u["type"] != "error" && u["state"] != "failed", "{u}");
@@ -460,7 +460,7 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
         let snapshot = second.call("subscribe", Value::Null).unwrap();
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
-    assert!(folder.join("hello.txt").exists());
+    assert!(folder.join(".env").exists());
     // Right after `idle`: the host's wake check of that turn may still run, and the
     // shutdown waits for it (`reserve_update`), never refused for it.
     second.call("server_shutdown", Value::Null).unwrap();
@@ -990,7 +990,7 @@ fn a_prepared_task_runs_its_first_message_and_an_unused_one_leaves_nothing() {
     // Prepared in a worktree-less folder for one mode, started in another: the mode comes
     // with the message, the prepared task is kept.
     let moved = "desk-prepared-mode";
-    prepare(moved, "ask").unwrap();
+    prepare(moved, "full").unwrap();
     waits(moved);
     start(&window, moved, &folder);
     until("the turn in another mode did not end", || {

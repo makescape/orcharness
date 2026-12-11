@@ -461,7 +461,7 @@ pub struct Prepare {
     pub placement: String,
     /// The mode the composer shows. `harness_start` may name another: it then comes
     /// with the first message, the prepared task is kept.
-    #[cfg_attr(test, ts(type = "\"plan\" | \"ask\" | \"auto\" | \"full\""))]
+    #[cfg_attr(test, ts(type = "\"plan\" | \"auto\" | \"full\""))]
     pub permission_mode: String,
     /// Whether the coordinator may start workers.
     #[serde(default)]

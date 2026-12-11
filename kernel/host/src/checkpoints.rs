@@ -422,7 +422,7 @@ mod tests {
         };
         host.resume(
             "desk-fork-1".into(),
-            engines::scripted("tool", &log),
+            engines::scripted("protected", &log),
             None,
             None,
             turn,

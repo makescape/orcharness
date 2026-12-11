@@ -28,7 +28,7 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
 - The key is the instance's single secret variable `OPENAI_COMPATIBLE_API_KEY`, a reference to the
   machine's vault (keychain on macOS, else a 0600 file). A literal value is refused. It is masked in the
   task, taints it when masked, and is never journaled, returned or put in an error.
-- An instance sets an identity only. Sandbox, permission modes (Plan, Ask, Auto, Full), `engine_env` and
+- An instance sets an identity only. Sandbox, permission modes (Plan, Auto, Full), `engine_env` and
   taint are those of every kernel-isolated engine.
 - Anything wrong (flag off, malformed entry, `http://`, unknown protocol, missing key) keeps the
   instance listed unavailable with its reason; a session on it is refused, never moved elsewhere.

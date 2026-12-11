@@ -120,11 +120,10 @@ task's mode:
 | Mode | Behavior |
 | ---- | -------- |
 | Plan | Refused ("Plan n'est pas encore pris en charge pour cet agent."). Later: only with the agent's own plan mode **and** a measured guarantee that it writes nothing. |
-| Ask  | Every request is a card. Milestone 1. |
-| Auto | Refused in milestone 1. Milestone 2: read-only kinds answered without a card once the contract test proved the kind mapping. |
+| Auto | Every native permission request requires a card. |
 | Full | Refused in milestone 1. Milestone 3: no card, every exit journaled (`nativeExit`). |
 
-The catalog offers Ask alone, and `set_mode` refuses the others.
+The catalog offers Auto alone, and `set_mode` refuses the others.
 
 Rules:
 
@@ -187,9 +186,9 @@ Re-read the terms when adding another agent; each agent records its terms check 
 
 ## Milestones
 
-1. **agy, Ask only.** Dev mode (`trial`), new sessions, no MCP, no client capabilities, Plan, Auto and Full refused.
+1. **agy, Auto only.** Dev mode (`trial`), new sessions, no MCP, no client capabilities, Plan and Full refused.
    Windows, macOS, Linux.
-2. **Auto and Plan** once the kind mapping and the agent's plan mode are measured; in-app login.
+2. **Plan** once the kind mapping and the agent's plan mode are measured; in-app login.
 3. **Full, resume, MCP servers** (our `kernel` server over stdio would also open the kernel route for agy).
 4. **Second agent**, through a descriptor and contract only.
 
@@ -199,9 +198,9 @@ Re-read the terms when adding another agent; each agent records its terms check 
   that waits for the card answer before acting: allow once, reject, a request without reject option, `allow_always`
   never chosen, an edit completed without a request (session stopped), native tool facts (paths, exit), a request
   for `fs/*` refused, cancel (tree killed, no orphan), wrong `agentInfo.name` or version (refused), modes other than
-  Ask refused.
+  Auto refused.
 - Real binary (`ORCHARNESS_KERNEL_AGY`, `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`): initialize identity and version, model list,
-  one turn in Ask where a file write produces a card **before** the file exists, a rejected write leaves no file.
+  one turn in Auto where a file write produces a card **before** the file exists, a rejected write leaves no file.
   This run needs a signed-in account and is manual; until it passes, `AGY_VERSION` is unvalidated and the entry
   stays in dev mode.
 

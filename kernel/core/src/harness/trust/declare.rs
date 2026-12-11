@@ -52,7 +52,7 @@ pub enum DeclarationKind {
     Agent,
     System,
     /// The `permissions` of a project's OpenCode file (issue #137): rules that can allow
-    /// MCP tools in Ask and Plan without a card, so they load only once trusted.
+    /// MCP tools in Auto and Plan without a card, so they load only once trusted.
     McpPermissions,
 }
 

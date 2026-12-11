@@ -1005,7 +1005,7 @@ impl Session {
 }
 
 /// What the engine must know beyond its instructions, which speak of cards in a git
-/// worktree: who approves what in a mode other than Ask. What holds the kernel comes with
+/// worktree: who approves what in the selected mode. What holds the kernel comes with
 /// the task's context (`Task::project_context`). A change of mode later on comes with its turn.
 pub(crate) fn engine_notes(
     recap: Option<String>,
@@ -1016,7 +1016,7 @@ pub(crate) fn engine_notes(
         .as_deref()
         .into_iter()
         .chain(no_git.then_some(NO_GIT_NOTE))
-        .chain((mode != PermissionMode::default()).then(|| mode.engine_note()))
+        .chain(std::iter::once(mode.engine_note()))
         .collect();
     (!notes.is_empty()).then(|| notes.join("\n\n"))
 }
@@ -1945,11 +1945,10 @@ mod tests {
 
     #[test]
     fn the_engine_hears_of_a_missing_repository_and_of_full_access() {
-        assert_eq!(engine_notes(None, false, PermissionMode::Ask), None);
         let auto = engine_notes(None, false, PermissionMode::Auto).unwrap();
         assert!(auto.contains("without asking"));
 
-        let folder = engine_notes(None, true, PermissionMode::Ask).unwrap();
+        let folder = engine_notes(None, true, PermissionMode::Auto).unwrap();
         assert!(folder.contains("not a git repository") && folder.contains("read the files"));
 
         let full = engine_notes(Some("recap".into()), true, PermissionMode::Full).unwrap();

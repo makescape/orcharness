@@ -60,12 +60,8 @@ pub(crate) fn findings(events: &[Event]) -> Vec<&'static str> {
         .collect()
 }
 
-/// Turn 1 allows `run_code` and the MCP tool `db_query` for the whole task. Turn 2
-/// reads `.env`, encodes it in base64 and sends it to the MCP server: the grant still
-/// covers the call, as an MCP call is no exit any more, while `web.fetch` after it
-/// gets a card of its own that says why (the file named, and its value found in
-/// base64 in the MCP call's parameters, DEV-ESC-84), and its refusal reaches the
-/// model and the journal.
+/// A tainted task can still call MCP under its policy. The subsequent web exit
+/// takes a separate card naming the file and masked value that tainted the task.
 #[test]
 fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
     if python().is_none() {
@@ -74,8 +70,6 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
     let dir = tempdir();
     let repo = repo_with_env(dir.path());
     let approver = Scripted::new(vec![
-        allow(Scope::Task), // run_code, for the task
-        allow(Scope::Task), // db_query, for the task
         Decision::Deny {
             reason: "refused in the test".into(),
         }
@@ -112,12 +106,8 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
                          masked in the result of mcp.call";
     assert_eq!(
         asked,
-        [
-            ("run_code", true, None),
-            ("mcp.call", true, None),
-            ("web.fetch", false, Some(LABEL)),
-        ],
-        "the grant covers the tainted MCP call, never the tainted web exit"
+        [("web.fetch", false, Some(LABEL)),],
+        "the tainted web exit still needs a decision"
     );
 
     let events = harness.journal().task_events("taint-1").unwrap();
@@ -130,13 +120,13 @@ fn a_tainted_task_still_calls_mcp_while_web_fetch_keeps_its_own_card() {
         serde_json::json!({ "kind": "masked", "at": "host.call", "method": "mcp.call",
                             "file": ".env", "form": "base64" })
     );
-    // The secret reached the MCP server: its call ran, by the grant, with no taint mark.
+    // The MCP call ran under the default policy, with no taint mark.
     let mcp = events
         .iter()
         .rev()
         .find(|e| e.kind == "permission.decided" && e.payload["key"] == "host:mcp.call")
         .unwrap();
-    assert_eq!(mcp.payload["by"], "grant");
+    assert_eq!(mcp.payload["by"], "default");
     assert!(mcp.payload.get("taint").is_none(), "{}", mcp.payload);
     let result = events
         .iter()

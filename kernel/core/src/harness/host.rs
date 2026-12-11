@@ -971,7 +971,7 @@ impl TurnHandler<'_> {
                 None => crate::mcp_permissions::matching(self.mcp_rules, &action),
             }
             .cloned();
-            let project_rule = (self.mode == PermissionMode::Ask)
+            let project_rule = (self.mode == PermissionMode::Auto)
                 .then(|| {
                     super::project_grants::candidate(
                         self.placement,

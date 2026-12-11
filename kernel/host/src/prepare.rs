@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn a_first_message_is_served_only_by_the_session_it_would_have_made() {
         let book = Book::open(tempfile::tempdir().unwrap().path());
-        book.add("desk-a", print("codex"), PermissionMode::Ask, None)
+        book.add("desk-a", print("codex"), PermissionMode::Auto, None)
             .unwrap();
         let entry = book.get("desk-a").unwrap();
         assert!(entry.serves(&print("codex"), None));
@@ -390,7 +390,7 @@ mod tests {
         book.add(
             "desk-b",
             print("codex"),
-            PermissionMode::Ask,
+            PermissionMode::Auto,
             Some(model("a")),
         )
         .unwrap();
@@ -410,7 +410,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let book = Book::open(dir.path());
         assert!(book.left().is_empty());
-        book.add("desk-kept", print("codex"), PermissionMode::Ask, None)
+        book.add("desk-kept", print("codex"), PermissionMode::Auto, None)
             .unwrap();
         assert!(book.hides("desk-kept") && !book.hides("desk-other"));
         // What a process killed here leaves for the next one.
@@ -425,12 +425,12 @@ mod tests {
     fn the_oldest_beyond_the_limit_are_the_surplus() {
         let book = Book::open(tempfile::tempdir().unwrap().path());
         for id in ["desk-1", "desk-2", "desk-3"] {
-            book.add(id, print("codex"), PermissionMode::Ask, None)
+            book.add(id, print("codex"), PermissionMode::Auto, None)
                 .unwrap();
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(book.surplus("desk-3").is_empty());
-        book.add("desk-4", print("codex"), PermissionMode::Ask, None)
+        book.add("desk-4", print("codex"), PermissionMode::Auto, None)
             .unwrap();
         assert_eq!(book.surplus("desk-4"), ["desk-1"]);
     }
@@ -458,7 +458,7 @@ mod tests {
         created(&host, "desk-real", dir.path());
         created(&host, "desk-warm", dir.path());
         let book = &host.ready_ref().unwrap().prepared;
-        book.add("desk-warm", print("codex"), PermissionMode::Ask, None)
+        book.add("desk-warm", print("codex"), PermissionMode::Auto, None)
             .unwrap();
         let listed = |kind: Option<&str>| -> Vec<String> {
             let events = host.journal(50, None, None, kind).unwrap();
@@ -489,7 +489,7 @@ mod tests {
                 created(&host, task, dir.path());
                 ready
                     .prepared
-                    .add(task, print("codex"), PermissionMode::Ask, None)
+                    .add(task, print("codex"), PermissionMode::Auto, None)
                     .unwrap();
             }
             // A marker that failed to go when the first message came.
@@ -558,7 +558,7 @@ mod tests {
             created(&host, task, dir.path());
             ready
                 .prepared
-                .add(task, print("codex"), PermissionMode::Ask, None)
+                .add(task, print("codex"), PermissionMode::Auto, None)
                 .unwrap();
         }
         let said = json!({ "consigne": "hello" });
@@ -580,7 +580,7 @@ mod tests {
         // Held by another operation: refused, and still prepared.
         ready
             .prepared
-            .add("desk-held", print("codex"), PermissionMode::Ask, None)
+            .add("desk-held", print("codex"), PermissionMode::Auto, None)
             .unwrap();
         let held = host.hold("desk-held", Hold::Apply, |_| Ok(())).unwrap();
         assert_eq!(
@@ -604,7 +604,7 @@ mod tests {
                 "repo": dir.path(),
                 "engine": "codex",
                 "placement": "folder",
-                "permissionMode": "ask",
+                "permissionMode": "auto",
             });
             change(&mut params);
             crate::rpc::dispatch(&host, "harness_prepare", params).unwrap_err()
@@ -622,7 +622,7 @@ mod tests {
         host.ready_ref()
             .unwrap()
             .prepared
-            .add("desk-prepare-2", print("codex"), PermissionMode::Ask, None)
+            .add("desk-prepare-2", print("codex"), PermissionMode::Auto, None)
             .unwrap();
         let sent = crate::rpc::dispatch(
             &host,
