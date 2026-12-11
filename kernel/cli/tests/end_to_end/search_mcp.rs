@@ -308,12 +308,7 @@ fn an_https_and_a_stdio_server_answer_mcp_tools() {
     );
     assert!(output.contains("canary read"), "{output}");
     let cards = approver.1.lock().unwrap();
-    assert_eq!(
-        cards.len(),
-        2,
-        "run_code, then mcp.call: listing takes none"
-    );
-    assert_eq!(cards[1].summary, "Call MCP tool whoami of server local");
+    assert!(cards.is_empty(), "listing and ordinary calls run in Auto");
     let created = journal.iter().find(|e| e.kind == "task.created").unwrap();
     assert_eq!(created.payload["mcpServers"][1]["transport"], "stdio");
     assert_eq!(created.payload["mcpServers"][1]["command"][0], "/bin/sh");
@@ -637,7 +632,7 @@ fn a_deny_of_the_users_file_holds_for_servers_given_on_the_command_line() {
 }
 
 #[test]
-fn an_mcp_tool_is_called_from_the_kernel_through_a_card_and_the_journal() {
+fn an_mcp_tool_is_called_from_the_kernel_and_journaled_in_auto() {
     if python().is_none() {
         return;
     }
@@ -671,10 +666,9 @@ fn an_mcp_tool_is_called_from_the_kernel_through_a_card_and_the_journal() {
         output.contains("['query']") && output.contains("rows for select 1"),
         "{output}"
     );
-    // Listing is read-only; the call itself was a card, answered before it ran.
+    // Neither listing nor the ordinary MCP call asks in Auto.
     let cards = approver.1.lock().unwrap();
-    assert_eq!(cards.len(), 2);
-    assert_eq!(cards[1].summary, "Call MCP tool query of server db");
+    assert!(cards.is_empty());
     let call = journal
         .iter()
         .find(|e| e.kind == "host.result" && e.payload["method"] == "mcp.call")
@@ -933,20 +927,14 @@ fn the_catalog_and_a_search_keep_a_large_server_short_without_a_card() {
         "the long name's display says it is cut"
     );
 
-    // Listing and searching called no tool and took no card: only the second cell's
-    // call did, and it reached the tool of the long name.
+    // Only the second cell called a tool, and it reached the long name.
     assert!(
         output.contains("CALLED called 205 chars ending z"),
         "{output}"
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let cards = approver.1.lock().unwrap();
-    assert_eq!(cards.len(), 3, "run_code, run_code, then the call");
-    assert!(
-        cards[2].summary.starts_with("Call MCP tool long_"),
-        "{}",
-        cards[2].summary
-    );
+    assert!(cards.is_empty(), "Auto runs the search and call directly");
     drop(cards);
     harness.close_task(task).unwrap();
 }
@@ -1032,7 +1020,8 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
         "type": "remote",
         "url": guarded_mcp_server(TOKEN),
         "headers": { "Authorization": "Bearer {env:DB_TOKEN}" },
-    } } } });
+    } } },
+        "permissions": [{"action": "db_query", "resource": "*", "effect": "ask"}] });
     std::fs::write(data.join("mcp.json"), declared.to_string()).unwrap();
     let mut task = harness.create_task(&repo, "mcp-64", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
@@ -1056,8 +1045,8 @@ fn a_server_of_the_user_file_is_called_through_a_card_and_its_secret_stays_out()
         "{output}"
     );
     let cards = approver.1.lock().unwrap();
-    assert_eq!(cards.len(), 2, "run_code, then mcp.call");
-    assert_eq!(cards[1].summary, "Call MCP tool query of server db");
+    assert_eq!(cards.len(), 1, "the explicit MCP rule asks");
+    assert_eq!(cards[0].summary, "Call MCP tool query of server db");
     let servers = journal.iter().find(|e| e.kind == "mcp.servers").unwrap();
     assert_eq!(
         servers.payload["servers"][0]["headers"],

@@ -38,7 +38,6 @@ fn listed_models(catalog: &Value) -> Vec<ModelInfo> {
             Some(ModelInfo {
                 modes: vec![
                     PermissionMode::Plan,
-                    PermissionMode::Ask,
                     PermissionMode::Auto,
                     PermissionMode::Full,
                 ],

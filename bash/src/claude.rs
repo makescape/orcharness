@@ -324,7 +324,7 @@ fn mcp_answer(cfg: &Config, message: &Value) -> Value {
 /// `$ORCHARNESS_BASH_CLAUDE`, else `claude` in the PATH, made absolute from the
 /// harness's own directory: `claude` starts in the workdir, where a relative
 /// path (or a relative PATH entry) would name another program, given the token.
-fn program() -> std::io::Result<PathBuf> {
+pub(crate) fn program() -> std::io::Result<PathBuf> {
     let name = PathBuf::from(std::env::var_os("ORCHARNESS_BASH_CLAUDE").unwrap_or("claude".into()));
     if name.to_string_lossy().contains('/') {
         return std::path::absolute(&name);
@@ -356,6 +356,9 @@ impl Claude {
         restarted: bool,
     ) -> std::io::Result<Command> {
         let mut cmd = Command::new(program()?);
+        if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
+            crate::daemon::watch_parent(&mut cmd);
+        }
         let cfg = h.cfg;
         let session = cfg.session.as_deref().filter(|_| !restarted);
         let args = args(
@@ -720,6 +723,9 @@ impl Claude {
             }
             match kind {
                 "control_response" if msg["response"]["request_id"] == init_id.as_str() => {
+                    if stop.is_some() || cfg.stop_file.as_ref().is_some_and(|file| file.exists()) {
+                        continue;
+                    }
                     if msg["response"]["subtype"] != "success" {
                         let error = &msg["response"]["error"];
                         h.write(json!({"role": "error", "error": "initialize refused", "detail": error}))?;
@@ -804,6 +810,15 @@ impl Claude {
                     // cache usage), its `assistant` messages, then `message_delta`
                     // (final usage, stop reason), all merged in one request.
                     let event = &msg["event"];
+                    if checked
+                        && cfg.stop_file.is_some()
+                        && cfg.policy.secrets.is_empty()
+                        && self.token.is_empty()
+                        && event["type"] == "content_block_delta"
+                        && event["delta"]["type"] == "text_delta"
+                    {
+                        h.write(json!({"role": "text_delta", "text": event["delta"]["text"]}))?;
+                    }
                     let m = match (kind, event["type"].as_str()) {
                         ("assistant", _) => msg["message"].clone(),
                         (_, Some("message_start")) => event["message"].clone(),

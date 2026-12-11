@@ -132,7 +132,7 @@ impl Direct {
             prompt_accepted: false,
             failed: None,
             request_usage: TokenUsage::default(),
-            mode: PermissionMode::Ask,
+            mode: PermissionMode::Auto,
             session: session_id()?,
         })
     }

@@ -34,16 +34,11 @@ fn catalog_model(model: &Value) -> Option<ModelInfo> {
         modes: if model["supportsAutoMode"] == true {
             vec![
                 PermissionMode::Plan,
-                PermissionMode::Ask,
                 PermissionMode::Auto,
                 PermissionMode::Full,
             ]
         } else {
-            vec![
-                PermissionMode::Plan,
-                PermissionMode::Ask,
-                PermissionMode::Full,
-            ]
+            vec![PermissionMode::Plan, PermissionMode::Full]
         },
     })
 }

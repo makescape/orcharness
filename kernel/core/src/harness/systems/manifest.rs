@@ -67,7 +67,7 @@ impl Manifest {
             return Err("system.json: invalid id, version, name or orchestrator".into());
         }
         if manifest.max_mode == Some(PermissionMode::Full) {
-            return Err("system.json: maxMode must be plan, ask or auto".into());
+            return Err("system.json: maxMode must be plan or auto".into());
         }
         if manifest
             .delegation

@@ -130,7 +130,6 @@ pub(super) fn codex_catalog(answer: &Value) -> Result<Vec<ModelInfo>, String> {
                 fast: None,
                 modes: vec![
                     PermissionMode::Plan,
-                    PermissionMode::Ask,
                     PermissionMode::Auto,
                     PermissionMode::Full,
                 ],
@@ -189,7 +188,7 @@ mod tests {
                 id: "fast".into(),
                 description: String::new(),
             }),
-            modes: vec![PermissionMode::Ask],
+            modes: vec![PermissionMode::Auto],
         }
     }
 

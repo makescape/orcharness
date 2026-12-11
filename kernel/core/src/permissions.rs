@@ -119,7 +119,7 @@ impl Scope {
 /// ([`PermissionMode::kernel_note`], DEV-ESC-101).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confinement {
-    /// Seatbelt, AppContainer or Landlock: in Plan, Ask and Auto the kernel has no
+    /// Seatbelt, AppContainer or Landlock: in Plan and Auto the kernel has no
     /// network and does not read the home directory; Full access takes it out.
     Sandbox,
     /// `host` (`orcharness-kernel-server` without Landlock): every kernel runs with the rights of
@@ -145,12 +145,10 @@ pub enum PermissionMode {
     /// The agent reads and plans: a read-only kernel, no card to run code, and
     /// its engine told to plan by its own rules. Nothing of the task can change.
     Plan,
-    /// The policy as it stands, in a sandboxed kernel.
-    #[default]
-    Ask,
     /// Code, clean web calls and lockfile writes run without a card, still in a
     /// sandboxed kernel. Other protected paths keep their card; MCP tools follow
-    /// [`Self::apply_mcp`].
+    /// [`apply_mcp`].
+    #[default]
     Auto,
     /// No card, and a kernel outside the sandbox, with the user's rights.
     Full,
@@ -160,18 +158,25 @@ impl PermissionMode {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "plan" => Some(Self::Plan),
-            "ask" => Some(Self::Ask),
             "auto" => Some(Self::Auto),
             "full" => Some(Self::Full),
             _ => None,
         }
     }
 
+    /// Interpret a mode already recorded in a session or admission journal.
+    pub fn recorded(text: &str) -> Option<Self> {
+        if text == "ask" {
+            Some(Self::Auto)
+        } else {
+            Self::parse(text)
+        }
+    }
+
     pub fn narrowest(self, ceiling: Self) -> Self {
-        use PermissionMode::{Ask, Auto, Full, Plan};
+        use PermissionMode::{Auto, Full, Plan};
         match (self, ceiling) {
             (Plan, _) | (_, Plan) => Plan,
-            (Ask, _) | (_, Ask) => Ask,
             (Auto, _) | (_, Auto) => Auto,
             (Full, Full) => Full,
         }
@@ -200,7 +205,6 @@ impl PermissionMode {
                 naming existing functions to reuse and their paths. Explain how to verify the result end to end, with commands and tests. \
                 Match the length to the task, with a short plan for a small change. The user accepts by switching modes or answers to refine the plan. Never ask whether to proceed. \
                 When refining a plan, replace it in full. Follow the user's or repository's format rules over this guidance.",
-            Self::Ask => "Permission mode: Ask. `run_code` needs a human's approval.",
             Self::Auto => "Permission mode: Auto. The harness runs routine `run_code` calls, clean web searches and fetches when available and permitted, and writes to `Cargo.lock` and `bun.lock` without asking. Any other host call made from a cell still follows the harness permission policy.",
             Self::Full => "Permission mode: Full access. Nobody approves your commands: stay within what the request calls for.",
         }
@@ -215,11 +219,11 @@ impl PermissionMode {
         match (self, confinement) {
             (Self::Plan, Confinement::Sandbox) if linux => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to `$TMPDIR`, never to the working directory.",
             (Self::Plan, Confinement::Sandbox) => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket, hides the user's home directory, and prevents writes to the working directory.",
-            (Self::Ask | Self::Auto, Confinement::Sandbox) if linux => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to the working directory and `$TMPDIR`.",
-            (Self::Ask | Self::Auto, Confinement::Sandbox) => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket, and hides the user's home directory.",
+            (Self::Auto, Confinement::Sandbox) if linux => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to the working directory and `$TMPDIR`.",
+            (Self::Auto, Confinement::Sandbox) => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket, and hides the user's home directory.",
             (Self::Full, Confinement::Sandbox) => "The kernel runs outside the sandbox with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
             (Self::Plan, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code` and cannot enforce a read-only working directory. Change no file.",
-            (Self::Ask | Self::Auto | Self::Full, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
+            (Self::Auto | Self::Full, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
         }
     }
 
@@ -240,8 +244,8 @@ impl PermissionMode {
     /// What the mode makes of the policy's answer: it lifts a card, never a
     /// refusal. Plan alone adds one, as it writes nothing.
     pub fn apply(self, request: &PermissionRequest, evaluation: Evaluation) -> Evaluation {
-        if request.key() == "host:command.once" && !matches!(self, Self::Ask | Self::Auto) {
-            return Evaluation::deny("one-time host commands require Ask or Auto mode".into());
+        if request.key() == "host:command.once" && self != Self::Auto {
+            return Evaluation::deny("one-time host commands require Auto mode".into());
         }
         if self == Self::Plan && request.key() == "host:fs.write" {
             return Evaluation::deny("plan mode is read-only: nothing is written".into());
@@ -293,7 +297,6 @@ impl PermissionMode {
         // A plan's card covers its tasks: they start without one, as their dependencies end.
         let lifted = evaluation.rule == Rule::Ask
             && match self {
-                Self::Ask => false,
                 Self::Plan => confined,
                 Self::Auto => confined || worker || routine,
                 Self::Full => true,
@@ -304,37 +307,28 @@ impl PermissionMode {
             evaluation
         }
     }
+}
 
-    /// What decides an `mcp.call` (owner decision, 08/12/2026: as OpenCode and Codex CLI
-    /// do), in place of [`Self::apply`]: a refusal of the harness's own `policy` stands;
-    /// then the user's rule that matches the tool (`matched`,
-    /// [`crate::mcp_permissions::matching`]) decides alone in every mode, `deny` refusing,
-    /// `ask` asking (Full access included), `allow` running (Ask included). With no rule,
-    /// the mode: Plan, Auto and Full run it, as OpenCode allows a tool by default in every
-    /// built-in mode (its Plan only denies edits, Codex's changes instructions only); Ask,
-    /// the harness's own "ask for everything", asks. A server's annotations
-    /// (`readOnlyHint`) change no decision, as in OpenCode.
-    pub fn apply_mcp(
-        self,
-        policy: Evaluation,
-        matched: Option<&crate::mcp_permissions::McpRule>,
-    ) -> Evaluation {
-        if policy.rule == Rule::Deny {
-            return policy;
-        }
-        let rule = match matched {
-            Some(rule) if rule.effect == Rule::Deny => {
-                return Evaluation::deny(format!(
-                    "refused by the MCP permission rule `deny` on `{}`",
-                    rule.action
-                ))
-            }
-            Some(rule) => rule.effect,
-            None if self == Self::Ask => Rule::Ask,
-            None => Rule::Allow,
-        };
-        Evaluation::rule(rule)
+/// A policy refusal takes precedence. Otherwise an MCP rule applies in every mode,
+/// and, as in OpenCode, a tool with no matching rule is allowed.
+pub fn apply_mcp(
+    policy: Evaluation,
+    matched: Option<&crate::mcp_permissions::McpRule>,
+) -> Evaluation {
+    if policy.rule == Rule::Deny {
+        return policy;
     }
+    let rule = match matched {
+        Some(rule) if rule.effect == Rule::Deny => {
+            return Evaluation::deny(format!(
+                "refused by the MCP permission rule `deny` on `{}`",
+                rule.action
+            ))
+        }
+        Some(rule) => rule.effect,
+        None => Rule::Allow,
+    };
+    Evaluation::rule(rule)
 }
 
 /// A human answer to a card. The scope only counts for an `Allow` on a
@@ -523,7 +517,7 @@ pub const HOST_METHODS: &[&str] = &[
 pub const ALWAYS_ASKED: &[&str] = &["host:secret.call", "host:command.once"];
 
 /// Protected paths Auto writes without a card, from the host and from its kernel: the
-/// lockfiles a package manager rewrites as routine. Ask keeps a card for each write.
+/// lockfiles a package manager rewrites as routine.
 pub const AUTO_WRITTEN: &[&str] = &["Cargo.lock", "bun.lock"];
 
 /// Whether `path` (`a/b` style, relative to the task's folder) is one of [`AUTO_WRITTEN`],
@@ -790,9 +784,6 @@ mod tests {
             mode.apply(request, policy.evaluate(request)).rule
         };
 
-        assert_eq!(rule(PermissionMode::Ask, &run_code), Rule::Ask);
-        assert_eq!(rule(PermissionMode::Ask, &lockfile), Rule::Ask);
-
         assert_eq!(rule(PermissionMode::Auto, &run_code), Rule::Allow);
         assert_eq!(rule(PermissionMode::Auto, &lockfile), Rule::Allow);
 
@@ -801,7 +792,6 @@ mod tests {
 
         for mode in [
             PermissionMode::Plan,
-            PermissionMode::Ask,
             PermissionMode::Auto,
             PermissionMode::Full,
         ] {
@@ -809,54 +799,28 @@ mod tests {
         }
     }
 
-    /// OpenCode's rules decide alone in every mode; with none, the mode's default: Plan,
-    /// Auto and Full run the tool, Ask asks. A refusal of the harness's own policy stays one.
     #[test]
-    fn an_mcp_tool_is_decided_by_its_rule_then_by_the_modes_default() {
+    fn an_mcp_tool_follows_its_rule_and_cannot_override_a_policy_refusal() {
         use crate::mcp_permissions::McpRule;
-        use PermissionMode::{Ask, Auto, Full, Plan};
-        let mcp = host("mcp.call", json!({}));
-        let open = Policy::default();
-        let mut closed = Policy::default();
-        closed.rules.insert("host:mcp.call".into(), Rule::Deny);
+
         let rule = |effect| McpRule {
             action: "gh_*".into(),
             resource: "*".into(),
             effect,
             source: "opencode.json".into(),
         };
-        let decide = |mode: PermissionMode, policy: &Policy, matched: Option<&McpRule>| {
-            mode.apply_mcp(policy.evaluate(&mcp), matched)
-        };
-        // No rule: the mode's default.
-        for (mode, default) in [
-            (Plan, Rule::Allow),
-            (Auto, Rule::Allow),
-            (Full, Rule::Allow),
-            (Ask, Rule::Ask),
-        ] {
-            assert_eq!(decide(mode, &open, None).rule, default, "{mode:?}");
+        let open = || Evaluation::rule(Rule::Ask);
+        assert_eq!(apply_mcp(open(), None).rule, Rule::Allow);
+        for effect in [Rule::Allow, Rule::Ask, Rule::Deny] {
+            assert_eq!(apply_mcp(open(), Some(&rule(effect))).rule, effect);
         }
-        assert!(
-            decide(Ask, &open, None).groupable,
-            "a card a grant may cover"
+        let denied = apply_mcp(open(), Some(&rule(Rule::Deny)));
+        assert!(denied.reason.unwrap().contains("`gh_*`"));
+        let refused = Evaluation::rule(Rule::Deny);
+        assert_eq!(
+            apply_mcp(refused, Some(&rule(Rule::Allow))).rule,
+            Rule::Deny
         );
-        for mode in [Plan, Ask, Auto, Full] {
-            // A rule decides alone, in every mode.
-            assert_eq!(
-                decide(mode, &open, Some(&rule(Rule::Allow))).rule,
-                Rule::Allow
-            );
-            assert_eq!(decide(mode, &open, Some(&rule(Rule::Ask))).rule, Rule::Ask);
-            let denied = decide(mode, &open, Some(&rule(Rule::Deny)));
-            assert_eq!(denied.rule, Rule::Deny);
-            assert!(denied.reason.unwrap().contains("`gh_*`"));
-            // The harness's own refusal stands over any rule.
-            assert_eq!(
-                decide(mode, &closed, Some(&rule(Rule::Allow))).rule,
-                Rule::Deny
-            );
-        }
     }
 
     #[test]
@@ -870,7 +834,6 @@ mod tests {
             host("web.fetch", json!({ "url": "https://example.test/" })),
         ] {
             assert_eq!(rule(&policy, PermissionMode::Auto, &request), Rule::Allow);
-            assert_eq!(rule(&policy, PermissionMode::Ask, &request), Rule::Ask);
             assert_eq!(rule(&policy, PermissionMode::Plan, &request), Rule::Deny);
             assert_eq!(rule(&policy, PermissionMode::Full, &request), Rule::Allow);
             let mut closed = Policy::default();
@@ -880,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_writes_the_lockfiles_without_a_card_and_ask_still_asks() {
+    fn auto_writes_lockfiles_without_lifting_other_approvals() {
         let policy = Policy::default();
         let rule = |mode: PermissionMode, path: &str| {
             let request = host("fs.write", json!({ "path": path }));
@@ -892,7 +855,6 @@ mod tests {
                 Rule::Allow,
                 "{lockfile}"
             );
-            assert_eq!(rule(PermissionMode::Ask, lockfile), Rule::Ask, "{lockfile}");
             assert_eq!(
                 rule(PermissionMode::Plan, lockfile),
                 Rule::Deny,
@@ -907,7 +869,6 @@ mod tests {
             (".git/config", Rule::Deny),
         ] {
             assert_eq!(rule(PermissionMode::Auto, path), expected, "{path}");
-            assert_eq!(rule(PermissionMode::Ask, path), expected, "{path}");
         }
         // Lockfiles out of the protected paths: a rule asking every write is not lifted.
         let mut asking = Policy {
@@ -929,11 +890,7 @@ mod tests {
         let policy = Policy::default();
         let worktree = Path::new("wt");
         let all = [".env", ".github", "Cargo.lock", "bun.lock"].map(|p| worktree.join(p));
-        for mode in [
-            PermissionMode::Plan,
-            PermissionMode::Ask,
-            PermissionMode::Full,
-        ] {
+        for mode in [PermissionMode::Plan, PermissionMode::Full] {
             assert_eq!(policy.write_protected(worktree, mode), all, "{mode:?}");
         }
         assert_eq!(
@@ -967,17 +924,14 @@ mod tests {
         assert_eq!(rule(PermissionMode::Plan, &tool("run_code")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Plan, &tool("delegate")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Plan, &write), Rule::Deny);
-        assert_eq!(rule(PermissionMode::Ask, &tool("delegate")), Rule::Ask);
         assert_eq!(rule(PermissionMode::Auto, &tool("delegate")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Auto, &tool("Bash")), Rule::Ask);
-        // A worker writes: refused in Plan, a card in Ask, none in Auto; reading them never asks.
+        // A worker writes: refused in Plan, no card in Auto; reading them never asks.
         assert_eq!(rule(PermissionMode::Plan, &tool("spawn_task")), Rule::Deny);
-        assert_eq!(rule(PermissionMode::Ask, &tool("spawn_task")), Rule::Ask);
         assert_eq!(rule(PermissionMode::Auto, &tool("spawn_task")), Rule::Allow);
         assert_eq!(rule(PermissionMode::Plan, &tool("plan_tasks")), Rule::Deny);
-        assert_eq!(rule(PermissionMode::Ask, &tool("plan_tasks")), Rule::Ask);
         assert_eq!(rule(PermissionMode::Auto, &tool("plan_tasks")), Rule::Allow);
-        for mode in [PermissionMode::Plan, PermissionMode::Ask] {
+        for mode in [PermissionMode::Plan, PermissionMode::Auto] {
             assert_eq!(rule(mode, &tool("wait")), Rule::Allow);
             assert_eq!(rule(mode, &tool("result")), Rule::Allow);
         }
@@ -993,12 +947,12 @@ mod tests {
         policy.protected_paths.push("/etc".into());
         let worktree = Path::new("wt");
         assert_eq!(
-            policy.write_protected(worktree, PermissionMode::Ask),
+            policy.write_protected(worktree, PermissionMode::Plan),
             [".env", ".github", "Cargo.lock", "bun.lock"].map(|p| worktree.join(p))
         );
         // `.git` has its own rule of fixed names in the profile, not a protected path.
         assert!(!policy
-            .write_protected(worktree, PermissionMode::Ask)
+            .write_protected(worktree, PermissionMode::Plan)
             .iter()
             .any(|p| p.ends_with(".git")));
         assert!(policy.protects_git());
@@ -1040,6 +994,8 @@ mod tests {
         assert!(!PermissionMode::Full.sandboxed());
         assert_eq!(PermissionMode::parse("full"), Some(PermissionMode::Full));
         assert_eq!(PermissionMode::parse("root"), None);
+        assert_eq!(PermissionMode::parse("ask"), None);
+        assert_eq!(PermissionMode::recorded("ask"), Some(PermissionMode::Auto));
     }
 
     #[test]

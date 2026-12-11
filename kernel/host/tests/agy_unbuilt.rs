@@ -133,7 +133,7 @@ fn every_path(host: &HarnessHost, repo: &Path, data: &Path) {
         "harness_start",
         json!({
             "taskId": "desk-agy-1", "repo": repo, "engine": "agy", "placement": "folder",
-            "permissionMode": "ask", "consigne": "hello", "attachments": [],
+            "permissionMode": "auto", "consigne": "hello", "attachments": [],
         }),
     );
     unknown(

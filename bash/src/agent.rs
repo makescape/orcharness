@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub enum BackendKind {
     /// `claude -p` driven over stream-json: the host's Claude login (PRD 05).
     Claude,
+    Codex,
+    Grok,
     /// Direct Messages API calls with `x-api-key` (feature `api`).
     Api,
 }
@@ -45,6 +47,8 @@ pub struct Config {
     /// Longest `async_after` granted: `default_timeout` with the background on (PRD 07, decision 3).
     pub max_async_after: u64,
     pub sandbox: sandbox::Backend,
+    pub read_only: bool,
+    pub approval_socket: Option<PathBuf>,
     pub policy: Arc<proxy::Policy>,
     /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
     pub session: Option<String>,
@@ -329,7 +333,10 @@ impl Harness<'_> {
         if cfg.stop_file.is_some() {
             let turn = self.totals.turns;
             let (command, description) = (&input["command"], &input["description"]);
-            self.write(json!({"turn": turn, "role": "tool_start", "command": command, "description": description}))?;
+            self.write(
+                json!({"turn": turn, "role": "tool_start", "call": self.totals.tool_calls,
+                "command": command, "description": description}),
+            )?;
         }
         let (mut output, is_error, mut record, retained) = match refuse {
             Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
@@ -374,6 +381,10 @@ impl Harness<'_> {
         record["turn"] = json!(self.totals.turns);
         record["role"] = json!("tool");
         record["is_error"] = json!(is_error);
+        if cfg.stop_file.is_some() {
+            record["call"] = json!(self.totals.tool_calls);
+            record["preview"] = json!(output.chars().take(1024).collect::<String>());
+        }
         self.write(record)?;
         Ok(Some((output, is_error)))
     }
@@ -522,13 +533,19 @@ pub fn run(
     let socket = run_dir.0.join("proxy.sock");
     // Empty until the journal exists: the proxy forwards nothing before.
     let events: proxy::Events = Arc::new(Mutex::new(None));
-    let credential = proxy::start(&socket, Arc::clone(&cfg.policy), Arc::clone(&events))
-        .map_err(|e| format!("proxy: {e}"))?;
+    let credential = proxy::start(
+        &socket,
+        Arc::clone(&cfg.policy),
+        Arc::clone(&events),
+        cfg.approval_socket.clone(),
+    )
+    .map_err(|e| format!("proxy: {e}"))?;
     secrets.push(&credential);
     let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
     let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
         .map_err(|e| format!("sandbox: {e}"))?;
+    sandbox.read_only = cfg.read_only;
     let outputs = if cfg.keep_outputs && !matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
         let path = run_dir.0.join("outputs");
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
@@ -577,7 +594,11 @@ pub fn run(
     }));
 
     let mut note = cfg.policy.prompt_note();
-    if note.is_empty() && cfg.sandbox == sandbox::Backend::Bwrap {
+    if cfg.read_only {
+        note = "Plan mode: inspect the project and propose a plan. The project is read-only and network access is blocked.\n".into();
+    } else if cfg.approval_socket.is_some() {
+        note = "Auto mode: work inside the project. Each connection to a public HTTPS host needs the user's approval. If refused, continue without that connection.\n".into();
+    } else if note.is_empty() && cfg.sandbox == sandbox::Backend::Bwrap {
         note = "The sandbox has no network access.\n".into();
     }
     // AGENTS.md and the skills index are read where bash runs.
@@ -663,6 +684,8 @@ pub mod tests {
             max_timeout: 10,
             max_async_after: 5,
             sandbox: sandbox::Backend::None,
+            read_only: false,
+            approval_socket: None,
             policy: Arc::default(),
             session: None,
             resume: false,

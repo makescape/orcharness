@@ -630,9 +630,9 @@ fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
     assert_eq!(flag(&launches[2], "--resume"), Some(renewed));
 }
 
-/// Reopened in another mode than the session was opened in (Full, then Ask through
+/// Reopened in another mode than the session was opened in (Full, then Auto through
 /// `harness_resume`): the mode change comes before any load, so the very launch that
-/// reopens it starts from the recap with the notes of Ask, never the Full session. That new
+/// reopens it starts from the recap with the notes of Auto, never the Full session. That new
 /// session is the one a later reopening loads.
 #[test]
 fn a_resume_in_another_mode_starts_from_the_recap() {
@@ -649,9 +649,9 @@ fn a_resume_in_another_mode_starts_from_the_recap() {
         .contains(full));
     setup.switch("text_turns");
     let second = Daemon::start(&setup);
-    let mut ask = turn("claude", "In Ask mode");
-    ask["permissionMode"] = json!("ask");
-    second.call("harness_resume", ask);
+    let mut auto = turn("claude", "In Auto mode");
+    auto["permissionMode"] = json!("auto");
+    second.call("harness_resume", auto);
     second.finished(2);
     assert_eq!(second.kinds("task.mode_changed").len(), 1);
     let launches = setup.launches();

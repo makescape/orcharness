@@ -324,7 +324,7 @@ fn a_dotenv_rewritten_by_a_cell_has_its_new_value_masked_at_the_next_turn() {
     let dir = tempdir();
     let repo = repo_with_env(dir.path(), &format!("DB_PASSWORD={VALUE}\n"));
     let harness = harness(dir.path());
-    // Out of the sandbox: in Ask and Auto, `.env` is read-only for the kernel.
+    // Out of the sandbox: in Auto, `.env` is read-only for the kernel.
     let mut task = harness
         .create_task_with(&repo, "masked-4", "HEAD", PermissionMode::Full, None)
         .unwrap();

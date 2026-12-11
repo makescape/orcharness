@@ -432,7 +432,6 @@ fn every_call_takes_its_own_card_in_every_mode() {
     policy.default = Rule::Allow;
     for mode in [
         PermissionMode::Plan,
-        PermissionMode::Ask,
         PermissionMode::Auto,
         PermissionMode::Full,
     ] {
@@ -441,7 +440,7 @@ fn every_call_takes_its_own_card_in_every_mode() {
         assert!(!evaluation.groupable, "{mode:?}");
     }
     policy.rules.insert("host:secret.call".into(), Rule::Deny);
-    for mode in [PermissionMode::Ask, PermissionMode::Full] {
+    for mode in [PermissionMode::Auto, PermissionMode::Full] {
         assert_eq!(
             mode.apply(&request, policy.evaluate(&request)).rule,
             Rule::Deny
@@ -983,7 +982,7 @@ fn a_cell_calls_a_service_with_a_card_and_never_sees_the_value() {
     harness.close_task(task).unwrap();
 
     for (id, mode) in [
-        ("broker-ask", PermissionMode::Ask),
+        ("broker-auto", PermissionMode::Auto),
         ("broker-full", PermissionMode::Full),
     ] {
         let approver = Arc::new(Recording::default());
@@ -1278,7 +1277,7 @@ fn a_broker_value_a_cell_wrote_into_the_change_is_never_published() {
     let mut task = harness
         .create_task(&repo, "broker-publish", "HEAD")
         .unwrap();
-    harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
     let cell = format!(
         "v = orcharness.service('api', 'https://localhost:{port}/me').text.replace('|', '')\n\
          open('notes.txt', 'w').write('token: ' + v + '\\n')\n\

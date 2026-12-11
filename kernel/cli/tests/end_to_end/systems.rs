@@ -87,7 +87,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
             Some(system),
         )
         .unwrap();
-    assert_eq!(task.mode(), PermissionMode::Ask);
+    assert_eq!(task.mode(), PermissionMode::Auto);
     assert!(!task
         .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap_or_default()
@@ -112,7 +112,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
         tool(
             "mission",
             "spawn_task",
-            json!({ "agent": "implementation", "title": "Mission", "prompt":"open('mission.txt', 'w').write('reviewed')" }),
+            json!({ "agent": "implementation", "title": "Mission", "prompt":"orcharness.write_file('.github/mission.txt', 'reviewed')" }),
         ),
         tool("wait", "wait", json!({})),
         EngineStep::Done,
@@ -178,7 +178,7 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
         worker[0]["worker"]["system"]["digest"],
         package.binding.digest
     );
-    assert_eq!(worker[0]["permissionMode"], "ask");
+    assert_eq!(worker[0]["permissionMode"], "auto");
 
     at.workers.stop("coord-system-w1");
     eventually("worker closed", || {
@@ -188,19 +188,23 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     at.harness
         .set_mode(&mut worker, PermissionMode::Full)
         .unwrap();
-    assert_eq!(worker.mode(), PermissionMode::Ask);
+    assert_eq!(worker.mode(), PermissionMode::Auto);
     let previous_cards = at.gate.cards().len();
     std::thread::scope(|scope| {
         let worker_turn = scope.spawn(|| {
-            let mut engine = ScriptedEngine::new(vec![tool(
-                "stale",
-                "run_code",
-                json!({"code": "open('stale.txt', 'w').write('must not run')"}),
-            )]);
+            let input = json!({"code": "open('stale.txt', 'w').write('must not run')"});
+            let mut engine = ScriptedEngine::new(vec![
+                EngineStep::ToolPermission {
+                    id: "stale".into(),
+                    name: "run_code".into(),
+                    input: input.clone(),
+                },
+                tool("stale", "run_code", input),
+            ]);
             at.harness
                 .run_turn(&mut worker, "Wait for approval", &mut engine)
         });
-        eventually("the worker asks for approval in Ask", || {
+        eventually("the worker waits for the classifier card", || {
             at.gate.cards().len() > previous_cards
         });
         let card = at.gate.cards().pop().unwrap();

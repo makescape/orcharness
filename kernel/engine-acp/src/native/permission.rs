@@ -9,7 +9,7 @@ use std::collections::HashMap;
 /// counts as one too: when unsure, an exit.
 const LOCAL_KINDS: &[&str] = &["read", "edit", "delete", "move", "search", "think"];
 
-/// Kinds that change the machine or reach the network: in Ask, one that completes without a
+/// Kinds that change the machine or reach the network: one that completes without a
 /// card having allowed it stops the session. Unasked reads and searches are journaled only.
 const GUARDED_KINDS: &[&str] = &["edit", "delete", "move", "execute", "fetch"];
 
@@ -188,7 +188,7 @@ impl Calls {
     }
 
     /// A `tool_call` or `tool_call_update`: what the harness journals of it, and `Err` when,
-    /// in Ask, a call that changes the machine or reaches the network completes without a
+    /// a call that changes the machine or reaches the network completes without a
     /// card having allowed it.
     pub fn update(&mut self, update: &Value) -> Result<Option<(Value, NativeToolFacts)>, String> {
         let Some(id) = update["toolCallId"].as_str() else {

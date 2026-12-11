@@ -391,7 +391,14 @@ fn a_ready_instance_binds_its_own_key_and_lists_only_its_declared_models() {
     assert_eq!(models[0].name, "Mock Large");
     assert_eq!(models[0].description, "Via Mock · context 131 k");
     assert_eq!(models[1].description, "Via Mock");
-    assert_eq!(models[0].modes.len(), 4);
+    assert_eq!(
+        models[0].modes,
+        [
+            PermissionMode::Plan,
+            PermissionMode::Auto,
+            PermissionMode::Full
+        ]
+    );
     // The registry the window reads now names it.
     let engines = host.engine_descriptors().unwrap();
     let entry = engines

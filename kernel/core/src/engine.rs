@@ -1366,7 +1366,6 @@ mod tests {
         texts.extend(crate::engine_tools::texts_for_the_model());
         for mode in [
             PermissionMode::Plan,
-            PermissionMode::Ask,
             PermissionMode::Auto,
             PermissionMode::Full,
         ] {
@@ -1546,17 +1545,16 @@ mod tests {
         let no_harness_network_restriction = "imposes no direct network restriction on `run_code`";
         let environment_dependent = "Command availability, reachability and authentication depend on this machine and account.";
 
-        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
-            let sandboxed = instructions(mode, Confinement::Sandbox);
-            assert!(sandboxed.contains(direct_network_block));
-            assert!(sandboxed
-                .contains("including SSH and Docker, remote or through the local daemon's socket"));
-            let host = instructions(mode, Confinement::Host);
-            assert!(host.contains("uses the `host` backend"));
-            assert!(host.contains(no_harness_network_restriction));
-            assert!(host.ends_with(environment_dependent));
-            assert!(!host.contains(direct_network_block));
-        }
+        let mode = PermissionMode::Auto;
+        let sandboxed = instructions(mode, Confinement::Sandbox);
+        assert!(sandboxed.contains(direct_network_block));
+        assert!(sandboxed
+            .contains("including SSH and Docker, remote or through the local daemon's socket"));
+        let host = instructions(mode, Confinement::Host);
+        assert!(host.contains("uses the `host` backend"));
+        assert!(host.contains(no_harness_network_restriction));
+        assert!(host.ends_with(environment_dependent));
+        assert!(!host.contains(direct_network_block));
         let plan = instructions(PermissionMode::Plan, Confinement::Sandbox);
         assert!(plan.contains("isolated and read-only"));
         assert!(plan.contains(direct_network_block));

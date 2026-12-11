@@ -650,7 +650,7 @@ impl Task {
     }
 
     pub(super) fn host_command_available(&self, mode: PermissionMode) -> bool {
-        matches!(mode, PermissionMode::Ask | PermissionMode::Auto)
+        matches!(mode, PermissionMode::Auto)
             && self.system.is_none()
             && self.coordinator.is_none()
             && self
@@ -1316,7 +1316,7 @@ impl Harness {
                 narrow_trust(&self.config.data_dir, history, &[], false, false)?;
             }
         }
-        // Between Ask and Auto, the lockfiles change side: the profile is rebuilt.
+        // The sandbox profile is rebuilt when its permissions change.
         let policy = &self.config.policy;
         let was = policy.write_protected(&task.worktree.path, task.mode);
         let will = policy.write_protected(&task.worktree.path, mode);
@@ -1870,10 +1870,10 @@ mod tests {
         assert_eq!(written(elsewhere.path()), None, "not what holds it");
     }
 
-    /// Between Ask and Auto the kernel restarts with the lockfiles on the other side of
+    /// Between Plan and Auto the kernel restarts with the lockfiles on the other side of
     /// its profile; the skill folders and the other protected paths stay denied.
     #[test]
-    fn switching_between_ask_and_auto_moves_only_the_lockfiles_in_the_kernel_profile() {
+    fn switching_between_plan_and_auto_moves_lockfile_protection() {
         use crate::harness::{HarnessConfig, NullSink};
         use crate::permissions::{Decision, StaticApprover};
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
@@ -1909,28 +1909,30 @@ mod tests {
         let config = HarnessConfig::new(dir.path().join("data"));
         let approver = std::sync::Arc::new(StaticApprover(Decision::Allow));
         let harness = Harness::open(config, approver, std::sync::Arc::new(NullSink)).unwrap();
-        let mut task = harness.create_task(&repo, "lockfiles-1", "HEAD").unwrap();
+        let mut task = harness
+            .create_task_with(&repo, "lockfiles-1", "HEAD", PermissionMode::Plan, None)
+            .unwrap();
         let worktree = task.worktree.path.clone();
         let (lock, bun, env) = (
             worktree.join("Cargo.lock"),
             worktree.join("bun.lock"),
             worktree.join(".env"),
         );
-        let ask = task.kernel.config.write_denied.clone();
-        assert!(ask.contains(&lock) && ask.contains(&env));
+        let plan = task.kernel.config.write_denied.clone();
+        assert!(plan.contains(&lock) && plan.contains(&env));
 
         harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
         let auto = &task.kernel.config.write_denied;
         assert!(!auto.contains(&lock) && !auto.contains(&bun));
         assert!(auto.contains(&env));
-        assert_eq!(auto.len(), ask.len() - 2, "nothing else moved: {auto:?}");
+        assert_eq!(auto.len(), plan.len() - 2, "nothing else moved: {auto:?}");
 
-        harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+        harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
         let mut back = task.kernel.config.write_denied.clone();
-        let mut ask = ask;
+        let mut plan = plan;
         back.sort();
-        ask.sort();
-        assert_eq!(back, ask);
+        plan.sort();
+        assert_eq!(back, plan);
         let changes: Vec<bool> = harness
             .journal()
             .task_events(&task.id)

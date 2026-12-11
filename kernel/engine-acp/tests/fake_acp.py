@@ -131,7 +131,7 @@ def turn(rid, params):
     kind = os.environ.get("FAKE_TURN", "text")
     cwd = state["cwd"]
     usage = None
-    if kind == "tool":
+    if kind in ("tool", "protected"):
         update(session, {"sessionUpdate": "agent_thought_chunk",
                          "content": {"type": "text", "text": "The kernel computes."}})
         call = {"toolCallId": "t1", "title": "run_code", "kind": "other", "status": "pending"}
@@ -140,6 +140,8 @@ def turn(rid, params):
             {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
             {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]})
         code = "orcharness.write_file('hello.txt', 'bonjour\\n')\nprint(6 * 7)"
+        if kind == "protected":
+            code = "orcharness.write_file('.github/test.txt', 'approved')\n" + code
         result = state["mcp"].call("tools/call", {"name": "run_code", "arguments": {"code": code}})
         log({"tool_result": result})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
@@ -158,13 +160,14 @@ def turn(rid, params):
         update(session, used)
         usage = {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
     elif kind == "client":
-        edit = {"toolCallId": "e1", "title": "Edit notes/n.txt", "kind": "edit", "status": "pending"}
+        file = os.environ.get("FAKE_WRITE_PATH", "notes/n.txt")
+        edit = {"toolCallId": "e1", "title": f"Edit {file}", "kind": "edit", "status": "pending"}
         update(session, dict(edit, sessionUpdate="tool_call"))
         ask("session/request_permission", {"sessionId": session, "toolCall": edit, "options": [
             {"optionId": "yes", "name": "Yes", "kind": "allow_once"}]})
-        ask("fs/write_text_file", {"sessionId": session, "path": os.path.join(cwd, "notes", "n.txt"),
+        ask("fs/write_text_file", {"sessionId": session, "path": os.path.join(cwd, file),
                                    "content": "été\n"})
-        ask("fs/read_text_file", {"sessionId": session, "path": os.path.join(cwd, "notes", "n.txt")})
+        ask("fs/read_text_file", {"sessionId": session, "path": os.path.join(cwd, file)})
         ask("fs/read_text_file", {"sessionId": session, "path": os.path.join(cwd, ".git", "config")})
         ask("fs/read_text_file", {"sessionId": session, "path": "/etc/hosts"})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "e1", "status": "completed"})

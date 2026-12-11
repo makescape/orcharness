@@ -451,7 +451,7 @@ fn a_codex_turn_runs_the_tool_in_the_kernel_and_declines_codex_native_approvals(
         "engine.codex.tools",
         "engine.codex.declined",
         "tool.requested",
-        "permission.card",
+        "permission.decided",
         "kernel.result",
         "engine.message",
         "turn.finished",

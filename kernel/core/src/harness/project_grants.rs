@@ -245,7 +245,7 @@ mod tests {
                 .authorize_mcp_call(
                     "different-task",
                     1,
-                    PermissionMode::Ask,
+                    PermissionMode::Auto,
                     PermissionRequest {
                         kind: RequestKind::HostCall,
                         name: "mcp.call".into(),
@@ -258,7 +258,12 @@ mod tests {
                             &candidate.rule.server,
                             &candidate.rule.tool,
                         ),
-                        rule: None,
+                        rule: Some(crate::mcp_permissions::McpRule {
+                            action: "*".into(),
+                            resource: "*".into(),
+                            effect: crate::permissions::Rule::Ask,
+                            source: "test".into(),
+                        }),
                         ambiguous: None,
                     },
                     Some(Candidate {

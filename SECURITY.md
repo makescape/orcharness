@@ -243,7 +243,7 @@ untouched. Engine-owned delegation stays outside this RPC.
   agent's own tools (`agy`) go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
   tainted instead ([taint](docs/agents/taint.md), `kernel/core/src/harness/turn/native.rs`).
 - **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
-  Ask and Auto, each recognized exit (`secret.call`, web HostCalls, `command.once`, native exits) then needs its own
+  Auto, each recognized exit (`secret.call`, web HostCalls, `command.once`, native exits) then needs its own
   non-groupable card. Exceptions: Full access lifts these cards; an `mcp.call` is no exit since 08/12/2026 (as
   OpenCode does), so a secret the agent read can reach an MCP server with no card of contamination; `delegate` is not an exit, so a sub-agent from
   another provider receives its instruction without a taint card; a native command already granted in the task can

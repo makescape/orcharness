@@ -11,7 +11,7 @@
     "maxWorkers": 2,
     "maxRunning": 1
   },
-  "maxMode": "ask",
+  "maxMode": "auto",
   "wake": false,
   "requires": ["orchestration.systems"]
 }

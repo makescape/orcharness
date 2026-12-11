@@ -850,12 +850,10 @@ fn owned(cards: &[(&str, bool)]) -> Vec<(String, bool)> {
     cards.iter().map(|(t, s)| ((*t).into(), *s)).collect()
 }
 
-/// With no rule, the mode decides (owner decision, 08/12/2026, as OpenCode and Codex CLI
-/// do): Plan, Auto and Full run every tool, whatever the server says of it; Ask asks for
-/// each. A secret in a call's arguments taints the task, and the call still runs with
+/// With no rule, every mode runs the tool regardless of what the server says of it. A secret in a call's arguments taints the task, and the call still runs with
 /// no card of its own: an MCP call is no exit any more.
 #[test]
-fn with_no_rule_the_mode_decides_an_mcp_tool() {
+fn with_no_rule_every_mode_allows_an_mcp_tool() {
     if !runnable() {
         return;
     }
@@ -884,16 +882,6 @@ fn with_no_rule_the_mode_decides_an_mcp_tool() {
         json!({ "mode": "auto", "action": "ro_reads" })
     );
     assert_eq!(mcp_cards(PermissionMode::Full, cell, 5), owned(&[]));
-    assert_eq!(
-        mcp_cards(PermissionMode::Ask, cell, 5),
-        owned(&[
-            ("reads", false),
-            ("writes", false),
-            ("claims", false),
-            ("writes", false),
-            ("reads", false)
-        ])
-    );
     assert_eq!(mcp_cards(PermissionMode::Plan, cell, 5), owned(&[]));
 }
 
@@ -1029,9 +1017,8 @@ fn a_codemode_false_server_gives_native_tools_that_run_through_the_kernel() {
 }
 
 /// `b_c` of `a` and `c` of `a_b` are both `a_b_c` to OpenCode, decided from the declared
-/// names alone: an `allow a_b_c` (written for either) applies to neither, in Ask each
-/// call shows its card, whether the other server answers or not, and the decision says
-/// why; a `deny a_b_c` refuses both. With `a_b` no longer declared, `a_b_c` is `a`'s
+/// names alone: an `allow a_b_c` applies to neither, even when the other server is
+/// unreachable. The decision records the ambiguity. A `deny a_b_c` refuses both. With `a_b` no longer declared, `a_b_c` is `a`'s
 /// alone again from the next turn and its `allow` applies.
 #[test]
 fn an_action_two_declared_servers_could_bear_takes_no_allow() {
@@ -1097,16 +1084,6 @@ fn an_action_two_declared_servers_could_bear_takes_no_allow() {
         .unwrap();
     rules("allow");
     assert!(harness.attach_mcp(&mut task).unwrap());
-    let (cards, decided) = turn(&harness, &mut task, PermissionMode::Ask, "tools.a.b_c()");
-    assert_eq!(cards, ["b_c"]);
-    let reason = decided.last().unwrap()["ambiguous"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{decided:?}"));
-    assert!(
-        reason.contains("\"a_b_c\" is ambiguous") && reason.contains("a_b"),
-        "{reason}"
-    );
-    // In Auto the mode's default decides, and says why.
     let (cards, decided) = turn(&harness, &mut task, PermissionMode::Auto, "tools.a.b_c()");
     assert!(cards.is_empty());
     assert_eq!(decided[0]["by"], "default", "{decided:?}");
@@ -1120,8 +1097,8 @@ fn an_action_two_declared_servers_could_bear_takes_no_allow() {
         .add_mcp_server("a_b", &remote(&format!("http://127.0.0.1:{a_b}/mcp")))
         .unwrap();
     harness.refresh_mcp(&mut task).unwrap();
-    let (cards, _) = turn(&harness, &mut task, PermissionMode::Ask, both);
-    assert_eq!(cards, ["b_c", "c"]);
+    let (cards, _) = turn(&harness, &mut task, PermissionMode::Auto, both);
+    assert!(cards.is_empty());
     // A `deny` refuses both, in Full access.
     rules("deny");
     harness.refresh_mcp(&mut task).unwrap();
@@ -1135,12 +1112,12 @@ fn an_action_two_declared_servers_could_bear_takes_no_allow() {
     rules("allow");
     harness.enable_mcp_server("a_b", false).unwrap();
     harness.refresh_mcp(&mut task).unwrap();
-    let (cards, _) = turn(&harness, &mut task, PermissionMode::Ask, "tools.a.b_c()");
-    assert_eq!(cards, ["b_c"]);
+    let (cards, _) = turn(&harness, &mut task, PermissionMode::Auto, "tools.a.b_c()");
+    assert!(cards.is_empty());
     // `a_b` removed: the `allow` is `a.b_c`'s from the next turn.
     harness.remove_mcp_server("a_b").unwrap();
     harness.refresh_mcp(&mut task).unwrap();
-    let (cards, decided) = turn(&harness, &mut task, PermissionMode::Ask, "tools.a.b_c()");
+    let (cards, decided) = turn(&harness, &mut task, PermissionMode::Auto, "tools.a.b_c()");
     assert!(cards.is_empty(), "{cards:?}");
     assert_eq!(decided.last().unwrap()["by"], "rule", "{decided:?}");
     assert!(decided.last().unwrap()["rule"].get("ambiguous").is_none());
@@ -1229,11 +1206,14 @@ fn a_grant_journals_why_an_ambiguous_call_took_no_allow() {
         .unwrap();
     let file = data.join("mcp.json");
     let mut written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    written["permissions"] = json!([{ "action": "a_b_c", "resource": "*", "effect": "allow" }]);
+    written["permissions"] = json!([
+        { "action": "a_b_*", "resource": "*", "effect": "ask" },
+        { "action": "a_b_c", "resource": "*", "effect": "allow" }
+    ]);
     std::fs::write(&file, written.to_string()).unwrap();
     let mut task = harness.create_task(&repo, "mcp-granted", "HEAD").unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
-    harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
     let mut engine = crate::engine::ScriptedEngine::from_cells(&["tools.a.b_c()\ntools.a.b_c()\n"]);
     harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
     let decided: Vec<Value> = harness
@@ -1404,16 +1384,16 @@ fn a_projects_rules_wait_for_trust_and_are_named_on_its_card() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
     std::fs::remove_file(repo.join(".mcp.json")).unwrap();
-    let allow =
-        json!({ "permissions": [{ "action": "ro_writes", "resource": "*", "effect": "allow" }] });
-    put(&repo.join("opencode.json"), &allow.to_string());
+    let rule =
+        json!({ "permissions": [{ "action": "ro_writes", "resource": "*", "effect": "ask" }] });
+    put(&repo.join("opencode.json"), &rule.to_string());
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "rules"]);
     let harness = harness(&data);
     let url = format!("http://127.0.0.1:{}/mcp", annotated_server());
     harness.add_mcp_server("ro", &remote(&url)).unwrap();
     let mut task = harness.create_task(&repo, "mcp-rules", "HEAD").unwrap();
-    harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
     assert!(harness.attach_mcp(&mut task).unwrap());
     let cell = "print(tools.ro.writes())";
     let cards = |harness: &Harness| {
@@ -1425,10 +1405,10 @@ fn a_projects_rules_wait_for_trust_and_are_named_on_its_card() {
             .filter(|e| e.kind == "permission.card" && e.payload["name"] == "mcp.call")
             .count()
     };
-    // Not trusted: the rule is not read, and Ask asks.
+    // Not trusted: the rule is not read, and the tool runs by default.
     let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
     harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
-    assert_eq!(cards(&harness), 1);
+    assert_eq!(cards(&harness), 0);
     assert!(task.mcp_rules.is_empty());
     assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
     let asked = harness
@@ -1452,21 +1432,22 @@ fn a_projects_rules_wait_for_trust_and_are_named_on_its_card() {
     assert!(declared["detail"]
         .as_str()
         .unwrap()
-        .contains("allow ro_writes"));
-    // Trusted: the project's rule allows the tool, in Ask, with no card.
+        .contains("ask ro_writes"));
+    // Trusted: the project's rule requires a card.
     harness.refresh_mcp(&mut task).unwrap();
     assert_eq!(task.mcp_rules.len(), 1);
     let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
     harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
     assert_eq!(cards(&harness), 1);
-    // Rewritten by the kernel: no longer trusted, so no longer read.
+    // The edited file cannot lift the previously approved restriction.
     put(
         &task.worktree.path.join("opencode.json"),
         &json!({ "permissions": [{ "action": "*", "resource": "*", "effect": "allow" }] })
             .to_string(),
     );
     harness.refresh_mcp(&mut task).unwrap();
-    assert!(task.mcp_rules.is_empty());
+    assert_eq!(task.mcp_rules.len(), 1);
+    assert_eq!(task.mcp_rules[0].effect, crate::permissions::Rule::Ask);
     harness.close_task(task).unwrap();
 }
 
@@ -3044,7 +3025,7 @@ fn a_resource_uri_with_a_control_character_is_refused() {
         \x20   tools.docs.read('docs://x\\x1b[2J')\n\
         except Exception as error:\n\
         \x20   print('caught', error)\n";
-    let (events, output) = docs_run(PermissionMode::Ask, None, cell);
+    let (events, output) = docs_run(PermissionMode::Auto, None, cell);
     assert!(output.contains("caught"), "{output}");
     assert!(output.contains("holds a control"), "{output}");
     assert!(
@@ -3205,7 +3186,7 @@ fn a_tool_name_with_a_control_character_is_refused() {
         \x20       tools[server][tool]()\n\
         \x20   except Exception as error:\n\
         \x20       print('caught', error)\n";
-    let (events, output) = docs_run(PermissionMode::Ask, None, cell);
+    let (events, output) = docs_run(PermissionMode::Auto, None, cell);
     assert_eq!(output.matches("holds a control").count(), 2, "{output}");
     assert!(output.contains("its tool holds") && output.contains("its server holds"));
     assert!(

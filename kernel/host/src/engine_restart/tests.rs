@@ -144,7 +144,7 @@ impl Bench {
                 AccountId::default(),
                 None,
                 Placement::Worktree,
-                PermissionMode::Ask,
+                PermissionMode::Auto,
                 turn("Hello"),
                 false,
             )

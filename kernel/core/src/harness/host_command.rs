@@ -201,14 +201,11 @@ mod tests {
             policy.rules.insert(request.key(), configured);
             for mode in [
                 PermissionMode::Auto,
-                PermissionMode::Ask,
                 PermissionMode::Plan,
                 PermissionMode::Full,
             ] {
                 let actual = mode.apply(&request, policy.evaluate(&request));
-                let wanted = if matches!(mode, PermissionMode::Ask | PermissionMode::Auto)
-                    && configured != Rule::Deny
-                {
+                let wanted = if matches!(mode, PermissionMode::Auto) && configured != Rule::Deny {
                     Rule::Ask
                 } else {
                     Rule::Deny

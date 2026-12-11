@@ -87,7 +87,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
             &repo.join("app"),
             "rules-1",
             "HEAD",
-            PermissionMode::Ask,
+            PermissionMode::Auto,
             None,
         )
         .unwrap();
@@ -217,7 +217,7 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     // The user's file unreadable: the task stops there, before anything is made.
     std::fs::remove_file(&user).unwrap();
     std::fs::create_dir_all(&user).unwrap();
-    let refused = harness.create_task_with(&repo, "rules-2", "HEAD", PermissionMode::Ask, None);
+    let refused = harness.create_task_with(&repo, "rules-2", "HEAD", PermissionMode::Auto, None);
     assert!(refused.is_err());
     assert!(!dir.path().join("data/worktrees/rules-2").exists());
 }

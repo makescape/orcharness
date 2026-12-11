@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    /// Where the container or the host is the sandbox, a kernel in Ask, Auto or Plan
+    /// Where the container or the host is the sandbox, a kernel in Auto or Plan
     /// inherits the daemon's environment: never its engine variables (provider keys),
     /// as in full access. The image's other variables stay.
     #[test]
@@ -616,7 +616,7 @@ mod tests {
             let kept = !envs.iter().any(|(name, _)| *name == KEPT);
             (key, kept)
         };
-        // Ask or Auto under `host` or the bench container, then Plan, then full access.
+        // Auto under `host` or the bench container, then Plan, then full access.
         assert_eq!(removed(&config, true, false), (true, true));
         let plan = KernelConfig {
             read_only: true,

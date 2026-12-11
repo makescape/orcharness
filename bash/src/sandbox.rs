@@ -106,7 +106,18 @@ pub const SYSTEM_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
 ];
 
+/// A local user manager can enforce aggregate limits without giving Bash its socket.
+pub fn scoped_resources() -> bool {
+    let uid = unsafe { geteuid() };
+    still_socket(Path::new(&format!("/run/user/{uid}/bus")))
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
 pub struct Sandbox {
+    pub read_only: bool,
     backend: Backend,
     workdir: PathBuf,
     skills_dir: PathBuf,
@@ -315,6 +326,34 @@ fn find_sockets(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn project_guards(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let private = name == ".env"
+            || name.starts_with(".env.")
+                && !matches!(
+                    name.as_ref(),
+                    ".env.example" | ".env.sample" | ".env.template"
+                );
+        if private || name == ".git" {
+            if let Ok(real) = path.canonicalize()
+                && real.starts_with(root)
+                && real != root
+                && (!private || real.is_file())
+            {
+                out.push((real, private));
+            }
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            project_guards(root, &path, out);
+        }
+    }
+}
+
 /// Absolute paths of the Unix sockets bound in this process's network
 /// namespace. Sockets bound in the sandbox, in its own namespace, are absent.
 fn host_bound_sockets() -> Vec<PathBuf> {
@@ -407,6 +446,7 @@ impl Sandbox {
             find_sockets(workdir, &mut sockets);
         }
         Ok(Sandbox {
+            read_only: false,
             backend,
             workdir: workdir.to_path_buf(),
             skills_dir: skills_dir.to_path_buf(),
@@ -491,8 +531,32 @@ impl Sandbox {
         let exe = std::env::current_exe()?;
         let inner_exe = format!("{INNER_DIR}/orcharness-bash");
         let inner_socket = format!("{INNER_DIR}/proxy.sock");
-        let mut cmd = Command::new("bwrap");
+        let scoped = self.stop_file.is_some() && scoped_resources();
+        let mut cmd = if scoped {
+            let mut command = Command::new("systemd-run");
+            command.args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "-p",
+                "MemoryMax=6G",
+                "-p",
+                "TasksMax=256",
+                "-p",
+                "CPUQuota=400%",
+                "--",
+                "bwrap",
+            ]);
+            command
+        } else {
+            Command::new("bwrap")
+        };
         let (w, s) = (&self.workdir, &self.skills_dir);
+        let mount = if self.read_only {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
         cmd.args(["--die-with-parent", "--unshare-all", "--new-session"]);
         // The root is an empty tmpfs: only system directories come from the host.
         for dir in SYSTEM_DIRS {
@@ -501,24 +565,38 @@ impl Sandbox {
                 Err(_) => cmd.args(["--ro-bind-try", dir, dir]),
             };
         }
-        cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+        cmd.args(["--dev", "/dev", "--proc", "/proc"]);
+        if scoped {
+            cmd.args(["--size", "1073741824"]);
+        }
+        cmd.args(["--tmpfs", "/tmp"]);
         // An empty $HOME, mounted after the workdir when the workdir contains it.
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|h| h.is_absolute() && h != Path::new("/") && h != w);
         match home {
             Some(h) if h.starts_with(w) => {
-                cmd.arg("--bind").args([w, w]).arg("--tmpfs").arg(h);
+                cmd.arg(mount).args([w, w]).arg("--tmpfs").arg(h);
             }
             Some(h) => {
-                cmd.arg("--tmpfs").arg(h).arg("--bind").args([w, w]);
+                cmd.arg("--tmpfs").arg(h).arg(mount).args([w, w]);
             }
             None => {
-                cmd.arg("--bind").args([w, w]);
+                cmd.arg(mount).args([w, w]);
             }
         }
         if !s.starts_with(w) {
             cmd.arg("--ro-bind-try").args([s, s]);
+        }
+        let mut protected = Vec::new();
+        project_guards(w, w, &mut protected);
+        for (path, secret) in &protected {
+            let source = if *secret {
+                Path::new("/dev/null")
+            } else {
+                path
+            };
+            cmd.arg("--ro-bind").args([source, path]);
         }
         // Plus host sockets bound there since; a socket a previous session
         // bound stays usable (it is not in the host namespace).
@@ -556,6 +634,12 @@ impl Sandbox {
             .env("TMPDIR", "/tmp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if scoped {
+            cmd.env(
+                "XDG_RUNTIME_DIR",
+                format!("/run/user/{}", unsafe { geteuid() }),
+            );
+        }
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));

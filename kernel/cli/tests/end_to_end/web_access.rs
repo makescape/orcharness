@@ -236,7 +236,7 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
 }
 
 #[test]
-fn web_task_grants_cover_both_methods_until_tainted() {
+fn auto_web_calls_only_require_cards_after_taint() {
     let Some(python) = python() else {
         return;
     };
@@ -262,7 +262,7 @@ fn web_task_grants_cover_both_methods_until_tainted() {
         )
         .unwrap();
         let mut task = harness
-            .create_task_in_folder_with(&folder, "web-grant", PermissionMode::Ask, None)
+            .create_task_in_folder_with(&folder, "web-grant", PermissionMode::Auto, None)
             .unwrap();
 
         for (_, code) in [first, second] {
@@ -292,20 +292,13 @@ fn web_task_grants_cover_both_methods_until_tainted() {
             .filter(|card| card.name.starts_with("web."))
             .map(|card| (card.name.as_str(), card.groupable, card.taint.is_some()))
             .collect();
-        assert_eq!(
-            web_cards,
-            [
-                (first.0, true, false),
-                (first.0, false, true),
-                (second.0, false, true)
-            ]
-        );
+        assert_eq!(web_cards, [(first.0, false, true), (second.0, false, true)]);
         let events = harness.journal().task_events(&task.id).unwrap();
         assert!(events.iter().any(|event| {
             event.kind == "permission.decided"
                 && event.payload["key"] == format!("host:{}", second.0)
-                && event.payload["by"] == "grant"
-                && event.payload["grant"]["scope"] == "task"
+                && event.payload["by"] == "policy"
+                && event.payload["decision"]["decision"] == "allow"
         }));
     }
 }
@@ -342,7 +335,7 @@ fn live_web_search_on_opencode_falls_back_to_claude_or_codex() {
     )
     .unwrap();
     let mut task = harness
-        .create_task_in_folder_with(&folder, "opencode-search", PermissionMode::Ask, None)
+        .create_task_in_folder_with(&folder, "opencode-search", PermissionMode::Auto, None)
         .unwrap();
     acp.rules = task.project_context(orcharness_kernel::harness::RulesFor::Codex);
     let mut engine = AcpEngine::connect(acp, Duration::from_secs(120)).unwrap();

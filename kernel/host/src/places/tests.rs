@@ -187,7 +187,7 @@ mod line {
                 AccountId::default(),
                 None,
                 Placement::Worktree,
-                PermissionMode::Ask,
+                PermissionMode::Auto,
                 turn("Work"),
                 false,
             )
@@ -206,7 +206,7 @@ mod line {
                     queued: Vec::new(),
                 })
         };
-        start("desk-place-a", "tool");
+        start("desk-place-a", "protected");
         let approver = Arc::clone(&host.ready_ref().unwrap().approver);
         let cards = |task: &str| {
             approver
@@ -265,7 +265,7 @@ mod line {
 
         // Changed from the window, without a restart: two places, a third starts at once.
         host.apply_engine_limit("scripted", Some(2)).unwrap();
-        start("desk-place-c", "tool");
+        start("desk-place-c", "protected");
         wait_for("a card of c", || !cards("desk-place-c").is_empty());
         start("desk-place-d", "text");
         wait_for("the end of d's turn", || {

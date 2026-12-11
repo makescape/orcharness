@@ -9,7 +9,7 @@ A schema version 1 directory has `system.json`, `orchestrator.md`, and may
 contain `agents/<name>.md`, `skills/<name>/SKILL.md` and its resources,
 `rules.md` and `mcp.json`; a `schedules.json` in an older package is accepted and ignored. The manifest lists agents and
 skills by name. A delegation allowlist names agents listed in the manifest.
-`maxMode` accepts `plan`, `ask` or `auto`. `requires` names flags checked
+`maxMode` accepts `plan` or `auto`. `requires` names flags checked
 when binding a session.
 
 Import reads one bounded snapshot of the selected directory without following

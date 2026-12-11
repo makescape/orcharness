@@ -108,7 +108,7 @@ another binary per platform, while `orcharness.grep` already does this, journale
 
 ### An environment that does not change (DEV-ESC-95)
 
-08/11/2026. The environment is shared by every task. Under the sandbox (Plan, Ask, Auto), the kernel cannot write to it;
+08/11/2026. The environment is shared by every task. Under the sandbox (Plan, Auto), the kernel cannot write to it;
 in Full access it is no longer sandboxed, and a model `pip install` would have changed the environment for every later
 task without orcharness knowing (manifest and fingerprint unchanged).
 

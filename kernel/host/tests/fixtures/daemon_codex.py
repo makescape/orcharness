@@ -79,6 +79,8 @@ def run_turn(thread, turn, prompt):
     elif scenario == "hold" or (scenario == "hold_once" and not held):
         held.append(turn)
         code = "import os, time\nfrom pathlib import Path\nPath('kernel.pid').write_text(str(os.getpid()))\ntime.sleep(300)"
+    elif scenario == "protected":
+        code = "orcharness.write_file('.env', 'MODE_TEST=1')"
     else:
         code = "orcharness.write_file('hello.txt', 'bonjour\\n')\nprint(42)"
     os.environ["FAKE_TURN"] = "tool"

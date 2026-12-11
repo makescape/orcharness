@@ -335,7 +335,7 @@ pub(in crate::harness) fn journaled_mode(events: &[Event]) -> PermissionMode {
             "task.created" => event.payload["permissionMode"].as_str(),
             _ => None,
         })
-        .and_then(PermissionMode::parse)
+        .and_then(PermissionMode::recorded)
         .unwrap_or_default()
 }
 
@@ -916,7 +916,7 @@ mod tests {
         std::fs::remove_file(&mark).unwrap();
         std::fs::create_dir(&mark).unwrap();
         assert!(harness.set_mode(&mut task, PermissionMode::Full).is_err());
-        assert_eq!(task.mode, PermissionMode::Ask);
+        assert_eq!(task.mode, PermissionMode::Auto);
         assert!(task.kernel.config.sandboxed);
         let changed = harness.journal().task_events("around-1").unwrap();
         assert!(changed.iter().all(|e| e.kind != "task.mode_changed"));
@@ -1351,7 +1351,7 @@ mod tests {
     #[test]
     fn a_reopened_task_keeps_its_mode_and_an_older_one_keeps_the_policy() {
         let created = |payload| event(1, None, "task.created", payload);
-        assert_eq!(journaled_mode(&[created(json!({}))]), PermissionMode::Ask);
+        assert_eq!(journaled_mode(&[created(json!({}))]), PermissionMode::Auto);
         assert_eq!(
             journaled_mode(&[created(json!({ "permissionMode": "full" }))]),
             PermissionMode::Full
@@ -1424,7 +1424,9 @@ mod tests {
                 .to_owned()
         };
 
-        let mut task = harness.create_task_in_folder(&folder, "bascule").unwrap();
+        let mut task = harness
+            .create_task_in_folder_with(&folder, "bascule", PermissionMode::Plan, None)
+            .unwrap();
         assert_eq!(output(&harness, &mut task), "refused 1");
 
         // Same side of the sandbox, but the lockfiles become writable: a new kernel.
@@ -1447,7 +1449,7 @@ mod tests {
         assert_eq!(task.mode(), PermissionMode::Full);
         // `kept` came back with the kernel's snapshot, taken in this same mode.
         assert_eq!(output(&harness, &mut task), "lu 2");
-        harness.set_mode(&mut task, PermissionMode::Ask).unwrap();
+        harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
         assert_eq!(output(&harness, &mut task), "refused 1");
         harness.close_task(task).unwrap();
 
