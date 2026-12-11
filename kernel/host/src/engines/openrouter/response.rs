@@ -139,6 +139,16 @@ impl Response {
         Ok(steps)
     }
 
+    pub fn has_visible_output(&self) -> bool {
+        self.refused
+            || !self.text.is_empty()
+            || !self.reasoning.is_empty()
+            || self
+                .reasoning_content
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+    }
+
     pub fn usage(&self, model: &str) -> Option<TokenUsage> {
         self.usage.as_ref().map(|usage| token_usage(usage, model))
     }
