@@ -685,18 +685,14 @@ impl HarnessHost {
                 return Err("Writing workers require Auto or Full access".into());
             }
         }
-        let system = new
-            .system
-            .map(|id| ready.harness.bind_system(id))
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        if new.system_digest.is_some_and(|digest| {
-            system
-                .as_ref()
-                .is_none_or(|system| system.binding().digest != digest)
-        }) {
-            return Err("The system changed since it was selected. Refresh the catalog and choose it again.".into());
+        let system = match (new.system, new.system_digest) {
+            (Some(id), Some(digest)) => Some(ready.harness.bind_system_revision(id, digest)),
+            (Some(id), None) => Some(ready.harness.bind_system(id)),
+            (None, Some(_)) => return Err("A system ID is required when selecting a digest".into()),
+            (None, None) => None,
         }
+        .transpose()
+        .map_err(|error| error.to_string())?;
         if system.is_some()
             && (engine.is_native() || orcharness_kernel_sandbox::host_reason().is_some())
         {

@@ -105,7 +105,11 @@ impl Daemon {
     }
 
     fn events(&self) -> Vec<Value> {
-        let mut events = self.call("harness_journal", json!({ "limit": 1000, "taskId": TASK }));
+        self.events_for(TASK)
+    }
+
+    fn events_for(&self, task: &str) -> Vec<Value> {
+        let mut events = self.call("harness_journal", json!({ "limit": 1000, "taskId": task }));
         let mut events = std::mem::take(events.as_array_mut().unwrap());
         events.sort_by_key(|e| e["seq"].as_i64());
         events
@@ -396,6 +400,208 @@ fn first_turn(setup: &Setup, engine: &str) -> Daemon {
 
 fn flag(argv: &[String], name: &str) -> Option<String> {
     argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+#[cfg(feature = "orchestration")]
+#[test]
+fn fresh_sessions_use_separately_trusted_system_revisions_from_one_catalog() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    write_file(&setup.data, Flag::OrchestrationSystems, Some(true)).unwrap();
+    let root = orcharness_kernel_platform::canonicalize(setup.dir.path()).unwrap();
+    let project_a = root.join("project-a");
+    let project_b = root.join("project-b");
+    let package = root.join("package");
+    for path in [&project_a, &project_b, &package] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let daemon = Daemon::start(&setup);
+    let import = |version: &str, instructions: &str| {
+        let manifest = json!({
+            "schemaVersion": 1, "id": "mission", "version": version,
+            "name": "Mission", "orchestrator": "orchestrator.md"
+        });
+        std::fs::write(package.join("system.json"), manifest.to_string()).unwrap();
+        std::fs::write(package.join("orchestrator.md"), instructions).unwrap();
+        daemon.call("harness_system_import", json!({ "path": package }))
+    };
+    let start_params = |task: &str, project: &Path, digest: &Value| {
+        json!({
+            "taskId": task, "repo": project, "placement": "folder", "engine": "codex",
+            "permissionMode": "auto", "consigne": "Work.", "attachments": [],
+            "system": "mission", "systemDigest": digest
+        })
+    };
+    let wait = |task: &str, state: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snapshot = daemon.call("subscribe", Value::Null);
+            let view = snapshot["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|view| view["taskId"] == task)
+                .unwrap();
+            if view["state"] == state {
+                return view.clone();
+            }
+            assert_ne!(view["state"], "failed", "{view}");
+            assert!(
+                Instant::now() < deadline,
+                "{task} never reached {state}: {view}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let decide = |task: &str, project: &Path, digest: &Value, decision: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snapshot = daemon.call("subscribe", Value::Null);
+            if let Some(card) = snapshot["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["taskId"] == task)
+            {
+                assert_eq!(card["kind"], "trust", "{card}");
+                assert_eq!(card["input"]["project"], json!(project));
+                assert_eq!(card["input"]["declarations"][0]["sha256"], *digest);
+                assert!(!daemon
+                    .events_for(task)
+                    .iter()
+                    .any(|e| e["kind"] == "turn.started"));
+                daemon.call(
+                    "harness_answer",
+                    json!({ "cardId": card["id"], "decision": decision, "scope": "once",
+                        "note": (decision == "deny").then_some("Declined this revision.") }),
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no trust card for {task}: {snapshot}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let first = import("1.0.0", "Use the first mission instructions.");
+    daemon.call(
+        "harness_start",
+        start_params("desk-trust-a", &project_a, &first["digest"]),
+    );
+    decide("desk-trust-a", &project_a, &first["digest"], "allow");
+    wait("desk-trust-a", "idle");
+
+    let second = import("2.0.0", "Use the second mission instructions.");
+    assert_ne!(first["digest"], second["digest"]);
+    daemon.call(
+        "harness_start",
+        start_params("desk-trust-b", &project_b, &second["digest"]),
+    );
+    decide("desk-trust-b", &project_b, &second["digest"], "allow");
+    wait("desk-trust-b", "idle");
+
+    for (task, project, revision) in [
+        ("desk-pinned-a", &project_a, &first),
+        ("desk-pinned-b", &project_b, &second),
+    ] {
+        daemon.call(
+            "harness_start",
+            start_params(task, project, &revision["digest"]),
+        );
+        wait(task, "idle");
+        let events = daemon.events_for(task);
+        let created = events.iter().find(|e| e["kind"] == "task.created").unwrap();
+        assert_eq!(
+            created["payload"]["system"],
+            json!({ "id": "mission", "version": revision["version"], "digest": revision["digest"] })
+        );
+        assert!(events.iter().any(|e| e["kind"] == "turn.finished"));
+        assert!(!events.iter().any(|e| e["kind"] == "project.trust_asked"));
+    }
+    assert_eq!(
+        daemon.call("harness_system_inspect", json!({ "id": "mission" })),
+        second
+    );
+
+    daemon.call("harness_close", json!({ "taskId": "desk-pinned-a" }));
+    wait("desk-pinned-a", "closed");
+    daemon.call(
+        "harness_resume",
+        json!({ "taskId": "desk-pinned-a", "engine": "codex", "consigne": "Continue.",
+            "attachments": [] }),
+    );
+    wait("desk-pinned-a", "idle");
+    assert_eq!(
+        daemon
+            .events_for("desk-pinned-a")
+            .iter()
+            .filter(|e| e["kind"] == "turn.finished")
+            .count(),
+        2
+    );
+    assert!(setup
+        .codex_threads()
+        .last()
+        .unwrap()
+        .contains("Use the first mission instructions."));
+
+    daemon.call(
+        "harness_start",
+        start_params("desk-declined", &project_b, &first["digest"]),
+    );
+    decide("desk-declined", &project_b, &first["digest"], "deny");
+    let declined = wait("desk-declined", "failed");
+    assert!(declined["error"]
+        .as_str()
+        .unwrap()
+        .contains("Trust in the system was refused"));
+    assert!(!daemon.events_for("desk-declined").iter().any(|e| matches!(
+        e["kind"].as_str(),
+        Some("session.engine_ready" | "turn.started")
+    )));
+
+    let absent = json!("0".repeat(64));
+    let error = daemon
+        .try_call(
+            "harness_start",
+            start_params("desk-missing", &project_a, &absent),
+        )
+        .unwrap_err();
+    assert!(error.contains(absent.as_str().unwrap()), "{error}");
+    assert!(daemon.events_for("desk-missing").is_empty());
+
+    let installed = setup
+        .data
+        .join("systems/mission")
+        .join(first["digest"].as_str().unwrap());
+    std::fs::write(
+        installed.join("orchestrator.md"),
+        "These bytes were changed.",
+    )
+    .unwrap();
+    let error = daemon
+        .try_call(
+            "harness_start",
+            start_params("desk-modified", &project_a, &first["digest"]),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("The digest of the installed system changed"),
+        "{error}"
+    );
+    assert!(daemon.events_for("desk-modified").is_empty());
+
+    daemon.call("harness_system_revoke", json!({ "id": "mission" }));
+    let error = daemon
+        .try_call(
+            "harness_start",
+            start_params("desk-revoked", &project_a, &first["digest"]),
+        )
+        .unwrap_err();
+    assert!(error.contains("was revoked"), "{error}");
+    assert!(daemon.events_for("desk-revoked").is_empty());
 }
 
 /// Codex, then Claude Code, then Codex again in one open session: each switch stops the

@@ -1,6 +1,6 @@
 //! The catalog of imported orchestration packages in the data directory: an index of at most
 //! 256 entries, each with its digest, and their revocation.
-use super::{manifest::slug, Snapshot};
+use super::{manifest::slug, Manifest, Snapshot};
 use crate::flags::Flag;
 use crate::harness::{read_beneath, write_beneath, Harness, HarnessError};
 use serde::{Deserialize, Serialize};
@@ -102,13 +102,18 @@ impl Harness {
 
     pub fn system_snapshot(&self, binding: &SystemBinding) -> Result<Snapshot, HarnessError> {
         let root = self.systems_root()?;
-        let current = read_index(&root)?
-            .remove(&binding.id)
-            .ok_or_else(|| unknown(&binding.id))?;
-        if current.revoked {
-            return Err(revoked(&binding.id));
-        }
+        require_active_system(&root, &binding.id)?;
         verify_snapshot(&root, binding)
+    }
+
+    pub(super) fn revision_snapshot(
+        &self,
+        id: &str,
+        digest: &str,
+    ) -> Result<(Snapshot, Manifest), HarnessError> {
+        let root = self.systems_root()?;
+        require_active_system(&root, id)?;
+        read_snapshot(&root, id, digest)
     }
 
     fn systems_root(&self) -> Result<PathBuf, HarnessError> {
@@ -127,6 +132,14 @@ fn unknown(id: &str) -> HarnessError {
 
 fn revoked(id: &str) -> HarnessError {
     HarnessError::System(format!("The system \"{id}\" was revoked"))
+}
+
+fn require_active_system(root: &Path, id: &str) -> Result<(), HarnessError> {
+    let entry = read_index(root)?.remove(id).ok_or_else(|| unknown(id))?;
+    if entry.revoked {
+        return Err(revoked(id));
+    }
+    Ok(())
 }
 
 fn lock_catalog(root: &Path) -> Result<File, HarnessError> {
@@ -237,29 +250,45 @@ fn publish_snapshot(
 }
 
 fn verify_snapshot(root: &Path, binding: &SystemBinding) -> Result<Snapshot, HarnessError> {
-    if !slug(&binding.id)
-        || binding.digest.len() != 64
-        || !binding
-            .digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(HarnessError::System("Invalid system binding".into()));
-    }
-    let snapshot = Snapshot::capture(&root.join(&binding.id).join(&binding.digest))
-        .map_err(HarnessError::System)?;
-    if snapshot.digest() != binding.digest {
-        return Err(HarnessError::System(
-            "The digest of the installed system changed".into(),
-        ));
-    }
-    let manifest = snapshot.manifest().map_err(HarnessError::System)?;
-    if manifest.id != binding.id || manifest.version != binding.version {
+    let (snapshot, manifest) = read_snapshot(root, &binding.id, &binding.digest)?;
+    if manifest.version != binding.version {
         return Err(HarnessError::System(
             "The manifest no longer matches the binding".into(),
         ));
     }
     Ok(snapshot)
+}
+
+fn read_snapshot(
+    root: &Path,
+    id: &str,
+    digest: &str,
+) -> Result<(Snapshot, Manifest), HarnessError> {
+    if !slug(id)
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(HarnessError::System("Invalid system binding".into()));
+    }
+    let snapshot = Snapshot::capture(&root.join(id).join(digest)).map_err(|error| {
+        HarnessError::System(format!(
+            "Cannot open system \"{id}\" at digest {digest}: {error}"
+        ))
+    })?;
+    if snapshot.digest() != digest {
+        return Err(HarnessError::System(
+            "The digest of the installed system changed".into(),
+        ));
+    }
+    let manifest = snapshot.manifest().map_err(HarnessError::System)?;
+    if manifest.id != id {
+        return Err(HarnessError::System(
+            "The manifest no longer matches the binding".into(),
+        ));
+    }
+    Ok((snapshot, manifest))
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {

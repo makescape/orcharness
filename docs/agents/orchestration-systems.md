@@ -40,7 +40,8 @@ no task journal events.
 ## DEV-ESC-106 — Session binding
 
 Start accepts `system: <id>` and resolves it to `{ id, version, digest }`
-before any package content can reach the engine. The binding is recorded in
+before any package content can reach the engine. Without a digest, the current
+revision is selected. The binding is recorded in
 `task.created.system`. A worker inherits the digest and ceilings in
 `task.created.worker.system`. Reopen restores the binding before engine
 connection. The existing trust card authorizes the declaration for the
@@ -62,8 +63,10 @@ each affected task. A new session without the
 system is an explicit way to continue. A revoked session never silently
 starts with provider defaults.
 
-The client can send `systemDigest` beside the selected ID. The host refuses
-stale selections. It advertises `systemsProtocol: 1` only when the capability
+The client can send `systemDigest` beside the selected ID to bind that exact
+installed revision. The revision is verified and needs its own project trust
+decision. An unavailable or revoked revision is refused. The host advertises
+`systemsProtocol: 1` only when the capability
 is enabled. An older host therefore cannot silently start a system session
 with provider defaults.
 
