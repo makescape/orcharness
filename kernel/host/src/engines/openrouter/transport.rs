@@ -11,6 +11,7 @@ use std::time::Duration;
 
 const URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const CONTEXT_OVERFLOW: &str = "context length exceeded";
 
 pub enum Wire {
     Chunk(Value),
@@ -20,6 +21,7 @@ pub enum Wire {
         delay: u64,
         detail: String,
     },
+    ContextOverflow(String),
     Error(String),
 }
 
@@ -30,6 +32,8 @@ pub struct Target {
     pub url: String,
     pub name: String,
     https: bool,
+    #[cfg(test)]
+    fixture: Option<Arc<std::sync::Mutex<Fixture>>>,
 }
 
 impl Target {
@@ -44,6 +48,8 @@ impl Target {
             url,
             name,
             https: true,
+            #[cfg(test)]
+            fixture: None,
         }
     }
 
@@ -54,18 +60,57 @@ impl Target {
             url,
             name: name.into(),
             https: false,
+            fixture: None,
         }
     }
+
+    /// Script SSE bodies and capture serialized requests without opening a socket.
+    #[cfg(test)]
+    pub fn fixture(name: &str, replies: Vec<String>) -> (Self, Arc<std::sync::Mutex<Fixture>>) {
+        let fixture = Arc::new(std::sync::Mutex::new(Fixture {
+            requests: Vec::new(),
+            replies: replies.into(),
+        }));
+        let mut target = Self::loopback(String::new(), name);
+        target.fixture = Some(Arc::clone(&fixture));
+        (target, fixture)
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub struct Fixture {
+    pub requests: Vec<Vec<u8>>,
+    replies: std::collections::VecDeque<String>,
 }
 
 pub struct Request {
     pub receiver: mpsc::Receiver<Wire>,
+    pub recovery: bool,
     cancel: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Request {
-    pub fn start(target: &Target, key: SecretValue, body: Value) -> Result<Self, String> {
+    pub fn start(
+        target: &Target,
+        key: SecretValue,
+        body: Value,
+        recovery: bool,
+    ) -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(fixture) = &target.fixture {
+            let mut fixture = fixture.lock().unwrap();
+            fixture.requests.push(serde_json::to_vec(&body).unwrap());
+            let reply = fixture
+                .replies
+                .pop_front()
+                .ok_or("unexpected fixture request")?;
+            let mut request =
+                Self::scripted_wire(Decoder::new(&target.name).feed(reply.as_bytes())?);
+            request.recovery = recovery;
+            return Ok(request);
+        }
         let target = target.clone();
         let (sender, receiver) = mpsc::sync_channel(64);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -79,7 +124,7 @@ impl Request {
                 match run {
                     Ok(runtime) => runtime.block_on(async {
                         let result = tokio::select! {
-                            result = stream(&target, &key, body, &sender, &stopped) => result,
+                            result = stream(&target, &key, body, recovery, &sender, &stopped) => result,
                             _ = cancelled(&stopped) => Ok(()),
                         };
                         if let Err(error) = result {
@@ -94,6 +139,7 @@ impl Request {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             receiver,
+            recovery,
             cancel,
             thread: Some(thread),
         })
@@ -116,6 +162,7 @@ impl Request {
         }
         Self {
             receiver,
+            recovery: false,
             cancel: Arc::new(AtomicBool::new(false)),
             thread: None,
         }
@@ -152,19 +199,30 @@ async fn send(sender: &mpsc::SyncSender<Wire>, mut wire: Wire, cancel: &AtomicBo
 /// Keep a closed set of provider categories. Unrecognized payloads can contain
 /// credentials, fragments of user prompts, or HTML and stay out of diagnostics.
 async fn error_category(mut response: reqwest::Response) -> Option<&'static str> {
+    let bad_request = response.status() == reqwest::StatusCode::BAD_REQUEST;
     let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
+    while let Some(chunk) = response.chunk().await.ok()? {
         if chunk.len() > 8192 - bytes.len() {
             return None;
         }
         bytes.extend_from_slice(&chunk);
     }
     let body: Value = serde_json::from_slice(&bytes).ok()?;
-    let error = &body["error"];
+    classify_error(&body["error"], bad_request)
+}
+
+fn classify_error(error: &Value, bad_request: bool) -> Option<&'static str> {
+    let canonical = error
+        .pointer("/metadata/error_type")
+        .and_then(Value::as_str);
+    if canonical == Some("context_length_exceeded") {
+        return Some(CONTEXT_OVERFLOW);
+    }
     ["code", "type"]
         .into_iter()
         .filter_map(|field| error[field].as_str())
         .find_map(|code| match code {
+            "context_length_exceeded" => Some(CONTEXT_OVERFLOW),
             "insufficient_quota" | "billing_hard_limit_reached" | "billing_error" => {
                 Some("quota used up")
             }
@@ -174,12 +232,25 @@ async fn error_category(mut response: reqwest::Response) -> Option<&'static str>
             "overloaded_error" | "server_overloaded" => Some("service overloaded"),
             _ => None,
         })
+        .or_else(|| {
+            // Older OpenRouter envelopes expose only a numeric status and this
+            // message. Never treat a phrase embedded in an arbitrary error as a signal.
+            if !bad_request || canonical.is_some() || error["code"].is_string() {
+                return None;
+            }
+            let (limit, _) = error["message"]
+                .as_str()?
+                .strip_prefix("This endpoint's maximum context length is ")?
+                .split_once(" tokens.")?;
+            limit.parse::<u64>().is_ok().then_some(CONTEXT_OVERFLOW)
+        })
 }
 
 async fn stream(
     target: &Target,
     key: &SecretValue,
     body: Value,
+    recovery: bool,
     sender: &mpsc::SyncSender<Wire>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -189,9 +260,13 @@ async fn stream(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
-        .user_agent("orcharness-desktop")
-        .build()
-        .map_err(|_| "HTTPS client unavailable")?;
+        .user_agent("orcharness-desktop");
+    let client = if recovery {
+        client.retry(reqwest::retry::never())
+    } else {
+        client
+    };
+    let client = client.build().map_err(|_| "HTTPS client unavailable")?;
     let name = &target.name;
     let encoded = serde_json::to_vec(&body).map_err(|_| "invalid JSON request")?;
     let mut attempt = 0u32;
@@ -222,6 +297,10 @@ async fn stream(
                         .or_else(|| status.canonical_reason())
                         .unwrap_or("provider error")
                 );
+                if category == Some(CONTEXT_OVERFLOW) {
+                    send(sender, Wire::ContextOverflow(detail), cancel).await;
+                    return Ok(());
+                }
                 let transient = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504 | 529)
                     && !matches!(
                         category,
@@ -236,7 +315,7 @@ async fn stream(
             ),
         };
         let delay = wait.unwrap_or(15 << attempt);
-        if !transient || attempt >= 4 || delay > 120 {
+        if recovery || !transient || attempt >= 4 || delay > 120 {
             let retry = wait
                 .map(|seconds| format!(", Retry-After {seconds} s"))
                 .unwrap_or_default();
@@ -265,7 +344,7 @@ async fn stream(
         .map_err(|_| format!("{name} stream interrupted"))?
     {
         for wire in decoder.feed(&chunk)? {
-            let done = matches!(wire, Wire::Done);
+            let done = matches!(wire, Wire::Done | Wire::ContextOverflow(_));
             if !send(sender, wire, cancel).await || done {
                 return Ok(());
             }
@@ -310,8 +389,18 @@ impl Decoder {
                     result.push(Wire::Done);
                     break;
                 }
-                let value = serde_json::from_slice(&data)
+                let value: Value = serde_json::from_slice(&data)
                     .map_err(|_| format!("{} JSON event unreadable", self.name))?;
+                let error = &value["error"];
+                if classify_error(error, error["code"].as_u64() == Some(400))
+                    == Some(CONTEXT_OVERFLOW)
+                {
+                    result.push(Wire::ContextOverflow(format!(
+                        "{}: {CONTEXT_OVERFLOW}",
+                        self.name
+                    )));
+                    break;
+                }
                 result.push(Wire::Chunk(value));
             } else if let Some(mut data) = line.strip_prefix(b"data:") {
                 if data.first() == Some(&b' ') {
@@ -330,6 +419,33 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_only_recognized_context_length_errors() {
+        use serde_json::json;
+
+        let legacy = json!({"code":400,"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 8193 tokens."});
+        assert_eq!(classify_error(&legacy, true), Some(CONTEXT_OVERFLOW));
+        assert_eq!(classify_error(&legacy, false), None);
+        for error in [
+            json!({"code":"context_length_exceeded","type":"invalid_request_error"}),
+            json!({"type":"context_length_exceeded"}),
+            json!({"code":400,"metadata":{"error_type":"context_length_exceeded"}}),
+        ] {
+            assert_eq!(classify_error(&error, true), Some(CONTEXT_OVERFLOW));
+        }
+        for error in [
+            json!({"code":400,"metadata":{"error_type":"max_tokens_exceeded"},"message":legacy["message"]}),
+            json!({"code":"invalid_request_error","message":legacy["message"]}),
+            json!({"code":400,"message":"Invalid request: This endpoint's maximum context length is 8192 tokens."}),
+            json!({"code":400,"message":"This endpoint's maximum context length is unknown tokens."}),
+            json!({"code":400,"message":"context_length_exceeded"}),
+            json!({"code":413,"metadata":{"error_type":"payload_too_large"}}),
+        ] {
+            assert_eq!(classify_error(&error, true), None, "{error}");
+        }
+    }
+
     #[test]
     fn sse_handles_comments_crlf_multiple_events_and_split_utf8() {
         let body = ": keepalive\r\ndata: {\"text\":\"été\"}\r\n\r\ndata: [DONE]\n\n";
@@ -352,7 +468,7 @@ mod tests {
         assert!(decoder.feed(b"x").is_err());
     }
     #[test]
-    fn temporary_status_retries_the_same_body_and_billing_stops_immediately() {
+    fn http_retries_preserve_the_body_and_stop_for_billing_overflow_or_recovery() {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -372,6 +488,11 @@ mod tests {
                     "429 Too Many Requests",
                     r#"{"error":{"code":"insufficient_quota","message":"hidden fixture"}}"#,
                 ),
+                (
+                    "400 Bad Request",
+                    r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 8193 tokens. hidden fixture"}}"#,
+                ),
+                ("503 Service Unavailable", r#"{"error":{"code":503}}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -398,15 +519,16 @@ mod tests {
             }
             assert_eq!(bodies[0], bodies[1]);
         });
-        let start = || {
+        let start = |recovery| {
             Request::start(
                 &target,
                 SecretValue::new("fixture".into()),
                 serde_json::json!({"model":"fixture"}),
+                recovery,
             )
             .unwrap()
         };
-        let first = start();
+        let first = start(false);
         assert!(matches!(
             first.receiver.recv_timeout(Duration::from_secs(3)),
             Ok(Wire::Retry {
@@ -419,10 +541,20 @@ mod tests {
             first.receiver.recv_timeout(Duration::from_secs(3)),
             Ok(Wire::Done)
         ));
-        let second = start();
+        let second = start(false);
         assert!(
             matches!(second.receiver.recv_timeout(Duration::from_secs(3)), Ok(Wire::Error(s)) if s.contains("quota used up") && !s.contains("hidden fixture"))
         );
+        let overflow = start(false);
+        assert!(matches!(
+            overflow.receiver.recv_timeout(Duration::from_secs(3)),
+            Ok(Wire::ContextOverflow(s)) if s == "fixture answered HTTP 400 (context length exceeded)"
+        ));
+        let recovery = start(true);
+        assert!(matches!(
+            recovery.receiver.recv_timeout(Duration::from_secs(3)),
+            Ok(Wire::Error(s)) if s.contains("HTTP 503")
+        ));
         server.join().unwrap();
     }
 
@@ -459,6 +591,7 @@ mod tests {
                 &Target::loopback(url, "OpenRouter"),
                 SecretValue::new("test-key".into()),
                 serde_json::json!({"model":"test"}),
+                false,
             )
             .unwrap();
             loop {
@@ -477,6 +610,7 @@ mod tests {
                         assert!(!error.contains("test-key"));
                         break;
                     }
+                    Wire::ContextOverflow(_) => panic!("unexpected context overflow"),
                 }
             }
             drop(request);
@@ -488,6 +622,7 @@ mod tests {
             &Target::loopback(url, "OpenRouter"),
             SecretValue::new("test-key".into()),
             serde_json::json!({}),
+            false,
         )
         .unwrap();
         let (mut socket, _) = listener.accept().unwrap();

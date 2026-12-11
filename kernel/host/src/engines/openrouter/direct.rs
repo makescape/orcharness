@@ -61,8 +61,11 @@ pub struct Direct {
     selected: usize,
     capabilities: Capabilities,
     history: Vec<Value>,
-    /// Number of messages already emitted from this append-only history.
+    /// Length of the shared prefix with the preceding request trace.
     traced_messages: Option<usize>,
+    /// The current user message begins here. Earlier turns may be discarded.
+    turn_start: usize,
+    recovered_overflow: bool,
     tools: Vec<Value>,
     request: Option<Request>,
     response: Response,
@@ -117,6 +120,8 @@ impl Direct {
             selected: 0,
             capabilities,
             traced_messages: None,
+            turn_start: 1,
+            recovered_overflow: false,
             history: vec![json!({"role":"system","content":instructions})],
             tools,
             request: None,
@@ -137,7 +142,7 @@ impl Direct {
         })
     }
 
-    fn begin_request(&mut self) -> Result<(), EngineError> {
+    fn begin_request(&mut self, recovery: bool) -> Result<(), EngineError> {
         let model = &self.models[self.selected];
         if !self.images.is_empty() {
             if !model.images {
@@ -166,9 +171,65 @@ impl Direct {
             *previous = self.history.len();
         }
         self.request = Some(
-            Request::start(&self.service.target, self.key.clone(), body).map_err(EngineError)?,
+            Request::start(&self.service.target, self.key.clone(), body, recovery)
+                .map_err(EngineError)?,
         );
         Ok(())
+    }
+
+    fn recover_context(&mut self, error: &str) -> Result<EngineStep, EngineError> {
+        const TOOL_RESULT_LIMIT: usize = 4096;
+        const EDGE_BYTES: usize = 2000;
+        const OMISSION: &str = "\n[... tool output omitted to fit the context window ...]\n";
+
+        if self.recovered_overflow {
+            return Err(EngineError(format!("{error} after context compaction")));
+        }
+        if self.response.has_visible_output() {
+            return Err(EngineError(format!("{error} after generation started")));
+        }
+
+        // Keep instructions and the complete current turn structure. A tool call
+        // and its result stay paired, as do the prompt and any attached content.
+        let dropped = self.turn_start - 1;
+        self.history.drain(1..self.turn_start);
+        self.turn_start = 1;
+        let mut shortened = 0;
+        for message in &mut self.history[self.turn_start..] {
+            if message["role"] != "tool" {
+                continue;
+            }
+            let Some(text) = message["content"].as_str() else {
+                continue;
+            };
+            if text.len() <= TOOL_RESULT_LIMIT {
+                continue;
+            }
+            let head = text.floor_char_boundary(EDGE_BYTES);
+            let tail = text.ceil_char_boundary(text.len() - EDGE_BYTES);
+            message["content"] = json!(format!("{}{OMISSION}{}", &text[..head], &text[tail..]));
+            shortened += 1;
+        }
+        if dropped == 0 && shortened == 0 {
+            return Err(EngineError(format!(
+                "{error}: no context could be compacted"
+            )));
+        }
+        if let Some(keep) = &mut self.traced_messages {
+            *keep = (*keep).min(self.turn_start);
+        }
+        self.recovered_overflow = true;
+        self.request.take();
+        // A failed SSE request may have buffered incomplete tool arguments.
+        self.response = Response::new(
+            self.service.name(),
+            self.service.id == crate::providers::declarative::DRIVER,
+        );
+        self.begin_request(true)?;
+        Ok(EngineStep::Event {
+            kind: format!("{}.context_compacted", self.service.id),
+            payload: json!({"droppedMessages":dropped,"shortenedToolResults":shortened}),
+        })
     }
 
     fn request_body(&self) -> Value {
@@ -250,7 +311,7 @@ impl Direct {
             return Ok(EngineStep::Done);
         }
         if self.request.is_none() {
-            self.begin_request()?;
+            self.begin_request(false)?;
             if let Some(event) = self.ready.pop_front() {
                 return Ok(event);
             }
@@ -274,7 +335,7 @@ impl Direct {
                     }
                 }
                 Ok(Wire::Done) => {
-                    self.request.take();
+                    let recovery = self.request.take().expect("request completed").recovery;
                     let fresh = Response::new(
                         self.service.name(),
                         self.service.id == crate::providers::declarative::DRIVER,
@@ -298,6 +359,11 @@ impl Direct {
                         self.report_usage(usage);
                     }
                     if response.text.trim().is_empty() && response.pending.is_empty() {
+                        if recovery {
+                            return Err(EngineError(
+                                "provider returned an empty answer after context compaction".into(),
+                            ));
+                        }
                         self.empty_replies += 1;
                         if self.empty_replies >= 3 {
                             return Err(EngineError(
@@ -336,6 +402,7 @@ impl Direct {
                         payload: json!({"attempt":attempt,"waitSeconds":delay,"reason":detail}),
                     })
                 }
+                Ok(Wire::ContextOverflow(error)) => return self.recover_context(&error),
                 Ok(Wire::Error(error)) => return Err(EngineError(error)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     return Ok(EngineStep::Delta {
@@ -408,6 +475,8 @@ impl Engine for Direct {
         }
         self.usage = TokenUsage::default();
         self.prompt_accepted = false;
+        self.turn_start = self.history.len();
+        self.recovered_overflow = false;
         self.history.push(
             json!({"role":"user","content":format!("{}\n\n{}",self.mode.engine_note(),prompt)}),
         );
@@ -499,6 +568,289 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn overflow_after_tool_output_retries_only_the_failed_inference() {
+        let mut engine = engine();
+        engine.models[0].images = true;
+        let image_url = crate::attachments::tests::png_url(1, 1);
+        let (target, fixture) = Target::fixture(
+            "OpenRouter fixture",
+            vec![
+                sse(
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"run_code","arguments":"{\"code\":\"1+1\"}"}}]},"finish_reason":"tool_calls"}]}),
+                ),
+                format!(
+                    "data: {}\n\n{}",
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"incomplete","function":{"name":"run_code","arguments":"{"}}]}}]}),
+                    overflow()
+                ),
+                sse(json!({"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]})),
+            ],
+        );
+        engine.service.target = target;
+        engine.set_request_trace(true);
+        let prompt = "Inspect the attachment at .orcharness-attachments/notes.txt";
+        engine.start_turn(prompt).unwrap();
+        let mut last = None;
+        let mut calls = 0;
+        let mut spoken = String::new();
+        let mut retry_trace = None;
+        loop {
+            match engine.next(last.take()).unwrap() {
+                EngineStep::UseTool { id, .. } => {
+                    calls += 1;
+                    last = Some(ToolResult::Completed {
+                        id,
+                        output: json!({"stdout":format!("first{}last", "été".repeat(3000))}),
+                        images: vec![ToolImage::from_data_url(&image_url, "pixel.png").unwrap()],
+                    });
+                }
+                EngineStep::Event { kind, payload } if kind == "openrouter.request_trace" => {
+                    retry_trace = Some(payload);
+                }
+                EngineStep::Say { text } => spoken.push_str(&text),
+                EngineStep::Done => break,
+                _ => {}
+            }
+        }
+        assert_eq!(calls, 1);
+        assert_eq!(spoken, "finished");
+        let fixture = fixture.lock().unwrap();
+        let [first, rejected, retry] = fixture.requests.as_slice() else {
+            panic!("expected one tool request, one overflow, and one recovery");
+        };
+        assert!(retry.len() + 10 * 1024 < rejected.len());
+        let [first, rejected, retry] =
+            [first, rejected, retry].map(|body| serde_json::from_slice::<Value>(body).unwrap());
+        assert_eq!(retry["session_id"], first["session_id"]);
+        assert_eq!(retry["messages"][0], first["messages"][0]);
+        assert_eq!(retry["messages"][1], first["messages"][1]);
+        assert!(retry["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with(prompt));
+        assert_eq!(retry["messages"][2], rejected["messages"][2]);
+        assert_eq!(retry["messages"][2]["tool_calls"][0]["id"], "one");
+        assert_eq!(retry["messages"][3]["role"], "tool");
+        assert_eq!(retry["messages"][3]["tool_call_id"], "one");
+        assert_eq!(retry["messages"][4], rejected["messages"][4]);
+        assert_eq!(
+            retry["messages"][4]["content"][0]["image_url"]["url"],
+            image_url
+        );
+        assert_eq!(retry["messages"].as_array().unwrap().len(), 5);
+        let result = retry["messages"][3]["content"].as_str().unwrap();
+        assert!(result.len() <= 4096);
+        assert!(result.contains("first") && result.contains("last"));
+        assert!(result.contains("tool output omitted to fit the context window"));
+        let trace = retry_trace.unwrap();
+        assert_eq!(trace["keep"], 1);
+        let mut reconstructed = trace["frame"].clone();
+        let mut messages = vec![rejected["messages"][0].clone()];
+        messages.extend_from_slice(trace["append"].as_array().unwrap());
+        reconstructed["messages"] = json!(messages);
+        assert_eq!(retry, reconstructed);
+    }
+
+    fn sse(chunk: Value) -> String {
+        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+    }
+
+    fn overflow() -> String {
+        sse(
+            json!({"error":{"code":400,"metadata":{"error_type":"context_length_exceeded"}},"choices":[{"delta":{},"finish_reason":"error"}]}),
+        )
+    }
+
+    #[test]
+    fn overflow_recovery_stops_without_a_third_inference() {
+        for (replies, expected_requests, reason) in [
+            (
+                vec![overflow(), overflow()],
+                2,
+                "context length exceeded after context compaction",
+            ),
+            (
+                vec![
+                    overflow(),
+                    sse(json!({"choices":[{"delta":{},"finish_reason":"stop"}]})),
+                ],
+                2,
+                "empty answer after context compaction",
+            ),
+            (
+                vec![sse(
+                    json!({"error":{"code":"invalid_request_error","message":"context_length_exceeded"}}),
+                )],
+                1,
+                "interrupted the generation (provider error)",
+            ),
+            (
+                vec![format!(
+                    "data: {}\n\n{}",
+                    json!({"choices":[{"delta":{"content":"partial"}}]}),
+                    overflow()
+                )],
+                1,
+                "context length exceeded after generation started",
+            ),
+        ] {
+            let mut replies = replies;
+            replies.insert(0, sse(json!({"choices":[{"delta":{"content":"Earlier answer"},"finish_reason":"stop"}]})));
+            let (target, fixture) = Target::fixture("OpenRouter fixture", replies);
+            let mut engine = engine();
+            engine.service.target = target;
+            engine.start_turn("Earlier prompt").unwrap();
+            while !matches!(engine.next(None).unwrap(), EngineStep::Done) {}
+            engine.start_turn("Current prompt").unwrap();
+            let error = loop {
+                match engine.next(None) {
+                    Err(error) => break error,
+                    Ok(EngineStep::Done) => panic!("expected terminal error: {reason}"),
+                    Ok(_) => {}
+                }
+            };
+            assert!(error.0.contains(reason), "{error}");
+            assert!(engine.exited().is_some());
+            assert_eq!(
+                fixture.lock().unwrap().requests.len(),
+                1 + expected_requests
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_with_only_protected_context_is_terminal() {
+        let (target, fixture) = Target::fixture("OpenRouter fixture", vec![overflow()]);
+        let mut engine = engine();
+        engine.service.target = target;
+        engine.start_turn("Original prompt").unwrap();
+        let error = engine.next(None).unwrap_err();
+        assert!(error.0.contains("no context could be compacted"), "{error}");
+        assert!(engine.exited().is_some());
+        assert_eq!(fixture.lock().unwrap().requests.len(), 1);
+    }
+
+    #[test]
+    fn overflow_recovery_preserves_the_task_journal_and_tool_side_effect() {
+        use crate::attachments::{self, AttachmentInput, Turn};
+        use orcharness_kernel_core::flags::Flags;
+        use orcharness_kernel_core::harness::{Harness, HarnessConfig, NullSink};
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        use std::{fs, sync::Arc};
+
+        let Some(_) = orcharness_kernel_sandbox::testing::backend_or_skip() else {
+            return;
+        };
+        let dir =
+            tempfile::tempdir_in(orcharness_kernel_sandbox::testing::sandbox_temp_root()).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.flags = Flags::load(&config.data_dir, Some("runtime.trace=on"), &[]).unwrap();
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task_in_folder(&project, "overflow-fixture")
+            .unwrap();
+        let task_id = task.id.clone();
+
+        let code = "with open('invocations.txt', 'a') as f:\n    f.write('ran\\n')\nprint('start' + 'x' * 8192 + 'end')";
+        let (target, fixture) = Target::fixture(
+            "OpenRouter fixture",
+            vec![
+                sse(
+                    json!({"choices":[{"delta":{"content":"Earlier answer"},"finish_reason":"stop"}]}),
+                ),
+                sse(
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"once","function":{"name":"run_code","arguments":json!({"code":code}).to_string()}}]},"finish_reason":"tool_calls"}]}),
+                ),
+                overflow(),
+                sse(
+                    json!({"choices":[{"delta":{"content":"Finished after recovery"},"finish_reason":"stop"}]}),
+                ),
+            ],
+        );
+        let mut engine = engine();
+        engine.service.target = target;
+        harness
+            .run_turn(&mut task, "Earlier prompt", &mut engine)
+            .unwrap();
+        let earlier = harness.journal().task_events(&task_id).unwrap();
+
+        let prompt = "Use the attached notes";
+        let mut turn = Turn::mail();
+        turn.consigne = prompt.into();
+        turn.attachments = attachments::decode(vec![AttachmentInput {
+            name: "notes.txt".into(),
+            content: "data:text/plain;base64,YXR0YWNobWVudA==".into(),
+        }])
+        .unwrap();
+        crate::session::run_with_images(&harness, &mut task, &mut engine, turn, None, false)
+            .unwrap();
+
+        assert_eq!(task.id, task_id);
+        assert_eq!(task.turn(), 2);
+        assert_eq!(
+            fs::read_to_string(project.join("invocations.txt")).unwrap(),
+            "ran\n"
+        );
+        let events = harness.journal().task_events(&task_id).unwrap();
+        assert!(events.len() > earlier.len());
+        for (old, current) in earlier.iter().zip(&events) {
+            assert_eq!(
+                (old.seq, &old.kind, &old.payload),
+                (current.seq, &current.kind, &current.payload)
+            );
+        }
+        let current = &events[earlier.len()..];
+        assert!(current.iter().all(|event| event.task_id == task_id));
+        let one = |kind| {
+            let mut matching = current.iter().filter(|event| event.kind == kind);
+            let event = matching.next().unwrap();
+            assert!(matching.next().is_none(), "duplicate {kind}");
+            assert_eq!(event.turn, Some(2));
+            &event.payload
+        };
+        let started = one("turn.started");
+        assert_eq!(started["editorPrompt"], prompt);
+        let joined = started["consigne"].as_str().unwrap();
+        let path = joined.lines().last().unwrap().strip_prefix("- ").unwrap();
+        assert_eq!(fs::read(project.join(path)).unwrap(), b"attachment");
+        assert_eq!(one("tool.requested")["toolId"], "once");
+        assert_eq!(one("kernel.exec")["toolId"], "once");
+        let handoff = one("runtime.tool_result_handoff");
+        assert_eq!(handoff["toolId"], "once");
+        assert!(handoff["output"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains(&"x".repeat(8192)));
+        assert_eq!(
+            one("engine.openrouter.context_compacted"),
+            &json!({"droppedMessages":2,"shortenedToolResults":1})
+        );
+        assert_eq!(one("turn.finished")["executed"], 1);
+
+        let fixture = fixture.lock().unwrap();
+        let [_, _, rejected, retry] = fixture.requests.as_slice() else {
+            panic!("expected one previous turn and three requests for the current turn");
+        };
+        assert!(retry.len() < rejected.len());
+        let [rejected, retry] =
+            [rejected, retry].map(|body| serde_json::from_slice::<Value>(body).unwrap());
+        assert_eq!(retry["messages"][1], rejected["messages"][3]);
+        assert!(retry["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with(joined));
+        assert_eq!(retry["messages"][2], rejected["messages"][4]);
+        assert_eq!(retry["messages"][3]["tool_call_id"], "once");
     }
     #[test]
     fn a_coordinator_gets_the_worker_tools_and_no_removed_one() {
