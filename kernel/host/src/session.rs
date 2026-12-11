@@ -1508,10 +1508,13 @@ fn run(
         // The user's stop (`harness_stop`) holds from here to the turn's end, its
         // preparation included, and for this turn alone.
         let admitted = task.turn_control().admit();
-        let moved = match turn.permission_mode.take() {
-            Some(mode) => harness.set_mode(&mut task, mode).map_err(|e| e.to_string()),
-            None => Ok(()),
-        };
+        let mode = turn.permission_mode.unwrap_or_else(|| task.mode());
+        let moved = turn
+            .check_output_schema(shared.view().engine, mode, harness.goal_enabled())
+            .and_then(|()| match turn.permission_mode.take() {
+                Some(mode) => harness.set_mode(&mut task, mode).map_err(|e| e.to_string()),
+                None => Ok(()),
+            });
         // Declarations added or changed since: asked again, unless the session said « not now ».
         // MCP servers declared, trusted or turned off since reach the task from this message.
         let settled = moved.and_then(|()| {
@@ -1767,9 +1770,13 @@ pub(crate) fn run_with_images(
     automatic: bool,
 ) -> Result<(), String> {
     let images = std::mem::take(&mut turn.images);
+    let output_schema = turn.output_schema.take().map(|schema| *schema);
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
     let prompt = turn.into_prompt(&task.worktree.path)?;
     engine.attach_images(images).map_err(|e| e.to_string())?;
+    engine
+        .set_output_schema(output_schema)
+        .map_err(|e| e.to_string())?;
     let ran = if automatic {
         harness.run_automatic_turn(task, &prompt, engine)
     } else {
@@ -1783,6 +1790,7 @@ pub(crate) fn run_with_images(
     }
     .map(drop)
     .map_err(|e| e.to_string());
+    engine.set_output_schema(None).map_err(|e| e.to_string())?;
     if ran.is_err() {
         let _ = engine.attach_images(Vec::new());
     }
@@ -2131,6 +2139,7 @@ mod prepared_tests {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             consigne: consigne.into(),
             attachments: Vec::new(),
             images: Vec::new(),

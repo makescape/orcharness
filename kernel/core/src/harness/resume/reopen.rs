@@ -321,6 +321,11 @@ impl Harness {
         Ok(journaled_instance(&events).map(str::to_owned))
     }
 
+    /// The permission mode of the last turn, or the mode the task was created with.
+    pub fn task_permission_mode(&self, task_id: &str) -> Result<PermissionMode, HarnessError> {
+        Ok(journaled_mode(&self.journal.task_events(task_id)?))
+    }
+
     /// The engine account a task ran on last, to reopen it there when the window
     /// does not say: `default` for a task older than the accounts.
     pub fn task_account(&self, task_id: &str) -> Result<String, HarnessError> {

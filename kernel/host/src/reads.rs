@@ -107,6 +107,9 @@ impl HarnessHost {
                     shell: orcharness_rpc::session::ShellCapabilities {
                         user_shell_protocol: 1,
                     },
+                    output_schema: orcharness_rpc::session::OutputSchemaCapabilities {
+                        output_schema_protocol: Some(1),
+                    },
                     agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
                         agent_interrupt_protocol: 1,
@@ -155,6 +158,9 @@ impl HarnessHost {
                 },
                 shell: orcharness_rpc::session::ShellCapabilities {
                     user_shell_protocol: 1,
+                },
+                output_schema: orcharness_rpc::session::OutputSchemaCapabilities {
+                    output_schema_protocol: None,
                 },
                 agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,

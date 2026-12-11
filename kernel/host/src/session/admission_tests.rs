@@ -324,6 +324,45 @@ fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
 }
 
 #[test]
+fn pending_output_schema_is_recovered_exactly_or_the_admission_fails() {
+    let fixture = Fixture::new();
+    let data = fixture._dir.path().join("data");
+    let queue = queue::Queue {
+        harness: Arc::clone(&fixture.harness),
+        dir: data.clone(),
+    };
+    let document = json!({
+        "type":"object", "properties":{"verdict":{"type":"string","enum":["pass"]}},
+        "required":["verdict"], "additionalProperties":false,
+    });
+    let mut turn = Turn::mail();
+    turn.consigne = "Recover structured reply".into();
+    turn.output_schema = Some(Box::new(
+        orcharness_kernel_core::output_schema::OutputSchema::parse(document.clone()).unwrap(),
+    ));
+    let id = accept(&queue, "c", &turn);
+    let mut recovered = reopen(&queue, "c", Turn::goal("Resume".into()));
+    assert_eq!(recovered.len(), 2);
+    let (turn, recovered_id) = recovered.remove(0);
+    assert_eq!(recovered_id, id);
+    assert_eq!(turn.output_schema.unwrap().document(), &document);
+    assert!(recovered[0].0.output_schema.is_none());
+
+    let staged = data.join("runtime-context/c/queued-turns").join(&id);
+    std::fs::write(staged.join("output-schema.json"), "{}").unwrap();
+    let recovered = queue.recover("c").unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].0.output_schema.is_none());
+    assert!(!staged.exists());
+    let events = fixture.harness.journal().task_events("c").unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event.kind == "turn.admission_failed"
+            && event.payload["admissionId"] == id
+            && event.payload["reason"] == "pending outputSchema was altered"));
+}
+
+#[test]
 fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
     for identical in [false, true] {
         let f = Fixture::new();
@@ -343,7 +382,7 @@ fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
                 .into(),
             }])
             .unwrap();
-        let winner_attachments = winner.persist_attachments(&root, "winner").unwrap();
+        let (winner_attachments, _) = winner.persist_inputs(&root, "winner").unwrap();
         let connection = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
         connection.execute_batch("BEGIN IMMEDIATE").unwrap();
         let identity = crate::attachments::RequestIdentity {

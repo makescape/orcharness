@@ -249,6 +249,8 @@ pub struct CodexEngine {
     queued: Option<EngineStep>,
     /// Joined by the user to the next prompt ([`Engine::attach_images`]).
     images: Vec<ToolImage>,
+    output_schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
+    structured_reply: Option<String>,
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
     pub version: Option<String>,
@@ -361,6 +363,8 @@ impl CodexEngine {
             last_request_tokens: None,
             queued: None,
             images: Vec::new(),
+            output_schema: None,
+            structured_reply: None,
             cwd: None,
             web_search,
             turn_timeout,
@@ -693,6 +697,9 @@ impl CodexEngine {
                     checklist(&params)
                 }
                 "turn/plan/updated" => None,
+                "item/agentMessage/delta" | "item/plan/delta" if self.output_schema.is_some() => {
+                    None
+                }
                 "item/agentMessage/delta" | "item/plan/delta" => delta(DeltaKind::Text, &params),
                 "item/reasoning/summaryTextDelta" => delta(DeltaKind::Reasoning, &params),
                 "item/completed" => {
@@ -705,6 +712,16 @@ impl CodexEngine {
                                 text: text.to_owned(),
                                 tool_id: None,
                             }),
+                        Some("agentMessage") if self.output_schema.is_some() => {
+                            if self.turn_id.is_some()
+                                && params["threadId"].as_str() == self.thread_id.as_deref()
+                                && params["turnId"].as_str() == self.turn_id.as_deref()
+                                && (item["phase"].is_null() || item["phase"] == "final_answer")
+                            {
+                                self.structured_reply = item["text"].as_str().map(str::to_owned);
+                            }
+                            None
+                        }
                         Some("agentMessage") => item
                             .get("text")
                             .and_then(Value::as_str)
@@ -773,7 +790,10 @@ impl CodexEngine {
                     match turn.get("status").and_then(Value::as_str) {
                         Some("completed") => {
                             self.turn_completed = true;
-                            Some(EngineStep::Done)
+                            Some(match self.structured_reply.take() {
+                                Some(text) => EngineStep::Say { text },
+                                None => EngineStep::Done,
+                            })
                         }
                         Some("interrupted") => {
                             return Err(EngineError("Codex turn interrupted".into()))
@@ -1216,9 +1236,33 @@ impl Engine for CodexEngine {
         Ok(())
     }
 
+    fn set_output_schema(
+        &mut self,
+        schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
+    ) -> Result<(), EngineError> {
+        if schema.is_some() && self.web_search.is_some() {
+            return Err(EngineError(
+                "outputSchema is unavailable on the web search helper".into(),
+            ));
+        }
+        self.output_schema = schema;
+        self.structured_reply = None;
+        Ok(())
+    }
+
+    fn output_schema(&self) -> Option<&orcharness_kernel_core::output_schema::OutputSchema> {
+        self.output_schema.as_ref()
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        if self.output_schema.is_some() && self.plan {
+            return Err(EngineError(
+                "outputSchema is unavailable in Plan mode".into(),
+            ));
+        }
         self.turn_completed = false;
         self.refusal = None;
+        self.structured_reply = None;
         let images = std::mem::take(&mut self.images);
         let thread = self.ensure_thread()?;
         let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
@@ -1243,6 +1287,8 @@ impl Engine for CodexEngine {
                 "required": ["results"],
                 "additionalProperties": false
             });
+        } else if let Some(schema) = &self.output_schema {
+            params["outputSchema"] = schema.document().clone();
         }
         // Both hold for the next turns too (`TurnStartParams` of app-server).
         if let Some(model) = &self.turn_model.model {

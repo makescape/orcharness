@@ -136,6 +136,8 @@ fn contract() -> String {
     declare::<session::ForkView>(&cfg, &mut out);
     declare::<session::AttachmentInput>(&cfg, &mut out);
     declare::<session::ImageInput>(&cfg, &mut out);
+    declare::<session::OutputSchemaFields>(&cfg, &mut out);
+    declare::<session::OutputSchemaCapabilities>(&cfg, &mut out);
 
     section(&mut out, "approvals");
     declare::<session::ApprovalCapabilities>(&cfg, &mut out);

@@ -492,6 +492,8 @@ impl Harness {
         let mut review = ReviewLoop::default();
         let mut explicit = (!engine.uses_native_tools() && self.explicit_messages_enabled())
             .then(ExplicitMessages::default);
+        let structured = engine.output_schema().is_some();
+        let mut structured_reply = None;
         let mut requested_final = false;
         let mut continued = 0;
         let mut continued_after_cut = 0;
@@ -687,6 +689,7 @@ impl Harness {
                         // Claude Code has finished its response to the refusal. Continue
                         // its session before finalizing this harness turn.
                         let guidance = std::mem::take(&mut refused_cells).join("\n");
+                        structured_reply = None;
                         let retry = self.budget_left(task).and_then(|()| {
                             self.check_runtime_room(task, &guidance)?;
                             if let Some(reason) = task.turn_control.turn_stopped() {
@@ -707,7 +710,7 @@ impl Harness {
                         stopped = retry.err();
                         continue;
                     }
-                    if let Some(explicit) = explicit.as_ref() {
+                    if let Some(explicit) = explicit.as_ref().filter(|_| !structured) {
                         if let Some(reason) = task.turn_control.turn_stopped() {
                             stopped = Some(HarnessError::Stopped(reason));
                             break;
@@ -737,15 +740,20 @@ impl Harness {
                     if !verify {
                         break;
                     }
-                    let answers = explicit.as_ref().map_or(messages.as_slice(), |explicit| {
-                        if explicit.final_message.is_some() {
-                            explicit.final_message.as_slice()
-                        } else {
-                            explicit.plan.as_slice()
-                        }
-                    });
+                    let answers = if structured {
+                        structured_reply.as_slice()
+                    } else {
+                        explicit.as_ref().map_or(messages.as_slice(), |explicit| {
+                            if explicit.final_message.is_some() {
+                                explicit.final_message.as_slice()
+                            } else {
+                                explicit.plan.as_slice()
+                            }
+                        })
+                    };
                     match self.review_cycle(task, engine, consigne, answers, &mut review) {
                         Ok(true) => {
+                            structured_reply = None;
                             if let Some(explicit) = explicit.as_mut() {
                                 explicit.final_message = None;
                                 explicit.plan = None;
@@ -785,6 +793,7 @@ impl Harness {
                 EngineStep::Usage(report) => {
                     stopped = self.engine_usage(task, turn, engine.name(), &report)?;
                 }
+                EngineStep::Say { text } if structured => structured_reply = Some(text),
                 EngineStep::Say { .. } if explicit.is_some() => {}
                 EngineStep::Say { text } => {
                     self.record(
@@ -1064,6 +1073,44 @@ impl Harness {
             messages = explicit.progress;
             explicit.final_message
         });
+        let final_message = if let Some(schema) = engine.output_schema() {
+            if stopped.is_some() {
+                None
+            } else {
+                let checked = structured_reply
+                    .as_deref()
+                    .ok_or_else(|| {
+                        crate::engine::EngineError("Missing structured final response".into())
+                    })
+                    .and_then(|text| {
+                        let reply = schema.validate(text)?.to_string();
+                        // Check decoded strings as well as the raw text: JSON escapes must not
+                        // let a secret reach the client, or change the value it parses.
+                        let secrets = self.secret_values(&task.id);
+                        let changed = |text: &str| {
+                            secrets.as_ref().map_or_else(
+                                || orcharness_kernel_store::redact::redact(text) != text,
+                                |values| values.sanitize(text).text != text,
+                            )
+                        };
+                        if changed(text) || changed(&reply) {
+                            return Err(crate::engine::EngineError(
+                                "Structured final response contains masked data".into(),
+                            ));
+                        }
+                        Ok(reply)
+                    });
+                match checked {
+                    Ok(reply) => Some(reply),
+                    Err(error) => {
+                        stopped = Some(error.into());
+                        None
+                    }
+                }
+            }
+        } else {
+            final_message
+        };
         let mut summary = self.finish_runtime_turn(
             task,
             engine,
@@ -1076,7 +1123,10 @@ impl Harness {
                 &task.id,
                 Some(turn),
                 "engine.message",
-                json!({"text": text, "source": "orcharness.say", "final": true}),
+                json!({
+                    "text": text, "final": true,
+                    "source": if structured { "outputSchema" } else { "orcharness.say" },
+                }),
             )?;
             if let Some(text) = event.payload["text"].as_str() {
                 summary.messages.push(text.to_owned());

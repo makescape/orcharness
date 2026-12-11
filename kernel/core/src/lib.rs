@@ -33,6 +33,7 @@ pub mod image;
 pub mod jsonc;
 pub mod mcp;
 pub mod mcp_permissions;
+pub mod output_schema;
 pub mod permissions;
 pub mod questions;
 pub mod refusal;

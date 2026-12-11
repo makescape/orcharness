@@ -41,6 +41,8 @@ struct TurnFields {
     review: Option<orcharness_kernel_core::harness::ReviewConfig>,
     #[serde(default)]
     request_review: bool,
+    #[serde(flatten)]
+    structured_reply: orcharness_rpc::session::OutputSchemaFields,
     consigne: String,
     #[serde(deserialize_with = "attachment_list")]
     attachments: Vec<AttachmentInput>,
@@ -56,7 +58,12 @@ struct TurnFields {
 impl TurnFields {
     fn into_turn(self) -> Result<Turn, String> {
         refuse_plan(self.permission_mode)?;
-        turn(
+        let output_schema = self
+            .structured_reply
+            .output_schema
+            .map(orcharness_kernel_core::output_schema::OutputSchema::parse)
+            .transpose()?;
+        let mut turn = turn(
             self.consigne,
             self.attachments,
             self.images,
@@ -66,7 +73,9 @@ impl TurnFields {
             self.permission_mode,
         )
         .map(|turn| turn.with_runtime(self.runtime))
-        .and_then(|turn| turn.with_review(self.review, self.request_review))
+        .and_then(|turn| turn.with_review(self.review, self.request_review))?;
+        turn.output_schema = output_schema.map(Box::new);
+        Ok(turn)
     }
 }
 
@@ -2078,6 +2087,7 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             consigne: "Hello".into(),
             attachments: Vec::new(),
             images: Vec::new(),

@@ -889,6 +889,21 @@ pub trait Engine: Send {
             ))
         }
     }
+    /// Constrain this harness turn, including provider continuations, to the caller's schema.
+    fn set_output_schema(
+        &mut self,
+        schema: Option<crate::output_schema::OutputSchema>,
+    ) -> Result<(), EngineError> {
+        if schema.is_some() {
+            return Err(EngineError("outputSchema requires the Codex engine".into()));
+        }
+        Ok(())
+    }
+
+    fn output_schema(&self) -> Option<&crate::output_schema::OutputSchema> {
+        None
+    }
+
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
     /// Send a follow-up prompt within the current harness turn.
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {

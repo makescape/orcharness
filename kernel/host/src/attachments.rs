@@ -5,6 +5,7 @@
 use base64::Engine as _;
 use orcharness_kernel_core::engine::ModelChoice;
 use orcharness_kernel_core::harness::{write_attachment, write_attachment_new};
+use orcharness_kernel_core::output_schema::{OutputSchema, MAX_OUTPUT_SCHEMA_BYTES};
 use orcharness_kernel_core::permissions::PermissionMode;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -46,6 +47,7 @@ pub struct Turn {
     pub runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
     pub review: Option<Box<orcharness_kernel_core::harness::ReviewConfig>>,
     pub request_review: bool,
+    pub output_schema: Option<Box<OutputSchema>>,
     pub consigne: String,
     pub attachments: Vec<Attachment>,
     /// Shown to the model with the consigne ([`Engine::attach_images`]), checked here once.
@@ -59,11 +61,11 @@ pub struct Turn {
 }
 
 impl Turn {
-    pub(crate) fn persist_attachments(
+    pub(crate) fn persist_inputs(
         &self,
         root: &Path,
         id: &str,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<(serde_json::Value, Option<String>), String> {
         let mut refs = Vec::new();
         // Images are written beside the files, and come back as images (`image`).
         let files = self
@@ -103,10 +105,23 @@ impl Turn {
             }
             refs.push(reference);
         }
+        // Keep the original schema outside the redacted journal. Masking a string in an
+        // enum or description after admission must never change the request on replay.
+        let schema_digest = if let Some(schema) = &self.output_schema {
+            let bytes = schema.document().to_string();
+            let path = format!("queued-turns/{id}/output-schema.json");
+            write_attachment(root, &path, bytes.as_bytes()).map_err(|e| e.to_string())?;
+            orcharness_kernel_platform::restrict_file(&root.join(&path))
+                .map_err(|e| e.to_string())?;
+            orcharness_kernel_platform::sync_file(&root.join(&path)).map_err(|e| e.to_string())?;
+            Some(format!("{:x}", Sha256::digest(bytes.as_bytes())))
+        } else {
+            None
+        };
         // The journal may refer to these names as soon as admission commits.
         // Flush each newly created directory entry before committing that reference.
         #[cfg(unix)]
-        if self.has_files() {
+        if self.has_staged_inputs() {
             for dir in [
                 root.join("queued-turns").join(id),
                 root.join("queued-turns"),
@@ -122,12 +137,57 @@ impl Turn {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(serde_json::json!(refs))
+        Ok((serde_json::json!(refs), schema_digest))
     }
 
-    /// Whether a keyed admission writes files for it (attachments or images).
-    pub(crate) fn has_files(&self) -> bool {
-        !self.attachments.is_empty() || !self.images.is_empty()
+    /// Whether a keyed admission writes any inputs outside the journal.
+    pub(crate) fn has_staged_inputs(&self) -> bool {
+        !self.attachments.is_empty() || !self.images.is_empty() || self.output_schema.is_some()
+    }
+
+    pub(crate) fn recover_output_schema(
+        root: &Path,
+        id: &str,
+        digest: &str,
+    ) -> Result<OutputSchema, String> {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid outputSchema admission id".into());
+        }
+        let (bytes, cut) = orcharness_kernel_core::harness::read_beneath(
+            root,
+            &format!("queued-turns/{id}/output-schema.json"),
+            MAX_OUTPUT_SCHEMA_BYTES as u64,
+        )
+        .map_err(|_| "pending outputSchema is unreadable")?;
+        if cut || digest != format!("{:x}", Sha256::digest(&bytes)) {
+            return Err("pending outputSchema was altered".into());
+        }
+        let document =
+            serde_json::from_slice(&bytes).map_err(|_| "pending outputSchema is invalid JSON")?;
+        OutputSchema::parse(document)
+    }
+
+    pub(crate) fn check_output_schema(
+        &self,
+        engine: &str,
+        mode: PermissionMode,
+        goal_enabled: bool,
+    ) -> Result<(), String> {
+        if self.output_schema.is_none() {
+            return Ok(());
+        }
+        if engine != "codex" {
+            return Err("outputSchema requires the Codex engine".into());
+        }
+        if mode == PermissionMode::Plan {
+            return Err("outputSchema is unavailable in Plan mode".into());
+        }
+        if goal_enabled
+            && orcharness_kernel_core::harness::GoalMessage::parse(&self.consigne).is_some()
+        {
+            return Err("outputSchema is unavailable for /goal commands".into());
+        }
+        Ok(())
     }
 
     /// The files and the images of a keyed admission, as [`Self::persist_attachments`]
@@ -209,6 +269,7 @@ impl Turn {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             consigne: String::new(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -416,6 +477,7 @@ pub(crate) mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            output_schema: None,
             model: None,
             permission_mode: None,
             consigne: consigne.into(),
@@ -521,7 +583,7 @@ pub(crate) mod tests {
     fn staged_attachments_detect_corruption_and_keep_legacy_records_readable() {
         let dir = tempfile::tempdir().unwrap();
         let staged = turn("x", vec![input("a.txt", "data:text/plain;base64,aGk=")]);
-        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        let (refs, _) = staged.persist_inputs(dir.path(), "admission").unwrap();
         assert_eq!(
             Turn::recover_attachments(dir.path(), &refs).unwrap().0,
             staged.attachments
@@ -600,7 +662,7 @@ pub(crate) mod tests {
         chunk(b"IDAT", &vec![0; 1536 * 1024]);
         chunk(b"IEND", &[]);
         staged.images = vec![ToolImage::check(png, "capture.png").unwrap()];
-        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        let (refs, _) = staged.persist_inputs(dir.path(), "admission").unwrap();
         let (files, images) = Turn::recover_attachments(dir.path(), &refs).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(images.len(), 1);
@@ -615,7 +677,7 @@ pub(crate) mod tests {
             content: png_url(64, 48),
         }])
         .unwrap();
-        let refs = staged.persist_attachments(dir.path(), "admission").unwrap();
+        let (refs, _) = staged.persist_inputs(dir.path(), "admission").unwrap();
         assert_eq!(refs[1]["image"], true);
         let (files, images) = Turn::recover_attachments(dir.path(), &refs).unwrap();
         assert_eq!(files, staged.attachments);

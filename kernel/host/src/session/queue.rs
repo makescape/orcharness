@@ -110,16 +110,19 @@ impl Queue {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let root = self.dir.join("runtime-context").join(task);
-        if turn.has_files() {
+        if turn.has_staged_inputs() {
             orcharness_kernel_platform::private_dir(&root).map_err(|e| e.to_string())?;
         }
-        let attachments = turn.persist_attachments(&root, &id)?;
+        let (attachments, schema_digest) = turn.persist_inputs(&root, &id)?;
         let mut request = json!({
             "admissionId": id, "consigne": turn.consigne, "attachments": attachments,
             "runtime": turn.runtime, "review": turn.review, "requestReview": turn.request_review,
             "permissionMode": turn.permission_mode,
             "model": turn.model.as_ref().map(|m| json!({"model":m.model,"effort":m.effort,"fast":m.fast})),
         });
+        if let Some(digest) = schema_digest {
+            request["outputSchemaDigest"] = json!(digest);
+        }
         if let Some(response) = response {
             request["idempotentResponse"] = response.clone();
         }
@@ -139,7 +142,7 @@ impl Queue {
                     orcharness_kernel_store::journal::JournalError::IdempotencyConflict
                 ))
             );
-        if discarded && turn.has_files() {
+        if discarded && turn.has_staged_inputs() {
             let discarded = root.join("queued-turns").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&discarded) {
                 eprintln!("[orcharness] attachments of a repeated admission not removed: {error}");
@@ -268,10 +271,17 @@ impl Queue {
             .as_str()
             .ok_or("admission without a prompt")?
             .into();
-        (turn.attachments, turn.images) = Turn::recover_attachments(
-            &self.dir.join("runtime-context").join(task),
-            &p["attachments"],
-        )?;
+        let root = self.dir.join("runtime-context").join(task);
+        (turn.attachments, turn.images) = Turn::recover_attachments(&root, &p["attachments"])?;
+        if let Some(digest) = p.get("outputSchemaDigest") {
+            let digest = digest
+                .as_str()
+                .ok_or("pending outputSchema digest is unreadable")?;
+            let id = p["admissionId"]
+                .as_str()
+                .ok_or("outputSchema without an admission id")?;
+            turn.output_schema = Some(Box::new(Turn::recover_output_schema(&root, id, digest)?));
+        }
         turn.runtime = decode(&p["runtime"])?;
         turn.review = decode(&p["review"])?;
         turn.request_review = decode(&p["requestReview"])?;
