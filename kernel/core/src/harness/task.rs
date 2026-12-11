@@ -1452,7 +1452,11 @@ impl Harness {
         // sandbox does, but for the secret stores in it and the data above (issue #179).
         // Seatbelt and AppContainer keep hiding it: neither was run with it.
         let user_home = orcharness_kernel_platform::home_dir();
-        let legacy_data = legacy_data_dirs(user_home.as_deref(), |key| std::env::var_os(key));
+        let legacy_data = legacy_data_dirs(
+            user_home.as_deref(),
+            |key| std::env::var_os(key),
+            cfg!(windows),
+        );
         let home = kernel_home(
             user_home.filter(|_| cfg!(target_os = "linux")),
             &self.config.data_dir,
@@ -1696,6 +1700,7 @@ impl Harness {
 fn legacy_data_dirs(
     home: Option<&Path>,
     setting: impl Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
 ) -> Vec<PathBuf> {
     let mut dirs: Vec<_> = home
         .into_iter()
@@ -1712,9 +1717,13 @@ fn legacy_data_dirs(
             .map(|path| home.join(path))
         })
         .collect();
-    if cfg!(windows) {
-        let drive = PathBuf::from(setting("SystemDrive").unwrap_or_else(|| "C:".into()));
-        dirs.extend([drive.join(r"	ermorch"), drive.join(r"	ermorcharness")]);
+    if windows {
+        let drive = setting("SystemDrive").unwrap_or_else(|| "C:".into());
+        dirs.extend([r"\termorch", r"\termorcharness"].map(|suffix| {
+            let mut path = drive.clone();
+            path.push(suffix);
+            PathBuf::from(path)
+        }));
     }
     dirs.extend(
         [
@@ -1783,15 +1792,44 @@ mod tests {
         assert!(kernel_home(Some(home.clone()), &home.join("lab"), &[]).is_some());
     }
 
+    #[test]
+    fn windows_legacy_data_dirs_name_both_folders_at_the_drive_root() {
+        for (drive, expected) in [(Some("C:"), "C:"), (None, "C:"), (Some("D:"), "D:")] {
+            let dirs = legacy_data_dirs(
+                None,
+                |key| drive.filter(|_| key == "SystemDrive").map(Into::into),
+                true,
+            );
+            assert_eq!(
+                dirs,
+                [
+                    PathBuf::from(format!(r"{expected}\termorch")),
+                    PathBuf::from(format!(r"{expected}\termorcharness")),
+                ]
+            );
+            assert!(dirs
+                .iter()
+                .all(|dir| !dir.to_string_lossy().chars().any(char::is_control)));
+        }
+        assert!(legacy_data_dirs(
+            None,
+            |key| (key == "SystemDrive").then(|| "D:".into()),
+            false,
+        )
+        .is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn credentials_from_a_former_install_are_still_hidden() {
         let home = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let old_install = home.path().join("old-custom-install");
-        let legacy_data = legacy_data_dirs(None, |key| {
-            (key == "TERMORCLI_HOME").then(|| old_install.clone().into_os_string())
-        });
+        let legacy_data = legacy_data_dirs(
+            None,
+            |key| (key == "TERMORCLI_HOME").then(|| old_install.clone().into_os_string()),
+            false,
+        );
         let old_accounts = old_install.join("data/codex-home");
         std::fs::create_dir_all(&old_accounts).unwrap();
         let alias = home.path().join("auth.json");
