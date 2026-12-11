@@ -25,6 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: orcharness-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
        orcharness-bash login <claude|codex|grok> [device]
+       orcharness-bash --version
 
 options:
   --backend <claude|codex|grok|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
@@ -658,7 +659,7 @@ fn main() -> ExitCode {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("--harness-id" | "--rpc-protocol" | "--data")
+        Some("--harness-id" | "--rpc-protocol" | "--version" | "--data")
     ) {
         return match daemon::entry(&args) {
             Ok(()) => ExitCode::SUCCESS,

@@ -161,6 +161,13 @@ pub fn entry(args: &[String]) -> Result<(), String> {
         return Err("The Bash daemon requires Linux and Bubblewrap".into());
     }
     match args {
+        [flag, rest @ ..]
+            if flag == "--version"
+                && (rest.is_empty() || matches!(rest, [option, _] if option == "--data")) =>
+        {
+            println!("{VERSION}");
+            Ok(())
+        }
         [flag] if flag == "--harness-id" => {
             println!("orcharness-bash");
             Ok(())

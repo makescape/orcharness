@@ -428,8 +428,10 @@ fn background_process_is_killed_when_the_task_ends() {
     // heartbeat file in the workdir instead, for both backends.
     for backend in ["bwrap", "none"] {
         let dir = workdir(&format!("bg-{backend}"));
-        let cmd =
-            "(while :; do date +%s%N > beat; sleep 0.05; done) >/dev/null 2>&1 & echo started";
+        // The mock can end the turn as soon as the foreground command finishes.
+        let cmd = "(while :; do date +%s%N > beat; sleep 0.05; done) >/dev/null 2>&1 & \
+                   for ((attempt=0; attempt<200; attempt++)); do \
+                   if test -s beat; then echo started; exit 0; fi; sleep 0.01; done; exit 1";
         let (url, _) = mock(vec![tool_use("tu_bg", cmd), end_turn()]);
         let (out, _) = run(&url, &dir, &["--sandbox", backend]);
         assert!(out.status.success(), "{backend}");

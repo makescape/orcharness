@@ -159,6 +159,28 @@ fn start_daemon(scenario: Value) -> (TrialDirectory, Daemon, PathBuf, Rpc, Rpc) 
 }
 
 #[test]
+fn the_version_probe_reports_the_running_daemon_version_without_opening_data() {
+    let (trial, _daemon, _project, mut rpc, _events) = start_daemon(json!({}));
+    let data = trial.0.join("probe-data");
+    let running = rpc.call("server_version", Value::Null);
+    for args in [
+        vec!["--version"],
+        vec!["--version", "--data", data.to_str().unwrap()],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            running.as_str().unwrap()
+        );
+    }
+    assert!(!data.exists());
+}
+
+#[test]
 fn grok_auto_runs_the_harness_command_without_native_plan_mode() {
     let (_trial, _daemon, project, mut rpc, mut events) = start_daemon(json!({"grok": true}));
     rpc.call(
