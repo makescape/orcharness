@@ -22,6 +22,11 @@ the Rust launchers. The private file remains available after login.
 The OpenCode settings contract verifies that a host-level `CLOUDFLARE_API_TOKEN` reaches neither its settings commands
 nor its catalog process.
 
+OpenCode Console free models may return `provider.free-limit` (HTTP 429) when a session offers
+only Orcharness tools, even when the same model works with OpenCode's default tools. Orcharness
+keeps the provider's error and explains this case. Native tools stay disabled so actions go
+through the kernel.
+
 ### Direct OpenRouter (09/11/2026)
 
 OpenRouter is not an ACP agent and does not use OpenCode. Its direct API driver lives in `orcharness-kernel-host`, with its local catalog and offline HTTP/SSE tests. OpenCode runs through the ACP driver above, in the app as in the CLI.

@@ -224,8 +224,16 @@ impl AcpEngine {
         let result = match rpc::answer("session/prompt", message) {
             Ok(result) => result,
             Err(error) => {
-                let text = error.to_string();
+                let mut text = error.to_string();
                 self.refusal = orcharness_kernel_core::refusal::classify_text(&text);
+                if self.config.agent.id == "opencode"
+                    && message["error"]["data"]["errorName"] == "provider.free-limit"
+                {
+                    text.push_str(
+                        " OpenCode Console can also return this error when a session offers only \
+                         Orcharness tools. The same model may still work in OpenCode directly.",
+                    );
+                }
                 self.failed = Some(text);
                 return;
             }

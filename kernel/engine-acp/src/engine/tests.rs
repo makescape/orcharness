@@ -121,6 +121,44 @@ fn mail_acp_acceptance_waits_for_provider_content_and_resets_each_turn() {
     }
 }
 
+#[test]
+fn opencode_explains_a_free_limit_rejection_without_claiming_the_quota_is_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "text") else {
+        return;
+    };
+    engine.set_cwd(dir.path().to_owned());
+    for (agent, kind, expected) in [
+        (&AGENT, "provider.free-limit", false),
+        (&crate::opencode::OPENCODE, "provider.rate-limit", false),
+        (&crate::opencode::OPENCODE, "provider.free-limit", true),
+    ] {
+        engine.config.agent = agent;
+        engine.start_turn("Reply with a marker").unwrap();
+        let id = engine.prompt.clone().unwrap();
+        engine
+            .handle_or_stop(Incoming::Line(json!({
+                "id": id,
+                "error": {
+                    "code": -32603,
+                    "message": "Free usage limit reached.",
+                    "data": {"service": "session", "errorName": kind, "status": 429}
+                }
+            })))
+            .unwrap();
+        let error = loop {
+            match engine.next(None) {
+                Ok(EngineStep::Event { .. }) => continue,
+                Err(error) => break error.0,
+                other => panic!("expected a prompt error, got {other:?}"),
+            }
+        };
+        assert!(error.starts_with("session/prompt: Free usage limit reached."));
+        assert_eq!(error.contains("only Orcharness tools"), expected, "{error}");
+        assert!(!engine.prompt_accepted());
+    }
+}
+
 /// Every step of the running turn, until it ends.
 fn drain(engine: &mut AcpEngine) -> Vec<EngineStep> {
     let mut steps = Vec::new();
