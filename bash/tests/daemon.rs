@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -112,7 +112,21 @@ fn start_daemon(scenario: Value) -> (TrialDirectory, Daemon, PathBuf, Rpc, Rpc) 
     .unwrap();
     fs::write(trial.0.join("script.json"), scenario.to_string()).unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"));
+    if scenario["grok"] == true {
+        let grok = trial.0.join("grok");
+        fs::write(&grok, include_str!("fake_grok.py")).unwrap();
+        fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(home.join(".grok")).unwrap();
+        fs::write(home.join(".grok/auth.json"), "{}").unwrap();
+        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(trial.0.clone()).chain(std::env::split_paths(&inherited_path)),
+        )
+        .unwrap();
+        command.env("PATH", path);
+    }
+    let child = command
         .arg("--data")
         .arg(&data)
         .env("ORCHARNESS_BASH_CLAUDE", &fake)
@@ -142,6 +156,23 @@ fn start_daemon(scenario: Value) -> (TrialDirectory, Daemon, PathBuf, Rpc, Rpc) 
     let mut events = Rpc::connect(&socket).unwrap();
     assert_eq!(events.call("subscribe", Value::Null)["tasks"], json!([]));
     (trial, daemon, project, rpc, events)
+}
+
+#[test]
+fn grok_auto_runs_the_harness_command_without_native_plan_mode() {
+    let (_trial, _daemon, project, mut rpc, mut events) = start_daemon(json!({"grok": true}));
+    rpc.call(
+        "harness_start",
+        json!({"taskId": "grok-auto", "repo": project, "placement": "folder",
+            "engine": "grok", "consigne": "Write the witness", "permissionMode": "auto"}),
+    );
+    let (idle, answer) = events.finish_turn("grok-auto");
+    assert!(idle["error"].is_null(), "{idle}");
+    assert_eq!(
+        fs::read_to_string(project.join("grok.txt")).unwrap(),
+        "GROK_OK\n"
+    );
+    assert_eq!(answer.unwrap()["content"][0]["text"], "GROK_OK");
 }
 
 #[test]

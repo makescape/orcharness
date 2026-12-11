@@ -502,7 +502,7 @@ fn stopped(config: &Config) -> bool {
 
 const GROK_PROFILE: &str = "---\nname: orcharness-bash\ndescription: Orcharness Bash transport\n\
 tools: [orcharness_no_native]\nagentsMd: false\ndiscoverSkills: false\ninjectDefaultTools: false\n\
-mcpInheritance: none\npermissionMode: plan\n---\nFollow the system prompt and return the response schema.\n";
+mcpInheritance: none\n---\nFollow the system prompt and return the response schema.\n";
 const GROK_NO_TOOLS: &str = "run_terminal_command,read_file,search_replace,list_dir,grep,\
 kill_command_or_subagent,todo_write,get_command_or_subagent_output,monitor,search_tool,use_tool,\
 workflow,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_gen,image_edit,\
@@ -531,7 +531,8 @@ impl Backend for Grok {
         let system = format!(
             "{system}\nReturn a JSON object with answer, command and description. \
             To run Bash, set command and description and leave answer empty. The next message \
-            supplies the command output. To finish, set answer and leave command empty. {}",
+            supplies the command output. Bash runs in the project directory. Leave the inference CLI's \
+            own session files to the CLI. To finish, set answer and leave command empty. {}",
             agent::tool_description(h.cfg)
         );
         std::fs::write(&system_file, system).map_err(|error| error.to_string())?;
@@ -587,7 +588,9 @@ impl Backend for Grok {
                     "--no-subagents",
                     "--disable-web-search",
                     "--permission-mode",
-                    "plan",
+                    "default",
+                    "--tools",
+                    "orcharness_no_native",
                     "--disallowed-tools",
                     GROK_NO_TOOLS,
                     "--output-format",
