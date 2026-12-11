@@ -403,7 +403,7 @@ mod tests {
         assert!(read.ignored.is_empty());
         assert_eq!(read.manifest, Manifest::embedded());
         assert_eq!(read.journal()["origin"], "embedded");
-        assert_eq!(status(&read, "2.2.6"), Status::Supported);
+        assert_eq!(status(&read, "2.5.1"), Status::Supported);
     }
 
     #[test]
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(status(&read, "2.2.8"), Status::Supported);
         assert!(read.manifest.validated_here("opencode", Some("2.2.8")));
         // The embedded manifest's own word is no local validation.
-        assert!(!read.manifest.validated_here("opencode", Some("2.2.6")));
+        assert!(!read.manifest.validated_here("opencode", Some("2.5.1")));
         for version in ["2.2.9", "2.2.10", "2.2.11", "2.3.0-beta", "2.2.7"] {
             assert_eq!(status(&read, version), Status::Unknown, "{version}");
             assert!(!read.manifest.validated_here("opencode", Some(version)));

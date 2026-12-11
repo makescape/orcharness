@@ -5,12 +5,18 @@ use serde_json::{json, Value};
 
 /// Name of the tool that runs a cell, for every provider.
 pub const TOOL_NAME: &str = "run_code";
+/// OpenCode's managed `read` plugin calls this through its kernel MCP connection.
+pub(crate) const READ_TEXT: &str = "read_text";
 
 /// The protocol version answered to a client that asks for none.
 const MCP_VERSION: &str = "2025-06-18";
 
 /// The JSON-RPC answer to `message`; `None` for a notification, which gets none.
-pub(crate) fn reply(message: &Value, capabilities: &Capabilities) -> Option<Value> {
+pub(crate) fn reply(
+    message: &Value,
+    capabilities: &Capabilities,
+    read_text: bool,
+) -> Option<Value> {
     let id = message.get("id")?.clone();
     let method = message["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -19,7 +25,7 @@ pub(crate) fn reply(message: &Value, capabilities: &Capabilities) -> Option<Valu
             "capabilities": { "tools": {} },
             "serverInfo": { "name": MCP_SERVER, "version": env!("CARGO_PKG_VERSION") },
         }),
-        "tools/list" => json!({ "tools": tools(capabilities) }),
+        "tools/list" => json!({ "tools": tools(capabilities, read_text) }),
         "ping" => json!({}),
         _ => {
             return Some(json!({ "jsonrpc": "2.0", "id": id, "error": {
@@ -30,12 +36,28 @@ pub(crate) fn reply(message: &Value, capabilities: &Capabilities) -> Option<Valu
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-fn tools(capabilities: &Capabilities) -> Vec<Value> {
+fn tools(capabilities: &Capabilities, read_text: bool) -> Vec<Value> {
     let mut tools = vec![json!({
         "name": TOOL_NAME,
         "description": capabilities.tool_description(),
         "inputSchema": tool_input_schema(),
     })];
+    if read_text {
+        tools.push(json!({
+            "name": READ_TEXT,
+            "description": "Read a regular text file within the task through the Orcharness kernel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "_orcharnessCallId": { "type": "string", "maxLength": 512 },
+                },
+                "required": ["path"],
+            },
+        }));
+    }
     // `delegate`, then the worker tools, as the task has them.
     for tool in capabilities.tools() {
         tools.push(json!({
@@ -57,7 +79,7 @@ mod tests {
             workers: true,
             ..Default::default()
         };
-        let names: Vec<_> = tools(&caps)
+        let names: Vec<_> = tools(&caps, false)
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect();
@@ -74,7 +96,7 @@ mod tests {
     fn the_server_lists_run_code_and_delegate_only_when_the_task_delegates() {
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let names = |capabilities: Capabilities| {
-            reply(&list, &capabilities).unwrap()["result"]["tools"]
+            reply(&list, &capabilities, false).unwrap()["result"]["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -105,7 +127,7 @@ mod tests {
             ..Capabilities::default()
         };
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
-        let tools = reply(&list, &native).unwrap()["result"]["tools"].clone();
+        let tools = reply(&list, &native, false).unwrap()["result"]["tools"].clone();
         assert_eq!(tools[0]["name"], "run_code");
         assert_eq!(
             tools[1],
@@ -120,15 +142,16 @@ mod tests {
         let init = reply(
             &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } }),
             &Capabilities::default(),
+            false,
         )
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(init["result"]["serverInfo"]["name"], "kernel");
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        assert!(reply(&note, &Capabilities::default()).is_none());
+        assert!(reply(&note, &Capabilities::default(), false).is_none());
         let other = json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" });
         assert_eq!(
-            reply(&other, &Capabilities::default()).unwrap()["error"]["code"],
+            reply(&other, &Capabilities::default(), false).unwrap()["error"]["code"],
             -32601
         );
     }

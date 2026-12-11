@@ -70,6 +70,13 @@ impl McpCall {
         self.send(json!({ "jsonrpc": "2.0", "id": self.id, "result": tool_result(result) }));
     }
 
+    /// Return a file's text or the reason the read was refused.
+    pub fn answer_text(self, text: &str, is_error: bool) {
+        self.send(json!({ "jsonrpc": "2.0", "id": self.id, "result": {
+            "content": [{ "type": "text", "text": text }], "isError": is_error,
+        } }));
+    }
+
     /// A call orcharness does not run.
     pub fn fail(self, message: &str) {
         self.send(json!({ "jsonrpc": "2.0", "id": self.id, "error": {
@@ -92,6 +99,7 @@ impl Bridge {
         work_dir: &Path,
         capabilities: Capabilities,
         calls: Sender<Incoming>,
+        read_text: bool,
     ) -> std::io::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -99,13 +107,13 @@ impl Bridge {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         orcharness_kernel_platform::restrict_dir(&dir)?;
-        let serving = unix::Serving::start(&dir, capabilities, calls)?;
+        let serving = unix::Serving::start(&dir, capabilities, calls, read_text)?;
         Ok(Self { dir, serving })
     }
 
     /// Windows has no named pipe a sandboxed agent and orcharness can share yet.
     #[cfg(not(unix))]
-    pub fn start(_: &Path, _: Capabilities, _: Sender<Incoming>) -> std::io::Result<Self> {
+    pub fn start(_: &Path, _: Capabilities, _: Sender<Incoming>, _: bool) -> std::io::Result<Self> {
         Err(std::io::Error::other(
             "ACP agents are not supported on Windows yet",
         ))
@@ -169,6 +177,7 @@ mod unix {
             dir: &Path,
             capabilities: Capabilities,
             calls: Sender<Incoming>,
+            read_text: bool,
         ) -> std::io::Result<Self> {
             let base = Arc::new(fifo::open_dir(dir)?);
             let stop = Arc::new(AtomicBool::new(false));
@@ -180,6 +189,7 @@ mod unix {
                 live: Arc::clone(&live),
                 capabilities,
                 calls,
+                read_text,
             };
             std::thread::spawn(move || watch.run());
             Ok(Self { stop, live })
@@ -200,6 +210,7 @@ mod unix {
         live: Arc<Mutex<Vec<Arc<OwnedFd>>>>,
         capabilities: Capabilities,
         calls: Sender<Incoming>,
+        read_text: bool,
     }
 
     impl Watch {
@@ -227,6 +238,7 @@ mod unix {
                         live: Arc::clone(&self.live),
                         capabilities: self.capabilities.clone(),
                         calls: self.calls.clone(),
+                        read_text: self.read_text,
                     };
                     std::thread::spawn(move || connection.run());
                 }
@@ -255,6 +267,7 @@ mod unix {
         live: Arc<Mutex<Vec<Arc<OwnedFd>>>>,
         capabilities: Capabilities,
         calls: Sender<Incoming>,
+        read_text: bool,
     }
 
     impl Connection {
@@ -302,7 +315,8 @@ mod unix {
                     }
                     continue;
                 }
-                if let Some(reply) = crate::mcp::reply(&message, &self.capabilities) {
+                if let Some(reply) = crate::mcp::reply(&message, &self.capabilities, self.read_text)
+                {
                     let mut text = serde_json::to_vec(&reply).expect("JSON values serialize");
                     text.push(b'\n');
                     let mut out = out.lock().unwrap_or_else(|e| e.into_inner());

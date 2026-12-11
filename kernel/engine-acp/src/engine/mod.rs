@@ -68,6 +68,7 @@ struct Session {
 /// What the `UseTool` handed to the harness answers.
 enum Waiting {
     Call(McpCall),
+    ReadText(McpCall),
     Client { id: Value, op: client::Op },
 }
 
@@ -145,15 +146,20 @@ impl AcpEngine {
     /// nothing is spawned. Call `set_cwd` with the task folder before the first turn.
     pub fn connect(config: AcpConfig, turn_timeout: Duration) -> Result<Self, EngineError> {
         orcharness_kernel_sandbox::require().map_err(err)?;
-        let command = config.command().map_err(err)?;
-        let withheld_env = crate::withheld_env(&command);
+        let mut command = config.command().map_err(err)?;
+        let read_text = config.agent.id == crate::opencode::OPENCODE.id;
         let (sender, receiver) = rpc::channel();
         let bridge = Bridge::start(
             &config.work_dir,
             config.capabilities.clone(),
             sender.clone(),
+            read_text,
         )
         .map_err(err)?;
+        if read_text {
+            crate::opencode::configure_kernel_read(&mut command, bridge.dir()).map_err(err)?;
+        }
+        let withheld_env = crate::withheld_env(&command);
         let (process, init) = {
             let _one_at_a_time = crate::starting();
             let mut process = AgentProcess::spawn(command, sender, receiver).map_err(err)?;
@@ -659,6 +665,14 @@ impl Engine for AcpEngine {
             self.deadline = Some(Instant::now() + self.turn_timeout);
             match waiting {
                 Waiting::Call(call) => call.answer(&result),
+                Waiting::ReadText(call) => {
+                    match client::finish(client::Op::Read, &result, &mut self.terminals) {
+                        Ok(answer) => {
+                            call.answer_text(answer["content"].as_str().unwrap_or_default(), false)
+                        }
+                        Err(error) => call.answer_text(&error, true),
+                    }
+                }
                 Waiting::Client { id, op } => {
                     let answer = client::finish(op, &result, &mut self.terminals);
                     let process = self.process()?;

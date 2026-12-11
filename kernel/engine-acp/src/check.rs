@@ -56,6 +56,7 @@ pub fn client_capabilities() -> Value {
     json!({ "fs": { "readTextFile": true, "writeTextFile": true }, "terminal": true })
 }
 
+#[derive(Default)]
 struct Open {
     kind: String,
     title: String,
@@ -79,6 +80,12 @@ impl Tracker {
         for call in self.open.values_mut() {
             call.served = true;
         }
+    }
+
+    /// A managed OpenCode read carries its ACP call ID, even if the MCP request arrives
+    /// before the notification that announces the call on ACP stdout.
+    pub fn served_call(&mut self, id: &str) {
+        self.open.entry(id.to_owned()).or_default().served = true;
     }
 
     /// A `tool_call` or `tool_call_update`; `Err` when a call that acts reports it is done
@@ -227,6 +234,18 @@ mod tests {
         tracker
             .update(&json!({ "toolCallId": "n", "status": "completed" }))
             .unwrap();
+    }
+
+    #[test]
+    fn a_kernel_read_can_arrive_before_its_acp_update_without_authorizing_another_call() {
+        let mut tracker = Tracker::default();
+        tracker.served_call("managed-read");
+        tracker
+            .update(&json!({ "toolCallId": "managed-read", "kind": "read", "status": "completed" }))
+            .unwrap();
+        assert!(tracker
+            .update(&json!({ "toolCallId": "native-read", "kind": "read", "status": "completed" }))
+            .is_err());
     }
 
     #[test]

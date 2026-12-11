@@ -65,6 +65,23 @@ pub fn plan(method: &str, params: &Value, root: &Path, terminals: &mut Terminals
     }
 }
 
+/// OpenCode's `read` accepts relative paths and calls the same kernel cell as ACP reads.
+pub(crate) fn read_tool(params: &Value, root: &Path) -> Result<String, String> {
+    let path = params["path"].as_str().ok_or("read: path missing")?;
+    let path = root.join(path);
+    let path = relative(root, path.to_str().ok_or("read: path not UTF-8")?)?;
+    orcharness_kernel_core::permissions::validate_relative_path(&path)?;
+    let positive = |name| match params.get(name) {
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .map(Some)
+            .ok_or_else(|| format!("read: {name} must be a positive integer")),
+        None => Ok(None),
+    };
+    Ok(read_cell(&path, positive("offset")?, positive("limit")?))
+}
+
 fn plan_or_refuse(
     method: &str,
     params: &Value,
@@ -209,7 +226,7 @@ fn relative_dir(root: &Path, path: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for component in rest.components() {
         match component {
-            Component::Normal(part) if part == ".git" => {
+            Component::Normal(part) if part.eq_ignore_ascii_case(".git") => {
                 return Err(format!("{path}: .git is forbidden"))
             }
             Component::Normal(part) => parts.push(
@@ -231,9 +248,24 @@ fn py(value: Value) -> String {
 
 const READ_CELL: &str = r#"# fs/read_text_file {PATH}
 def _orcharness_kernel_acp(path, line, limit):
+    import os
+    import stat
+    from contextlib import ExitStack
+
     try:
-        with open(path, 'rb') as f:
-            data = f.read({LIMIT} + 1)
+        with ExitStack() as stack:
+            directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent = os.open('.', directories)
+            stack.callback(os.close, parent)
+            *parts, name = path.split('/')
+            for part in parts:
+                parent = os.open(part, directories, dir_fd=parent)
+                stack.callback(os.close, parent)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with open(name, 'rb', opener=lambda name, _: os.open(name, flags, dir_fd=parent)) as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    return {'error': 'read requires a regular text file'}
+                data = file.read({LIMIT} + 1)
     except OSError as e:
         return {'error': f'{type(e).__name__}: {e}'}
     if len(data) > {LIMIT}:

@@ -36,6 +36,7 @@ fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Opt
         &config.work_dir,
         config.capabilities.clone(),
         sender.clone(),
+        false,
     )
     .unwrap();
     let mut process = AgentProcess::spawn(command, sender, receiver).unwrap();
@@ -154,7 +155,7 @@ fn opencode_explains_a_free_limit_rejection_without_claiming_the_quota_is_exhaus
             }
         };
         assert!(error.starts_with("session/prompt: Free usage limit reached."));
-        assert_eq!(error.contains("only Orcharness tools"), expected, "{error}");
+        assert_eq!(error.contains("no compatible read"), expected, "{error}");
         assert!(!engine.prompt_accepted());
     }
 }

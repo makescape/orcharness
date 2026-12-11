@@ -230,7 +230,7 @@ fn inits(daemon: &Daemon) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// A data folder where the scripted agent stands for OpenCode 2.2.6 (`opencode acp` and its
+/// A data folder where the scripted agent stands for OpenCode (`opencode acp` and its
 /// `--version`), logging to `agent.log`. The first turn costs 0.50; after a load OpenCode's
 /// total is 0.50, then 1.00. `None` once skipped.
 fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -249,13 +249,14 @@ fn scripted(dir: &Path, extra: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
     executable_fixture::write(
         &program,
         format!(
-            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v2.2.6'; exit 0; }}\n\
-             exec {python:?} {script:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v{version}'; exit 0; }}\n\
+             exec {python:?} {script:?} FAKE_NAME=OpenCode FAKE_VERSION={version} FAKE_TURN=tool \
              FAKE_LOAD=1 FAKE_COST=0.5 FAKE_LOAD_COST=0.5 FAKE_LOG={log:?} {extra} \"$@\"\n",
             script = concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../engine-acp/tests/fake_acp.py"
             ),
+            version = orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION,
         ),
         0o755,
     );
@@ -642,27 +643,12 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
         .iter()
         .all(|p| p["isolation"] == "kernel"));
     let requests = requests.lock().unwrap();
-    // Under the daemon's own configuration: orcharness's kernel tools only, `run_code`
-    // and `delegate` (the task delegates on a confined host).
-    for request in requests.iter().filter(|r| r["tools"].is_array()) {
-        let mut tools: Vec<&str> = request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["function"]["name"].as_str())
-            .collect();
-        tools.sort_unstable();
-        assert!(
-            tools.is_empty() || tools == ["kernel_delegate", "kernel_run_code"],
-            "{tools:?}"
-        );
-    }
-    // The resumed request still offers them: the loaded session kept its MCP server.
-    let resumed: Vec<&Value> = requests
-        .iter()
-        .filter(|r| r.to_string().contains("MARKER-NEXT"))
-        .collect();
-    assert!(!resumed.is_empty(), "the resumed turn reaches the model");
+    let expected = [
+        "kernel_delegate",
+        "kernel_read_text",
+        "kernel_run_code",
+        "read",
+    ];
     let offered = |request: &Value| {
         let mut tools: Vec<String> = request["tools"]
             .as_array()
@@ -673,7 +659,18 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
         tools.sort_unstable();
         tools
     };
-    assert_eq!(offered(resumed[0]), ["kernel_delegate", "kernel_run_code"]);
+    // Keep the kernel-backed read and the other kernel tools after a daemon restart.
+    for request in requests.iter().filter(|r| r["tools"].is_array()) {
+        let tools = offered(request);
+        assert!(tools.is_empty() || tools == expected, "{tools:?}");
+    }
+    // The resumed request still offers them: the loaded session kept its MCP server.
+    let resumed: Vec<&Value> = requests
+        .iter()
+        .filter(|r| r.to_string().contains("MARKER-NEXT"))
+        .collect();
+    assert!(!resumed.is_empty(), "the resumed turn reaches the model");
+    assert_eq!(offered(resumed[0]), expected);
     let last = resumed.last().unwrap().to_string();
     assert!(last.contains("Write hello.txt"), "{last}");
     assert!(!last.contains("Turn 1 request"), "{last}");

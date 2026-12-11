@@ -42,17 +42,39 @@ impl AcpEngine {
                     call.fail("no turn is running");
                 } else if self.waiting.is_some() {
                     self.backlog.push_back(Incoming::Call(call));
+                } else if self.config.agent.id == crate::opencode::OPENCODE.id
+                    && call.name == crate::mcp::READ_TEXT
+                {
+                    let read = self
+                        .cwd
+                        .as_deref()
+                        .ok_or_else(|| "working folder not set".to_owned())
+                        .and_then(|root| client::read_tool(&call.arguments, root));
+                    match read {
+                        Ok(code) => {
+                            if let Some(id) = call.arguments["_orcharnessCallId"]
+                                .as_str()
+                                .filter(|id| !id.is_empty() && id.len() <= 512)
+                            {
+                                self.tracker.served_call(id);
+                            } else {
+                                self.tracker.served();
+                            }
+                            self.queue_tool(
+                                TOOL_NAME.into(),
+                                json!({ "code": code }),
+                                Waiting::ReadText(call),
+                            );
+                        }
+                        Err(error) => call.fail(&error),
+                    }
                 } else if self.config.capabilities.offers(&call.name) {
-                    self.prompt_accepted = true;
                     self.tracker.served();
-                    self.flush();
-                    let id = self.tool_id();
-                    self.steps.push_back(EngineStep::UseTool {
-                        id,
-                        name: call.name.clone(),
-                        input: call.arguments.clone(),
-                    });
-                    self.waiting = Some(Waiting::Call(call));
+                    self.queue_tool(
+                        call.name.clone(),
+                        call.arguments.clone(),
+                        Waiting::Call(call),
+                    );
                 } else {
                     let name = call.name.clone();
                     call.fail(&format!("unknown tool {name}"));
@@ -62,6 +84,15 @@ impl AcpEngine {
             Incoming::Line(message) => self.message(message),
             Incoming::Closed(reason) => Err(EngineError(reason)),
         }
+    }
+
+    fn queue_tool(&mut self, name: String, input: Value, waiting: Waiting) {
+        self.prompt_accepted = true;
+        self.flush();
+        let id = self.tool_id();
+        self.steps
+            .push_back(EngineStep::UseTool { id, name, input });
+        self.waiting = Some(waiting);
     }
 
     fn message(&mut self, message: Value) -> Result<(), EngineError> {
@@ -119,16 +150,12 @@ impl AcpEngine {
         let root = self.cwd.clone().unwrap_or_default();
         match client::plan(&method, params, &root, &mut self.terminals) {
             Plan::Cell { code, op } => {
-                self.prompt_accepted = true;
                 self.tracker.served();
-                self.flush();
-                let tool = self.tool_id();
-                self.steps.push_back(EngineStep::UseTool {
-                    id: tool,
-                    name: TOOL_NAME.into(),
-                    input: json!({ "code": code }),
-                });
-                self.waiting = Some(Waiting::Client { id, op });
+                self.queue_tool(
+                    TOOL_NAME.into(),
+                    json!({ "code": code }),
+                    Waiting::Client { id, op },
+                );
                 Ok(())
             }
             Plan::Answer(answer) => self.process()?.respond(&id, answer).map_err(err),
@@ -230,8 +257,8 @@ impl AcpEngine {
                     && message["error"]["data"]["errorName"] == "provider.free-limit"
                 {
                     text.push_str(
-                        " OpenCode Console can also return this error when a session offers only \
-                         Orcharness tools. The same model may still work in OpenCode directly.",
+                        " OpenCode Console can also return this error when no compatible read \
+                         tool is available. The same model may still work in OpenCode directly.",
                     );
                 }
                 self.failed = Some(text);

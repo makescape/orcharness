@@ -163,7 +163,7 @@ pub(crate) fn target(manifest: &Manifest, weigh: &Weigh) -> Target {
 mod tests {
     use super::*;
 
-    /// The embedded manifest of this build: Codex 0.164.0 and OpenCode 2.2.6 supported.
+    /// The embedded manifest, which supports the pinned versions of Codex and OpenCode.
     fn embedded() -> Manifest {
         Manifest::embedded()
     }
