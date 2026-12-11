@@ -444,7 +444,8 @@ impl Daemon {
                 ENGINES
                     .iter()
                     .map(|(id, name, provider)| json!({
-                        "id": id, "name": name, "provider": provider, "enabled": true,
+                        "id": id, "name": name, "provider": provider,
+                        "enabled": crate::native::engine_program(id).is_ok(),
                         "accounts": true, "logo": if *id == ENGINE {"claude"} else {id}
                     }))
                     .collect::<Vec<_>>()
@@ -896,25 +897,26 @@ fn engine_name(name: Option<&str>) -> Result<&'static str, String> {
     }
 }
 
-fn account(engine: &str) -> Answer {
+pub fn account(engine: &str) -> Answer {
+    let program = match crate::native::engine_program(engine) {
+        Ok(program) => program,
+        Err(error) => return Ok(json!({"connected": false, "error": error.to_string()})),
+    };
     let connected = match engine {
         "codex" => crate::native::codex_account(),
-        "grok" => crate::native::grok_models().map(|_| true),
-        _ => {
-            let program = crate::claude::program().map_err(|error| error.to_string())?;
-            crate::native::command(program.to_str().ok_or("Invalid Claude executable path")?)
-                .args(["auth", "status", "--json"])
-                .output()
-                .map_err(|error| error.to_string())
-                .and_then(|output| {
-                    serde_json::from_slice::<Value>(&output.stdout)
-                        .map(|report| report["loggedIn"] == true)
-                        .map_err(|_| "Claude Code did not report login status".into())
-                })
-        }
+        "grok" => crate::native::grok_account(),
+        _ => crate::native::command(program.to_str().ok_or("Invalid Claude executable path")?)
+            .args(["auth", "status", "--json"])
+            .output()
+            .map_err(|error| error.to_string())
+            .and_then(|output| {
+                serde_json::from_slice::<Value>(&output.stdout)
+                    .map(|report| report["loggedIn"] == true)
+                    .map_err(|_| "Claude Code did not report login status".into())
+            }),
     };
     Ok(match connected {
-        Ok(connected) => json!({"connected": connected}),
+        Ok(connected) => json!({"connected": connected, "borrowed": connected}),
         Err(error) => json!({"connected": false, "error": error}),
     })
 }

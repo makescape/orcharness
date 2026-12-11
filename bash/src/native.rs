@@ -3,9 +3,9 @@
 use crate::agent::{self, Backend, Config, Harness};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -13,6 +13,93 @@ use std::time::{Duration, Instant};
 const STARTUP: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(600);
 const EMPTY_WORKSPACE: &str = "/tmp";
+
+pub fn engine_program(engine: &str) -> std::io::Result<PathBuf> {
+    let executable = |path: &PathBuf| {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let path = match engine {
+        "claude-bash" | "claude" => crate::claude::program().ok().filter(executable),
+        "codex" | "grok" => {
+            let cmd = command(engine);
+            cmd.get_envs()
+                .find(|(key, _)| *key == "PATH")
+                .and_then(|(_, path)| path)
+                .and_then(|path| {
+                    std::env::split_paths(path)
+                        .map(|dir| dir.join(engine))
+                        .find(executable)
+                })
+        }
+        _ => {
+            return Err(std::io::Error::other(
+                "Bash supports Claude, Codex and Grok",
+            ));
+        }
+    };
+    path.ok_or_else(|| {
+        std::io::Error::other(format!(
+            "{engine} CLI is missing. Install it and run orcli --harness bash doctor."
+        ))
+    })
+}
+
+fn credentials(engine: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    Some(home.join(if engine == "codex" {
+        ".codex/auth.json"
+    } else {
+        ".grok/auth.json"
+    }))
+}
+
+pub fn login(engine: &str, device: bool) -> Result<(), String> {
+    use std::io::IsTerminal;
+    let program = engine_program(engine).map_err(|error| error.to_string())?;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err("OAuth needs an interactive terminal".into());
+    }
+    let mut login = Command::new(program);
+    login.current_dir(EMPTY_WORKSPACE);
+    let remote = device || std::env::var_os("SSH_CONNECTION").is_some();
+    match engine {
+        "codex" => {
+            login.args(["login", "-c", "cli_auth_credentials_store=\"file\""]);
+            login.env_remove("CODEX_HOME").env_remove("OPENAI_API_KEY");
+            if remote {
+                login.arg("--device-auth");
+            }
+        }
+        "grok" => {
+            login.args(["login", if remote { "--device-auth" } else { "--oauth" }]);
+            login.env_remove("GROK_HOME").env_remove("XAI_API_KEY");
+        }
+        _ => {
+            if device {
+                return Err(
+                    "Claude uses its own browser sign-in. Run this command without device.".into(),
+                );
+            }
+            login.args(["auth", "login", "--claudeai"]);
+            login
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove(crate::claude::TOKEN_VAR);
+        }
+    }
+    let status = login.status().map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("{engine} sign-in ended with {status}"));
+    }
+    if crate::daemon::account(engine)?["connected"] == true {
+        Ok(())
+    } else {
+        Err(format!(
+            "{engine} sign-in finished but OAuth could not be verified. Run orcli --harness bash doctor."
+        ))
+    }
+}
 
 pub fn command(program: &str) -> Command {
     let mut command = Command::new(program);
@@ -192,6 +279,9 @@ fn codex_connected(wire: &mut Wire) -> Result<bool, String> {
 }
 
 pub fn codex_account() -> Result<bool, String> {
+    if !credentials("codex").is_some_and(|path| path.is_file()) {
+        return Ok(false);
+    }
     codex_connected(&mut codex(None, None)?)
 }
 
@@ -233,6 +323,13 @@ pub fn grok_models() -> Result<Vec<Value>, String> {
         .collect())
 }
 
+pub fn grok_account() -> Result<bool, String> {
+    if !credentials("grok").is_some_and(|path| path.is_file()) {
+        return Ok(false);
+    }
+    grok_models().map(|_| true)
+}
+
 pub struct Codex;
 
 fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
@@ -246,14 +343,13 @@ fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
     };
     let home = directory.join("codex");
     std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    let credentials = home.join("auth.json");
-    if !credentials.exists() {
-        let account = std::env::var_os("HOME").ok_or("Codex OAuth needs HOME")?;
-        let source = Path::new(&account).join(".codex/auth.json");
+    let auth_link = home.join("auth.json");
+    if !auth_link.exists() {
+        let source = credentials("codex").ok_or("Codex OAuth needs HOME")?;
         if !source.is_file() {
             return Err("Codex OAuth unavailable. Sign in using codex login.".into());
         }
-        std::os::unix::fs::symlink(source, credentials).map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(source, auth_link).map_err(|error| error.to_string())?;
     }
     Ok(home)
 }
@@ -419,8 +515,7 @@ impl Backend for Grok {
         if h.cfg.max_turns == 0 {
             return Ok("max_turns".into());
         }
-        let account = std::env::var_os("HOME").ok_or("Grok OAuth needs HOME")?;
-        let account = Path::new(&account).join(".grok/auth.json");
+        let account = credentials("grok").ok_or("Grok OAuth needs HOME")?;
         if !account.is_file() {
             return Err("Grok OAuth unavailable. Sign in using grok login --oauth.".into());
         }

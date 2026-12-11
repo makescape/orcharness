@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: orcharness-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
+       orcharness-bash login <claude|codex|grok> [device]
 
 options:
   --backend <claude|codex|grok|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
@@ -643,6 +644,18 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "login") {
+        let result = match &args[1..] {
+            [engine] => native::login(engine, false),
+            [engine, device] if device == "device" => native::login(engine, true),
+            _ => Err("usage: orcharness-bash login <claude|codex|grok> [device]".into()),
+        };
+        if let Err(error) = result {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if matches!(
         args.first().map(String::as_str),
         Some("--harness-id" | "--rpc-protocol" | "--data")
