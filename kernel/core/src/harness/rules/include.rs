@@ -1,6 +1,7 @@
 //! `@path` inclusions of a rule file, followed only inside the task's folder.
 use super::block::{read_of, Audience, Origin, Read, Skipped, FILE_LIMIT, MAX_DEPTH};
 use crate::harness::fs::read_beneath;
+use crate::taint::is_secret_path;
 use std::path::Path;
 
 /// A file of the folder, then the files it includes, each once for the engines
@@ -29,6 +30,14 @@ pub(super) fn include(
             continue;
         };
         if seen.contains(&(target.clone(), audience)) {
+            continue;
+        }
+        if is_secret_path(&target) {
+            seen.push((target.clone(), audience));
+            skipped.push(Skipped {
+                path: target,
+                reason: "secret file cannot be included in project rules".into(),
+            });
             continue;
         }
         match read_beneath(root, &target, FILE_LIMIT) {
@@ -106,6 +115,37 @@ mod tests {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn sensitive_includes_are_skipped_and_reported_without_reading_their_text() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        write(root, "AGENTS.md", "@.env @docs/guide.md @.env.example");
+        write(root, ".env", "SYNTHETIC_DOTENV_MARKER");
+        write(root, ".env.example", "Ordinary environment template.");
+        write(
+            root,
+            "docs/guide.md",
+            "Ordinary project instructions. @../keys/id_rsa",
+        );
+        write(root, "keys/id_rsa", "SYNTHETIC_KEY_MARKER");
+        let rules = Rules::read(root, "", &[]);
+        let block = rules.block(RulesFor::Codex).unwrap();
+        assert!(block.contains("Ordinary project instructions."));
+        assert!(block.contains("Ordinary environment template."));
+        assert!(!block.contains("SYNTHETIC_DOTENV_MARKER"));
+        assert!(!block.contains("SYNTHETIC_KEY_MARKER"));
+        let report = rules.journal();
+        let skipped = report["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped[0]["path"], ".env");
+        assert_eq!(skipped[1]["path"], "keys/id_rsa");
+        assert!(skipped
+            .iter()
+            .all(|entry| entry["reason"].as_str().unwrap().contains("secret")));
+        let paths: Vec<_> = rules.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["AGENTS.md", "docs/guide.md", ".env.example"]);
     }
 
     #[test]
