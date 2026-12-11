@@ -6,9 +6,10 @@
 //! native caches of past sessions are still deleted with their task.
 #[cfg(feature = "orchestration")]
 mod auxiliary;
-mod context;
+pub(super) mod context;
 mod editable;
 mod review;
+mod switch;
 mod verification;
 mod web;
 pub use review::{ReviewConfig, ReviewTrigger, Reviewer};
@@ -203,7 +204,9 @@ impl Harness {
                 }
             }
         }
-        let context = context::checkpoint(&previous);
+        let context = context::pending_engine_handoff(&previous)
+            .map(str::to_owned)
+            .unwrap_or_else(|| context::checkpoint(&previous));
         if (coherent.is_none()
             || (!engine.supports_native_resume() && engine.runtime_session().is_none()))
             && previous.iter().any(|e| {
@@ -576,6 +579,39 @@ mod tests {
         harness.run_turn(&mut task, "Next", &mut driver).unwrap();
         assert!(driver.prompt.contains("Scripted summary"));
         assert!(driver.prompt.contains("Next"));
+        // A smaller target uses a durable handoff and a whole recent turn, without
+        // resetting the source engine. A reopen can use that handoff without the source.
+        let older = "old evidence ".repeat(600);
+        harness.run_turn(&mut task, &older, &mut driver).unwrap();
+        harness
+            .run_turn(&mut task, "Recent request with exact criteria", &mut driver)
+            .unwrap();
+        let events = harness.journal().task_events(&task.id).unwrap();
+        let resets = driver.reset;
+        let recap = harness
+            .engine_handoff(
+                &events,
+                "source",
+                "small target",
+                4096,
+                Some((&mut task, Some(&driver))),
+            )
+            .unwrap();
+        assert!(recap.contains("Scripted summary"));
+        assert!(recap.contains("Recent request with exact criteria"));
+        assert!(!recap.contains(&older));
+        assert_eq!(driver.reset, resets);
+        let events = harness.journal().task_events(&task.id).unwrap();
+        let saved = events.iter().find(|e| e.kind == "task.handoff").unwrap();
+        assert_eq!(saved.payload["summary"], "Scripted summary");
+        let reopened = harness
+            .engine_handoff(&events, "source", "small target", 4096, None)
+            .unwrap();
+        assert!(
+            reopened.contains("Scripted summary")
+                && reopened.contains("Recent request with exact criteria")
+        );
+        assert!(reopened.contains("The Python kernel is new."));
         harness.close_task(task).unwrap();
     }
 

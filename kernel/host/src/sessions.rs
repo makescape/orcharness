@@ -940,14 +940,48 @@ impl HarnessHost {
         let account = engine_account(engine, account);
         // Checked before the journal says anything: a removed account or instance stops here.
         let bound = self.bind_instance(engine, instance.as_ref(), &account)?;
+        let events = ready
+            .harness
+            .journal()
+            .task_events(&task_id)
+            .map_err(|error| error.to_string())?;
+        let from = ready
+            .harness
+            .task_engine(&task_id)
+            .map_err(|error| error.to_string())?;
+        let extra = if let Some(from) = from.filter(|from| from != engine.id()) {
+            let name = EngineChoice::parse(&from)
+                .map(EngineChoice::name)
+                .unwrap_or(&from);
+            let saved = crate::engine_restart::journaled_model(&events, engine.id())?;
+            let model = turn
+                .model
+                .as_ref()
+                .or(saved.as_ref())
+                .and_then(|choice| choice.model.as_deref());
+            let budget = crate::model_catalog::handoff_budget(
+                &ready.data_dir,
+                engine.id(),
+                model,
+                turn.consigne.len(),
+            );
+            let recap = ready
+                .harness
+                .engine_handoff(&events, name, engine.name(), budget, None)
+                .map_err(|error| error.to_string())?;
+            Some(serde_json::json!({"portable":true,"recap":recap}))
+        } else {
+            None
+        };
         ready
             .harness
-            .record_engine_change(
+            .record_engine_change_with(
                 &task_id,
                 engine.id(),
                 bound.account.as_str(),
                 bound.id.as_str(),
                 journaled_alias,
+                extra,
             )
             .map_err(|e| e.to_string())?;
         let workers = workers
@@ -1281,6 +1315,7 @@ impl HarnessHost {
                 engine,
                 bound,
                 model: turn.model.clone(),
+                prompt_bytes: turn.consigne.len(),
             })?);
             Ok(())
         })?;

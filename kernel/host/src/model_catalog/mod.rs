@@ -163,6 +163,54 @@ pub fn current(data_dir: &Path, source: Source) -> Arc<Value> {
     with_state(data_dir, source, |state| Arc::clone(&state.document))
 }
 
+/// A conservative byte budget for portable text. A byte is treated as one token;
+/// when the target's model is unknown, reserve space from a 32 Ki-token window.
+pub(crate) fn handoff_budget(
+    data_dir: &Path,
+    engine: &str,
+    model: Option<&str>,
+    prompt_bytes: usize,
+) -> usize {
+    let limits = model.and_then(|model| match engine {
+        "codex" | "claude" => {
+            let provider = if engine == "codex" {
+                "openai"
+            } else {
+                "anthropic"
+            };
+            let catalog = current(data_dir, Source::ModelsDev);
+            let limit = &catalog[provider]["models"][model]["limit"];
+            Some((
+                limit["context"].as_u64()?,
+                limit["output"].as_u64().unwrap_or(0),
+            ))
+        }
+        "openrouter" => {
+            let catalog = current(data_dir, Source::OpenRouter);
+            let model = model.strip_prefix("openrouter/").unwrap_or(model);
+            let entry = catalog["data"]
+                .as_array()?
+                .iter()
+                .find(|m| m["id"] == model)?;
+            Some((
+                entry["context_length"].as_u64()?,
+                entry["top_provider"]["max_completion_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+            ))
+        }
+        _ => None,
+    });
+    let (window, output) = limits
+        .filter(|(window, _)| *window > 0)
+        .unwrap_or((32_768, 0));
+    // Keep at least a quarter of the window for output and instructions, and
+    // extra room for the incoming prompt, tool schemas and the engine's own rules.
+    window
+        .saturating_sub((window / 4).max(output).saturating_add(4096))
+        .saturating_sub(prompt_bytes as u64) as usize
+}
+
 /// `off` keeps the catalogs this host has, downloading none: a test binary of its own
 /// (`tests/*.rs`), which the library's `cfg!(test)` does not cover, reaches no network.
 pub const REFRESH_ENV: &str = "ORCHARNESS_KERNEL_MODEL_CATALOG";

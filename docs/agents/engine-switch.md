@@ -69,7 +69,7 @@ and asks the session's thread to switch (`Command::SwitchEngine`, `Session::swit
 between turns: no message, mail or wake is admitted meanwhile, and its state reads `starting`. The thread
 (`switch_engine` in `session.rs`):
 
-1. builds the recap from the journal (`switched_recap`, below);
+1. fits the journaled conversation into the new engine's context budget (`Harness::engine_handoff`);
 2. journals `task.engine_changed` with `from`, `to`, the accounts and instances as a reopen does, and `inSession: true`,
    `afterTurn` (the last turn number) and `recap` (what the new engine reads);
 3. points the task at the new engine's agent (`Task::set_engine`) and reloads its user skills, MCP servers and
@@ -86,16 +86,19 @@ worktree, same checkpoints, numbered after the previous ones in the same transcr
 
 ### Context given to the new engine
 
-`switched_recap` (`orcharness-kernel-core`, `resume/recap.rs`) is the recap a restarted engine reads, with its own head:
-"The user switched this task from <old> to you (<new>) between two turns, in the same session. You did not take part
-in the earlier conversation; below is what the journal kept of it … The Python kernel was not restarted …". It keeps,
-per turn, the request, the engine's last message, a failure or a cut-off, the restores between turns, then the files
-changed since the task base. Bounds (shared with every recap): 12,000 characters in all (`RECAP_MAX_CHARS`), 2,000 per
-request or answer (`PART_MAX_CHARS`, cut with `[…]`), a quarter of the budget for the file list (then "… and N more
-file(s) omitted"), and the oldest turns dropped first with "(N earlier turn(s) left out.)". Tool calls and cell outputs
-are not replayed: the worktree and the kernel hold their effects. Under `runtime.context` the runtime rebuilds the
-history itself and the engine gets its short note instead, as on a restart. The recap is journaled in the
-`task.engine_changed` event, so a client can show what the new engine was told.
+The Kernel builds the handoff from the redacted journal projection also used by
+`runtime.context`. If it fits, requests and answers are transferred whole, with prior tool calls
+and results tagged as historical observations. The budget uses the incoming model's available
+catalog limit minus room for the incoming prompt, instructions and output. A model without a
+known limit uses a conservative estimate. The portable checkpoint has a byte ceiling of its own.
+
+When an open task's history does not fit, the Kernel uses its isolated auxiliary runtime on the
+outgoing engine to summarize older turns. Recent turns are kept whole. The bounded, reusable
+summary is journaled as `task.handoff`; restoring or rebasing the task or editing or compacting
+its history invalidates it. If the context still does not fit, the switch is refused before the
+message is admitted. A task already closed can use a saved handoff and the journaled tail.
+`task.engine_changed.recap` holds the portable context the new engine was given, for the first
+turn with or without `runtime.context`.
 
 A native session of the engine switched away from is never loaded again (`task.engine_changed` is in `ENDS_SESSIONS`,
 `resume/native.rs`): it misses the turns the other engine ran. Switching back to Claude Code therefore starts a new
@@ -126,8 +129,6 @@ Claude Code session from the recap.
   starts it from the recap. Safe, at the cost of Claude Code's cache for that reopen.
 - Only an engine that checks the model when it is set refuses it before the switch (Claude Code once started); Codex
   checks it at the turn.
-- Not verified with real accounts: the tests use the scripted Claude Code (`fake_claude.py`) and Codex
-  (`daemon_codex.py`) through `orcharness-kerneld`.
 
 ### Tests
 
@@ -138,3 +139,16 @@ an unknown engine; a new engine that cannot start (session kept, revert journale
 the new engine refuses. `orcharness-kernel-core`: `a_switched_recap_names_both_engines_and_stays_bounded`,
 `a_switch_in_session_and_its_revert_leave_the_task_on_the_engine_that_runs`. `orcharness-kernel-host`:
 `a_send_that_names_an_engine_is_checked_and_announced` (`rpc.rs`).
+
+A local acceptance run on Linux used orcli to switch from Claude Code to Codex on both
+harnesses. It checked the task id and two markers in a user message over 3,000 characters.
+The Kernel run also checked the result of reading a Python variable created before the switch.
+
+### Orcharness Bash
+
+Bash also advertises `engineSwitchProtocol` and accepts a target engine on `harness_send` or
+`harness_resume`. Between turns it opens a fresh native conversation with a text handoff from
+its own journal, in the same Bash task and working directory. It does not carry over the
+previous engine's model or effort. Bash keeps its one-tool runtime and allows 20 KiB for the
+serialized history and incoming message. If the complete history is too large, it refuses the
+request before admission and orcli keeps the draft.

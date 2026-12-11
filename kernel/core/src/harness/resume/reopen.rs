@@ -3,6 +3,7 @@
 use super::super::{Harness, HarnessError, Task};
 use crate::engine::DEFAULT_ACCOUNT;
 use crate::harness::resume::recap::recap;
+use crate::harness::runtime::context::{pending_engine_handoff, LIVE_KERNEL_NOTE, NEW_KERNEL_NOTE};
 use crate::harness::task::{kernel_confined, narrow_trust, Held, FOLDER_HISTORY, PLACEMENT};
 use crate::harness::Rules;
 use crate::permissions::PermissionMode;
@@ -149,12 +150,16 @@ impl Harness {
         };
         held.refuse(kernel_confined(mode))?;
         self.recover_rlm_jobs(task_id, &events)?;
-        let recap = recap(&events);
+        let handoff = pending_engine_handoff(&events);
+        let recap = handoff.map_or_else(
+            || recap(&events),
+            |text| text.replacen(LIVE_KERNEL_NOTE, NEW_KERNEL_NOTE, 1),
+        );
         self.record(
             task_id,
             None,
             "task.reopened",
-            json!({ "worktree": worktree.path, "turns": turn, "recap": recap }),
+            json!({ "worktree": worktree.path, "turns": turn, "recap": recap, "portable": handoff.is_some() }),
         )?;
         // Read again: the engine starts over with the rules as they are now.
         let dir = p["rules"]["dir"].as_str().unwrap_or_default();

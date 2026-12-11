@@ -478,7 +478,7 @@ fn a_restarted_claude_engine_goes_on_in_its_own_session() {
 
 /// Asserts the last Claude Code process started a new session from the recap: no
 /// `--resume`, a new `--session-id`, the recap in its instructions.
-fn started_from_the_recap(setup: &Setup, refused: Option<&str>) {
+fn started_from_the_recap(setup: &Setup, refused: Option<&str>, intro: &str) {
     let launches = setup.launches();
     let last = launches.last().unwrap();
     assert_eq!(flag(last, "--resume"), None, "{launches:?}");
@@ -486,7 +486,7 @@ fn started_from_the_recap(setup: &Setup, refused: Option<&str>) {
     assert_ne!(Some(fresh.as_str()), refused);
     let system = flag(last, "--append-system-prompt").unwrap();
     assert!(
-        system.contains(RECAP) && system.contains("Write hello.txt"),
+        system.contains(intro) && system.contains("Write hello.txt"),
         "{system}"
     );
     let prompt = setup.prompts().pop().unwrap();
@@ -514,7 +514,7 @@ fn a_session_claude_code_refuses_falls_back_to_the_recap() {
     let launches = setup.launches();
     assert_eq!(launches.len(), 3, "{launches:?}");
     assert_eq!(flag(&launches[1], "--resume"), Some(session.clone()));
-    started_from_the_recap(&setup, Some(&session));
+    started_from_the_recap(&setup, Some(&session), RECAP);
     let refusal = &second.kinds("engine.claude.resume")[0];
     assert_eq!(refusal["sessionId"], json!(session));
     assert_eq!(refusal["loaded"], false);
@@ -544,7 +544,7 @@ fn a_claude_task_restored_to_a_checkpoint_resumes_from_its_recap() {
     second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(2);
     assert_eq!(setup.launches().len(), 2);
-    started_from_the_recap(&setup, None);
+    started_from_the_recap(&setup, None, RECAP);
     assert!(second.kinds("engine.claude.resume").is_empty());
 }
 
@@ -566,7 +566,14 @@ fn a_claude_task_that_changed_engine_resumes_from_its_recap() {
     second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(3);
     assert_eq!(setup.launches().len(), 2);
-    started_from_the_recap(&setup, None);
+    started_from_the_recap(
+        &setup,
+        None,
+        "switched this task from Codex to you (Claude Code)",
+    );
+    let system = flag(setup.launches().last().unwrap(), "--append-system-prompt").unwrap();
+    assert!(system.contains("Turn on Codex"));
+    assert!(system.contains("The Python kernel is new."));
     assert!(second.kinds("engine.claude.resume").is_empty());
 }
 
@@ -656,7 +663,7 @@ fn a_resume_in_another_mode_starts_from_the_recap() {
     assert_eq!(second.kinds("task.mode_changed").len(), 1);
     let launches = setup.launches();
     assert_eq!(launches.len(), 2, "{launches:?}");
-    started_from_the_recap(&setup, None);
+    started_from_the_recap(&setup, None, RECAP);
     let system = flag(&launches[1], "--append-system-prompt").unwrap();
     assert!(!system.contains(full), "{system}");
     let renewed = flag(&launches[1], "--session-id").unwrap();
@@ -697,7 +704,7 @@ fn a_secret_in_a_message_removes_the_transcripts_at_close_and_bars_resume() {
     second.call("harness_resume", turn("claude", "MARKER-NEXT"));
     second.finished(3);
     assert_eq!(setup.launches().len(), 2);
-    started_from_the_recap(&setup, None);
+    started_from_the_recap(&setup, None, RECAP);
 }
 
 /// The resumed process dies during its turn, before any usage of it is journaled: the
@@ -751,7 +758,7 @@ fn a_barred_task_left_open_loses_its_transcripts_when_it_reopens() {
             .all(|path| !path.ends_with(format!("{old}.jsonl"))),
         "{kept:?}"
     );
-    started_from_the_recap(&setup, None);
+    started_from_the_recap(&setup, None, RECAP);
 }
 
 /// The daemon dies as Claude Code starts, before the first prompt is sent, in a task whose

@@ -9,6 +9,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const MAX_CHECKPOINT_CHARS: usize = 96_000;
+pub(in crate::harness) const LIVE_KERNEL_NOTE: &str = "The Python kernel was not restarted.";
+pub(in crate::harness) const NEW_KERNEL_NOTE: &str =
+    "The Python kernel is new. Inspect its state before relying on earlier variables.";
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -201,6 +204,26 @@ pub(super) fn checkpoint(events: &[Event]) -> String {
     }
 }
 
+/// Before the first turn on a different engine, use exactly the budgeted handoff.
+pub(in crate::harness) fn pending_engine_handoff(events: &[Event]) -> Option<&str> {
+    let last = events.iter().rev().find(|e| {
+        matches!(
+            e.kind.as_str(),
+            "task.engine_changed"
+                | "task.reopened"
+                | "turn.started"
+                | "checkpoint.restored"
+                | "task.rebased"
+        )
+    })?;
+    if !matches!(last.kind.as_str(), "task.engine_changed" | "task.reopened")
+        || last.payload["portable"] != true
+    {
+        return None;
+    }
+    last.payload["recap"].as_str()
+}
+
 pub(super) fn latest_compaction(events: &[Event]) -> Option<&Event> {
     let edits = TurnEdits::read(events);
     events
@@ -287,8 +310,18 @@ pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String
                 Some(json!({"seq":event.seq,"tool":p,"result":result,
                     "outcome":if result.is_some(){"recorded; do not replay"}else{"unknown: inspect effects; do not replay"}}))
             }
+            "task.engine_changed" => {
+                let mut detail = p.clone();
+                if let Some(fields) = detail.as_object_mut() {
+                    fields.remove("recap");
+                }
+                Some(json!({"seq":event.seq,"kind":event.kind,"detail":detail}))
+            }
+            "checkpoint.created" if p["changes"].is_array() => {
+                Some(json!({"seq":event.seq,"kind":event.kind,"changes":p["changes"]}))
+            }
             "checkpoint.restored"
-            | "task.engine_changed"
+            | "task.rebased"
             | "turn.failed"
             | "turn.interrupted"
             | "runtime.compacted"
