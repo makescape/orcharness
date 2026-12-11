@@ -39,6 +39,22 @@ const version = /^\s*version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(root, 'Car
 if (!version) throw new Error('version introuvable dans Cargo.toml ([workspace.package])')
 const target = /^host: (.+)$/m.exec(run(['rustc', '-vV']))?.[1]
 if (!target) throw new Error('cible de rustc introuvable')
+const windows = target.includes('windows')
+const suffix = windows ? '.exe' : ''
+const bridgeExecutable = `orcharness-kernel-claude-sdk${suffix}`
+
+const sdkDir = resolve(option('--sdk') ?? join(root, 'kernel/claude-sdk', 'dist'))
+const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
+if (sdkManifest.harnessVersion !== version) throw new Error(`the Claude SDK bridge was built for ${sdkManifest.harnessVersion}, not ${version}: build it again (cd kernel/claude-sdk && bun run build)`)
+if (sdkManifest.target !== target) throw new Error(`the Claude SDK bridge in ${sdkDir} targets ${sdkManifest.target}, not ${target}: build it again (cd kernel/claude-sdk && bun run build)`)
+const sdk = join(sdkDir, sdkManifest.executable)
+// The bridge must speak this harness's protocol. Check its metadata before building the daemon.
+const protocol = rustProtocol(readFileSync(join(root, 'kernel/engine-claude/src/sdk.rs'), 'utf8'))
+const bridgeMetadata = join(sdkDir, METADATA)
+if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} missing: build the bridge again (cd kernel/claude-sdk && bun run build)`)
+const sdkMetadata = checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest, protocol)
+if (sha256(sdk) !== sdkMetadata.sha256) throw new Error(`${sdk} does not match ${METADATA}: build the bridge again`)
+
 const revision = run(['git', 'rev-parse', '--short=7', 'HEAD'])
 // A build from uncommitted sources says so, with the time: two of them never share an id.
 const dirty = run(['git', 'status', '--porcelain', '--untracked-files=no']) !== ''
@@ -48,7 +64,7 @@ const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 const programs: [string, string][] = [['orcharness-kernel-host', 'orcharness-kerneld']]
 if (target.includes('linux')) programs.push(['orcharness-bash', 'orcharness-bash'])
 const binaries = new Set(programs.map(([, program]) => program))
-const builderHome = (target.includes('windows') ? process.env.USERPROFILE : undefined) || process.env.HOME
+const builderHome = (windows ? process.env.USERPROFILE : undefined) || process.env.HOME
 const buildEnv: Record<string, string> = { ORCHARNESS_KERNEL_BUILD_ID: buildId }
 if (builderHome) {
   const flags = process.env.CARGO_ENCODED_RUSTFLAGS ??
@@ -74,18 +90,6 @@ if (new Set(executables.map(([, name]) => name)).size !== binaries.size || execu
   throw new Error(`cargo did not report one executable for each of ${[...binaries].join(', ')}`)
 }
 
-const sdkDir = resolve(option('--sdk') ?? join(root, 'kernel/claude-sdk', 'dist'))
-const sdkManifest = JSON.parse(readFileSync(join(sdkDir, 'manifest.json'), 'utf8')) as { harnessVersion: string; target: string; executable: string; sha256: string; sdkVersion: string; protocolVersion?: number }
-if (sdkManifest.harnessVersion !== version) throw new Error(`the Claude SDK bridge was built for ${sdkManifest.harnessVersion}, not ${version}: build it again (cd kernel/claude-sdk && bun run build)`)
-if (sdkManifest.target !== target) throw new Error(`the Claude SDK bridge in ${sdkDir} targets ${sdkManifest.target}, not ${target}: build it again (cd kernel/claude-sdk && bun run build)`)
-const sdk = join(sdkDir, sdkManifest.executable)
-// Never a bridge of another protocol than this harness's: the host would pass it over. The
-// metadata is read once and what is checked is what ships; the binary is checked as copied.
-const protocol = rustProtocol(readFileSync(join(root, 'kernel/engine-claude/src/sdk.rs'), 'utf8'))
-const bridgeMetadata = join(sdkDir, METADATA)
-if (!existsSync(bridgeMetadata)) throw new Error(`${bridgeMetadata} missing: build the bridge again (cd kernel/claude-sdk && bun run build)`)
-const sdkMetadata = checkBridge(JSON.parse(readFileSync(bridgeMetadata, 'utf8')), sdkManifest, protocol)
-
 const id = 'orcharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
 const name = `${id}-${buildId}-${target}`
@@ -94,12 +98,11 @@ const staging = join(out, `.${name}.part`)
 rmSync(staging, { recursive: true, force: true })
 mkdirSync(join(staging, 'bin'), { recursive: true })
 
-const windows = target.includes('windows')
-const suffix = windows ? '.exe' : ''
 const program = `bin/orcharness-kerneld${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
 const packagedPrograms = executables.map(([source, name]) => [source, `bin/${name}${suffix}`] as const)
-for (const [source, path] of [...packagedPrograms, [sdk, `bin/orcharness-kernel-claude-sdk${suffix}`] as const]) {
+const bridgePath = `bin/${bridgeExecutable}`
+for (const [source, path] of [...packagedPrograms, [sdk, bridgePath] as const]) {
   if (builderHome && readFileSync(source).includes(builderHome)) {
     throw new Error(`${path} still contains the builder's home directory`)
   }
@@ -108,12 +111,12 @@ for (const [source, path] of [...packagedPrograms, [sdk, `bin/orcharness-kernel-
   chmodSync(destination, 0o755)
   files[path] = { sha256: sha256(destination), executable: true }
 }
-const shippedBridge = files[`bin/orcharness-kernel-claude-sdk${suffix}`].sha256
+const shippedBridge = files[bridgePath].sha256
 if (shippedBridge !== sdkMetadata.sha256) throw new Error(`${sdk} matches neither its ${METADATA} nor its manifest.json: build it again`)
 // Beside the bridge, as the host reads it (`sdk.rs`): the metadata checked above.
 {
   const destination = join(staging, 'bin', METADATA)
-  writeFileSync(destination, `${JSON.stringify({ ...sdkMetadata, executable: `orcharness-kernel-claude-sdk${suffix}` }, null, 2)}\n`)
+  writeFileSync(destination, `${JSON.stringify({ ...sdkMetadata, executable: bridgeExecutable }, null, 2)}\n`)
   chmodSync(destination, 0o644)
   files[`bin/${METADATA}`] = { sha256: sha256(destination), executable: false }
 }
