@@ -66,9 +66,9 @@ starts with provider defaults.
 The client can send `systemDigest` beside the selected ID to bind that exact
 installed revision. The revision is verified and needs its own project trust
 decision. An unavailable or revoked revision is refused. The host advertises
-`systemsProtocol: 1` only when the capability
-is enabled. An older host therefore cannot silently start a system session
-with provider defaults.
+`systemsProtocol: 1` and `systemDigestProtocol: 1` when orchestration systems
+are enabled. Clients check `systemDigestProtocol` before sending an exact
+revision. Older hosts may still accept the current revision by ID.
 
 A system can disable the wake a finished background command brings (`kernel.jobs`).
 Coordination mail is removed: no question reaches a coordinator by mailbox. The host rejects native engines and machines
