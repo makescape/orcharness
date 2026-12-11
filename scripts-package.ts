@@ -48,11 +48,18 @@ const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 const programs: [string, string][] = [['orcharness-kernel-host', 'orcharness-kerneld']]
 if (target.includes('linux')) programs.push(['orcharness-bash', 'orcharness-bash'])
 const binaries = new Set(programs.map(([, program]) => program))
+const builderHome = (target.includes('windows') ? process.env.USERPROFILE : undefined) || process.env.HOME
+const buildEnv: Record<string, string> = { ORCHARNESS_KERNEL_BUILD_ID: buildId }
+if (builderHome) {
+  const flags = process.env.CARGO_ENCODED_RUSTFLAGS ??
+    (process.env.RUSTFLAGS ?? '').trim().split(/\s+/).join('\x1f')
+  buildEnv.CARGO_ENCODED_RUSTFLAGS = [flags, `--remap-path-prefix=${builderHome}=/build`].filter(Boolean).join('\x1f')
+}
 console.error(`[package] ${buildId} (${target}): ${[...binaries].join(', ')}`)
 const build = run(
   ['cargo', 'build', '--release', '--locked', '--target', target,
     ...programs.flatMap(([pkg, program]) => ['-p', pkg, '--bin', program]), '--message-format=json-render-diagnostics'],
-  { ORCHARNESS_KERNEL_BUILD_ID: buildId },
+  buildEnv,
 )
 const executables = build.split('\n')
   .filter(line => line.startsWith('{'))
@@ -93,6 +100,9 @@ const program = `bin/orcharness-kerneld${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
 const packagedPrograms = executables.map(([source, name]) => [source, `bin/${name}${suffix}`] as const)
 for (const [source, path] of [...packagedPrograms, [sdk, `bin/orcharness-kernel-claude-sdk${suffix}`] as const]) {
+  if (builderHome && readFileSync(source).includes(builderHome)) {
+    throw new Error(`${path} still contains the builder's home directory`)
+  }
   const destination = join(staging, path)
   copyFileSync(source, destination)
   chmodSync(destination, 0o755)
