@@ -36,13 +36,14 @@ version.
 Linux packages also include `bin/orcharness-bash` and its digest in `harness.json`. The Bash crate declares its own binary version.
 
 ```sh
-(cd kernel/claude-sdk && bun install --frozen-lockfile && bun run build)
+bun run --cwd kernel/claude-sdk build
 bun scripts-package.ts --archive
 ```
 
-`scripts-package.ts` builds `orcharness-kerneld` in release mode (`cargo build --release --locked`) for the host triple
-reported by `rustc -vV`, refuses a bridge built for another version or target or whose file does not match its
-manifest, and writes the folder `dist/packages/orcharness-<build id>-<target>/` (or under `--out <dir>`). With
+From the repository root, the first command installs the bridge's locked dependencies and builds it for the host.
+`scripts-package.ts` refuses a bridge built for another version or target or whose file does not match its manifest.
+It then builds `orcharness-kerneld` in release mode (`cargo build --release --locked`) for the host triple reported by
+`rustc -vV` and writes the folder `dist/packages/orcharness-<build id>-<target>/` (or under `--out <dir>`). With
 `--archive` it also writes the `.tar.gz` beside it and prints its path. `--sdk <dir>` takes the bridge from another
 folder. (`packages/harness-client` is something else: the generated TypeScript client of the RPC contract.)
 
@@ -130,6 +131,23 @@ downloads them (`orcli harness update`, and orcli's `install.sh`). Per target:
 orcli takes the newest stable release whose manifest speaks its RPC protocol, checks the archive against
 `SHA256SUMS` and every file against `harness.json`, then switches `harness/current`. Integrity rests on GitHub and
 HTTPS: there is no signature (owner decision of 10/12/2026; SHA-256 stays sound against quantum attacks).
+
+With a local tag and archives from the native builders, stage the installer assets without building, starting the
+daemon or contacting GitHub. Give `prepare` a new output directory and one archive per target.
+
+```sh
+bun scripts-release.ts prepare vX.Y.Z --out dist/release/prepared path/to/macos.tar.gz path/to/windows.tar.gz
+```
+
+The command checks the tag's build ID and RPC protocol, the launch configuration, the archive members and their
+SHA-256 digests before writing the release filenames above. The Windows manifest names the `.exe` binaries and
+launches the daemon with `--stdio`. The macOS manifest names the Unix binaries. Linux archives can be included in
+the same invocation and keep their existing filenames and layout.
+
+The two native archives must be produced on an Apple Silicon Mac and an x64 Windows machine, respectively. Before
+advertising either one, use the matching orcli package on a clean installation of that OS. Verify both installers'
+checksums, `orcli --version`, `orcli status` with the matching harness, and a real local turn. The preparation step
+checks the artifacts without running their binaries.
 
 ```sh
 bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]

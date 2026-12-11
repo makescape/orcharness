@@ -3,6 +3,7 @@
 // where orcli downloads them (`orcli harness update`).
 //
 //   bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]
+//   bun scripts-release.ts prepare vX.Y.Z --out <new-directory> <archive>...
 //
 // `publish` (by default the most recent `vX.Y.Z` tag) builds the host target's package from a clean
 // worktree of the tag, runs the package smoke test on it, adds archives built on other machines
@@ -12,12 +13,14 @@
 //   orcharness-kernel-<target>.json     its harness.json, so a client reads the RPC protocol first
 //   SHA256SUMS                        every asset above, merged with what the release already has
 //
-// Run it once per machine that builds a target: a second run on the same tag completes the
+// `prepare` checks and stages already built native archives without a build or a network call.
+// Run `publish` once per machine that builds a target: a second run on the same tag completes the
 // release, it never removes another target. `--dry-run` builds and checks, writes the assets under
 // `dist/release/<tag>/`, and changes nothing on GitHub.
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { METADATA } from './kernel/claude-sdk/scripts/bridge-metadata'
 
 export const REPOSITORY = 'makescape/orcharness'
 export const RELEASES = `https://github.com/${REPOSITORY}/releases/download/`
@@ -98,7 +101,7 @@ export function remoteTagCommit(lsRemote: string, tag: string): string | undefin
   return (refs.find(([, ref]) => ref === `refs/tags/${tag}^{}`) ?? refs.find(([, ref]) => ref === `refs/tags/${tag}`))?.[0]
 }
 
-function run(cmd: string[], options: Spawn = {}): string {
+function capture(cmd: string[], options: Spawn = {}): Buffer {
   const result = Bun.spawnSync(cmd, {
     cwd: options.cwd ?? root,
     env: { ...process.env, ...options.env },
@@ -109,7 +112,11 @@ function run(cmd: string[], options: Spawn = {}): string {
     const said = options.stderr === 'inherit' ? '' : `: ${result.stderr?.toString().trim()}`
     throw new Error(`${cmd.join(' ')} failed (code ${result.exitCode})${said}`)
   }
-  return result.stdout ? result.stdout.toString() : ''
+  return result.stdout ?? Buffer.alloc(0)
+}
+
+function run(cmd: string[], options: Spawn = {}): string {
+  return capture(cmd, options).toString()
 }
 
 function succeeds(cmd: string[], cwd = root): boolean {
@@ -124,22 +131,68 @@ function sha256(path: string): string {
   return new Bun.CryptoHasher('sha256').update(readFileSync(path)).digest('hex')
 }
 
-type Package = { archive: string; manifest: string; target: string; size: number }
+type Package = { archive: string; manifest: string; target: string; size: number; digest: string }
 
-/** A package archive built from the tag's commit: its manifest says so. */
-function readPackage(archive: string, build: string): Package {
-  const size = statSync(archive).size
-  if (size <= 0 || size > ARCHIVE_LIMIT) throw new Error(`${archive}: invalid size`)
+/** Verify the embedded manifest and its payload before computing release checksums. */
+function readPackage(archive: string, build: string, protocol: number): Package {
+  const stat = statSync(archive)
+  if (!stat.isFile() || stat.size <= 0 || stat.size > ARCHIVE_LIMIT) throw new Error(`${archive}: invalid archive`)
+  const digest = sha256(archive)
   // Relative names: a GNU tar reads a drive letter as a remote host.
-  const manifest = run(['tar', '-xzOf', basename(archive), 'harness.json'], { cwd: dirname(archive) })
-  const read = JSON.parse(manifest) as { id?: string; format?: number; version?: string; target?: string; rpcProtocol?: number }
-  if (read.id !== 'orcharness' || read.format !== 1 || typeof read.target !== 'string' || typeof read.rpcProtocol !== 'number') {
-    throw new Error(`${archive}: not a orcharness package`)
+  const tar = (flags: string, ...paths: string[]) => capture(['tar', flags, basename(archive), ...paths], { cwd: dirname(archive) })
+  const manifest = tar('-xzOf', 'harness.json').toString('utf8')
+  const read = JSON.parse(manifest) as {
+    id?: string; format?: number; version?: string; target?: string; rpcProtocol?: number
+    launch?: { protocol?: number; program?: string; args?: string[] }
+    files?: Record<string, { sha256: string; executable: boolean }>
+  } | null
+  if (read?.id !== 'orcharness' || read.format !== 1 || typeof read.target !== 'string' || !/^\w+(?:-\w+)+$/.test(read.target)) {
+    throw new Error(`${archive}: invalid Orcharness manifest`)
   }
   if (read.version !== build) {
     throw new Error(`${archive} announces ${read.version}, the tag is ${build}: build it again from a clean tree of the tag`)
   }
-  return { archive, manifest, target: read.target, size }
+  if (read.rpcProtocol !== protocol) {
+    throw new Error(`${archive}: RPC protocol ${read.rpcProtocol} does not match the tag's protocol ${protocol}`)
+  }
+
+  const target = read.target
+  const windows = target.includes('windows')
+  const suffix = windows ? '.exe' : ''
+  const program = `bin/orcharness-kerneld${suffix}`
+  const args = read.launch?.args ?? []
+  const expectedArgs = windows ? ['--stdio'] : []
+  if (read.launch?.protocol !== 1 || read.launch.program !== program || !Array.isArray(args) ||
+      args.length !== expectedArgs.length || args.some((arg, index) => arg !== expectedArgs[index])) {
+    throw new Error(`${archive}: invalid launch configuration for ${target}`)
+  }
+
+  const expectedFiles: Record<string, boolean> = {
+    [program]: true,
+    [`bin/orcharness-kernel-claude-sdk${suffix}`]: true,
+    [`bin/${METADATA}`]: false,
+    LICENSE: false,
+    NOTICE: false,
+    'LICENSE.models-dev': false,
+  }
+  const files = read.files ?? {}
+  // The first Orcharness release did not ship the Bash harness.
+  if (target.includes('linux') && Object.hasOwn(files, 'bin/orcharness-bash')) expectedFiles['bin/orcharness-bash'] = true
+  const paths = Object.keys(expectedFiles)
+  const entries = tar('-tzf').toString('utf8').trimEnd().split(/\r?\n/).sort()
+  if (Object.keys(files).length !== paths.length || entries.join('\n') !== ['harness.json', ...paths].sort().join('\n')) {
+    throw new Error(`${archive}: files do not match the package layout for ${target}`)
+  }
+  for (const path of paths) {
+    const entry = files[path]
+    if (entry?.executable !== expectedFiles[path] || typeof entry.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+      throw new Error(`${archive}: invalid manifest entry for ${path}`)
+    }
+    if (new Bun.CryptoHasher('sha256').update(tar('-xzOf', path)).digest('hex') !== entry.sha256) {
+      throw new Error(`${archive}: SHA-256 mismatch for ${path}`)
+    }
+  }
+  return { archive, manifest, target, size: stat.size, digest }
 }
 
 function tagCommit(tag: string): string {
@@ -148,6 +201,13 @@ function tagCommit(tag: string): string {
     throw new Error(`tag ${tag} not found here (git fetch --tags?)`)
   }
   return run(['git', 'rev-parse', `${tag}^{commit}`]).trim()
+}
+
+function tagProtocol(commit: string): number {
+  const contract = run(['git', 'show', `${commit}:packages/harness-client/src/contract.ts`])
+  const protocol = /^export const PROTOCOL_VERSION = (\d+);$/m.exec(contract)?.[1]
+  if (!protocol) throw new Error(`${commit}: RPC protocol not found in the generated contract`)
+  return Number(protocol)
 }
 
 function stableTags(): string[] {
@@ -172,7 +232,7 @@ function hostTarget(): string {
 }
 
 /** The host target's package, built and smoke-tested from a clean worktree of `commit`. */
-function buildHost(commit: string, build: string, work: string, out: string): Package {
+function buildHost(commit: string, build: string, protocol: number, work: string, out: string): Package {
   const tree = join(work, 'tree')
   run(['git', 'worktree', 'add', '--quiet', '--detach', tree, commit])
   try {
@@ -185,7 +245,7 @@ function buildHost(commit: string, build: string, work: string, out: string): Pa
       .pop()
     if (!archive || !existsSync(archive)) throw new Error('scripts-package.ts gave no archive')
     if (basename(archive).includes('.dirty')) throw new Error(`${archive}: a .dirty build is refused`)
-    const built = readPackage(archive, build)
+    const built = readPackage(archive, build, protocol)
     say(`smoke test of ${basename(archive)}`)
     // On Linux a test binary confines through the launcher beside `target/debug/deps`, which a
     // fresh worktree has not built yet.
@@ -201,6 +261,50 @@ function buildHost(commit: string, build: string, work: string, out: string): Pa
     // Its `target/` goes with it; a failure here must not hide the build's own error.
     if (!succeeds(['git', 'worktree', 'remove', '--force', tree])) say(`worktree ${tree} not removed: git worktree prune`)
   }
+}
+
+/** Stage the exact archive, its embedded manifest and the checksums clients consume. */
+function writeAssets(packages: Package[], out: string, existingSums: string): string[] {
+  const assets: string[] = []
+  const digests: Record<string, string> = {}
+  for (const pkg of packages) {
+    const names = assetNames(pkg.target)
+    const archive = join(out, names.archive)
+    const manifest = join(out, names.manifest)
+    copyFileSync(pkg.archive, archive)
+    if (sha256(archive) !== pkg.digest) throw new Error(`${pkg.archive}: archive changed while preparing the release`)
+    writeFileSync(manifest, pkg.manifest)
+    assets.push(archive, manifest)
+    digests[names.archive] = pkg.digest
+    digests[names.manifest] = sha256(manifest)
+    say(`${pkg.target}: ${pkg.size} bytes, sha256 ${pkg.digest}`)
+  }
+  const sums = join(out, SUMS)
+  writeFileSync(sums, mergeSums(existingSums, digests))
+  return [...assets, sums]
+}
+
+function prepare([tag, flag, directory, ...archives]: string[]) {
+  if (!tag || flag !== '--out' || !directory || archives.length === 0) {
+    throw new Error('usage: bun scripts-release.ts prepare vX.Y.Z --out <new-directory> <archive>...')
+  }
+  const commit = tagCommit(tag)
+  const build = `${tag.slice(1)}+${commit.slice(0, 7)}`
+  const protocol = tagProtocol(commit)
+  const packages = archives.map(archive => readPackage(resolve(archive), build, protocol))
+  const targets = packages.map(pkg => pkg.target)
+  if (new Set(targets).size !== targets.length) throw new Error(`two archives for one target: ${targets.join(', ')}`)
+
+  const out = resolve(directory)
+  mkdirSync(dirname(out), { recursive: true })
+  mkdirSync(out)
+  try {
+    writeAssets(packages, out, '')
+  } catch (error) {
+    rmSync(out, { recursive: true, force: true })
+    throw error
+  }
+  say(`release assets prepared in ${out}`)
 }
 
 function gh(args: string[], options: Spawn = {}): string {
@@ -267,7 +371,8 @@ async function publish(args: string[], dryRun: boolean) {
   }
 
   // Before any build: an archive of another build stops here.
-  const added = adds.map(archive => readPackage(archive, build))
+  const protocol = tagProtocol(commit)
+  const added = adds.map(archive => readPackage(archive, build, protocol))
   const targets = [hostTarget(), ...added.map(pkg => pkg.target)]
   if (new Set(targets).size !== targets.length) throw new Error(`two archives for one target: ${targets.join(', ')}`)
 
@@ -275,24 +380,8 @@ async function publish(args: string[], dryRun: boolean) {
   const work = mkdtempSync(join(tmpdir(), `orcharness-release-${tag}-`))
   try {
     mkdirSync(out, { recursive: true })
-    const packages = [buildHost(commit, build, work, out), ...added]
-    const assets: string[] = []
-    const digests: Record<string, string> = {}
-    for (const pkg of packages) {
-      const names = assetNames(pkg.target)
-      const archive = join(out, names.archive)
-      const manifest = join(out, names.manifest)
-      copyFileSync(pkg.archive, archive)
-      writeFileSync(manifest, pkg.manifest)
-      for (const asset of [archive, manifest]) {
-        assets.push(asset)
-        digests[basename(asset)] = sha256(asset)
-      }
-      say(`${pkg.target}: ${pkg.size} bytes, sha256 ${digests[names.archive]}`)
-    }
-    const sums = join(out, SUMS)
-    writeFileSync(sums, mergeSums(dryRun ? '' : publishedSums(tag, work), digests))
-    assets.push(sums)
+    const packages = [buildHost(commit, build, protocol, work, out), ...added]
+    const assets = writeAssets(packages, out, dryRun ? '' : publishedSums(tag, work))
     if (dryRun) {
       say(`dry run: release ${tag} of ${REPOSITORY} not sent; assets in ${out}`)
       return
@@ -306,10 +395,11 @@ async function publish(args: string[], dryRun: boolean) {
 }
 
 export async function main(argv: string[]) {
+  if (argv[0] === 'prepare') return prepare(argv.slice(1))
   const dryRun = argv.includes('--dry-run')
   const [command, ...rest] = argv.filter(arg => arg !== '--dry-run')
   if (command === 'publish') return publish(rest, dryRun)
-  throw new Error('usage: bun scripts-release.ts publish [vX.Y.Z] [--add <archive>]... [--dry-run]')
+  throw new Error('usage: bun scripts-release.ts <publish|prepare> [options]')
 }
 
 if (import.meta.main) {
