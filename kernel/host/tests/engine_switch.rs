@@ -417,6 +417,9 @@ fn fresh_sessions_use_separately_trusted_system_revisions_from_one_catalog() {
         std::fs::create_dir(path).unwrap();
     }
     let daemon = Daemon::start(&setup);
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(status["systemsProtocol"], 1);
+    assert_eq!(status["systemDigestProtocol"], 1);
     let import = |version: &str, instructions: &str| {
         let manifest = json!({
             "schemaVersion": 1, "id": "mission", "version": version,

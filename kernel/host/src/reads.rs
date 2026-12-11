@@ -86,6 +86,9 @@ impl HarnessHost {
         match ready {
             Ok(ready) => {
                 let status = ready.harness.status();
+                let systems_protocol = (cfg!(feature = "orchestration")
+                    && ready.flags.on(Flag::OrchestrationSystems))
+                .then_some(1);
                 api::StatusView {
                     runtime_protocol: 1,
                     review_protocol: REVIEW_PROTOCOL,
@@ -125,9 +128,8 @@ impl HarnessHost {
                     session_metadata_protocol: 1,
                     idempotency_protocol: Some(1),
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
-                    systems_protocol: (cfg!(feature = "orchestration")
-                        && ready.flags.on(Flag::OrchestrationSystems))
-                    .then_some(1),
+                    systems_protocol,
+                    system_digest_protocol: systems_protocol,
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
                     engine_switch_protocol: Some(1),
@@ -179,6 +181,7 @@ impl HarnessHost {
                 idempotency_protocol: None,
                 plan_control_protocol: None,
                 systems_protocol: None,
+                system_digest_protocol: None,
                 goal_protocol: None,
                 prepare_protocol: None,
                 engine_switch_protocol: None,

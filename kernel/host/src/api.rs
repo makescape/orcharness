@@ -46,6 +46,9 @@ pub struct StatusView {
     pub plan_control_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub systems_protocol: Option<u32>,
+    /// Exact installed revisions selected by systemDigest at prepare and start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_digest_protocol: Option<u32>,
     /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_protocol: Option<u32>,
