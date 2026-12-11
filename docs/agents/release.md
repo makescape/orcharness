@@ -15,7 +15,12 @@ have uncommitted changes (`scripts-package.ts`). It is baked into `orcharness-ke
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
 report the same id.
 
-Packaging remaps the builder's home in Rust source paths and rejects a binary that still contains that home path.
+Packaging remaps the builder's home in Rust source paths, preserving explicit Rust flags from the environment.
+On Windows it maps both slash forms, strips the profile prefix from MSVC C and C++ source paths, and records
+only the PDB filename in the executable's debug directory. This covers native sources such as AWS-LC, which
+passes `__FILE__` to its error library. Cargo diagnostics containing the profile path are withheld on Windows.
+Every packaged executable is checked for the builder's home before copying. The Windows check also recognizes
+case and separator variants and UTF-16LE strings, and reports only the package member on failure.
 
 Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026; 0.2.5 is cut from `fe5039b` on the branch `release/0.2.5`, apart from the work then on `main`;
 0.2.6, 05/12/2026, from `main`, carries the Plan mode fix for Claude Code, DEV-TOAUTH-14; 0.2.7, the same day, lets Auto run clean web calls,

@@ -16,6 +16,7 @@ import { basename, join, resolve } from 'node:path'
 // Generated from `orcharness-rpc`, kept fresh by its test: the manifest announces what the daemon speaks.
 import { PROTOCOL_VERSION } from './packages/harness-client/src/contract'
 import { checkBridge, METADATA, rustProtocol } from './kernel/claude-sdk/scripts/bridge-metadata'
+import { containsBuilderHome, packageBuildFlags, windowsHomePattern } from './scripts-package-paths'
 
 const root = import.meta.dir
 const args = process.argv.slice(2)
@@ -27,8 +28,13 @@ const option = (name: string) => {
   return value
 }
 
-function run(cmd: string[], env: Record<string, string> = {}, cwd = root): string {
-  const result = Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: 'pipe', stderr: 'inherit' })
+function run(cmd: string[], env: Record<string, string> = {}, cwd = root, privatePath?: RegExp): string {
+  const result = Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env }, stdout: 'pipe', stderr: privatePath ? 'pipe' : 'inherit' })
+  if (privatePath && result.stderr) {
+    for (const line of result.stderr.toString().trimEnd().split('\n')) {
+      if (line && !privatePath.test(line)) console.error(line)
+    }
+  }
   if (result.exitCode !== 0) throw new Error(`${cmd.join(' ')} failed (code ${result.exitCode})`)
   return result.stdout.toString().trim()
 }
@@ -65,17 +71,16 @@ const programs: [string, string][] = [['orcharness-kernel-host', 'orcharness-ker
 if (target.includes('linux')) programs.push(['orcharness-bash', 'orcharness-bash'])
 const binaries = new Set(programs.map(([, program]) => program))
 const builderHome = (windows ? process.env.USERPROFILE : undefined) || process.env.HOME
-const buildEnv: Record<string, string> = { ORCHARNESS_KERNEL_BUILD_ID: buildId }
-if (builderHome) {
-  const flags = process.env.CARGO_ENCODED_RUSTFLAGS ??
-    (process.env.RUSTFLAGS ?? '').trim().split(/\s+/).join('\x1f')
-  buildEnv.CARGO_ENCODED_RUSTFLAGS = [flags, `--remap-path-prefix=${builderHome}=/build`].filter(Boolean).join('\x1f')
+const privatePath = windows && builderHome ? windowsHomePattern(builderHome) : undefined
+const buildEnv = {
+  ORCHARNESS_KERNEL_BUILD_ID: buildId,
+  ...(builderHome ? packageBuildFlags(target, builderHome, process.env) : {}),
 }
 console.error(`[package] ${buildId} (${target}): ${[...binaries].join(', ')}`)
 const build = run(
   ['cargo', 'build', '--release', '--locked', '--target', target,
     ...programs.flatMap(([pkg, program]) => ['-p', pkg, '--bin', program]), '--message-format=json-render-diagnostics'],
-  buildEnv,
+  buildEnv, root, privatePath,
 )
 const executables = build.split('\n')
   .filter(line => line.startsWith('{'))
@@ -103,7 +108,7 @@ const files: Record<string, { sha256: string; executable: boolean }> = {}
 const packagedPrograms = executables.map(([source, name]) => [source, `bin/${name}${suffix}`] as const)
 const bridgePath = `bin/${bridgeExecutable}`
 for (const [source, path] of [...packagedPrograms, [sdk, bridgePath] as const]) {
-  if (builderHome && readFileSync(source).includes(builderHome)) {
+  if (builderHome && containsBuilderHome(readFileSync(source), builderHome, privatePath)) {
     throw new Error(`${path} still contains the builder's home directory`)
   }
   const destination = join(staging, path)
