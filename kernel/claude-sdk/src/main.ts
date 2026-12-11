@@ -61,6 +61,8 @@ async function initialize() {
   }, arguments_ => callTool(plan, arguments_))
   planTool.disable()
   setPlanTool = enabled => {
+    // The MCP SDK sends a tool-list notification even when the requested state is already set.
+    if (planTool.enabled === enabled) return
     if (enabled) { planTool.enable(); kernelTools.add(planId) }
     else { planTool.disable(); kernelTools.delete(planId) }
   }
