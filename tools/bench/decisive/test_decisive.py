@@ -665,7 +665,7 @@ class TasksAndPlan(unittest.TestCase):
             for job, reward, meta in (
                 (base_job, "0", {"worktreeStatus": "failed", "workersEnabled": True}),
                 (base_job + "-c1", "1", {"worktreeStatus": "applied", "workersEnabled": False}),
-                (base_job + "-c2", "1", {"worktreeStatus": "applied", "workersEnabled": True}),
+                (base_job + "-c2", "1", {"worktreeStatus": "applied", "workersEnabled": True, "workers": 0}),
             ):
                 trial = jobs / job / "a__1"
                 trial.mkdir(parents=True)
@@ -681,7 +681,7 @@ class TasksAndPlan(unittest.TestCase):
                 rows.write(f"modif\t{arm}\t1\t{base_job}-c2\tstarted\n")
             self.assertEqual(decisive.missing_tasks(jobs, ["a"], [base_job, base_job + "-c1", base_job + "-c2"], settings), [])
             collected = decisive.collect(self.p, root)[("modif", arm)]["a"][1]
-            self.assertTrue(collected["success"])
+            self.assertTrue(collected["success"], "a valid worker-enabled run can stay solo")
             self.assertEqual(collected["usd"], 3.0)
             self.assertEqual(len(collected["attempts"]), 3)
 

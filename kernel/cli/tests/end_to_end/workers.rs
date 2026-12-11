@@ -393,6 +393,40 @@ fn a_coordinator_starts_two_workers_waits_for_them_and_reads_their_diffs() {
     assert!(!at.repo.join("w1.txt").exists());
     assert!(at.gate.cards().is_empty(), "Auto: no card");
 
+    let mut integrate = String::from("import subprocess\n");
+    for (n, id) in ["coord-1-w1", "coord-1-w2"].into_iter().enumerate() {
+        let created = &kinds(&at.harness, id, "task.created")[0];
+        let checkpoint = &kinds(&at.harness, id, "checkpoint.created")[0];
+        integrate.push_str(&format!(
+            "patch_{n} = subprocess.check_output(['git', 'diff', {}, {}])\n",
+            created["base"], checkpoint["commit"]
+        ));
+        integrate.push_str(&format!(
+            "subprocess.run(['git', 'apply'], input=patch_{n}, check=True)\n"
+        ));
+    }
+    integrate.push_str(
+        "from pathlib import Path\nassert Path('w1.txt').read_text() + Path('w2.txt').read_text() == 'un\\ndeux\\n'",
+    );
+    let mut join = ScriptedEngine::new(vec![tool(
+        "integrate",
+        "run_code",
+        json!({"code": integrate}),
+    )]);
+    let joined = at
+        .harness
+        .run_turn(&mut task, "Integrate both worker diffs", &mut join)
+        .unwrap();
+    assert_eq!(joined.denied, 0, "{:?}", joined.messages);
+    let final_checkpoint = kinds(&at.harness, "coord-1", "checkpoint.created");
+    let commit = final_checkpoint.last().unwrap()["commit"].as_str().unwrap();
+    assert_eq!(git(&at.repo, &["show", &format!("{commit}:w1.txt")]), "un");
+    assert_eq!(
+        git(&at.repo, &["show", &format!("{commit}:w2.txt")]),
+        "deux"
+    );
+    assert_eq!(git(&at.repo, &["status", "--porcelain"]), "");
+
     // Depth 1: a worker never starts workers, reopened after a restart included.
     for id in ["coord-1-w1", "coord-1-w2"] {
         at.workers.stop(id);

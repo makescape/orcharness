@@ -188,6 +188,25 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
     let socket = trial.0.join("data/orcharness-kerneld.sock");
     let task = "test-bash-rpc";
     let model = "claude-fake-rpc";
+    assert_eq!(rpc.call("harness_status", json!({}))["workersProtocol"], 0);
+    for method in ["harness_prepare", "harness_start", "harness_resume"] {
+        let refused = rpc.reply(method, json!({
+            "taskId": task, "repo": project, "engine": "claude-bash", "placement": "folder",
+            "permissionMode": "full", "consigne": "Write first.txt", "model": model, "workers": true
+        }));
+        assert!(
+            refused["error"]
+                .to_string()
+                .contains("Writing workers are unavailable"),
+            "{refused}"
+        );
+    }
+    assert!(!project.join("first.txt").exists());
+    let absent = rpc.reply("harness_transcript", json!({"taskId": task}));
+    assert!(
+        absent["error"].to_string().contains("Unknown Bash session"),
+        "{absent}"
+    );
     let started = rpc.call(
         "harness_start",
         json!({

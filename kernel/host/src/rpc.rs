@@ -471,7 +471,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 #[serde(default)]
                 instance: Option<String>,
                 #[serde(default)]
-                workers: bool,
+                workers: Option<bool>,
                 #[serde(flatten)]
                 turn: TurnFields,
             }
@@ -505,6 +505,14 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let engine = host.engine_named(&engine)?;
             let instance = instance_id(call.instance.as_deref())?;
             let turn = call.turn.into_turn()?;
+            let workers = match call.workers {
+                Some(workers) => workers,
+                None => host
+                    .ready_ref()?
+                    .harness
+                    .workers_enabled(&task)
+                    .map_err(|error| error.to_string())?,
+            };
             if let Some(identity) = identity {
                 host.resume_keyed(
                     task.clone(),
@@ -512,14 +520,14 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                     account,
                     instance,
                     turn,
-                    call.workers,
+                    workers,
                     Some(&identity),
                 )?;
                 let (response, _) = previous_resume(host, &task, &identity)?
                     .ok_or("resume admission missing from the journal")?;
                 Ok(response)
             } else {
-                json(host.resume(task, engine, account, instance, turn, call.workers)?)
+                json(host.resume(task, engine, account, instance, turn, workers)?)
             }
         }
         "harness_send" => {
@@ -845,6 +853,10 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
         "harness_transcript" => {
             let call: TaskCall = args(params)?;
             json(host.transcript(&task_id(&call.task_id)?)?)
+        }
+        "harness_workers" => {
+            let call: TaskCall = args(params)?;
+            json(host.worker_sessions(&task_id(&call.task_id)?)?)
         }
         "harness_changes" => {
             let call: TaskCall = args(params)?;
@@ -1348,6 +1360,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_folder_kind"
         | "harness_catalog"
         | "harness_transcript"
+        | "harness_workers"
         | "harness_sessions"
         | "harness_changes"
         | "harness_read_file"
@@ -3261,6 +3274,56 @@ Body.
             .as_str()
             .unwrap()
             .contains("resume"));
+    }
+
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn workers_rpc_reports_saved_opt_in_and_the_same_closed_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let ready = host.ready_ref().unwrap();
+        let journal = ready.harness.journal();
+        let parent = "desk-workers";
+        journal
+            .append(parent, None, "task.created", json!({}))
+            .unwrap();
+        assert_eq!(
+            dispatch(&host, "harness_status", json!({})).unwrap()["workersProtocol"],
+            1
+        );
+        assert_eq!(
+            dispatch(&host, "harness_workers", json!({"taskId":parent})).unwrap(),
+            json!({"enabled":false, "workers":[], "plan":null})
+        );
+        ready.harness.record_workers_enabled(parent, true).unwrap();
+        for (task, terminal) in [
+            ("desk-workers-w1", "turn.finished"),
+            ("desk-workers-w2", "turn.interrupted"),
+        ] {
+            journal
+                .append(
+                    parent,
+                    Some(1),
+                    "worker.spawned",
+                    json!({"task":task,"title":task,"engine":"codex"}),
+                )
+                .unwrap();
+            journal
+                .append(
+                    task,
+                    None,
+                    "task.created",
+                    json!({"worktree":"/project/worker","worker":{"coordinator":parent}}),
+                )
+                .unwrap();
+            journal.append(task, Some(1), terminal, json!({})).unwrap();
+        }
+        let reply = dispatch(&host, "harness_workers", json!({"taskId":parent})).unwrap();
+        assert_eq!(reply["enabled"], true);
+        assert_eq!(reply["workers"][0]["state"], "done");
+        assert_eq!(reply["workers"][1]["state"], "interrupted");
+        assert_eq!(reply["workers"][1]["taskId"], "desk-workers-w2");
+        assert_eq!(reply["workers"][1]["worktree"], "/project/worker");
     }
 
     #[cfg(feature = "orchestration")]

@@ -111,6 +111,9 @@ impl HarnessHost {
                         codex_checklist_protocol: 1,
                         agent_interrupt_protocol: 1,
                     },
+                    workers: orcharness_rpc::session::WorkerCapabilities {
+                        workers_protocol: u32::from(cfg!(feature = "orchestration")),
+                    },
                     turn_edit_protocol: 1,
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                     session_metadata_protocol: 1,
@@ -156,6 +159,9 @@ impl HarnessHost {
                 agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,
                     agent_interrupt_protocol: 1,
+                },
+                workers: orcharness_rpc::session::WorkerCapabilities {
+                    workers_protocol: 0,
                 },
                 turn_edit_protocol: 1,
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),

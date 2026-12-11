@@ -1173,6 +1173,13 @@ fn run(
         .workers
         .take()
         .is_some_and(|workers| task.set_workers(workers));
+    if let Err(error) = harness.record_workers_enabled(&spec.task_id, workers) {
+        let _ = harness.close_task(task);
+        return shared.set(
+            state_after_engine_failure(spec.origin),
+            Some(error.to_string()),
+        );
+    }
     // What the project declares (skills, MCP servers, agents) waits for the user's word,
     // asked by a card: no engine starts before the answer.
     // Then the skills, MCP servers and declared agents, the project's only once trusted:

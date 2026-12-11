@@ -32,6 +32,21 @@ changes, a new required parameter, a change of the envelope or of the event fram
 older peer can ignore, keeps it; the host then announces the feature with its own number in `harness_status`
 (`steerProtocol`, `prepareProtocol`...). The history of each raise is written above the constant.
 
+## Writing workers
+
+`harness_status.workersProtocol: 1` advertises the worker session contract.
+Zero or an absent field means writing workers are unavailable. Kernel accepts
+`workers: true` on an eligible coordinator's `harness_start` or `harness_prepare`.
+Use an isolated Git worktree and a supported Kernel engine. On `harness_resume`,
+omitting `workers` reuses the saved setting. Bash rejects an explicit request
+for workers before starting a turn.
+
+`harness_workers { taskId }` reads the coordinator's saved opt-in, child task
+IDs, last known states and available worktree or checkpoint references. A
+completed child turn reports progress. Check the combined coordinator change
+before applying it. Use the existing transcript, resume and stop requests
+on the child ID and `harness_plan_control` on the coordinator ID.
+
 ## TypeScript
 
 [`packages/harness-client/src/contract.ts`](../packages/harness-client/src/contract.ts) is generated from these types

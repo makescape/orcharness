@@ -158,6 +158,108 @@ impl Drop for Held<'_> {
 
 impl HarnessHost {
     #[cfg(feature = "orchestration")]
+    pub fn worker_sessions(
+        &self,
+        task_id: &str,
+    ) -> Result<orcharness_rpc::session::WorkerSessions, String> {
+        use orcharness_kernel_core::harness::{worker_status, WorkerSource, WorkerStep};
+        use orcharness_rpc::session::{WorkerSession, WorkerSessions};
+
+        let ready = self.ready_ref()?;
+        let harness = &ready.harness;
+        let events = harness
+            .journal()
+            .task_events(task_id)
+            .map_err(|error| error.to_string())?;
+        if !events.iter().any(|event| event.kind == "task.created") {
+            return Err("The coordinator is missing from the journal".into());
+        }
+        let plan = events
+            .iter()
+            .any(|event| event.kind == "plan.declared")
+            .then(|| self.plan_state(task_id))
+            .transpose()?;
+        let records = harness
+            .workers_of(task_id)
+            .map_err(|error| error.to_string())?;
+        let source = self.host_workers(None)?;
+        let questions = ready.approver.waiting_questions();
+        let mut workers = Vec::with_capacity(records.len());
+        for record in records {
+            let events = harness
+                .journal()
+                .task_events(&record.task)
+                .map_err(|error| error.to_string())?;
+            let status = worker_status(&record, &events, &source.state(&record.task));
+            let latest_turn = events.iter().rev().find(|event| {
+                matches!(
+                    event.kind.as_str(),
+                    "turn.started" | "turn.finished" | "turn.failed" | "turn.interrupted"
+                )
+            });
+            let question = questions
+                .iter()
+                .find(|question| question.task_id == record.task);
+            let (state, detail) = if question.is_some() {
+                ("waiting_for_user", None)
+            } else {
+                match status.step {
+                    WorkerStep::Working if status.turn == 0 => ("starting", None),
+                    WorkerStep::Working => ("working", None),
+                    WorkerStep::Queued { engine } => ("queued", Some(engine)),
+                    WorkerStep::WaitingForUser { request } => ("waiting_for_user", Some(request)),
+                    WorkerStep::Done => ("done", None),
+                    WorkerStep::Failed { error } => ("failed", Some(error)),
+                    WorkerStep::Closed { .. } => match latest_turn {
+                        Some(event) if event.kind == "turn.finished" => ("done", None),
+                        Some(event)
+                            if event.kind == "turn.failed"
+                                && event.payload["reason"] != "interrupted" =>
+                        {
+                            ("failed", event.payload["error"].as_str().map(str::to_owned))
+                        }
+                        _ => ("interrupted", None),
+                    },
+                }
+            };
+            workers.push(WorkerSession {
+                task_id: record.task,
+                title: record.title,
+                engine: record.engine,
+                state: state.into(),
+                detail,
+                worktree: events
+                    .iter()
+                    .find(|event| event.kind == "task.created")
+                    .and_then(|event| event.payload["worktree"].as_str())
+                    .map(str::to_owned),
+                checkpoint: events
+                    .iter()
+                    .rev()
+                    .filter(|event| {
+                        matches!(event.kind.as_str(), "checkpoint.created" | "task.rebased")
+                    })
+                    .find_map(|event| event.payload["commit"].as_str().map(str::to_owned)),
+            });
+        }
+        Ok(WorkerSessions {
+            enabled: harness
+                .workers_enabled(task_id)
+                .map_err(|error| error.to_string())?,
+            workers,
+            plan,
+        })
+    }
+
+    #[cfg(not(feature = "orchestration"))]
+    pub fn worker_sessions(
+        &self,
+        _task_id: &str,
+    ) -> Result<orcharness_rpc::session::WorkerSessions, String> {
+        Err("Writing workers are unavailable on this daemon".into())
+    }
+
+    #[cfg(feature = "orchestration")]
     pub fn plan_state(
         &self,
         task_id: &str,
@@ -577,6 +679,12 @@ impl HarnessHost {
         let account = engine_account(engine, Some(new.account.clone()));
         let bound = self.bind_instance(engine, new.instance, &account)?;
         let placement = workspace::confirmed(&ready.data_dir, new.repo, new.expected)?;
+        if new.workers {
+            require_workers(engine, placement == workspace::Placement::Worktree)?;
+            if permission_mode == PermissionMode::Plan {
+                return Err("Writing workers require Auto or Full access".into());
+            }
+        }
         let system = new
             .system
             .map(|id| ready.harness.bind_system(id))
@@ -794,7 +902,10 @@ impl HarnessHost {
             .harness
             .refuse_standby(&task_id)
             .map_err(|e| e.to_string())?;
-        let repo = created_repo(ready.harness.journal(), &task_id)?;
+        let (repo, worktree) = created_repo(ready.harness.journal(), &task_id)?;
+        if workers {
+            require_workers(engine, worktree)?;
+        }
         orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         if let Some(identity) = identity {
             let queue = crate::session::queue::Queue {
@@ -1487,12 +1598,22 @@ fn refuse_native_opencode(
     Ok(())
 }
 
-/// The repository of a task that can be resumed. A worker started in another project
+fn require_workers(engine: EngineChoice, coordinator_worktree: bool) -> Result<(), String> {
+    if !cfg!(feature = "orchestration") || engine.is_native() {
+        return Err("Writing workers are unavailable on this engine or daemon".into());
+    }
+    if !coordinator_worktree {
+        return Err("Writing workers require a coordinator's Git worktree".into());
+    }
+    Ok(())
+}
+
+/// The repository and eligibility of a task that can be resumed. A worker started in another project
 /// (a removed feature) never reopens: refused here, as `reopen_task` refuses it.
 fn created_repo(
     journal: &orcharness_kernel_store::journal::Journal,
     task_id: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     let created = journal
         .task_events(task_id)
         .map_err(|e| e.to_string())?
@@ -1502,10 +1623,15 @@ fn created_repo(
     if !created.payload["worker"]["project"].is_null() {
         return Err("a worker launched in another project no longer reopens".into());
     }
-    created.payload["repo"]
+    let repo = created.payload["repo"]
         .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("task {task_id} is missing from the journal"))
+        .ok_or_else(|| format!("task {task_id} is missing from the journal"))?;
+    let worktree = created.payload["worker"].is_null()
+        && created.payload["inPlace"] != true
+        && created.payload["worktree"]
+            .as_str()
+            .is_some_and(|path| path != repo);
+    Ok((PathBuf::from(repo), worktree))
 }
 
 #[cfg(test)]
