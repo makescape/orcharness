@@ -91,6 +91,19 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
         files.contains_key("bin/orcharness-kerneld") && files.contains_key(BRIDGE),
         "{manifest}"
     );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(files["bin/orcharness-bash"]["executable"], true);
+        let bash = root.join("bin/orcharness-bash");
+        for (flag, expected) in [
+            ("--harness-id", "orcharness-bash".to_owned()),
+            ("--rpc-protocol", manifest["rpcProtocol"].to_string()),
+        ] {
+            let reply = Command::new(&bash).arg(flag).output().unwrap();
+            assert!(reply.status.success(), "{bash:?} {flag}");
+            assert_eq!(String::from_utf8_lossy(&reply.stdout).trim(), expected);
+        }
+    }
     // The licence, the notice and the text of the one bundled file under another licence
     // travel with every copy; each is read and hashed with the others below.
     for notice in ["LICENSE", "NOTICE", "LICENSE.models-dev"] {
