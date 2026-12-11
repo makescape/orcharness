@@ -79,7 +79,7 @@ impl Rpc {
                 (Some("status"), Some("idle")) if started => return (event.clone(), answer),
                 (Some("entries"), _) => {
                     for entry in event["entries"].as_array().unwrap() {
-                        if entry["role"] == "assistant" {
+                        if entry["role"] == "assistant" && entry["content"][0]["type"] == "text" {
                             answer = Some(entry.clone());
                         }
                     }
@@ -147,7 +147,7 @@ fn start_daemon(scenario: Value) -> (TrialDirectory, Daemon, PathBuf, Rpc, Rpc) 
 #[test]
 fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
     let scenario = json!({
-        "steps": [{"command": "echo first > first.txt"}, {"text": "First turn done."}],
+        "steps": [{"command": "echo first > first.txt; echo first-tool-preview"}, {"text": "First turn done."}],
         "steps2": [
             {"command": "if test -f resumed.txt; then touch stopping && sleep 30 && touch too-late; else cat first.txt > resumed.txt; fi"},
             {"text": "Resumed turn done."}
@@ -168,6 +168,14 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
     let (idle, answer) = events.finish_turn(task);
     assert!(idle["error"].is_null(), "{idle}");
     assert_eq!(answer.unwrap()["content"][0]["text"], "First turn done.");
+    let first = rpc.call("harness_transcript", json!({"taskId": task}));
+    assert!(first.as_array().unwrap().iter().any(|entry| {
+        let block = &entry["content"][0];
+        block["type"] == "tool_result"
+            && block["output"]
+                .as_str()
+                .is_some_and(|text| text.contains("first-tool-preview"))
+    }));
 
     let continued = rpc.call(
         "harness_send",
@@ -221,6 +229,28 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let during = rpc.call("harness_transcript", json!({"taskId": task}));
+    let mut again = Rpc::connect(&socket).unwrap();
+    assert_eq!(
+        again.call("subscribe", Value::Null)["tasks"][0]["state"],
+        "running"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut transcript = during;
+    while !transcript
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["turn"] == 3 && entry["content"][0]["type"] == "tool_use")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the running tool did not reach the transcript"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        transcript = rpc.call("harness_transcript", json!({"taskId": task}));
+    }
+    drop(again);
     rpc.call("harness_stop", json!({"taskId": task}));
     let (_, answer) = events.finish_turn(task);
     assert!(
@@ -228,6 +258,12 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
         "stopped turn produced an answer: {answer:?}"
     );
     assert!(!project.join("too-late").exists());
+    let interrupted = rpc.call("harness_transcript", json!({"taskId": task}));
+    assert!(
+        interrupted.as_array().unwrap().iter().any(|entry| {
+            entry["turn"] == 3 && entry["content"][0]["kind"] == "turn.interrupted"
+        })
+    );
     rpc.call("harness_close", json!({"taskId": task}));
     rpc.call("server_shutdown", Value::Null);
 
@@ -369,4 +405,64 @@ fn plan_auto_and_yolo_enforce_their_project_and_network_permissions() {
             "{task}"
         );
     }
+}
+
+#[test]
+fn worktree_keeps_changes_separate_and_protects_git_and_local_secrets() {
+    let scenario = json!({"steps": [{"command": "test ! -s .env && \
+        ! (printf tamper >> .git) && printf 'changed\\n' > tracked.txt && \
+        printf 'new\\n' > added.txt"}, {"text": "Finished."}]});
+    let (_trial, _daemon, project, mut rpc, mut events) = start_daemon(scenario);
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&project)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(project.join(".env"), "LOCAL=fixture-secret\n").unwrap();
+    fs::write(project.join("tracked.txt"), "original\n").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "Initial",
+    ]);
+    let task = "worktree-diff";
+    rpc.call(
+        "harness_start",
+        json!({"taskId": task, "repo": project, "placement": "worktree",
+        "consigne": "Change tracked.txt and add a file", "permissionMode": "auto"}),
+    );
+    let (idle, _) = events.finish_turn(task);
+    assert!(idle["error"].is_null(), "{idle}");
+    assert_eq!(
+        fs::read_to_string(project.join("tracked.txt")).unwrap(),
+        "original\n"
+    );
+    assert!(!project.join("added.txt").exists());
+    let changes = rpc.call("harness_changes", json!({"taskId": task}));
+    let files = changes["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{changes}");
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == "tracked.txt" && file["add"] == 1 && file["del"] == 1)
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == "added.txt" && file["status"] == "A" && file["add"] == 1)
+    );
+    assert!(!changes.to_string().contains("fixture-secret"));
 }

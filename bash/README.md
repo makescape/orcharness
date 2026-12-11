@@ -6,7 +6,7 @@ built to be compared **on equal terms** with `orcharness-kernel` on Terminal-Ben
 - One tool exposed to the model: `bash`.
 - Behavior lives in files: `AGENTS.md` + `skills/<name>/SKILL.md` (loaded on demand).
 - Thin loop, JSONL journal, secrets never inside the sandbox (egress proxy).
-- Model: Claude through the subscription (the official `claude -p` CLI, PRD 05), or through the Anthropic API as a fallback.
+- Native sign-in through Claude Code, Codex or Grok. Claude also has a direct API fallback.
 
 ## Usage
 
@@ -20,23 +20,23 @@ The journal is a new file (never overwritten), and must be outside the workdir;
 by default `./orcharness-bash-<unix timestamp>-<pid>.jsonl`, or in the temporary folder when the current folder
 is inside the workdir. Its path is printed on stderr at startup.
 
-Options: `--backend claude|api` (see below), `--task-file` (the task read from a file, out of the process list),
+Options: `--backend claude|codex|grok|api` (see below), `--task-file` (the task read from a file, out of the process list),
 `--max-tool-calls` (bash commands run at most; the next one is not run and the run stops, code 3), `--model` (default `claude-opus-5-5`), `--max-tokens`, `--temperature` (api only), `--no-cache`,
 `--cache-ttl 5m|1h` (prompt cache lifetime, default `5m`, written in the journal's `start` line),
-`--effort <level>` (claude only, passed to `claude --effort`, refused with `--backend api`),
+`--effort <level>` (passed to the native engine, refused with `--backend api`),
 `--max-output-bytes` (bash output kept, head + tail), `--timeout` (default `async_after`, in seconds, default 120),
 `--max-timeout` (lifetime of a background command, and the cap of `async_after` with `--no-background`, default 600),
 `--no-background` (ablation: a command is killed at `async_after` instead of moving to the background),
 `--no-keep-outputs` (no full copy of cut outputs), `--no-view-media` (ablation: the model sees only `bash`),
 `--skills-dir` (default `<workdir>/skills`), `--base-url` (api only, default `$ANTHROPIC_BASE_URL`),
 `--sandbox bwrap|none|docker:<container>`, `--secret NAME=host1,host2`, `--allow-host host1,host2` (see below).
-Session (claude only, PRD 05, 03/12/2026): `--session-id <uuid>` (a session Claude Code keeps, instead of
-`--no-session-persistence`), `--resume <uuid>` (resumes it in a new process; excludes `--session-id`),
+Native sessions: `--session-id <uuid>` opens a session and `--resume <uuid>` continues it in a new process,
+using the same session journal directory for Codex and Grok.
 `--stop-file <path>` (the Stop: when the file appears, the running bash command is stopped with bwrap
 or Docker, the turn
 interrupted, background commands killed, a `stop` line with its delay journaled and the file removed;
-with it, a `tool_start` line (command and `description`) precedes each bash call), `--then <text>` (a second message in the same process, after the first turn).
-The transcript is Claude Code's (`~/.claude/projects/`): orcharness-bash keeps no memory.
+with it, a `tool_start` line (command and `description`) precedes each bash call), `--then <text>` (Claude only, a second message after the first turn).
+Claude Code keeps its native transcript in `~/.claude/projects/`.
 Fallback on refusal (claude only, PRD 05, decision of 03/12/2026): `--refusal-fallback` (off by default)
 lets Claude Code resume a refused answer on another model, kept for the session: the variable
 `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` is not set and `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1` is (Claude Code
@@ -66,13 +66,16 @@ The detailed trace of requests or tool results is optional.
 ### Use the Bash harness in orcli on Linux
 
 Point `ORCLI_BASH_HARNESS` at a local executable and choose `--harness bash`.
-The comparison uses Claude Code's existing login. Commands stay inside Bubblewrap.
+The comparison uses the installed engine's existing sign-in. Commands stay inside Bubblewrap.
 
 ```sh
 export ORCLI_BASH_HARNESS=/absolute/path/to/orcharness-bash
 orcli --harness bash --mode plan -p "Inspect this project and propose a plan"
 orcli --harness bash --mode auto
 orcli --harness bash --yolo
+orcli --harness bash --engine codex --mode auto
+orcli --harness bash --engine grok --mode auto
+orcli --harness bash doctor
 ```
 
 - **Plan** mounts the project read-only and blocks network access.
@@ -81,8 +84,12 @@ orcli --harness bash --yolo
 - **YOLO** allows project writes with the default network block and no approval cards.
   `--mode full` is the equivalent spelling.
 
-Orcli uses a dedicated Bash data directory. A Bash turn runs in the current folder
-and publishes its answer when the runner completes. For a comparison, use
+Orcli uses a dedicated Bash data directory. It receives command starts and bounded output previews
+when they are journaled and can read them again through the transcript after reconnecting. `--placement
+worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
+Bubblewrap masks existing `.env` files and mounts existing Git metadata read-only. Where the Linux user
+manager is available, a scope caps CPU, memory and tasks, and the sandbox's `/tmp` is capped at 1 GiB.
+For a comparison, use
 separate directories with identical starting files, prompts, models and effort.
 The [comparison bench](bench/README.md) defines the verifier and usage measurements.
 
@@ -167,7 +174,11 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   `ANTHROPIC_API_KEY` (`x-api-key`). The client follows no redirect and accepts an `http://` base only toward the
   local loopback.
 
-Codex is not implemented (PRD 06 if the bench justifies it).
+- `codex` uses the native app-server with the installed CLI's ChatGPT sign-in. Its dynamic Bash tool
+  runs in the harness, and its session directory stores the native thread.
+- `grok` uses the installed Grok CLI's OAuth sign-in and a structured response that selects either one
+  Bash action or a final answer. The harness keeps the conversation in its session directory. Each
+  inference uses a profile with no native tools, so an engine resume cannot rediscover them.
 
 `--sandbox docker:[<user>@]<container>` (bench): each command becomes
 `docker exec -i -e ORCHARNESS_BASH_EXEC=1 [-u <user>] -w <workdir> <container> timeout -s KILL <s> bash -c <command>`;

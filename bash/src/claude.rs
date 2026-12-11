@@ -324,7 +324,7 @@ fn mcp_answer(cfg: &Config, message: &Value) -> Value {
 /// `$ORCHARNESS_BASH_CLAUDE`, else `claude` in the PATH, made absolute from the
 /// harness's own directory: `claude` starts in the workdir, where a relative
 /// path (or a relative PATH entry) would name another program, given the token.
-fn program() -> std::io::Result<PathBuf> {
+pub(crate) fn program() -> std::io::Result<PathBuf> {
     let name = PathBuf::from(std::env::var_os("ORCHARNESS_BASH_CLAUDE").unwrap_or("claude".into()));
     if name.to_string_lossy().contains('/') {
         return std::path::absolute(&name);
@@ -810,6 +810,15 @@ impl Claude {
                     // cache usage), its `assistant` messages, then `message_delta`
                     // (final usage, stop reason), all merged in one request.
                     let event = &msg["event"];
+                    if checked
+                        && cfg.stop_file.is_some()
+                        && cfg.policy.secrets.is_empty()
+                        && self.token.is_empty()
+                        && event["type"] == "content_block_delta"
+                        && event["delta"]["type"] == "text_delta"
+                    {
+                        h.write(json!({"role": "text_delta", "text": event["delta"]["text"]}))?;
+                    }
                     let m = match (kind, event["type"].as_str()) {
                         ("assistant", _) => msg["message"].clone(),
                         (_, Some("message_start")) => event["message"].clone(),

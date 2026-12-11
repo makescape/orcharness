@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub enum BackendKind {
     /// `claude -p` driven over stream-json: the host's Claude login (PRD 05).
     Claude,
+    Codex,
+    Grok,
     /// Direct Messages API calls with `x-api-key` (feature `api`).
     Api,
 }
@@ -331,7 +333,10 @@ impl Harness<'_> {
         if cfg.stop_file.is_some() {
             let turn = self.totals.turns;
             let (command, description) = (&input["command"], &input["description"]);
-            self.write(json!({"turn": turn, "role": "tool_start", "command": command, "description": description}))?;
+            self.write(
+                json!({"turn": turn, "role": "tool_start", "call": self.totals.tool_calls,
+                "command": command, "description": description}),
+            )?;
         }
         let (mut output, is_error, mut record, retained) = match refuse {
             Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
@@ -376,6 +381,10 @@ impl Harness<'_> {
         record["turn"] = json!(self.totals.turns);
         record["role"] = json!("tool");
         record["is_error"] = json!(is_error);
+        if cfg.stop_file.is_some() {
+            record["call"] = json!(self.totals.tool_calls);
+            record["preview"] = json!(output.chars().take(1024).collect::<String>());
+        }
         self.write(record)?;
         Ok(Some((output, is_error)))
     }

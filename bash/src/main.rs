@@ -6,11 +6,13 @@ mod agent;
 #[cfg(feature = "api")]
 mod api;
 mod bash;
+mod changes;
 mod claude;
 mod context;
 mod daemon;
 mod media;
 mod meter;
+mod native;
 mod proxy;
 mod sandbox;
 
@@ -24,13 +26,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "usage: orcharness-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
 
 options:
-  --backend <claude|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
+  --backend <claude|codex|grok|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
                           the PATH) on the host's Claude login, or the token in CLAUDE_CODE_OAUTH_TOKEN;
+                          codex and grok: the installed CLI's OAuth login, with Bash running in Bubblewrap;
                           api: direct Messages API calls with ANTHROPIC_API_KEY (feature `api`)
   --max-turns <n>         turn limit: requests to the model (default 50)
   --max-tool-calls <n>    bash calls run at most; the next one is not run and the run stops
                           (default: no limit)
-  --model <id>            Claude model (default claude-opus-5-5)
+  --model <id>            model for the selected backend (default Claude model: claude-opus-5-5)
   --max-tokens <n>        max output tokens per request (api default 8192, claude: Claude Code's)
   --temperature <f>       sampling temperature (api only; default: API default)
   --meter                  add context, elapsed time and available costs to results and journal
@@ -43,8 +46,7 @@ options:
   --no-python-rule         omit the Python large-integer rule from the system prompt
   --no-cache              disable prompt caching
   --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; list price on a subscription: 5m writes $5/M, 1h writes $8/M)
-  --effort <level>        claude only: passed to `claude --effort` (low, medium, high, xhigh, max;
-                          default: Claude Code's)
+  --effort <level>        reasoning effort for Claude, Codex or Grok (values depend on the engine)
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
   --timeout <s>           default and upper bound of `async_after` in seconds (default 120)
   --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
@@ -63,9 +65,8 @@ options:
                           proxy swaps it for the value in credential headers of http:// requests to
                           h1, h2 (sent over HTTPS)
   --allow-host <h1,h2>    hosts reachable through the proxy without secrets (HTTPS tunnels allowed)
-  --session-id <uuid>     claude only: a session Claude Code keeps (its transcript, in ~/.claude/projects),
-                          instead of --no-session-persistence
-  --resume <uuid>         claude only: continue that session in this new process (excludes --session-id)
+  --session-id <uuid>     create a persistent session for Claude, Codex or Grok
+  --resume <uuid>         continue that session in this new process (excludes --session-id)
   --stop-file <path>      the Stop: once the file exists, the running command is killed (bwrap or Docker), the
                           turn interrupted, a `stop` line journaled and the file removed
   --then <text>           claude only: a second user message, sent once the first turn has ended
@@ -220,6 +221,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if args.first().map(String::as_str) != Some("run") {
         return Err("expected the `run` subcommand".into());
     }
+    let mut selected_model = None;
     let mut cfg = agent::Config {
         task: String::new(),
         workdir: PathBuf::new(),
@@ -332,7 +334,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--workdir" => cfg.workdir = PathBuf::from(value),
             "--max-turns" => cfg.max_turns = num(value)? as u32,
             "--max-tool-calls" => cfg.max_tool_calls = Some(num(value)? as u32),
-            "--model" => cfg.model = value.clone(),
+            "--model" => selected_model = Some(value.clone()),
             "--max-tokens" => cfg.max_tokens = Some(num(value)? as u32),
             "--cache-ttl" if ["5m", "1h"].contains(&value.as_str()) => {
                 cfg.cache_ttl = value.clone()
@@ -345,9 +347,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--backend" => {
                 cfg.backend = match value.as_str() {
                     "claude" => agent::BackendKind::Claude,
+                    "codex" => agent::BackendKind::Codex,
+                    "grok" => agent::BackendKind::Grok,
                     "api" if cfg!(feature = "api") => agent::BackendKind::Api,
                     "api" => return Err("--backend api: built without the `api` feature".into()),
-                    _ => return Err("--backend: expected claude or api".into()),
+                    _ => return Err("--backend: expected claude, codex, grok or api".into()),
                 }
             }
             "--temperature" => {
@@ -419,6 +423,21 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if cfg.task.is_empty() || cfg.workdir.as_os_str().is_empty() {
         return Err("--task (or --task-file) and --workdir are required".into());
     }
+    let native_bash = matches!(
+        cfg.backend,
+        agent::BackendKind::Codex | agent::BackendKind::Grok
+    );
+    if let Some(model) = selected_model {
+        cfg.model = model;
+    } else if native_bash {
+        cfg.model.clear();
+    }
+    if native_bash {
+        if cfg.sandbox != sandbox::Backend::Bwrap {
+            return Err("Codex and Grok require Bubblewrap".into());
+        }
+        cfg.view_media = false;
+    }
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
     }
@@ -444,7 +463,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         return Err("Plan and Auto require Bubblewrap without preset network access".into());
     }
     if cfg.backend == agent::BackendKind::Api && cfg.effort.is_some() {
-        return Err("--effort applies to --backend claude only (claude --effort)".into());
+        return Err("--effort applies to the Claude, Codex and Grok backends".into());
     }
     if cfg.backend == agent::BackendKind::Claude {
         // bash on the host would read ~/.claude, where Claude Code keeps the login.
@@ -458,13 +477,25 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         if cfg.temperature.is_some() || base_url.is_some() {
             return Err("--temperature and --base-url need --backend api".into());
         }
-    } else if cfg.session.is_some()
-        || cfg.then.is_some()
-        || cfg.stop_file.is_some()
-        || cfg.refusal_fallback
+    } else if cfg.backend == agent::BackendKind::Api
+        && (cfg.session.is_some()
+            || cfg.then.is_some()
+            || cfg.stop_file.is_some()
+            || cfg.refusal_fallback)
     {
         return Err(
-            "--session-id, --resume, --then, --stop-file and --refusal-fallback need --backend claude"
+            "--session-id, --resume, --then, --stop-file and --refusal-fallback need a CLI backend"
+                .into(),
+        );
+    }
+    if native_bash
+        && (cfg.then.is_some()
+            || cfg.refusal_fallback
+            || cfg.temperature.is_some()
+            || base_url.is_some())
+    {
+        return Err(
+            "Codex and Grok do not support Claude continuation flags or API connection options"
                 .into(),
         );
     }
@@ -541,8 +572,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ));
     }
     let raw_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    // Both homes where a Claude login may live: $HOME (Claude Code's) and the
-    // account's (Node's fallback without $HOME). Neither known: refused.
+    // Both possible homes: $HOME and the account database's fallback.
     let mut homes: Vec<PathBuf> = [raw_home.clone(), account_home().unwrap_or_default()]
         .iter()
         .filter(|h| h.is_absolute())
@@ -552,7 +582,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if cfg.sandbox == sandbox::Backend::Bwrap && homes.is_empty() {
         return Err(
             "--sandbox bwrap: neither $HOME nor the account's home directory resolves, so \
-             the mounts cannot be checked against ~/.claude; set HOME"
+             the mounts cannot be checked against the CLI login stores; set HOME"
                 .into(),
         );
     }
@@ -560,9 +590,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         .iter()
         .filter(|_| cfg.sandbox == sandbox::Backend::Bwrap)
     {
-        // ~/.claude and each of its `.credentials*` files, as their links resolve.
+        // The CLI homes and credentials, including legacy files behind symlinks.
         let login = home.join(".claude");
         let mut secrets = vec![login.canonicalize().unwrap_or(login.clone())];
+        for directory in [".codex", ".grok"] {
+            let directory = home.join(directory);
+            let auth = directory.join("auth.json");
+            secrets.push(directory.canonicalize().unwrap_or(directory));
+            secrets.push(auth.canonicalize().unwrap_or(auth));
+        }
         for entry in std::fs::read_dir(&login).into_iter().flatten().flatten() {
             if entry
                 .file_name()
@@ -588,7 +624,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
             if exposes(&dir, flag.starts_with("--"), home, &raw_home, &secrets) {
                 return Err(format!(
-                    "{flag} {}: the sandbox would expose $HOME or ~/.claude (credentials, \
+                    "{flag} {}: the sandbox would expose $HOME, ~/.claude, ~/.codex or ~/.grok (credentials, \
                      shell rc); pick a project directory",
                     dir.display()
                 ));
@@ -669,6 +705,8 @@ fn main() -> ExitCode {
         agent::BackendKind::Claude => Box::new(claude::Claude {
             token: credential.clone(),
         }),
+        agent::BackendKind::Codex => Box::new(native::Codex),
+        agent::BackendKind::Grok => Box::new(native::Grok),
         #[cfg(feature = "api")]
         agent::BackendKind::Api => match api::Client::new(&base_url, credential.clone()) {
             Ok(client) => Box::new(client),
@@ -867,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_defaults_to_5m_and_effort_is_claude_only() {
+    fn cache_ttl_defaults_to_5m_and_effort_applies_to_cli_backends() {
         let (cfg, _, _) = parse(&args(&[])).unwrap();
         assert_eq!((cfg.cache_ttl.as_str(), cfg.effort), ("5m", None));
         let (cfg, _, _) = parse(&args(&["--cache-ttl", "1h", "--effort", "low"])).unwrap();
@@ -875,6 +913,10 @@ mod tests {
             (cfg.cache_ttl.as_str(), cfg.effort.as_deref()),
             ("1h", Some("low"))
         );
+        for backend in ["codex", "grok"] {
+            let (cfg, _, _) = parse(&args(&["--backend", backend, "--effort", "high"])).unwrap();
+            assert_eq!(cfg.effort.as_deref(), Some("high"));
+        }
         for bad in [
             &["--cache-ttl", "10m"][..],
             &["--effort", "--max"],

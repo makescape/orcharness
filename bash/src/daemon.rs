@@ -5,7 +5,7 @@ use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::Answer
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -23,6 +23,11 @@ const LOCK: &str = "termorch-kerneld.lock";
 const MARKER: &str = "orcharness-bash.data";
 const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
 const ENGINE: &str = "claude-bash";
+const ENGINES: [(&str, &str, &str); 3] = [
+    (ENGINE, "Claude Code (Bash)", "claude"),
+    ("codex", "Codex (Bash)", "chatgpt"),
+    ("grok", "Grok (Bash)", "grok"),
+];
 pub(crate) const WATCH_PARENT: &str = "ORCHARNESS_BASH_WATCH_PARENT";
 
 type Writer = Mutex<UnixStream>;
@@ -30,6 +35,9 @@ type Answer = Result<Value, String>;
 
 struct Session {
     folder: PathBuf,
+    origin: PathBuf,
+    base: Option<String>,
+    engine: String,
     runs: PathBuf,
     claude_id: String,
     model: Option<String>,
@@ -47,14 +55,16 @@ struct Session {
 impl Session {
     fn view(&self, id: &str) -> Value {
         json!({
-            "taskId": id, "repo": self.folder, "engine": ENGINE,
-            "instance": ENGINE, "state": self.state,
+            "taskId": id, "repo": self.origin, "engine": self.engine,
+            "instance": self.engine, "state": self.state,
         })
     }
 
     fn save(&self, id: &str) -> std::io::Result<()> {
         let record = json!({
-            "taskId": id, "folder": self.folder, "model": self.model, "effort": self.effort,
+            "taskId": id, "folder": self.folder, "origin": self.origin, "base": self.base,
+            "engine": self.engine,
+            "model": self.model, "effort": self.effort,
             "entries": self.entries, "usage": self.usage, "turns": self.turns,
             "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
             "resumable": self.resumable,
@@ -267,6 +277,9 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             id,
             Session {
                 folder: folder.into(),
+                origin: record["origin"].as_str().unwrap_or(folder).into(),
+                base: record["base"].as_str().map(str::to_owned),
+                engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
                 claude_id: entry.file_name().to_string_lossy().into_owned(),
                 runs,
                 model: record["model"].as_str().map(str::to_owned),
@@ -286,11 +299,17 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let session = state.sessions.get_mut(&id).expect("recovered Bash session");
         session.resumable |= finished.started;
         session.record_usage(&id, &finished.summary, &mut state.sequence);
-        if let Some(text) = finished.answer {
-            session
-                .entries
-                .push(message("assistant", session.turns, &text));
-        }
+        read_progress(
+            &session.runs.join(format!("{}.jsonl", session.turns)),
+            &mut 0,
+            |row| {
+                if let Some(entry) = progress_entry(session.turns, &row) {
+                    session.entries.push(entry);
+                }
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        session.entries.extend(finished.entry(session.turns));
         session.save(&id).map_err(|error| error.to_string())?;
     }
     Ok(state)
@@ -410,17 +429,29 @@ impl Daemon {
         match method {
             "server_version" => Ok(json!(VERSION)),
             "server_shutdown" | "server_shutdown_for_update" => Ok(Value::Null),
-            "harness_status" => Ok(json!({
-                "rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
-                "stopProtocol": 1,
-            })),
-            "harness_engines" => Ok(json!([{
-                "id": ENGINE, "name": "Claude Code (Bash)", "provider": "claude",
-                "enabled": true, "accounts": false, "logo": "claude"
-            }])),
-            "harness_provider_instances" | "harness_models" | "harness_mcp_servers" => {
-                Ok(json!([]))
+            "harness_status" => {
+                let ready = crate::native::command("bwrap")
+                    .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
+                    .status()
+                    .is_ok_and(|status| status.success());
+                Ok(
+                    json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
+                    "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
+                    "sandboxReason": (!ready).then_some("Bubblewrap or user namespaces unavailable")}),
+                )
             }
+            "harness_engines" => Ok(json!(
+                ENGINES
+                    .iter()
+                    .map(|(id, name, provider)| json!({
+                        "id": id, "name": name, "provider": provider, "enabled": true,
+                        "accounts": true, "logo": if *id == ENGINE {"claude"} else {id}
+                    }))
+                    .collect::<Vec<_>>()
+            )),
+            "harness_models" => models(engine_name(params["engine"].as_str())?),
+            "harness_account" => account(engine_name(params["provider"].as_str())?),
+            "harness_provider_instances" | "harness_mcp_servers" => Ok(json!([])),
             "harness_folder_kind" => Ok(json!({"kind": "folder"})),
             "harness_catalog" => Ok(json!({"skills": [], "agents": []})),
             "subscribe" => {
@@ -485,6 +516,10 @@ impl Daemon {
                 let state = self.state.lock().unwrap();
                 Ok(json!(session(&state, params)?.folder))
             }
+            "harness_changes" => {
+                let folder = session(&self.state.lock().unwrap(), params)?.folder.clone();
+                crate::changes::read(&folder)
+            }
             "harness_journal" => {
                 let state = self.state.lock().unwrap();
                 Ok(json!(journal(&state, params)?))
@@ -495,28 +530,24 @@ impl Daemon {
 
     fn start(self: &Arc<Self>, params: &Value, first: bool) -> Answer {
         let id = task_id(params)?.to_owned();
-        if params["engine"]
+        let requested_engine = params["engine"]
             .as_str()
-            .is_some_and(|engine| engine != ENGINE)
-        {
-            return Err("Bash uses the Claude Code (Bash) engine".into());
-        }
+            .map(|name| engine_name(Some(name)))
+            .transpose()?;
         let mode = match params["permissionMode"].as_str() {
             Some(mode @ ("plan" | "auto" | "full")) => mode,
             _ => return Err("Bash supports Plan, Auto and YOLO (full)".into()),
         };
         if params["placement"]
             .as_str()
-            .is_some_and(|place| place != "folder")
+            .is_some_and(|place| !matches!(place, "folder" | "worktree"))
             || ["images", "attachments"].iter().any(|key| {
                 params[key]
                     .as_array()
                     .is_some_and(|items| !items.is_empty())
             })
         {
-            return Err(
-                "Bash comparison runs in the selected folder and takes text prompts".into(),
-            );
+            return Err("Bash accepts folder or worktree placement and text prompts".into());
         }
         let prompt = params["consigne"]
             .as_str()
@@ -532,10 +563,10 @@ impl Daemon {
             if state.sessions.contains_key(&id) {
                 return Err("Bash session already exists".into());
             }
-            let folder =
+            let origin =
                 fs::canonicalize(params["repo"].as_str().ok_or("Expected a project folder")?)
                     .map_err(|error| error.to_string())?;
-            validate_project(&folder, &self.data)?;
+            validate_project(&origin, &self.data)?;
             let claude_id = fs::read_to_string("/proc/sys/kernel/random/uuid")
                 .map_err(|error| error.to_string())?;
             let runs = self.data.join(claude_id.trim());
@@ -543,10 +574,24 @@ impl Daemon {
                 .mode(0o700)
                 .create(&runs)
                 .map_err(|error| error.to_string())?;
+            let (folder, base) = if params["placement"] == "worktree" {
+                match crate::changes::worktree(&origin, claude_id.trim()) {
+                    Ok((folder, base)) => (folder, Some(base)),
+                    Err(error) => {
+                        let _ = fs::remove_dir(&runs);
+                        return Err(error);
+                    }
+                }
+            } else {
+                (origin.clone(), None)
+            };
             state.sessions.insert(
                 id.clone(),
                 Session {
                     folder,
+                    origin,
+                    base,
+                    engine: requested_engine.unwrap_or(ENGINE).to_owned(),
                     runs,
                     claude_id: claude_id.trim().into(),
                     model: None,
@@ -565,6 +610,9 @@ impl Daemon {
         state.sequence += 1;
         let sequence = state.sequence;
         let session = state.sessions.get_mut(&id).ok_or("Unknown Bash session")?;
+        if requested_engine.is_some_and(|asked| asked != session.engine) {
+            return Err("Use a new Bash session to change engines".into());
+        }
         if session.state == "running" {
             return Err("A Bash turn is already running".into());
         }
@@ -606,20 +654,51 @@ impl Daemon {
         let response = json!({"taskId": id});
         let daemon = Arc::clone(self);
         thread::spawn(move || {
-            let result = if let Some(listener) = run.approvals.take() {
-                let done = AtomicBool::new(false);
-                thread::scope(|scope| {
-                    scope.spawn(|| daemon.listen_for_approvals(&id, turn, &listener, &done));
-                    let result = run.complete();
-                    done.store(true, Ordering::Release);
-                    result
-                })
-            } else {
-                run.complete()
-            };
+            let done = AtomicBool::new(false);
+            let journal = run.journal.clone();
+            let listener = run.approvals.take();
+            let result = thread::scope(|scope| {
+                if let Some(listener) = &listener {
+                    scope.spawn(|| daemon.listen_for_approvals(&id, turn, listener, &done));
+                }
+                scope.spawn(|| daemon.follow_progress(&id, turn, &journal, &done));
+                let result = run.complete();
+                done.store(true, Ordering::Release);
+                result
+            });
             daemon.finished(&id, turn, result);
         });
         Ok(response)
+    }
+
+    fn follow_progress(&self, id: &str, turn: usize, journal: &Path, done: &AtomicBool) {
+        let mut offset = 0;
+        loop {
+            let completed = done.load(Ordering::Acquire);
+            let read = read_progress(journal, &mut offset, |row| {
+                if row["role"] == "text_delta" && row["text"].is_string() {
+                    let state = self.state.lock().unwrap();
+                    emit(
+                        &state,
+                        json!({"type": "delta", "kind": "progress", "taskId": id, "text": row["text"]}),
+                    );
+                }
+                if let Some(entry) = progress_entry(turn, &row) {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.sessions.get_mut(id) {
+                        session.entries.push(entry.clone());
+                        emit(
+                            &state,
+                            json!({"type": "entries", "taskId": id, "entries": [entry]}),
+                        );
+                    }
+                }
+            });
+            if completed || read.is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
     }
 
     fn listen_for_approvals(
@@ -722,15 +801,14 @@ impl Daemon {
         let mut state = self.state.lock().unwrap();
         let mut sequence = state.sequence;
         let session = state.sessions.get_mut(id).expect("started session");
-        let (answer, mut error) = match result {
+        let (entry, mut error) = match result {
             Ok(finished) => {
                 session.resumable |= finished.started;
                 session.record_usage(id, &finished.summary, &mut sequence);
-                (finished.answer, finished.error)
+                (finished.entry(turn), finished.error)
             }
             Err(error) => (None, Some(error)),
         };
-        let entry = answer.map(|text| message("assistant", turn, &text));
         if let Some(entry) = &entry {
             session.entries.push(entry.clone());
         }
@@ -751,6 +829,49 @@ impl Daemon {
     }
 }
 
+fn read_progress(
+    path: &Path,
+    offset: &mut u64,
+    mut next: impl FnMut(Value),
+) -> std::io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::new(file);
+    reader.seek(std::io::SeekFrom::Start(*offset))?;
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 && line.last() == Some(&b'\n') {
+        *offset += line.len() as u64;
+        if let Ok(value) = serde_json::from_slice(&line) {
+            next(value);
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+fn progress_entry(turn: usize, row: &Value) -> Option<Value> {
+    let call = row["call"].as_u64()?;
+    let id = format!("bash-{turn}-{call}");
+    let (role, content) = match row["role"].as_str()? {
+        "tool_start" => (
+            "assistant",
+            json!({"type": "tool_use", "name": "bash", "id": id,
+            "input": {"title": row["description"], "command": row["command"]}}),
+        ),
+        "tool" => (
+            "user",
+            json!({"type": "tool_result", "toolUseId": id,
+            "status": if row["is_error"] == true { "error" } else { "ok" },
+            "output": row["preview"]}),
+        ),
+        _ => return None,
+    };
+    Some(json!({"role": role, "turn": turn, "content": [content]}))
+}
+
 fn finish_card(state: &mut State, id: &str, allow: bool) -> std::io::Result<()> {
     let mut pending = state.cards.remove(id).expect("pending card under lock");
     let _ = pending
@@ -764,6 +885,54 @@ fn finish_card(state: &mut State, id: &str, allow: bool) -> std::io::Result<()> 
         }),
     );
     result
+}
+
+fn engine_name(name: Option<&str>) -> Result<&'static str, String> {
+    match name {
+        None | Some("claude" | "claude-bash") => Ok(ENGINE),
+        Some("codex" | "chatgpt") => Ok("codex"),
+        Some("grok") => Ok("grok"),
+        _ => Err("Bash supports Claude, Codex and Grok".into()),
+    }
+}
+
+fn account(engine: &str) -> Answer {
+    let connected = match engine {
+        "codex" => crate::native::codex_account(),
+        "grok" => crate::native::grok_models().map(|_| true),
+        _ => {
+            let program = crate::claude::program().map_err(|error| error.to_string())?;
+            crate::native::command(program.to_str().ok_or("Invalid Claude executable path")?)
+                .args(["auth", "status", "--json"])
+                .output()
+                .map_err(|error| error.to_string())
+                .and_then(|output| {
+                    serde_json::from_slice::<Value>(&output.stdout)
+                        .map(|report| report["loggedIn"] == true)
+                        .map_err(|_| "Claude Code did not report login status".into())
+                })
+        }
+    };
+    Ok(match connected {
+        Ok(connected) => json!({"connected": connected}),
+        Err(error) => json!({"connected": false, "error": error}),
+    })
+}
+
+fn models(engine: &str) -> Answer {
+    let models = match engine {
+        "codex" => crate::native::codex_models()?,
+        "grok" => crate::native::grok_models()?,
+        _ => [
+            ("opus", "Claude Opus"),
+            ("sonnet", "Claude Sonnet"),
+            ("haiku", "Claude Haiku"),
+        ]
+        .into_iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect(),
+    };
+    Ok(json!(models))
 }
 
 fn validate_project(folder: &Path, data: &Path) -> Result<(), String> {
@@ -796,7 +965,9 @@ fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
         }
         events.push(json!({
             "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
-            "payload": {"engine": ENGINE, "instance": ENGINE, "repo": task.folder, "inPlace": true},
+            "payload": {"engine": task.engine, "instance": task.engine, "repo": task.origin,
+                "inPlace": task.origin == task.folder, "worktree": task.base.as_ref().map(|_| &task.folder),
+                "base": task.base},
         }));
         events.extend(task.turn_events.iter().cloned());
         if selected.is_some() {
@@ -933,6 +1104,14 @@ impl Turn {
         }
         command
             .arg("run")
+            .args([
+                "--backend",
+                if session.engine == ENGINE {
+                    "claude"
+                } else {
+                    &session.engine
+                },
+            ])
             .arg("--task-file")
             .arg(&prompt_file)
             .arg("--workdir")
@@ -1000,10 +1179,14 @@ impl Turn {
             summary: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
             error: (!output.status.success()).then(|| {
                 let stderr = String::from_utf8_lossy(&output.stderr);
+                if let Some(reason) = stderr.lines().filter_map(|line| line.strip_prefix("error: "))
+                    .find(|line| line.starts_with("Codex ") || line.starts_with("Grok ")) {
+                    return reason.chars().take(400).collect();
+                }
                 if stderr.lines().any(|line| line.starts_with("error: sandbox ")) {
                     "Bash could not start Bubblewrap. Check that Bubblewrap and user namespaces are available."
                 } else {
-                    "Bash could not finish the turn. Check the Claude Code connection."
+                    "Bash could not finish the turn. Check the engine connection with orcli doctor."
                 }.into()
             }),
             ..Finished::default()
@@ -1027,10 +1210,28 @@ impl Turn {
 }
 
 impl Finished {
+    fn entry(&self, turn: usize) -> Option<Value> {
+        if self.summary["stop"] != "stopped"
+            && let Some(text) = &self.answer
+        {
+            return Some(message("assistant", turn, text));
+        }
+        self.started.then(|| {
+            let text = self.partial.as_deref().map_or_else(
+                || "Bash turn interrupted.".to_owned(),
+                |partial| format!("Bash turn interrupted. Partial response:\n{partial}"),
+            );
+            json!({"role": "system", "turn": turn, "content": [
+                {"type": "notice", "kind": "turn.interrupted", "text": text}
+            ]})
+        })
+    }
+
     fn read_journal(&mut self, path: &Path) -> Result<(), String> {
         let journal = File::open(path).map_err(|error| error.to_string())?;
         let mut requests = HashMap::new();
         let mut calls = 0;
+        let mut streamed = String::new();
         for line in BufReader::new(journal).lines() {
             let line = line.map_err(|error| error.to_string())?;
             let entry: Value = match serde_json::from_str(&line) {
@@ -1041,6 +1242,7 @@ impl Finished {
             };
             match entry["role"].as_str() {
                 Some("start") => self.started = true,
+                Some("text_delta") => streamed.push_str(entry["text"].as_str().unwrap_or_default()),
                 Some("summary") => {
                     let cost = self.summary["providerCostUsd"].clone();
                     self.summary = entry;
@@ -1048,7 +1250,7 @@ impl Finished {
                 }
                 Some("assistant") => {
                     if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
-                        self.answer = Some(text.to_owned());
+                        self.partial = Some(text.to_owned());
                     }
                     if let Some(message) = entry["message_id"].as_str() {
                         requests.insert(message.to_owned(), entry);
@@ -1056,8 +1258,12 @@ impl Finished {
                 }
                 Some("tool") => calls += 1,
                 Some("result") => {
-                    if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
-                        self.answer = Some(text.to_owned());
+                    if entry["is_error"] != true {
+                        self.answer = entry["text"]
+                            .as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| self.partial.clone());
                     }
                     if entry["total_cost_usd"].is_number() {
                         self.summary["providerCostUsd"] = entry["total_cost_usd"].clone();
@@ -1095,6 +1301,9 @@ impl Finished {
         if self.summary["stop"] == "stopped" {
             self.answer = None;
         }
+        if self.partial.is_none() && !streamed.is_empty() {
+            self.partial = Some(streamed);
+        }
         Ok(())
     }
 }
@@ -1110,6 +1319,7 @@ const TOKEN_FIELDS: [&str; 4] = [
 struct Finished {
     summary: Value,
     answer: Option<String>,
+    partial: Option<String>,
     error: Option<String>,
     started: bool,
 }

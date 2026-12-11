@@ -1,0 +1,236 @@
+//! Read-only Git diffs for in-place Bash sessions and detached worktrees.
+
+use orcharness_rpc::changes::{Changes, ChangesState, DiffLine, FileChange};
+use serde_json::Value;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const MAX_PATCH: usize = 1 << 20;
+
+fn git(folder: &Path) -> Command {
+    let mut command = crate::native::command("git");
+    command
+        .current_dir(folder)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--no-pager",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ]);
+    command
+}
+
+fn head(folder: &Path) -> Result<Option<String>, String> {
+    let output = git(folder)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+}
+
+pub fn worktree(folder: &Path, id: &str) -> Result<(PathBuf, String), String> {
+    let output = git(folder)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Bash worktree placement needs a Git repository".into());
+    }
+    let root = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    let root = Path::new(root.trim_end_matches('\n'));
+    let base = head(root)?.ok_or("Bash worktree placement needs an initial commit")?;
+    let mut siblings = root.as_os_str().to_os_string();
+    siblings.push(".worktrees");
+    let siblings = PathBuf::from(siblings);
+    std::fs::create_dir_all(&siblings).map_err(|error| error.to_string())?;
+    if !siblings.symlink_metadata().is_ok_and(|info| info.is_dir()) {
+        return Err("Bash worktrees require a regular sibling directory".into());
+    }
+    let destination = siblings.join(format!("bash-{id}"));
+    let output = git(root)
+        .args(["worktree", "add", "--detach", "--quiet"])
+        .arg(&destination)
+        .arg(&base)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Git could not create the detached Bash worktree".into());
+    }
+    Ok((destination, base))
+}
+
+pub fn read(folder: &Path) -> Result<Value, String> {
+    let mut result = Changes {
+        state: ChangesState::Ready,
+        repo: folder.display().to_string(),
+        base: String::new(),
+        checkpoint: None,
+        applied: None,
+        apply_recovery: None,
+        files: Vec::new(),
+        truncated: false,
+    };
+    if !folder.is_dir() {
+        result.state = ChangesState::FolderMissing;
+        return serde_json::to_value(result).map_err(|error| error.to_string());
+    }
+    result.base = head(folder)?.unwrap_or_default();
+    let (listed, truncated) = capture(
+        git(folder).args(["status", "--porcelain=v1", "-z", "--no-renames", "-uall"]),
+        MAX_PATCH,
+        false,
+    )?;
+    result.truncated = truncated;
+    let mut remaining = 4000;
+    for row in listed
+        .split_inclusive(|&byte| byte == 0)
+        .filter(|row| row.last() == Some(&0))
+    {
+        let Ok(line) = std::str::from_utf8(&row[..row.len() - 1]) else {
+            result.truncated = true;
+            continue;
+        };
+        let Some(path) = line.get(3..) else {
+            continue;
+        };
+        let relative = Path::new(path);
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            || relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == ".env" || name.starts_with(".env."))
+        {
+            continue;
+        }
+        let untracked = line.starts_with("??");
+        let mut file = FileChange {
+            path: path.into(),
+            status: if untracked || line.starts_with('A') {
+                "A"
+            } else if line[..2].contains('D') {
+                "D"
+            } else {
+                "M"
+            }
+            .into(),
+            add: 0,
+            del: 0,
+            binary: false,
+            lines: Vec::new(),
+        };
+        if remaining > 0 {
+            let mut patch = git(folder);
+            patch.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
+            if untracked {
+                patch.args(["--no-index", "--", "/dev/null", path]);
+            } else {
+                if result.base.is_empty() {
+                    patch.arg("--cached");
+                } else {
+                    patch.arg("HEAD");
+                }
+                patch.args(["--", path]);
+            }
+            let (bytes, clipped) = capture(&mut patch, MAX_PATCH, untracked)?;
+            result.truncated |= clipped;
+            parse_patch(
+                &mut file,
+                &String::from_utf8_lossy(&bytes),
+                &mut remaining,
+                &mut result.truncated,
+            );
+        } else {
+            result.truncated = true;
+        }
+        result.files.push(file);
+        if result.files.len() == 500 {
+            result.truncated = true;
+            break;
+        }
+    }
+    serde_json::to_value(result).map_err(|error| error.to_string())
+}
+
+fn capture(
+    command: &mut Command,
+    limit: usize,
+    allow_difference: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .expect("piped output")
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let clipped = bytes.len() > limit;
+    bytes.truncate(limit);
+    if !clipped && !status.success() && !(allow_difference && status.code() == Some(1)) {
+        return Err("Git could not read Bash changes".into());
+    }
+    Ok((bytes, clipped))
+}
+
+fn parse_patch(file: &mut FileChange, patch: &str, remaining: &mut usize, truncated: &mut bool) {
+    let mut hunk = None;
+    for line in patch.lines() {
+        if line.starts_with("Binary files ") {
+            file.binary = true;
+        }
+        if let Some(header) = line.strip_prefix("@@ ") {
+            let mut ranges = header.split_whitespace();
+            let start = |range: &str| range.get(1..)?.split(',').next()?.parse::<u32>().ok();
+            hunk = ranges
+                .next()
+                .and_then(start)
+                .zip(ranges.next().and_then(start));
+        } else if let Some((a, b)) = &mut hunk
+            && let Some(kind) = line.as_bytes().first()
+        {
+            let (left, right) = match kind {
+                b'+' => {
+                    file.add += 1;
+                    *b += 1;
+                    (None, Some(*b - 1))
+                }
+                b'-' => {
+                    file.del += 1;
+                    *a += 1;
+                    (Some(*a - 1), None)
+                }
+                b' ' => {
+                    *a += 1;
+                    *b += 1;
+                    (Some(*a - 1), Some(*b - 1))
+                }
+                _ => continue,
+            };
+            if *remaining == 0 {
+                *truncated = true;
+                continue;
+            }
+            *remaining -= 1;
+            file.lines.push(DiffLine {
+                a: left,
+                b: right,
+                kind: (*kind as char).to_string(),
+                text: line[1..].into(),
+            });
+        }
+    }
+}
