@@ -185,7 +185,7 @@ mod tests {
 
     /// OpenCode starts from the registry like any kernel engine: the program chosen for it,
     /// over ACP, its model acting through `run_code` only (a scripted agent answering as
-    /// OpenCode 2.2.6 stands for it; the real one is `orcharness-kernel-engine-acp`'s contract).
+    /// Scripted OpenCode stands for it; the real one is `orcharness-kernel-engine-acp`'s contract).
     #[test]
     fn opencode_starts_from_the_registry_as_a_kernel_engine() {
         use crate::programs::{Program, Source};
@@ -229,12 +229,13 @@ mod tests {
         crate::executable_fixture::write(
             &program,
             format!(
-                "#!/bin/sh\nexec {:?} {:?} FAKE_NAME=OpenCode FAKE_VERSION=2.2.6 FAKE_TURN=tool \"$@\"\n",
+                "#!/bin/sh\nexec {:?} {:?} FAKE_NAME=OpenCode FAKE_VERSION={version} FAKE_TURN=tool \"$@\"\n",
                 python,
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../kernel/engine-acp/tests/fake_acp.py"
                 ),
+                version = orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION,
             ),
             0o755,
         );
@@ -251,7 +252,7 @@ mod tests {
             }),
             machine: None,
             managed: None,
-            validated: "2.2.6",
+            validated: orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION,
             any_version: false,
         };
         let harness = Harness::open(

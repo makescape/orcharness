@@ -308,7 +308,7 @@ mod tests {
                     },
                 },
                 "managed": { "available": true, "installed": false, "version": "0.164.0", "path": "/data/runtime/codex/0.164.0-x/bin/codex" },
-                "manifest": { "version": 1, "updatedAt": "2026-11-08T00:00:00Z", "origin": "embedded" },
+                "manifest": { "version": manifest.manifest.version, "updatedAt": manifest.manifest.updated_at, "origin": "embedded" },
                 // Filled by `HarnessHost::engine_maintenance` from `maintenance/`.
                 "update": null,
             })
@@ -317,6 +317,7 @@ mod tests {
 
     #[test]
     fn a_missing_program_says_so_with_the_recommended_version() {
+        use orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION;
         let manifest = embedded();
         let choice = Choice {
             engine: "opencode",
@@ -326,7 +327,7 @@ mod tests {
             chosen: None,
             machine: None,
             managed: None,
-            validated: "2.2.6",
+            validated: OPENCODE_VERSION,
             any_version: false,
         };
         let view = EngineMaintenance::of(&choice, &manifest);
@@ -334,7 +335,7 @@ mod tests {
         assert_eq!(view.compatibility.status, Status::Unknown);
         assert_eq!(
             view.compatibility.recommended_version.as_deref(),
-            Some("2.2.6")
+            Some(OPENCODE_VERSION)
         );
         assert!(view
             .compatibility

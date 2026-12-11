@@ -19,7 +19,10 @@ mod tests {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 modules(&path, root, all);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "rs" || ext == "ts")
+            {
                 all.push(
                     path.strip_prefix(root)
                         .unwrap()

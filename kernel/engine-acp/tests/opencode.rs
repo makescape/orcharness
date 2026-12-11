@@ -145,11 +145,31 @@ fn serve(stream: TcpStream, requests: &Mutex<Vec<Value>>) {
 fn answer(request: &Value) -> String {
     let messages = request["messages"].as_array().cloned().unwrap_or_default();
     let usage = json!({ "choices": [], "usage": { "prompt_tokens": 120, "completion_tokens": 8, "total_tokens": 128 } });
+    let read = messages.last().and_then(|message| {
+        (message["role"] == "user" && tools(request).contains("read"))
+            .then(|| text_of(&message["content"]))
+            .and_then(|text| {
+                text.split_once("KERNEL_READ_TEST ")?
+                    .1
+                    .lines()
+                    .next()
+                    .map(str::to_owned)
+            })
+    });
     let chunks = if let Some(result) = messages.last().filter(|m| m["role"] == "tool") {
         let text = format!("Done: {}", text_of(&result["content"]));
         vec![
             json!({ "choices": [{ "delta": { "role": "assistant", "content": text }, "finish_reason": null }] }),
             json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+            usage,
+        ]
+    } else if let Some(path) = read {
+        vec![
+            json!({ "choices": [{ "delta": { "role": "assistant", "tool_calls": [
+                { "index": 0, "id": "call_read", "type": "function", "function": { "name": "read",
+                  "arguments": json!({ "path": path, "offset": 2, "limit": 1 }).to_string() } },
+            ] }, "finish_reason": null }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
             usage,
         ]
     } else if tools(request).contains("kernel_run_code") {
@@ -213,7 +233,7 @@ impl OpenCode {
             ));
             return None;
         };
-        // `opencode v2.2.6`
+        // `opencode vX.Y.Z`
         let printed = String::from_utf8_lossy(&output.stdout);
         let version = printed.split_whitespace().last().unwrap_or("?");
         if version.trim_start_matches('v') != expected_version() {
@@ -473,9 +493,17 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
 
     let tool_sets = opencode.provider.tool_sets();
     assert!(!tool_sets.is_empty());
-    // orcharness's kernel tools only: `run_code`, and `delegate` since the task delegates.
+    // Both names for the kernel read path, plus run_code and delegate.
     for tools in &tool_sets {
-        assert_eq!(tools, &names(&["kernel_delegate", "kernel_run_code"]));
+        assert_eq!(
+            tools,
+            &names(&[
+                "kernel_delegate",
+                "kernel_read_text",
+                "kernel_run_code",
+                "read"
+            ])
+        );
     }
     let requests = opencode.provider.requests();
     let title = requests
@@ -499,8 +527,60 @@ fn a_whole_turn_without_an_account_goes_through_the_kernel_only() {
     assert!(context[0]["size"].as_u64().unwrap() > 0, "{context:?}");
 }
 
-/// A task reopened on a new OpenCode process loads its session (`session/load`, which
-/// 2.2.6 declares): the model gets the first turn's history with the next message, and the
+#[test]
+fn the_model_visible_read_uses_the_sandboxed_kernel_and_refuses_symlinks() {
+    let Some(mut opencode) = OpenCode::new(json!({})) else {
+        return;
+    };
+    if let Err(reason) = orcharness_kernel_sandbox::loopback_status() {
+        skip(reason);
+        return;
+    }
+    opencode.config.sandbox = Some(EngineSandbox {
+        writable: Vec::new(),
+        readable: vec![opencode.data().join("worktrees")],
+        denied: Vec::new(),
+    });
+    let repo = repo(opencode.dir.path(), None);
+    let (harness, _) = opencode.harness();
+    let mut task = harness.create_task(&repo, "oc-read", "HEAD").unwrap();
+    let root = &task.worktree.path;
+    std::fs::write(root.join("input.txt"), "first\nKERNEL_READ_MARKER\nlast\n").unwrap();
+    let outside = opencode.dir.path().join("outside.txt");
+    std::fs::write(&outside, "first\nOUTSIDE_READ_MARKER\nlast\n").unwrap();
+    std::os::unix::fs::symlink(outside, root.join("link.txt")).unwrap();
+    let mut engine = opencode.engine(root);
+
+    let read = harness
+        .run_turn(&mut task, "KERNEL_READ_TEST input.txt", &mut engine)
+        .unwrap();
+    assert_eq!((read.executed, read.denied), (1, 0));
+    let requests = opencode.provider.requests();
+    let result = requests
+        .iter()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+        .find(|message| message["role"] == "tool")
+        .expect("OpenCode sent the kernel's read result to the model");
+    assert_eq!(text_of(&result["content"]).trim(), "KERNEL_READ_MARKER");
+
+    let refused = harness
+        .run_turn(&mut task, "KERNEL_READ_TEST link.txt", &mut engine)
+        .unwrap();
+    assert_eq!(refused.executed, 1);
+    let requests = opencode.provider.requests();
+    let result = requests
+        .iter()
+        .rev()
+        .flat_map(|request| request["messages"].as_array().into_iter().flatten().rev())
+        .find(|message| message["role"] == "tool")
+        .expect("OpenCode sent the kernel's refusal to the model");
+    let text = text_of(&result["content"]);
+    assert!(text.contains("symbolic links"), "{text}");
+    assert!(!text.contains("OUTSIDE_READ_MARKER"));
+}
+
+/// A task reopened on a new OpenCode process loads its session (`session/load`):
+/// the model gets the first turn's history with the next message, and the
 /// history OpenCode replays is never journaled as the new turn's. Its cost comes in
 /// dollars with its usage: the budget counts it (the fake model costs nothing).
 #[test]
@@ -580,7 +660,15 @@ fn a_project_or_global_configuration_does_not_reopen_opencode_tools() {
     let tool_sets = opencode.provider.tool_sets();
     assert!(!tool_sets.is_empty());
     for tools in &tool_sets {
-        assert_eq!(tools, &names(&["kernel_delegate", "kernel_run_code"]));
+        assert_eq!(
+            tools,
+            &names(&[
+                "kernel_delegate",
+                "kernel_read_text",
+                "kernel_run_code",
+                "read"
+            ])
+        );
     }
 
     // Every agent OpenCode has in this folder, with its rules.

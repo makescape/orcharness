@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "updatedAt": "2026-11-08T00:00:00Z",
+  "version": 2,
+  "updatedAt": "2026-12-11T00:00:00Z",
   "compatibility": [
     {
       "engine": "codex",
@@ -19,9 +19,9 @@
     {
       "engine": "opencode",
       "orcharnessRange": ">=0.1.0",
-      "recommendedVersion": "2.2.6",
-      "recommendedRange": "=2.2.6",
-      "ranges": [{ "range": "=2.2.6", "status": "supported" }]
+      "recommendedVersion": "2.5.1",
+      "recommendedRange": "=2.5.1",
+      "ranges": [{ "range": "=2.5.1", "status": "supported" }]
     }
   ]
 }

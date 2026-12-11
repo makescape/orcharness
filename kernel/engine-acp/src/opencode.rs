@@ -3,13 +3,13 @@
 //!
 //! `opencode acp` starts a private server of its own (`serve --stdio --port 0`, on
 //! 127.0.0.1) and translates ACP to its API: hence `loopback`. It reads neither `fs/*`
-//! nor `terminal/*` of the client: its tools stay its own, and its configuration
-//! ([`config`], passed by `OPENCODE_CONFIG_CONTENT`) takes every one of them away but
-//! those of orcharness's MCP server, `kernel_run_code` and `kernel_delegate`. A tool whose
+//! nor `terminal/*` of the client. The configuration ([`config`], passed by
+//! `OPENCODE_CONFIG_CONTENT`) denies its native tools. The managed `read` plugin replaces
+//! the read executor and sends text reads to the kernel's MCP server. A tool whose
 //! last matching rule is `{resource: "*", effect: "deny"}` is not sent to the model
 //! at all (`whollyDisabled` of its `tool.ts`), Code Mode's `execute` included.
 //!
-//! What 2.2.6 does with the configuration, as its contract test checks it:
+//! What OpenCode does with the configuration, as its contract test checks it:
 //! - documents load in order (global folder, project, then `OPENCODE_CONFIG_CONTENT`,
 //!   then only the machine's managed settings): the global `permissions` of every
 //!   document are appended to each agent, then each document's own
@@ -41,9 +41,10 @@ use orcharness_kernel_core::jsonc::without_jsonc;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The version its contract test validated (`tests/opencode.rs`).
-pub const OPENCODE_VERSION: &str = "2.2.6";
+pub const OPENCODE_VERSION: &str = "2.5.1";
 
 /// Program given by the tests, or by a user who keeps several versions.
 pub const PROGRAM_ENV: &str = "ORCHARNESS_KERNEL_OPENCODE";
@@ -95,28 +96,28 @@ const PACKAGES: [(&str, &str, &str, Archive, &str); 4] = [
         "aarch64",
         "darwin-arm64",
         Archive::Zip,
-        "15491608f6b0bc4debe5eac35eab629a2b07ea9a1fbac68ad53bcea59fcc4b45",
+        "f24bb17c7176a9064827b5098d953583aed4df89b01432ae99abfe3e6068e5ca",
     ),
     (
         "macos",
         "x86_64",
         "darwin-x64",
         Archive::Zip,
-        "b2962dc445d873df56ae7d3ba7e66502b046bbc4dafa820eca18d0303a98a29c",
+        "efc0f085c91830c1de26c9022b1e0f4e620695a66f0ff4dc6070afa0236d14a2",
     ),
     (
         "linux",
         "aarch64",
         "linux-arm64",
         Archive::TarGz,
-        "f2d27600c367e45057d6a16f6a5c2aa8d77b41a9b10d4bc3d849c2f88870e944",
+        "6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372",
     ),
     (
         "linux",
         "x86_64",
         "linux-x64",
         Archive::TarGz,
-        "08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c",
+        "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def",
     ),
 ];
 
@@ -206,7 +207,7 @@ pub fn on_machine(data_dir: &Path, manifest: &Manifest) -> (AcpConfig, ProgramCh
     (config, choice)
 }
 
-/// `<program> --version` (`opencode v2.2.6`) with the agent's own environment, as
+/// `<program> --version` with the agent's own environment, as
 /// « Réglages » reads it; `None` when it does not answer.
 fn read_version(program: &Path, data_dir: &Path) -> Option<String> {
     AcpConfig::new(&OPENCODE, data_dir)
@@ -246,6 +247,7 @@ pub static CONTRACT: Contract = Contract::new(
         #[cfg(feature = "agy")]
         contract_source!("src/native/turn.rs"),
         contract_source!("src/opencode.rs"),
+        contract_source!("src/opencode-read.ts"),
         contract_source!("src/rpc.rs"),
         contract_source!("src/setup.rs"),
         contract_source!("tests/opencode.rs"),
@@ -329,6 +331,31 @@ pub fn config() -> Value {
         "default_agent": "orcharness",
         "agents": agents,
     })
+}
+
+/// Only task sessions have a kernel MCP server. Load the plugin from their private bridge
+/// folder, whose lifetime is the engine's. The base configuration still denies native read.
+pub(crate) fn configure_kernel_read(
+    command: &mut Command,
+    bridge_dir: &Path,
+) -> std::io::Result<()> {
+    let plugin_dir = bridge_dir.join("read-plugin");
+    std::fs::create_dir(&plugin_dir)?;
+    std::fs::write(
+        plugin_dir.join("index.ts"),
+        include_str!("opencode-read.ts"),
+    )?;
+    let plugin = orcharness_kernel_platform::canonicalize(&plugin_dir)?;
+    let plugin = plugin
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("OpenCode plugin path is not UTF-8"))?;
+    let mut settings = config();
+    settings["plugins"]
+        .as_array_mut()
+        .expect("plugin array")
+        .push(json!(plugin));
+    command.env("OPENCODE_CONFIG_CONTENT", settings.to_string());
+    Ok(())
 }
 
 /// The machine's local ports its configuration names (`opencode.json` and `opencode.jsonc`
@@ -424,7 +451,10 @@ mod tests {
     #[test]
     fn opencode_is_an_agent_of_the_registry_named_apart_from_the_other_engines() {
         let agent = crate::agent("opencode").unwrap();
-        assert_eq!((agent.agent_name, agent.version), ("OpenCode", "2.2.6"));
+        assert_eq!(
+            (agent.agent_name, agent.version),
+            ("OpenCode", OPENCODE_VERSION)
+        );
         assert_eq!(agent.args, ["acp"]);
         assert!(agent.loopback);
         assert!(!agent.id.contains("codex") && !agent.id.contains("claude"));
@@ -435,14 +465,16 @@ mod tests {
         let mac = release_for("macos", "aarch64").unwrap();
         assert_eq!(
             mac.url,
-            format!("{RELEASES}/v2.2.6/opencode-darwin-arm64.zip")
+            format!("{RELEASES}/v{OPENCODE_VERSION}/opencode-darwin-arm64.zip")
         );
         assert!(mac.url.starts_with("https://"));
         assert_eq!((mac.archive, mac.binary), (Archive::Zip, "opencode"));
-        assert_eq!(mac.name, "2.2.6-darwin-arm64");
+        assert_eq!(mac.name, format!("{OPENCODE_VERSION}-darwin-arm64"));
         assert_eq!(
             mac.program(Path::new("/data")),
-            Path::new("/data/runtime/opencode/2.2.6-darwin-arm64/opencode")
+            Path::new(&format!(
+                "/data/runtime/opencode/{OPENCODE_VERSION}-darwin-arm64/opencode"
+            ))
         );
         let intel = release_for("macos", "x86_64").unwrap();
         assert!(intel.url.ends_with("/opencode-darwin-x64.zip"));
@@ -605,7 +637,8 @@ mod tests {
             );
             path
         };
-        let latest = fake("opencode", "2.2.9");
+        let newer = "2.5.2";
+        let latest = fake("opencode", newer);
         let older = fake("older", "2.2.5");
         let copy = dir.path().join("copy");
         std::fs::write(&copy, "").unwrap();
@@ -627,7 +660,7 @@ mod tests {
             (
                 "machine",
                 &latest,
-                &vec!["2.2.9".to_owned()],
+                &vec![newer.to_owned()],
                 Some(Status::Unknown)
             )
         );
@@ -646,7 +679,7 @@ mod tests {
         // Refused by the manifest in use: passed over, and its message says why.
         let refusing = Manifest::parse(
             json!({ "version": 2, "compatibility": [{ "engine": "opencode",
-                "orcharnessRange": ">=0.0.0", "ranges": [{ "range": "=2.2.9", "status": "broken" }] }] })
+                "orcharnessRange": ">=0.0.0", "ranges": [{ "range": format!("={newer}"), "status": "broken" }] }] })
             .to_string()
             .as_bytes(),
         )
@@ -658,11 +691,11 @@ mod tests {
         assert!(seen.message.unwrap().contains("known not to work"));
         // Validated on this machine by its local contract result: `supported`, said so.
         let mut validated = Manifest::embedded();
-        validated.set_local_versions(vec![("opencode".into(), "2.2.9".into())]);
+        validated.set_local_versions(vec![("opencode".into(), newer.into())]);
         let choice = choose(None, vec![latest.clone()], &validated);
         assert_eq!(
             (choice.status, choice.local, &choice.accepted),
-            (Some(Status::Supported), true, &vec!["2.2.9".to_owned()])
+            (Some(Status::Supported), true, &vec![newer.to_owned()])
         );
         assert_eq!(choice.journal()["locallyValidated"], true);
         // `ORCHARNESS_KERNEL_OPENCODE` comes first; older, the engine accepts the validated one alone.
