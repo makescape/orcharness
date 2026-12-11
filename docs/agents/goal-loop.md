@@ -9,9 +9,11 @@ separate reviewer seldom asked for a correction; long commands block cells).
 ## What it is
 
 A goal is an objective that persists across turns. When the model ends a turn without claiming the goal done, the
-harness starts the next turn itself with a continuation that restates the objective and its state. The continuation
-asks for no audit: the harness runs the goal's checks itself after a completion claim (DEV-TOAUTH-45). The goal ends when the model claims completion **and the harness accepts the claim**, when the
-model declares a blocker, when a guard trips, or when the user stops it.
+harness starts the next turn itself with a continuation that restates the objective and its state. The harness runs
+declared checks after a completion claim (DEV-TOAUTH-45). With no declared checks, the continuation asks the model
+to verify the outcome before claiming completion, or to block if no authorized check can establish it. The goal ends
+when the model claims completion **and the harness accepts the claim**, when the model declares a blocker, when a
+guard trips, or when the user stops it.
 
 It sits above the engines, in `orcharness-kernel-core`: a continuation is an ordinary turn of the same task, so Claude Code
 (subscription or key), Codex and ACP agents get it without change, and every continuation has its checkpoint,
@@ -122,6 +124,8 @@ Order of the rules:
 > then runs the goal's checks. If your last turn changed nothing and the same blocker remains, take the next safe
 > action; if only the user or an outside change can lift it, call `orcharness.goal.block(reason)`. Background commands
 > notify you when they end: do not wait for them with `sleep`.
+
+When no checks are declared, the continuation asks for observable evidence and a blocker if it cannot be obtained.
 
 `GOAL_CHECK_FAILED`: the command, its exit code and output tail, then "Fix the cause and claim again; the checks
 will run again only after the worktree changes."

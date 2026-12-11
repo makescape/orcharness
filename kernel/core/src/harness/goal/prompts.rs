@@ -39,7 +39,9 @@ fn state(goal: &GoalState, now_ms: i64) -> String {
 
 pub(super) fn continuation(goal: &GoalState, now_ms: i64) -> String {
     let checks = if goal.checks.is_empty() {
-        String::new()
+        " Verify the requested outcome with an observable check before claiming completion. \
+         If no authorized check can establish it, report the missing evidence and block."
+            .into()
     } else {
         format!(
             " The harness then runs the goal's checks ({}): the goal ends only when they pass.",
