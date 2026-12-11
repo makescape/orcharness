@@ -7,7 +7,9 @@ mod executable_fixture;
 use orcharness_kernel_core::engine::{Engine, EngineError, EngineStep};
 use orcharness_kernel_core::flags::Flags;
 use orcharness_kernel_core::harness::{Budget, TurnControl};
-use orcharness_kernel_core::permissions::{Confinement, Decision, PermissionMode, StaticApprover};
+use orcharness_kernel_core::permissions::{
+    Confinement, Decision, PermissionMode, Rule, StaticApprover,
+};
 use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
 use orcharness_kernel_engine_claude::engine::ClaudeEngine;
 use orcharness_kernel_engine_claude::{ClaudeConfig, Mode};
@@ -1926,11 +1928,14 @@ fn a_refused_cell_reaches_the_model_through_the_sdk_bridge() {
         return;
     }
     let repo = repo(fake.dir.path());
+    let mut config = HarnessConfig::new(fake.dir.path().join("data"));
+    config
+        .policy
+        .rules
+        .insert("tool:run_code".into(), Rule::Deny);
     let harness = Harness::open(
-        HarnessConfig::new(fake.dir.path().join("data")),
-        Arc::new(StaticApprover(Decision::Deny {
-            reason: "Test refusal".into(),
-        })),
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
         Arc::new(NullSink),
     )
     .unwrap();
@@ -1942,6 +1947,8 @@ fn a_refused_cell_reaches_the_model_through_the_sdk_bridge() {
     let summary = harness.run_turn(&mut task, "Add up", &mut engine);
     let summary = summary.unwrap_or_else(|e| panic!("{e}; fake log: {:?}", fake.log()));
     assert_eq!((summary.executed, summary.denied), (0, 1));
+    let reply = fake.entry("tool_answer");
+    assert_eq!(reply["response"]["mcp_response"]["result"]["isError"], true);
     assert!(
         summary.messages.iter().any(|m| m.contains("Add up")),
         "{:?}",
