@@ -52,6 +52,14 @@ pub enum StreamError {
         /// Error message from the reply.
         message: String,
     },
+    /// The provider explicitly refused the requested model on startup.
+    #[error("{what}: {message}")]
+    ModelSelection {
+        /// Operation that attempted the selection.
+        what: String,
+        /// Provider's reason for refusing the selection.
+        message: String,
+    },
     /// Writing or flushing the child process's input failed.
     #[error("writing to Claude Code: {0}")]
     Write(std::io::Error),
@@ -550,12 +558,14 @@ impl ClaudeProcess {
                 if response["subtype"] == "success" {
                     return Ok(response["response"].clone());
                 }
-                return Err(StreamError::Control {
-                    what,
-                    message: response["error"]
-                        .as_str()
-                        .unwrap_or("error without a message")
-                        .to_owned(),
+                let message = response["error"]
+                    .as_str()
+                    .unwrap_or("error without a message")
+                    .to_owned();
+                return Err(if response["errorKind"] == "model_selection" {
+                    StreamError::ModelSelection { what, message }
+                } else {
+                    StreamError::Control { what, message }
                 });
             }
             if message["type"] == "control_request" && on_request(self, &message)? {

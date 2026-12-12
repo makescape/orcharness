@@ -227,7 +227,19 @@ the session go back to the defaults for model and effort, even after the engine 
 no choice. Refused when it is set, the journaled choice lets the turn run on the defaults, and a named one fails its
 turn. Refused when the turn starts (`Engine::model_refused`, an ACP agent's model option), it fails that turn, which
 says to choose another model; the next message without a model runs on the defaults. An ACP session already open keeps
-the last model it was set to, since ACP cannot unset one. Another engine starts on its defaults.
+the default its agent reported at session creation and restores it explicitly. An ACP reply delayed beyond the model
+request timeout is settled before another prompt is sent, and is not a refusal. A named ACP choice becomes durable
+only after the agent accepted the prompt, with the active model the agent confirmed. Unsupported effort and tier
+fields stay empty. Another engine starts on its defaults.
+
+A cold Claude Agent SDK session can refuse the requested effort or fast mode during initialization. In that case the
+bridge reports a model selection refusal before the first prompt. Claude choices become durable after the prompt
+is accepted, using the foreground model the session reports and any effort or tier that its initialization frame
+confirms for that model.
+
+Codex reads the active thread's model and effort once the app-server acknowledges that the turn started. This records
+the app-server configuration alongside the service tier accepted with the request. An API provider's selection is
+confirmed by the model reported in its response stream.
 
 A task's Claude Code keeps its sessions by default since 01/12/2026 (parity gap 2), on both transports: the host sets
 `ClaudeConfig::persist_session` for a task's engine (`engines.rs`, `Connection::sessions`), so no

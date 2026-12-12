@@ -251,8 +251,8 @@ pub(crate) fn journaled_model(
     }))
 }
 
-/// The model a session's turns run on, decided here alone ([`LiveEngine::choose_model`],
-/// [`LiveEngine::run_turn`], a restart). A choice the engine refuses, journaled or named,
+/// The model a session's turns run on, decided in [`LiveEngine::run_turn`] or on a restart.
+/// A choice the engine refuses, journaled or named,
 /// never stays the session's: it goes back to the engine's defaults.
 struct Models {
     /// The engine's id in the journal (`task.model_selected`, `engine.<id>.*`).
@@ -302,6 +302,10 @@ impl Models {
             self.refused(harness, task, engine, &choice, &error)?;
             return Err(error);
         }
+        if engine.confirms_model_in_turn() {
+            task.await_model_selection();
+            return Ok(());
+        }
         self.session = Some(choice.clone());
         // Kept by the task too: its workers and sub-agents on this engine run on the
         // same model and effort unless they name another.
@@ -326,10 +330,10 @@ impl Models {
         task: &mut Task,
         engine: &mut dyn Engine,
     ) -> Result<(), String> {
-        let Some(choice) = self.session.clone() else {
-            return Ok(());
-        };
-        if self.applied.as_ref() != Some(&choice) {
+        let choice = self.session.clone().unwrap_or_default();
+        if (self.session.is_some() || self.applied.is_some())
+            && self.applied.as_ref() != Some(&choice)
+        {
             if let Err(error) = self.apply(engine, &choice) {
                 return self.refused(harness, task, engine, &choice, &error);
             }
@@ -621,20 +625,6 @@ impl LiveEngine {
         Ok(())
     }
 
-    /// The model of the next turn, after [`Self::ready`] ([`Models::choose`]). Kept for
-    /// an engine started again.
-    pub fn choose_model(
-        &mut self,
-        harness: &Harness,
-        task: &mut Task,
-        named: Option<ModelChoice>,
-    ) -> Result<(), String> {
-        let Some(engine) = self.engine.as_deref_mut() else {
-            return Err("no engine is running".into());
-        };
-        self.models.choose(harness, task, engine, named)
-    }
-
     /// The model the composer shows, for a session prepared ahead of its first message:
     /// the engine starts on it, and the turns that name none go on with it.
     pub fn prepare_model(&mut self, choice: &ModelChoice) -> Result<(), String> {
@@ -654,14 +644,20 @@ impl LiveEngine {
         &mut self,
         harness: &Harness,
         task: &mut Task,
-        turn: crate::attachments::Turn,
+        mut turn: crate::attachments::Turn,
         admission: Option<&str>,
         automatic: bool,
     ) -> Result<(), String> {
-        let engine = self.ready(harness, task)?;
+        self.ready(harness, task)?;
+        let engine = self.engine.as_deref_mut().expect("ready above");
+        self.models
+            .choose(harness, task, engine, turn.model.take())?;
         let ran =
             crate::session::run_with_images(harness, task, engine, turn, admission, automatic);
         self.prepared_resume_mode = None;
+        if let Some(choice) = task.take_confirmed_model() {
+            self.models.session = Some(choice);
+        }
         let Err(error) = ran else {
             return Ok(());
         };

@@ -9,6 +9,7 @@ FAKE_IMAGES=1            declares promptCapabilities.image
 FAKE_MODELS=1            declares a model option and a `plan` mode in `session/new`
 FAKE_REFUSE_MODEL=m      `session/set_config_option` and `session/set_model` refuse the model m
 FAKE_HOLD_MODEL=m        delay acknowledging m until the file `<FAKE_LOG>.model-release` exists
+FAKE_RESOLVE_MODEL=m:n   resolve a request for m to n in the config option acknowledgement
 FAKE_TURN=tool           permission for run_code, one run_code through MCP, a reply, usage
 FAKE_TURN=client         an edit and a command of its own, through fs/* and terminal/*
 FAKE_TURN=own            a tool of its own that edits without orcharness
@@ -370,7 +371,8 @@ def handle(message):
         result = {}
         if method == "session/set_config_option" and "model_option" in state:
             option = state["model_option"]
-            option["currentValue"] = model
+            alias, _, canonical = os.environ.get("FAKE_RESOLVE_MODEL", "").partition(":")
+            option["currentValue"] = canonical if model == alias else model
             result["configOptions"] = [option]
         send({"jsonrpc": "2.0", "id": rid, "result": result})
     elif method == "session/set_mode":

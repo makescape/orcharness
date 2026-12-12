@@ -566,6 +566,7 @@ impl Harness {
             }
             *accepted = true;
         }
+        self.confirm_model_selection(task, engine)?;
         let steering = task.turn_control.steering();
         let _steering = steering.open(turn, engine.supports_steering());
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
@@ -635,6 +636,7 @@ impl Harness {
                 }
                 *accepted = true;
             }
+            self.confirm_model_selection(task, engine)?;
             if let Some(reason) = seen_stop {
                 stopped = Some(HarnessError::Stopped(reason));
                 break;

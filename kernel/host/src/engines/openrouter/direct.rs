@@ -79,6 +79,7 @@ pub struct Direct {
     empty_replies: u8,
     response_index: u64,
     prompt_accepted: bool,
+    reported_model: Option<String>,
     failed: Option<EngineExit>,
     request_usage: TokenUsage,
     mode: PermissionMode,
@@ -141,6 +142,7 @@ impl Direct {
             empty_replies: 0,
             response_index: 0,
             prompt_accepted: false,
+            reported_model: None,
             failed: None,
             request_usage: TokenUsage::default(),
             mode: PermissionMode::Auto,
@@ -342,8 +344,19 @@ impl Direct {
                 .recv_timeout(Duration::from_millis(200));
             match wire {
                 Ok(Wire::Chunk(value)) => {
+                    let reported = if self.reported_model.is_none() {
+                        value["model"]
+                            .as_str()
+                            .filter(|model| !model.is_empty())
+                            .map(|model| format!("{}{model}", self.service.prefix))
+                    } else {
+                        None
+                    };
                     self.ready.extend(self.response.chunk(value)?);
                     self.prompt_accepted = true;
+                    if let Some(model) = reported {
+                        self.reported_model = Some(model);
+                    }
                     if let Some(usage) = self.response.usage(&self.models[self.selected].id) {
                         self.report_usage(usage);
                     }
@@ -495,6 +508,7 @@ impl Engine for Direct {
         }
         self.usage = TokenUsage::default();
         self.prompt_accepted = false;
+        self.reported_model = None;
         self.turn_start = self.history.len();
         self.recovered_overflow = false;
         self.history.push(
@@ -518,6 +532,15 @@ impl Engine for Direct {
     }
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
+    }
+    fn confirms_model_in_turn(&self) -> bool {
+        true
+    }
+    fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
+        self.reported_model.clone().map(|model| ModelChoice {
+            model: Some(model),
+            ..ModelChoice::default()
+        })
     }
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         let result = self.advance(last);
@@ -544,6 +567,37 @@ impl Engine for Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_valid_stream_confirms_only_the_model_the_provider_reports() {
+        let mut engine = engine();
+        engine.start_turn("First").unwrap();
+        engine.request = Some(Request::scripted(vec![
+            json!({"model":"provider/confirmed", "choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        ]));
+        assert!(matches!(
+            engine.next(None).unwrap(),
+            EngineStep::Delta { .. }
+        ));
+        assert_eq!(
+            engine
+                .confirmed_model_for_turn()
+                .and_then(|choice| choice.model),
+            Some("openrouter/provider/confirmed".into()),
+        );
+        while !matches!(engine.next(None).unwrap(), EngineStep::Done) {}
+
+        engine.start_turn("Second").unwrap();
+        engine.request = Some(Request::scripted(vec![
+            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+        ]));
+        assert!(matches!(
+            engine.next(None).unwrap(),
+            EngineStep::Delta { .. }
+        ));
+        assert_eq!(engine.confirmed_model_for_turn(), None);
+    }
+
     #[test]
     fn mail_prompt_acceptance_waits_for_a_valid_provider_event_and_survives_stream_failure() {
         for (events, accepted) in [

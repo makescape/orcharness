@@ -486,6 +486,44 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     bench.close();
 }
 
+#[test]
+fn only_the_model_the_acp_agent_confirms_is_journaled() {
+    let Some(bench) = Bench::start_with(
+        "desk-model-confirmed",
+        "text",
+        &[
+            "FAKE_MODELS=1",
+            "FAKE_HOLD_MODEL=m2",
+            "FAKE_RESOLVE_MODEL=m2:m1",
+        ],
+    ) else {
+        return;
+    };
+    let mut chosen = turn("With a renamed model");
+    chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model: Some("m2".into()),
+        effort: Some("high".into()),
+        fast: Some("fast".into()),
+    });
+    bench.host.send(bench.task, chosen).unwrap();
+    wait_for("the agent to receive the change", || {
+        std::fs::read_to_string(bench.log()).is_ok_and(|log| {
+            log.lines().any(|line| {
+                line.contains("session/set_config_option") && line.contains("\"value\": \"m2\"")
+            })
+        })
+    });
+    assert_eq!(bench.count("task.model_selected"), 0);
+    std::fs::write(bench.log().with_extension("log.model-release"), "").unwrap();
+    assert_eq!(bench.idle(), None);
+    assert_eq!(bench.count("task.model_selected"), 1);
+    assert_eq!(
+        bench.event("task.model_selected").payload,
+        serde_json::json!({"engine": "scripted", "model": "m1", "effort": null, "fast": null})
+    );
+    bench.close();
+}
+
 /// A session reopened on a model its ACP agent took at `set_model` and refused when the
 /// turn starts: that turn fails once, saying to choose another model, its message never
 /// sent again; the next message without a model runs on the agent's defaults.
@@ -526,7 +564,8 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     );
     let notice = bench.event("engine.scripted.model_not_restored").payload;
     assert_eq!(notice["model"], "m2");
-    assert_eq!(notice["effort"], "high");
+    // ACP confirmed the model only. The original picker effort was never applied.
+    assert!(notice["effort"].is_null());
     assert_eq!(
         notice["kept"],
         serde_json::json!({"model": null, "effort": null, "fast": null})
@@ -961,11 +1000,11 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
         model: Some("m1".into()),
         ..ModelChoice::default()
     };
-    live.choose_model(&harness, &mut task, Some(m1.clone()))
-        .unwrap();
+    let mut next = turn("Do not start");
+    next.model = Some(m1.clone());
     task.turn_control().stop("stopped by the operator");
     let error = live
-        .run_turn(&harness, &mut task, turn("Do not start"), None, false)
+        .run_turn(&harness, &mut task, next, None, false)
         .unwrap_err();
     assert!(error.contains("stopped by the operator"), "{error}");
     assert_eq!(live.models.session, Some(m1.clone()), "{error}");

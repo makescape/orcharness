@@ -453,6 +453,10 @@ fn a_durable_admission_is_replayed_only_if_its_prompt_never_left() {
         )
         .unwrap();
         let events = journal.task_events(TASK).unwrap();
+        assert!(
+            !events.iter().any(|e| e.kind == "task.model_selected"),
+            "the engine had not answered the turn when the daemon stopped"
+        );
         let admission = events
             .iter()
             .find(|e| e.kind == "turn.queued_by_user")
@@ -514,6 +518,10 @@ fn a_durable_admission_is_replayed_only_if_its_prompt_never_left() {
         assert_eq!(
             reopened.kinds("turn.admission_dispatched"),
             [json!({"admissionId": id})]
+        );
+        assert_eq!(
+            reopened.kinds("task.model_selected").len(),
+            usize::from(!prompt_sent)
         );
         reopened.idle();
         assert!(
@@ -675,6 +683,54 @@ fn a_hot_restore_ends_the_agent_session() {
     reopened.finished(3);
     assert!(received(&log, "session/load").is_empty());
     assert_eq!(received(&log, "session/new").len(), 3);
+}
+
+#[test]
+fn a_refusal_after_restore_cannot_make_an_older_session_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "FAKE_MODELS=1 FAKE_REFUSE_MODEL=m2")
+    else {
+        return;
+    };
+    let first = Daemon::start(&data, &program);
+    let mut start = turn("Before the restore");
+    start["repo"] = json!(repository(dir.path()));
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("full");
+    first.call("harness_start", start);
+    first.finished(1);
+    first.idle();
+    let checkpoint = first.kinds("checkpoint.created")[0]["commit"].clone();
+    first.call(
+        "harness_restore_checkpoint",
+        json!({"taskId": TASK, "checkpoint": checkpoint}),
+    );
+    first.call(
+        "harness_send",
+        json!({"taskId": TASK, "consigne": "On a removed model", "model": "m2",
+               "attachments": []}),
+    );
+    ended(&first, 2);
+    first.idle();
+    let failure = &first.kinds("turn.failed")[0]["error"];
+    assert!(failure.as_str().unwrap().contains("model not available"));
+    let opened = received(&log, "session/new");
+    assert_eq!(opened.len(), 2);
+    assert_eq!(received(&log, "session/prompt").len(), 1);
+    first.call("harness_close", json!({"taskId": TASK}));
+    first.end();
+
+    // Both earlier sessions used S1, including the fresh session that refused m2.
+    // A repeat of the old identifier after a restore must not make it loadable.
+    let reopened = Daemon::start(&data, &program);
+    reopened.call("harness_resume", turn("After reopening"));
+    ended(&reopened, 3);
+    assert_eq!(reopened.kinds("turn.finished").len(), 2);
+    assert!(received(&log, "session/load").is_empty());
+    assert_eq!(received(&log, "session/new").len(), 3);
+    let prompts = received(&log, "session/prompt");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1]["prompt"].to_string().contains("After reopening"));
 }
 
 /// Until `count` turns of the task ended, finished or failed.

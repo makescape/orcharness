@@ -436,6 +436,14 @@ impl TurnControl {
     }
 }
 
+#[derive(Default)]
+pub(super) enum ModelSelection {
+    #[default]
+    None,
+    AwaitingConfirmation,
+    Confirmed,
+}
+
 /// A live task with its checkout, permission mode, runtime and kernel state.
 pub struct Task {
     pub(super) runtime: super::RuntimeOptions,
@@ -470,9 +478,10 @@ pub struct Task {
     pub(super) agents_stop: Arc<AtomicBool>,
     /// What the host asked of the running turn from another thread ([`TurnControl`]).
     pub(super) turn_control: TurnControl,
-    /// The model and effort of the session's own engine, as its host last set them
-    /// ([`Task::set_model`]); empty while the engine runs on its defaults.
+    /// The confirmed model and effort of the session's own engine, which its workers
+    /// inherit. Empty while the engine runs on its defaults.
     pub(super) model: crate::engine::ModelChoice,
+    pub(super) model_selection: ModelSelection,
     /// Where workers run (`spawn_task`); `None` leaves the task without the worker tools.
     #[cfg(feature = "orchestration")]
     pub(super) workers: Option<Arc<dyn WorkerSource>>,
@@ -807,6 +816,22 @@ impl Task {
     /// workers and sub-agents on the same engine inherit ([`Task::inherited_model`]).
     pub fn set_model(&mut self, choice: &crate::engine::ModelChoice) {
         self.model = choice.clone();
+        self.model_selection = ModelSelection::None;
+    }
+
+    /// The next turn can confirm a newly requested choice and make it durable.
+    pub fn await_model_selection(&mut self) {
+        self.model_selection = ModelSelection::AwaitingConfirmation;
+    }
+
+    /// Completes the host's attempt to select a new model. The same choice was
+    /// committed to the journal when the engine confirmed it.
+    pub fn take_confirmed_model(&mut self) -> Option<crate::engine::ModelChoice> {
+        matches!(
+            std::mem::take(&mut self.model_selection),
+            ModelSelection::Confirmed
+        )
+        .then(|| self.model.clone())
     }
 
     /// What a worker or a sub-agent on `engine` runs on when neither its call nor its
@@ -1746,6 +1771,7 @@ impl Harness {
             agents_stop: Arc::default(),
             turn_control: TurnControl::default(),
             model: Default::default(),
+            model_selection: ModelSelection::default(),
             #[cfg(feature = "orchestration")]
             workers: None,
             coordinator: None,

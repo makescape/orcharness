@@ -6,7 +6,7 @@ use super::usage::{
 };
 use super::{is_ours, ClaudeEngine, DELEGATE_ID, PROPOSE_PLAN_ID};
 use crate::Mode;
-use orcharness_kernel_core::engine::{DeltaKind, EngineError, EngineStep, TokenUsage};
+use orcharness_kernel_core::engine::{DeltaKind, EngineError, EngineStep, ModelChoice, TokenUsage};
 use serde_json::{json, Value};
 
 /// Cuts of one turn left to Claude Code's own thinking resumption (`resumable: true`),
@@ -96,6 +96,7 @@ impl ClaudeEngine {
         }) else {
             return;
         };
+        self.result_model = Some(model.clone());
         let requested = self.config.model.as_deref();
         let advertised = self
             .catalog_models
@@ -181,6 +182,15 @@ impl ClaudeEngine {
                 if self.session_id.is_none() {
                     self.session_id = reported.map(str::to_owned);
                 }
+                self.init_choice = Some(ModelChoice {
+                    model: message["model"]
+                        .as_str()
+                        .filter(|model| !model.is_empty() && *model != "<synthetic>")
+                        .map(str::to_owned),
+                    effort: message["effort"].as_str().map(str::to_owned),
+                    fast: (message["fast_mode_state"] == "on")
+                        .then(|| super::catalog::FAST_MODE.to_owned()),
+                });
                 let payload = json!({
                     "tools": message["tools"], "model": message["model"],
                     "mcpServers": message["mcp_servers"], "permissionMode": message["permissionMode"],

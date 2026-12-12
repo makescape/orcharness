@@ -983,6 +983,16 @@ pub trait Engine: Send {
     fn set_model(&mut self, _choice: &ModelChoice) -> Result<(), EngineError> {
         Ok(())
     }
+    /// The engine applies or verifies model selection during a turn. A successful
+    /// `set_model` only stages the choice for engines with this capability.
+    fn confirms_model_in_turn(&self) -> bool {
+        false
+    }
+    /// The selection that the engine confirmed for the current turn, once it
+    /// accepted the prompt. Any field it could not verify stays unset.
+    fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
+        None
+    }
     /// The task's mode, before each turn. Engines can apply their own permission
     /// checks in addition to the kernel and host policies.
     fn set_mode(&mut self, _mode: PermissionMode) -> Result<(), EngineError> {
@@ -1042,9 +1052,8 @@ pub trait Engine: Send {
     fn prompt_accepted(&self) -> bool {
         true
     }
-    /// Whether the last `start_turn` failed because the engine refused the model or effort
-    /// it was set to ([`Self::set_model`]), before sending the message. Reset by each
-    /// `start_turn`.
+    /// Whether `warm` or `start_turn` just failed because the engine refused its
+    /// configured model or effort ([`Self::set_model`]), before sending the message.
     fn model_refused(&self) -> bool {
         false
     }

@@ -29,6 +29,9 @@ function send(value: unknown) { write(process.stdout, JSON.stringify(value) + '\
 function reply(id: unknown, value: unknown) {
   send({ type: 'control_response', response: { subtype: 'success', request_id: id, response: value } })
 }
+class ModelSelectionRefused extends Error {
+  constructor(cause: unknown) { super(cause instanceof Error ? cause.message : String(cause)) }
+}
 function request(makeRequest: (id: string) => Record<string, unknown>): Promise<unknown> {
   const id = `sdk-${++serial}`
   const response = new Promise((resolve, reject) => { pending.set(id, { resolve, reject }) })
@@ -92,8 +95,10 @@ async function initialize() {
     else fatal(new Error('Claude Code ended the session'))
   })()
   const initialized = await current.initializationResult()
-  if (args.values.has('--effort')) await current.applyFlagSettings({ effortLevel: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).parse(args.values.get('--effort')) })
-  if (args.values.get('--fast-mode') === 'on') await current.applyFlagSettings({ fastMode: true })
+  try {
+    if (args.values.has('--effort')) await current.applyFlagSettings({ effortLevel: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).parse(args.values.get('--effort')) })
+    if (args.values.get('--fast-mode') === 'on') await current.applyFlagSettings({ fastMode: true })
+  } catch (error) { throw new ModelSelectionRefused(error) }
   return { ...initialized, bridgeVersion: VERSION, sdkVersion: SDK_VERSION }
 }
 async function control(frame: Message) {
@@ -214,6 +219,7 @@ reader.on('line', line => {
     } else if (frame.type === 'control_request') {
       const active = control(frame).catch(error => {
         send({ type: 'control_response', response: { subtype: 'error', request_id: frame.request_id,
+          ...(error instanceof ModelSelectionRefused ? { errorKind: 'model_selection' } : {}),
           error: error instanceof Error ? error.message : String(error) } })
       })
       controls.add(active)

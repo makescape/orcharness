@@ -81,6 +81,7 @@ impl Daemon {
             .arg("--data")
             .arg(&setup.data)
             .env("ORCHARNESS_KERNEL_CLAUDE", &setup.claude)
+            .env_remove("ORCHARNESS_KERNEL_CLAUDE_SDK")
             .env("ORCHARNESS_KERNEL_CODEX", &setup.codex)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -366,6 +367,89 @@ fn first_turn(setup: &Setup) -> Daemon {
     }
     daemon.call("harness_start", start);
     daemon
+}
+
+#[test]
+fn a_cold_sdk_effort_refusal_leaves_no_choice_and_the_next_message_uses_defaults() {
+    use orcharness_kernel_engine_claude::sdk;
+    use sha2::{Digest, Sha256};
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let python = orcharness_kernel_python::find_python().unwrap();
+    let folder = setup.data.join("runtime/claude-sdk");
+    std::fs::create_dir_all(&folder).unwrap();
+    let name = "orcharness-kernel-claude-sdk";
+    let log = setup.dir.path().join("claude.log");
+    let script = format!(
+        "#!/bin/sh\nFAKE_LOG={log:?} FAKE_SDK_VERSION={} FAKE_SDK_PROTOCOL={} \
+         FAKE_REFUSE_COLD_EFFORT=1 FAKE_REPORTED_EFFORT=high FAKE_TURN=stream FAKE_FOR=0.2 \
+         exec {python:?} {FAKE_CLAUDE:?} \"$@\"\n",
+        sdk::version().unwrap(),
+        sdk::PROTOCOL_VERSION
+    );
+    std::fs::write(
+        folder.join(sdk::METADATA),
+        json!({"executable": name, "protocolVersion": sdk::PROTOCOL_VERSION,
+               "sha256": format!("{:x}", Sha256::digest(script.as_bytes()))})
+        .to_string(),
+    )
+    .unwrap();
+    executable(&folder.join(name), script);
+    write_file(&setup.data, Flag::ClaudeSdk, Some(true)).unwrap();
+    let daemon = Daemon::start(&setup);
+    let mut start = turn("claude", "Unsuitable effort");
+    start["repo"] = json!(setup.repo);
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("full");
+    start["model"] = json!("claude-opus-5-5");
+    start["effort"] = json!("max");
+    daemon.call("harness_start", start);
+    daemon.ended(1);
+    assert!(daemon.kinds("task.model_selected").is_empty());
+    let failed = &daemon.kinds("turn.failed")[0];
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.contains("effort not available") && error.contains("Choose another one"),
+        "{error}"
+    );
+    let refused = &daemon.kinds("engine.claude.model_not_restored")[0];
+    assert_eq!(refused["effort"], "max");
+    assert!(setup.prompts().is_empty());
+
+    daemon.call(
+        "harness_send",
+        json!({"taskId": TASK, "consigne": "On the defaults", "attachments": []}),
+    );
+    daemon.ended(2);
+    assert_eq!(daemon.kinds("turn.finished").len(), 1);
+    assert_eq!(setup.prompts().len(), 1);
+    assert!(setup.prompts()[0].contains("On the defaults"));
+    let argv = setup
+        .log()
+        .into_iter()
+        .filter_map(|entry| entry["argv"].as_array().cloned())
+        .filter(|argv| argv.contains(&json!("--orcharness-sdk-cli")))
+        .collect::<Vec<_>>();
+    let (refused, replacements) = argv.split_first().unwrap();
+    assert!(refused.contains(&json!("--effort")));
+    // The restart can try the reserved session ID, then start a fresh session if the
+    // CLI has no transcript yet. Neither attempt applies the refused settings.
+    assert!(!replacements.is_empty());
+    assert!(replacements
+        .iter()
+        .all(|args| !args.contains(&json!("--effort")) && !args.contains(&json!("--model"))));
+
+    daemon.call(
+        "harness_send",
+        json!({"taskId": TASK, "consigne": "On an accepted choice", "attachments": [],
+            "model": "claude-opus-5-5", "effort": "max"}),
+    );
+    daemon.ended(3);
+    assert_eq!(
+        daemon.kinds("task.model_selected"),
+        [json!({"engine": "claude", "model": "claude-fake", "effort": "high", "fast": null})]
+    );
 }
 
 fn flag(argv: &[String], name: &str) -> Option<String> {

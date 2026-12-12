@@ -1,10 +1,46 @@
 //! Beginning, native permission boundary and durable finalization of a turn.
 use super::{CompletionStatus, Harness, HarnessError, Task, TurnOrigin, TurnSummary};
 use crate::engine::{Engine, EngineError, StopProbe, ToolResult};
+use crate::harness::task::ModelSelection;
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
+
+fn model_start_error(engine: &dyn Engine, cause: EngineError) -> HarnessError {
+    if engine.model_refused() {
+        HarnessError::ModelRefused {
+            engine: engine.name().to_owned(),
+            cause,
+        }
+    } else {
+        cause.into()
+    }
+}
+
 impl Harness {
+    pub(super) fn confirm_model_selection(
+        &self,
+        task: &mut Task,
+        engine: &dyn Engine,
+    ) -> Result<(), HarnessError> {
+        if !matches!(task.model_selection, ModelSelection::AwaitingConfirmation) {
+            return Ok(());
+        }
+        let Some(choice) = engine.confirmed_model_for_turn() else {
+            return Ok(());
+        };
+        self.record(
+            &task.id,
+            None,
+            "task.model_selected",
+            json!({"engine": engine.id(), "model": choice.model,
+                "effort": choice.effort, "fast": choice.fast}),
+        )?;
+        task.model = choice;
+        task.model_selection = ModelSelection::Confirmed;
+        Ok(())
+    }
+
     pub(super) fn start_runtime_turn(
         &self,
         task: &mut Task,
@@ -85,7 +121,9 @@ impl Harness {
         // ACP agent's `session/new`).
         if engine.loads_sessions() {
             self.record_engine_session(&task.id, engine)?;
-            engine.warm()?;
+            engine
+                .warm()
+                .map_err(|error| model_start_error(engine, error))?;
             self.record_engine_session(&task.id, engine)?;
         }
         let started = match origin.admission() {
@@ -106,16 +144,7 @@ impl Harness {
         };
         // The session it opened, journaled even when the turn fails after (a refused model).
         self.record_engine_session(&task.id, engine)?;
-        if let Err(cause) = started {
-            return Err(if engine.model_refused() {
-                HarnessError::ModelRefused {
-                    engine: engine.name().to_owned(),
-                    cause,
-                }
-            } else {
-                cause.into()
-            });
-        }
+        started.map_err(|error| model_start_error(engine, error))?;
         task.note = None;
         task.spend.start_turn();
         Ok(())

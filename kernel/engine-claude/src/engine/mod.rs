@@ -225,6 +225,9 @@ pub struct ClaudeEngine {
     model: Option<String>,
     catalog_models: BTreeMap<String, String>,
     foreground_model: Option<String>,
+    init_choice: Option<ModelChoice>,
+    result_model: Option<String>,
+    model_refused: bool,
     last_model_mismatch: Option<(String, String)>,
     /// API requests already journaled: Claude Code repeats a request's id
     /// and usage on each of its content blocks.
@@ -349,6 +352,7 @@ struct LaunchFailure {
     error: EngineError,
     exit: Option<EngineExit>,
     spawn_failed: bool,
+    model_refused: bool,
 }
 
 impl LaunchFailure {
@@ -357,6 +361,7 @@ impl LaunchFailure {
             error: err(error),
             exit: None,
             spawn_failed: false,
+            model_refused: false,
         }
     }
 
@@ -489,6 +494,7 @@ fn launch_with(
         Ok(initialized) => initialized,
         Err(StreamError::Stopped(reason)) => return Err(LaunchFailure::setup(reason)),
         Err(error) => {
+            let model_refused = matches!(error, StreamError::ModelSelection { .. });
             let error = match &config.sdk_bridge {
                 Some(_) if ended_before_answer(&error) => format!("{BRIDGE_ENDED}: {error}"),
                 _ => error.to_string(),
@@ -500,6 +506,7 @@ fn launch_with(
                 error: EngineError(error),
                 exit: Some(exit),
                 spawn_failed: false,
+                model_refused,
             });
         }
     };
@@ -521,6 +528,9 @@ impl ClaudeEngine {
         // Taken before anything can fail: a prompt that never left keeps none for the next.
         let images = std::mem::take(&mut self.input.images);
         self.prompt_accepted = false;
+        self.model_refused = false;
+        self.init_choice = None;
+        self.result_model = None;
         self.continuable = false;
         self.rejected_window = None;
         self.assistant_error = None;
@@ -701,6 +711,9 @@ impl ClaudeEngine {
             model: None,
             catalog_models: BTreeMap::new(),
             foreground_model: None,
+            init_choice: None,
+            result_model: None,
+            model_refused: false,
             last_model_mismatch: None,
             requests: HashSet::new(),
             turn_tokens: None,
@@ -842,6 +855,7 @@ impl ClaudeEngine {
                     if failure.exit.is_some() {
                         self.exit = failure.exit;
                     }
+                    self.model_refused = failure.model_refused;
                     return Err(failure.error);
                 }
             }
@@ -1541,6 +1555,7 @@ impl Engine for ClaudeEngine {
     /// Claude Code's process and its `initialize` exchange, which the first turn otherwise
     /// pays: several seconds on a cold machine. No message is sent, so no model is asked.
     fn warm(&mut self) -> Result<(), EngineError> {
+        self.model_refused = false;
         if self.stopped.is_some() || self.web_search.is_some() {
             return Ok(());
         }
@@ -1601,6 +1616,32 @@ impl Engine for ClaudeEngine {
 
     fn prompt_accepted(&self) -> bool {
         self.prompt_accepted
+    }
+
+    fn model_refused(&self) -> bool {
+        self.model_refused
+    }
+
+    fn confirms_model_in_turn(&self) -> bool {
+        true
+    }
+
+    fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
+        if !self.prompt_accepted {
+            return None;
+        }
+        let initialized = self.init_choice.as_ref();
+        let model = self
+            .foreground_model
+            .as_deref()
+            .or(self.result_model.as_deref())
+            .or_else(|| initialized?.model.as_deref())?;
+        let settings = initialized.filter(|choice| choice.model.as_deref() == Some(model));
+        Some(ModelChoice {
+            model: Some(model.to_owned()),
+            effort: settings.and_then(|choice| choice.effort.clone()),
+            fast: settings.and_then(|choice| choice.fast.clone()),
+        })
     }
 
     fn continuable_failure(&self) -> bool {

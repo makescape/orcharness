@@ -21,11 +21,13 @@ A campaign runs the Claude arms on Claude Code's own login and the Codex arms on
 nothing else: no bench run or probe names a home, so each run's own fresh `--data` has empty homes and the harness
 borrows the CLI's login, as `docs/agents/engine-accounts.md` describes (decision of 02/12/2026; on Linux under the
 engine sandbox, Claude Code gets the CLI's access token only and Codex the CLI's login over app-server, read on the
-host; neither engine is granted `~/.claude` or `~/.codex`). The readiness holds a provider back unless its login is
-certain: Claude only when `claude auth status --json` exits 0 with `loggedIn: true` and `authMethod: claude.ai`
-(`claudeProblem`), Codex only when `orcharness-kernel status` with no home exits 0, shows a ChatGPT account `through the
-Codex CLI` and a quota that reads (`codexAccount`, also before each Codex run). Anything else, a timeout included, is not
-ready, with the reason and the CLI's own sign-in command. The report's notes name the logins of the arms played. Pi
+host; neither engine is granted `~/.claude` or `~/.codex`). Claude readiness requires `claude auth status --json` to exit
+0 with `loggedIn: true` and `authMethod: claude.ai`. When the campaign includes the Claude harness arm, readiness also
+requires `orcharness-kernel status --engine claude --account cli` to confirm that the login the harness will borrow is
+usable, with the same token renewal check as engine startup. Codex readiness requires `orcharness-kernel status
+--engine codex` with no home to exit 0, show a ChatGPT account `through the Codex CLI` and return a readable quota. The
+pilot repeats that check before each Codex run. A failed or timed-out check holds the provider back and reports the
+reason when available. The report's notes name the logins of the arms played. Pi
 runs on a profile of its own (`--pi-agent-dir`, default `~/.pi/orcharness-pilot`), signed in once to ChatGPT. API
 keys are never used. The CLI login path itself is covered by the Rust tests (`kernel/cli/tests/cli_login.rs`,
 `kernel/engine-claude/tests/cli_token.rs`, `kernel/engine-codex/tests/cli_login.rs`) and

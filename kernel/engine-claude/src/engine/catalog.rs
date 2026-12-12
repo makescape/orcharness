@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Claude Code has one fast mode: it needs no name of its own.
-const FAST_MODE: &str = "fast";
+pub(super) const FAST_MODE: &str = "fast";
 
 /// The choice Claude Code keeps for itself, first of its catalog.
 pub(super) const DEFAULT_MODEL: &str = "default";

@@ -49,6 +49,7 @@ FAKE_ECHO_LOGIN=1  a borrowed login (`chatgptAuthTokens`) is refused with its to
                    and the token is written on stderr as a diagnostic
 FAKE_VERSION=x     version announced in `initialize` (default 0.164.0)
 FAKE_MODELS=fail   `debug models` fails
+FAKE_CONFIGURED_MODEL, FAKE_CONFIGURED_EFFORT synthetic effective settings returned by `thread/read`
 FAKE_CODE=...      code of the run_code call (default: an addition)
 FAKE_WEB_BAD=1    search returns malformed output
 FAKE_WEB_MCP_KEEP=...  named search server ignores the CLI disable override
@@ -543,6 +544,10 @@ def main():
             if os.environ.get("FAKE_TURN") == "plan":
                 result["model"] = "codex-fake"
             send({"id": request_id, "result": result})
+        elif method == "thread/read" and os.environ.get("FAKE_CONFIGURED_MODEL"):
+            send({"id": request_id, "result": {"thread": {"id": current_thread,
+                  "model": os.environ["FAKE_CONFIGURED_MODEL"],
+                  "reasoningEffort": os.environ.get("FAKE_CONFIGURED_EFFORT")}}})
         elif method == "turn/start":
             strict = os.environ.get("FAKE_STRICT") == "1"
             if strict and pending_requests():
@@ -556,6 +561,9 @@ def main():
             interrupts[turn_id] = threading.Event()
             stopped_workers[turn_id] = threading.Event()
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
+            if os.environ.get("FAKE_CONFIGURED_MODEL"):
+                send({"method": "turn/started", "params": {"threadId": current_thread,
+                      "turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
             threading.Thread(target=run_turn, args=(current_thread, turn_id, prompt), daemon=True).start()
         elif method == "turn/steer":

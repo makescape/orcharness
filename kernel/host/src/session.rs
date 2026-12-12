@@ -1602,14 +1602,12 @@ fn run(
         });
         // An engine whose process ended is started again here, before the model is set
         // (DEV-ESC-100); a failed turn is never played again by itself.
-        let chosen = settled
+        let configured = settled
             .and_then(|()| review::configure(harness, &task, &mut turn))
-            .and_then(|()| engine.ready(harness, &mut task).map(drop))
-            // Journaled when the turn names one: a reopened session goes on with it.
-            .and_then(|()| engine.choose_model(harness, &mut task, turn.model.take()));
+            .and_then(|()| engine.ready(harness, &mut task).map(drop));
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
         // runs none.
-        let run = chosen.and_then(|()| goal_message(harness, &mut task, &mut turn));
+        let run = configured.and_then(|()| goal_message(harness, &mut task, &mut turn));
         if let (Ok(false), Some(id)) = (&run, admission_id.as_deref()) {
             // Settled without a turn: never replayed from the durable queue.
             if let Err(error) =

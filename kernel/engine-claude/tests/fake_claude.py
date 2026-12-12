@@ -71,6 +71,9 @@ FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
+FAKE_SDK_VERSION, FAKE_SDK_PROTOCOL  identify a scripted SDK bridge
+FAKE_REFUSE_COLD_EFFORT=1  the SDK refuses the effort passed at startup, in its initialize reply
+FAKE_REPORTED_EFFORT=high the effective effort reported in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 FAKE_KILL_PID=pid  on `initialize`, the session's transcript gets a line, then that process (the
                    host) is killed: a crash before the first prompt was sent
@@ -256,7 +259,8 @@ def open_session(args):
     """The session of this process, kept as Claude Code keeps it (see the module's doc)."""
     global SESSION, TRANSCRIPT
     value = lambda flag: args[args.index(flag) + 1] if flag in args else None
-    resume, requested = value("--resume"), value("--session-id")
+    resume = value("--resume") or value("--orcharness-sdk-resume")
+    requested = value("--session-id") or value("--orcharness-sdk-session")
     SESSION = resume or requested or "S1"
     if "--no-session-persistence" in args:
         return
@@ -363,10 +367,13 @@ def run_turn(prompt):
 
 
 def send_init(tools):
-    send({"type": "system", "subtype": "init", "session_id": SESSION, "tools": tools, "model": "claude-fake",
-          "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
-          "capabilities": ["interrupt_receipt_v1"],
-          "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
+    frame = {"type": "system", "subtype": "init", "session_id": SESSION, "tools": tools,
+             "model": "claude-fake", "mcp_servers": [{"name": "kernel", "status": "connected"}],
+             "permissionMode": permission_mode, "capabilities": ["interrupt_receipt_v1"],
+             "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")}
+    if "FAKE_REPORTED_EFFORT" in os.environ:
+        frame["effort"] = os.environ["FAKE_REPORTED_EFFORT"]
+    send(frame)
 
 
 def scripted_steering(message, mode):
@@ -757,6 +764,14 @@ def stream():
                 if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
                     time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 reply, stopped = {}, False
+                if request["subtype"] == "initialize" and os.environ.get("FAKE_SDK_VERSION"):
+                    if os.environ.get("FAKE_REFUSE_COLD_EFFORT") == "1" and "--effort" in sys.argv:
+                        send({"type": "control_response", "response": {
+                            "subtype": "error", "request_id": request_id,
+                            "errorKind": "model_selection", "error": "effort not available"}})
+                        return
+                    reply.update({"sdkVersion": os.environ["FAKE_SDK_VERSION"],
+                                  "bridgeVersion": int(os.environ["FAKE_SDK_PROTOCOL"])})
                 if request["subtype"] == "interrupt" and os.environ.get("FAKE_INTERRUPT_IGNORE") == "1":
                     log({"interrupt": "ignored", "interrupt_at": time.monotonic()})
                     return

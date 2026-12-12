@@ -248,6 +248,9 @@ pub struct CodexEngine {
     tools: Option<ToolSet>,
     /// Sent with the next `turn/start`.
     turn_model: ModelChoice,
+    /// A named setting to verify when app-server has acknowledged the next prompt.
+    check_model_choice: bool,
+    confirmed_turn_model: Option<ModelChoice>,
     /// Model of the thread, as `thread/start` answered it: a collaboration mode names one.
     thread_model: Option<String>,
     plan: bool,
@@ -371,6 +374,8 @@ impl CodexEngine {
             config,
             server,
             turn_model: ModelChoice::default(),
+            check_model_choice: false,
+            confirmed_turn_model: None,
             thread_model: None,
             plan: false,
             turn_tokens: Vec::new(),
@@ -761,6 +766,17 @@ impl CodexEngine {
                 }))
             }
             Message::Notification { method, params } => Ok(match method.as_str() {
+                "turn/started"
+                    if self.check_model_choice
+                        && self.turn_id.is_some()
+                        && params["turn"]["id"].as_str() == self.turn_id.as_deref()
+                        && params["threadId"].as_str() == self.thread_id.as_deref() =>
+                {
+                    self.check_model_choice = false;
+                    self.confirmed_turn_model = self
+                        .read_configured_model(params["threadId"].as_str().expect("checked above"));
+                    None
+                }
                 "turn/plan/updated"
                     if self.web_search.is_none()
                         && self.thread_id.is_some()
@@ -1296,7 +1312,16 @@ impl Engine for CodexEngine {
 
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         self.turn_model = choice.clone();
+        self.check_model_choice = self.web_search.is_none() && *choice != ModelChoice::default();
         Ok(())
+    }
+
+    fn confirms_model_in_turn(&self) -> bool {
+        true
+    }
+
+    fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
+        self.confirmed_turn_model.clone()
     }
 
     /// The thread of the task (`thread/start`), which the first turn otherwise opens: the
@@ -1349,6 +1374,7 @@ impl Engine for CodexEngine {
         consigne: &str,
         before_send: &mut dyn FnMut() -> Result<(), EngineError>,
     ) -> Result<(), EngineError> {
+        self.confirmed_turn_model = None;
         if self.output_schema.is_some() && self.plan {
             return Err(EngineError(
                 "outputSchema is unavailable in Plan mode".into(),
@@ -1479,6 +1505,34 @@ impl Engine for CodexEngine {
 }
 
 impl CodexEngine {
+    /// `turn/start` validates the overrides but its reply has no model. Once the turn
+    /// starts, read the loaded thread's applied settings.
+    /// These are the app-server's configuration, not provider execution telemetry.
+    fn read_configured_model(&mut self, thread: &str) -> Option<ModelChoice> {
+        let response = self
+            .server
+            .request(
+                "thread/read",
+                json!({"threadId": thread, "includeTurns": false}),
+                self.config.request_timeout,
+            )
+            .ok()?;
+        let current = &response["thread"];
+        if current["id"] != thread {
+            return None;
+        }
+        let model = current["model"]
+            .as_str()
+            .filter(|model| !model.is_empty())?;
+        Some(ModelChoice {
+            model: Some(model.to_owned()),
+            effort: current["reasoningEffort"].as_str().map(str::to_owned),
+            // `serviceTier` is an explicit persistent override accepted by
+            // `turn/start`, but is not part of the thread/read summary.
+            fast: self.turn_model.fast.clone(),
+        })
+    }
+
     fn steer(&mut self, text: &str) -> SteeringResult {
         use super::client::ClientError;
         let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id) else {

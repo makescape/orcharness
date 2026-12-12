@@ -69,8 +69,8 @@ function fakeCli(): Fake {
 
 /** A bridge on the fake CLI, initialized as the host does: it answers the tools list. `withToolsList` can send
  * more frames in the same write as that answer. */
-async function bridge(fake: Fake, env: Record<string, string> = {}, withToolsList: unknown[] = []) {
-  const child = Bun.spawn([process.execPath, main, '--orcharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence'],
+async function bridge(fake: Fake, env: Record<string, string> = {}, withToolsList: unknown[] = [], args: string[] = []) {
+  const child = Bun.spawn([process.execPath, main, '--orcharness-sdk-cli', fake.cli, '--tools', '', '--no-session-persistence', ...args],
     { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { ...process.env, FAKE_SIGNED_IN: '1', FAKE_LOG: fake.log, ...env } })
   const send = (...values: unknown[]) => {
     child.stdin.write(values.map(value => `${JSON.stringify(value)}\n`).join('')); child.stdin.flush()
@@ -78,6 +78,7 @@ async function bridge(fake: Fake, env: Record<string, string> = {}, withToolsLis
   const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
   send({ type: 'control_request', request_id: 'h1', request: { subtype: 'initialize' } })
   let buffer = '', initialized: string | null = null
+  let errorKind: string | undefined
   const reader = child.stdout.getReader()
   while (initialized === null) {
     const { value, done } = await reader.read()
@@ -92,14 +93,26 @@ async function bridge(fake: Fake, env: Record<string, string> = {}, withToolsLis
         ...withToolsList)
       } else if (frame.type === 'control_response' && frame.response.request_id === 'h1') {
         initialized = frame.response.error ?? frame.response.subtype
+        errorKind = frame.response.errorKind
       }
     }
   }
   reader.releaseLock()
-  return { child, send, initialized, done: () => clearTimeout(timer) }
+  return { child, send, initialized, errorKind, done: () => clearTimeout(timer) }
 }
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+
+test('the bridge identifies a cold effort refusal in its initialize reply', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, errorKind, done } = await bridge(
+    fake, { FAKE_REFUSE_EFFORT: '1' }, [], ['--effort', 'max'])
+  send({ type: 'shutdown' })
+  expect(await child.exited).toBe(0)
+  done()
+  expect(initialized).toContain('effort not available')
+  expect(errorKind).toBe('model_selection')
+}, 15_000)
 
 test('a shutdown ends the bridge as soon as its Claude Code session is closed, and Claude Code with it', async () => {
   const fake = fakeCli()

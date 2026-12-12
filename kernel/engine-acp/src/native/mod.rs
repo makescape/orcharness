@@ -530,6 +530,21 @@ impl Engine for NativeAcpEngine {
         self.model_refused
     }
 
+    fn confirms_model_in_turn(&self) -> bool {
+        true
+    }
+
+    fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
+        if !self.prompt_accepted {
+            return None;
+        }
+        let model = self.session.as_ref()?.model.active()?;
+        Some(ModelChoice {
+            model: Some(model.to_owned()),
+            ..ModelChoice::default()
+        })
+    }
+
     fn watch_stop(&mut self, stop: orcharness_kernel_core::engine::StopProbe) {
         self.stop_probe = stop;
     }

@@ -69,6 +69,8 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_TOOLS",
     "FAKE_VERSION",
     "FAKE_MODELS",
+    "FAKE_CONFIGURED_MODEL",
+    "FAKE_CONFIGURED_EFFORT",
     "FAKE_CODE",
     "FAKE_CALLS",
     "FAKE_LIFETIME",
@@ -87,6 +89,57 @@ fn harness(fake: &Fake) -> Harness {
         Arc::new(NullSink),
     )
     .unwrap()
+}
+
+#[test]
+fn a_named_codex_model_is_journaled_with_the_settings_reported_by_the_app_server() {
+    use orcharness_kernel_core::engine::{Engine, ModelChoice};
+    use serde_json::json;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_CONFIGURED_MODEL", "confirmed-model"),
+        ("FAKE_CONFIGURED_EFFORT", "high"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "codex-confirmed-model", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine
+        .set_model(&ModelChoice {
+            model: Some("requested-alias".into()),
+            effort: Some("xhigh".into()),
+            fast: Some("priority".into()),
+        })
+        .unwrap();
+    task.await_model_selection();
+    harness
+        .run_turn(&mut task, "One turn on a named model", &mut engine)
+        .unwrap();
+    let selected: Vec<_> = harness
+        .journal()
+        .task_events(&task.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "task.model_selected")
+        .map(|event| event.payload)
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            json!({"engine": "codex", "model": "confirmed-model", "effort": "high", "fast": "priority"})
+        ],
+    );
+    assert_eq!(
+        fake.received("turn/start")["params"]["model"],
+        "requested-alias"
+    );
+    assert_eq!(fake.received("thread/read")["params"]["threadId"], "T1");
 }
 
 #[test]
