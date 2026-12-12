@@ -17,8 +17,9 @@ When a refresh reaches the harness, an unchanged status reuses the previous auth
 
 **Rights.** A command runs in its own kernel process with the task kernel's profile: the same sandbox, the worktree
 writable as it is to a cell, read-only in Plan mode, protected paths denied, unconfined in Full access like the
-kernel. It can do nothing a cell could not, so it needs no extra confinement; in Ask mode its start is a card of its
-own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directory, also in `ORCHARNESS_KERNEL_JOB_SCRATCH`. Before
+kernel. The harness evaluates each `rlm.job_start` separately from the cell that computed it. Auto allows confined jobs
+unless the policy refuses them. The former Ask mode required its own card for each uncovered job. Its `HOME` is its
+own scratch directory, also in `ORCHARNESS_KERNEL_JOB_SCRATCH`. Before
 21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
 
 **Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); positive fractions are rounded up
@@ -60,3 +61,18 @@ most `--background-wait` minutes (30 by default, 0 for none), and gives the mode
 turns, completions within a minute grouped); past the wait, closing the task stops what still runs.
 
 The model reads the same rules in its instructions (`JOBS_NOTE` of `harness/task.rs`).
+
+
+### Measuring job use in a benchmark journal
+
+Run `bun tools/bench/scripts/jobs-report.ts /path/to/journal.sqlite3` on a locally available journal.
+The script opens SQLite read-only and reports, per task, the cells that start jobs, the share of jobs
+with a wait in the same cell, the waits that returned a final status, the measured durations and the
+approval card counts. Starts with no matching cell are counted separately and stay in the share's denominator. A wait that returned `running` counts as a wait attempt. A later cell's wait
+does not count toward the start cell. Jobs without an observed completion have no measured duration.
+The report reads both inline code and request-reference journal layouts and includes neither code nor
+command text. These are counts of recorded activity. They do not measure how many turns a different
+instruction would have needed.
+
+The historical journals for Orcharness #73 were unavailable in the local checkouts. Keep the existing
+`JOBS_NOTE` until those journals can be measured and comparable runs hold model, effort and task constant.

@@ -189,8 +189,8 @@ the cell's current working directory. The harness still checks the resolved path
 `subprocess.run('git checkout x', shell=True)` without `capture_output` now shows git's output and error. Before, the
 kernel's fd 1 was `/dev/null` and its fd 2 the harness's diagnostic pipe, so a failed command looked like a silent
 success to the model. The kernel turns fds 1 and 2 into pipes that one thread each reads into the cell's stdout and
-stderr; `sys.stdout` and `sys.stderr` write to the same pipes, so a print and the output of a command it then runs
-keep their order. Each read of a pipe is one output frame (lines written close together may share one); the 1 MiB
+stderr. `sys.stdout` and `sys.stderr` write to those pipes, so a print and the output of a command it then runs
+keep their order within each stream. Each read of a pipe is one output frame (lines written close together may share one); the 1 MiB
 limit (`OUTPUT_LIMIT`) covers both streams, and past it the threads keep reading so that no command blocks on a full
 pipe. The host queues at most eight protocol frames and also bounds a cell's output and the journaled text to
 1 MiB plus truncation markers. Before a host call and at the end of a cell, a marker written behind the pending output waits until all of it

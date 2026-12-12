@@ -403,7 +403,10 @@ fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
     h.set_mode(&mut t2, PermissionMode::Full).unwrap();
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
-        ScriptedEngine::from_cells(&["orcharness.run('true', timeout=30)"]),
+        ScriptedEngine::from_cells(&[
+            "orcharness.run('true', timeout=30)",
+            "orcharness.run('true', timeout=30)",
+        ]),
         Arc::clone(&results),
     );
     h.run_turn(&mut t2, "Run once", &mut engine).unwrap();
@@ -412,6 +415,8 @@ fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
         results[0].contains("Use `job.wait()` to wait for a command to end"),
         "{results:?}"
     );
+    assert_eq!(results.len(), 2);
+    assert!(!results[1].contains("Use `job.wait()` to wait for a command to end"));
     drop(results);
     h.close_task(t).unwrap();
     h.close_task(t2).unwrap();
@@ -895,4 +900,86 @@ fn a_cell_past_the_time_limit_names_what_was_lost_and_how_to_run_longer() {
     }
     assert!(t.worktree.path.join("written.txt").exists());
     h.close_task(t).unwrap();
+}
+
+/// Invoked explicitly with Bun installed. This keeps the Rust-only suite standalone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires Bun to read the sandboxed kernel's fixture journal"]
+fn the_job_measurement_matches_a_real_fixture_journal() {
+    use orcharness_kernel::permissions::Decision;
+    use orcharness_kernel::{Harness, HarnessConfig};
+
+    assert!(
+        python().is_some(),
+        "the fixture requires real sandboxed Python"
+    );
+    let directory = tempdir();
+    let data = directory.path().join("data");
+    let h = Harness::open(
+        HarnessConfig::new(data.clone()),
+        Arc::new(orcharness_kernel::permissions::StaticApprover(
+            Decision::Allow,
+        )),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let root = repo(directory.path());
+    let mut task = h.create_task(&root, "jobs-report-fixture", "HEAD").unwrap();
+    let mut engine = ScriptedEngine::from_cells(&[
+        "import time
+job = orcharness.run('/bin/true', timeout=20)
+assert job.wait(5)['status'] == 'succeeded'
+orcharness.run('/bin/true', timeout=20)
+time.sleep(1)",
+        "assert 2 + 2 == 4",
+    ]);
+    // Add an unrelated permission card without changing the jobs' mode.
+    let mut card =
+        ScriptedEngine::from_cells(&["orcharness.write_file('.github/report-fixture.txt', 'ok')"]);
+    h.run_turn(&mut task, "Run two fixture commands", &mut engine)
+        .unwrap();
+    h.run_turn(&mut task, "Request one protected write", &mut card)
+        .unwrap();
+    h.close_task(task).unwrap();
+    let events = h.journal().task_events("jobs-report-fixture").unwrap();
+    let durations: Vec<u64> = events
+        .iter()
+        .filter(|e| e.kind == "kernel.job_finished")
+        .map(|e| e.payload["durationMs"].as_u64().unwrap())
+        .collect();
+    assert_eq!(durations.len(), 2);
+    drop(h);
+
+    let journal = data.join("journal.sqlite3");
+    let before = std::fs::read(&journal).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/bench/scripts/jobs-report.ts");
+    let output = std::process::Command::new("bun")
+        .arg(script)
+        .arg(&journal)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let measured = &report[0]["tasks"][0];
+    assert_eq!(measured["taskId"], "jobs-report-fixture");
+    assert_eq!(measured["cells"], 3);
+    assert_eq!(measured["cellsWithStarts"], 1);
+    assert_eq!(measured["sameCellWaited"], 1);
+    assert_eq!(measured["sameCellWaitConfirmed"], 1);
+    assert_eq!(measured["sameCellWaitedShare"], 0.5);
+    assert_eq!(measured["jobsStarted"], 2);
+    assert_eq!(
+        measured["jobDurationMs"]["total"],
+        durations.iter().sum::<u64>()
+    );
+    assert_eq!(measured["sameCellWaitedDurationMs"]["total"], durations[0]);
+    assert_eq!(measured["permissionCards"], 1);
+    assert_eq!(measured["jobStartCards"], 0);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
 }

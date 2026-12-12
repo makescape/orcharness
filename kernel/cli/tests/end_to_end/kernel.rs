@@ -335,7 +335,13 @@ fn a_killed_kernel_says_whether_the_interrupt_was_raised() {
         let killed = outcome.killed.expect("a kill says why");
         assert_eq!(killed.interrupt_raised, raised, "{code}: {killed:?}");
         // Journal only: the model reads the outcome without it.
-        assert!(serde_json::to_value(&killed).unwrap()["stderrTail"].is_string());
+        let saved = serde_json::to_value(&killed).unwrap();
+        let stderr = saved["stderrTail"].as_str().unwrap();
+        assert_eq!(
+            stderr.contains("KeyboardInterrupt raised in cell"),
+            raised,
+            "{code}: {stderr:?}"
+        );
     }
 }
 
