@@ -79,7 +79,11 @@ task opened in one project can read the user's other projects (`find ~/lab -inam
 
 ### Known limits
 
-- The default data folder is still `~/Library/Application Support/orcharness` on Linux, a macOS-style path; `ORCHARNESS_KERNEL_DATA` (host, `orcharness-kerneld`) or `--data` (CLI) chooses another.
+- Linux uses `$XDG_DATA_HOME/orcharness` for an absolute XDG path, or
+  `~/.local/share/orcharness` otherwise. No directory is moved or selected by
+  probing for old data. To use the previous sessions and logins, pass
+  `--data "$HOME/Library/Application Support/orcharness"` to the CLI, or
+  set `ORCHARNESS_KERNEL_DATA` to that path for the host or daemon.
 - Moving it to the XDG location was tried and withdrawn on 29/11/2026: the new location first has to be reconciled with the sandbox's denied roots (a data home reached through a symlink, a store under a folder opened as a task) and with existing installations before it can be the default.
 
 ### When the sandbox cannot start

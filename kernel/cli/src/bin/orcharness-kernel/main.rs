@@ -171,7 +171,8 @@ Options
   --claude-refusal-fallback
                         Lets Claude Code replay a refusal on another model (off by default:
                         the tested model stays the same and the refusal shows in the bench)
-  --data <folder>       orcharness data (default: ~/Library/Application Support/orcharness)
+  --data <folder>       Data folder (Linux: $XDG_DATA_HOME/orcharness or ~/.local/share/orcharness,
+                        macOS: ~/Library/Application Support/orcharness, Windows: system drive)
   --codex-home <dir>    Reuses an existing CODEX_HOME (e.g. ~/.codex) instead of the isolated account
   --user-rules          Reads the user's rules as Codescape does: ~/.config/orcharness/AGENTS.md,
                         then the native agent's (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md)

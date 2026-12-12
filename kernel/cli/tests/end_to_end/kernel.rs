@@ -1354,6 +1354,33 @@ fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
     harness.close_task(task).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlinked_xdg_data_parent_never_opens_the_real_storage_in_a_task() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let real = dir.path().join("storage");
+    let alias = dir.path().join("share");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(alias.join("orcharness")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    for (name, folder) in [("real", &real), ("alias", &alias)] {
+        let error = harness
+            .create_task_in_folder(folder, name)
+            .map(drop)
+            .unwrap_err();
+        assert!(error.to_string().contains("orcharness's data"), "{error}");
+        assert!(harness.journal().task_events(name).unwrap().is_empty());
+    }
+}
+
 /// Beneath or around the data directory, both ways: a repository whose `.git` holds the
 /// data is refused (its worktree's kernel would read that `.git`), and so is an account's
 /// folder under the data taken as a task's folder. Nothing of either task is created.

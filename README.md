@@ -99,7 +99,13 @@ cargo install --path kernel/cli --bin orcharness-kernel --locked --root "$HOME/.
 
 To remove the CLI, run `cargo uninstall --root "$HOME/.local" orcharness-kernel`. The install prefix and the harness data directory are independent.
 
-The data directory (journal, worktrees, logins, `flags.json`) is `~/Library/Application Support/orcharness`, on Linux too, where this macOS-style path is a known limit ([Linux](docs/agents/linux.md#known-limits)). The CLI takes another with `--data <directory>`, the host and `orcharness-kerneld` with `ORCHARNESS_KERNEL_DATA`.
+The data directory holds the journal, worktrees, logins and `flags.json`.
+Linux uses `$XDG_DATA_HOME/orcharness` when the variable is absolute and
+`~/.local/share/orcharness` otherwise. macOS uses `~/Library/Application Support/orcharness`.
+The CLI accepts `--data <directory>`, the host and `orcharness-kerneld` accept `ORCHARNESS_KERNEL_DATA`.
+Linux leaves existing files in place. To reopen the previous directory, run
+`orcharness-kernel status --data "$HOME/Library/Application Support/orcharness"`.
+orcli supplies its own data directory separately.
 
 ## Development
 
