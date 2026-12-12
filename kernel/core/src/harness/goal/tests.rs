@@ -144,6 +144,7 @@ fn the_continuation_leaves_the_checks_to_the_harness() {
     assert!(prompt.contains("orcharness.goal.complete(summary)"));
     assert!(prompt.contains("orcharness.goal.block(reason)"));
     assert!(prompt.contains("The harness then runs the goal's checks (`true`)"));
+    assert!(prompt.contains("the goal ends only when they pass"));
     assert!(!prompt.contains("observable check"));
 }
 

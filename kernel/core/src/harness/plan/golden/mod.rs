@@ -16,8 +16,7 @@ fn tools(capabilities: &Capabilities) -> Value {
 /// Maps today's wording back to the frozen snapshots. Each change of a text the engines read
 /// is intentional (orchestration matrix, delegation, the digit rule: DEV-TOAUTH-44, 46, 47).
 pub(crate) fn historical(text: &str) -> String {
-    text.replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
-        .replace(crate::engine::LOOK_IT_UP, "")
+    text.replace(crate::engine::LOOK_IT_UP, "")
         .replace(" Asking the operator through a route the task context offers for it (such as `orcharness.host_command`) is not working around a refusal.", "")
         .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
         .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:")

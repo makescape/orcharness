@@ -81,8 +81,8 @@ The elapsed-time note is not a flag. Each experiment below defaults to off. Enab
 - `runtime.meter` replaces that line with a fuller note: the latest measured context and cache reads, cumulative
   task usage and estimated cost, and the elapsed turn time (still said once). Missing figures are `unknown`.
   Both notes (`Meter`, `harness/turn/meter.rs`) follow one rule: a response ID or distinct usage counter gates the
-  note to one result per recognized model reply. When the adapter cannot identify replies (the direct API engines
-  report their replies only with `runtime.meter` on), the note accompanies each completed result. The note lives in
+  note to one result per recognized model reply. Direct API engines identify replies even when `runtime.meter` is off.
+  When an adapter supplies neither identifier, the note accompanies each completed result. The note lives in
   `turnLimit` and is removed from reconstructed history. Sub-agents (`delegate`) run their own loop without
   `turnLimit` and get neither note; workers are tasks and get it like any turn.
 - `runtime.trace` journals a sanitized `runtime.tool_result_handoff` for results passed to a kernel engine adapter

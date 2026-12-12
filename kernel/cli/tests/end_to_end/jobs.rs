@@ -58,6 +58,103 @@ job.id
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_finished_command_returns_while_a_descendant_still_holds_its_pipe() {
+    let Some(_) = python() else { return };
+    let dir = tempdir();
+    let h = harness_with_flags(dir.path(), &[], Arc::default());
+    let root = repo(dir.path());
+    let mut t = h.create_task(&root, "job-open-pipe", "HEAD").unwrap();
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+job = orcharness.run(['sh', '-c', 'sleep 30 & echo started'], timeout=10)
+done = job.wait(4)
+done['status'], done.get('exitCode'), job.output()
+"#,
+    );
+    assert_eq!(result["value"], "('succeeded', 0, 'started')", "{result}");
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn job_timeouts_round_positive_fractions_up_to_seconds() {
+    let Some(_) = python() else { return };
+    let dir = tempdir();
+    let h = harness_with_flags(dir.path(), &[], Arc::default());
+    let root = repo(dir.path());
+    let mut t = h
+        .create_task(&root, "job-fractional-timeout", "HEAD")
+        .unwrap();
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+first = orcharness.run('true', timeout=1.5).wait()
+second = orcharness.start_job(['/bin/sh', '-c', 'true'], timeout=2.1).wait()
+first['status'], second['status']
+"#,
+    );
+    assert_eq!(result["value"], "('succeeded', 'succeeded')", "{result}");
+    let timeouts: Vec<_> = h
+        .journal()
+        .task_events(&t.id)
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == "kernel.job_started")
+        .map(|event| event.payload["timeout"].as_u64().unwrap())
+        .collect();
+    assert_eq!(timeouts, [2, 3]);
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn job_kernels_use_the_task_startup_window_and_name_a_startup_timeout() {
+    let Some(python) = python() else { return };
+    if orcharness_kernel::sandbox::unwrapped() {
+        return;
+    }
+    let dir = tempdir();
+    let root = repo(dir.path());
+    let wrapper = dir.path().join("fixture/bin/python");
+    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    let quoted = python.to_string_lossy().replace('\'', "'\"'\"'");
+    crate::executable_fixture::write(
+        &wrapper, format!(
+            "#!/bin/sh\ncase \"$TMPDIR\" in\n */jobs/1-1) exec /bin/sleep 30 ;;\n */jobs/1-2) /bin/sleep 5.2 ;;\nesac\nexec '{quoted}' \"$@\"\n"
+        ), 0o755,
+    );
+    let mut config = orcharness_kernel::HarnessConfig::new(dir.path().join("data"));
+    config.python = Some(wrapper);
+    let approver = Arc::new(orcharness_kernel::permissions::StaticApprover(
+        orcharness_kernel::permissions::Decision::Allow,
+    ));
+    let h =
+        orcharness_kernel::Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut t = h.create_task(&root, "job-startup-timeout", "HEAD").unwrap();
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+short = orcharness.run('true', timeout=1)
+long = orcharness.run('true', timeout=12)
+first = short.wait(4)
+second = long.wait(10)
+first['status'], first.get('error'), second['status']
+"#,
+    );
+    assert_eq!(
+        result["value"],
+        "('launch_failed', 'The job kernel did not start in time. The command did not run.', 'succeeded')",
+        "{result}"
+    );
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn harness_with_short_cells(dir: &Path) -> orcharness_kernel::Harness {
     use orcharness_kernel::permissions::{Decision, StaticApprover};
     use orcharness_kernel::{Harness, HarnessConfig};

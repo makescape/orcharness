@@ -22,10 +22,15 @@ use std::time::{Duration, Instant};
 /// Bytes a snapshot file holds at most, enforced at every write as the kernel
 /// pickles straight to it; a value that does not fit is skipped.
 pub const STATE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Name of the host-owned snapshot directory.
+pub const STATE_DIR: &str = "kernel-state";
+/// Maximum total bytes reserved to persistent snapshots and their staging files.
+pub const STATE_STORAGE_LIMIT: u64 = 1024 * 1024 * 1024;
 const HEADER_LIMIT: u64 = 256 * 1024;
 const FORMAT: u32 = 1;
 const SNAPSHOT: &str = "snapshot";
 const PART: &str = "snapshot.part";
+const STORAGE_LOCK: &str = ".storage.lock";
 /// Exchange files in the kernel's scratch directory, opened without following a link.
 const SAVE_EXCHANGE: &str = ".orcharness-snapshot";
 const RESTORE_EXCHANGE: &str = ".orcharness-restore";
@@ -87,6 +92,7 @@ pub struct Saved {
     pub duration_ms: u64,
     /// Nothing new kept: `failed` (the kernel could not write it, or its hash did not
     /// match), `secrets` (it holds a known secret value: the old one is removed too),
+    /// `storage_limit` (that write would exceed the shared snapshot limit),
     /// `timed_out` (abandoned past a cell's time, the kernel left alive and the old
     /// snapshot kept), `lost` (the kernel died).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,8 +103,10 @@ pub struct Saved {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// Unreadable, truncated, or its bytes do not match their hash.
+    /// Truncated, malformed, or its bytes do not match their hash.
     Damaged,
+    /// A filesystem operation failed. Preserve the snapshot for a later opening.
+    Unavailable,
     OtherTask,
     PythonChanged,
     ModeChanged,
@@ -138,6 +146,7 @@ impl Restored {
                 Refusal::PythonChanged => "the Python interpreter changed since",
                 Refusal::ModeChanged => "the sandbox mode changed since",
                 Refusal::KernelLost => "loading them stopped the kernel",
+                Refusal::Unavailable => return "The saved Python variables could not be loaded due to a filesystem error. The snapshot is kept for another opening.".into(),
             };
             return format!(
                 "The saved Python variables were not restored ({why}): variables from earlier cells are gone."
@@ -182,6 +191,7 @@ fn listed(items: impl Iterator<Item = String>) -> String {
 
 /// A name from the kernel, which runs untrusted code: an identifier, or nothing.
 fn valid_name(name: &str) -> bool {
+    let name = name.strip_suffix('…').unwrap_or(name);
     !name.is_empty()
         && name.chars().count() <= NAME_CHARS
         && !name.starts_with(|c: char| c.is_numeric())
@@ -224,7 +234,7 @@ fn read_capped(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     reader.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
-        return Err(io::Error::other("over the limit"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "over the limit"));
     }
     Ok(data)
 }
@@ -242,6 +252,8 @@ pub(crate) struct KernelState {
     pub(crate) restore: bool,
     /// A cell ran since the last snapshot.
     pub(crate) dirty: bool,
+    /// A failed filesystem operation left earlier variables recoverable on another opening.
+    pub(crate) unavailable: bool,
 }
 
 impl KernelState {
@@ -250,12 +262,14 @@ impl KernelState {
             dir,
             restore: true,
             dirty: false,
+            unavailable: false,
         }
     }
 
     /// Removes the snapshot; true when there was one.
     pub(crate) fn discard(&mut self) -> bool {
         self.restore = false;
+        self.unavailable = false;
         remove(&self.dir.join(PART));
         remove(&self.dir.join(SNAPSHOT))
     }
@@ -326,6 +340,7 @@ impl KernelState {
                         saved.error = Some("secrets");
                     }
                     Err(Keep::Failed) => saved.error = Some("failed"),
+                    Err(Keep::StorageLimit) => saved.error = Some("storage_limit"),
                 }
             }
             // The same namespace as one that went past its time: not tried again.
@@ -366,7 +381,7 @@ impl KernelState {
         }) {
             return Ok(());
         }
-        Ok(self.write(header, &payload)?)
+        self.write(header, &payload, STATE_STORAGE_LIMIT)
     }
 
     /// The stored snapshot's header, if it reads.
@@ -379,15 +394,30 @@ impl KernelState {
         serde_json::from_slice(&line).ok()
     }
 
-    fn write(&self, header: &Header, payload: &[u8]) -> io::Result<()> {
+    fn write(&self, header: &Header, payload: &[u8], limit: u64) -> Result<(), Keep> {
+        let root = self
+            .dir
+            .parent()
+            .ok_or_else(|| io::Error::other("snapshot has no storage directory"))?;
+        orcharness_kernel_platform::private_dir(root)?;
+        let lock = orcharness_kernel_platform::private_file(
+            OpenOptions::new().create(true).truncate(false).write(true),
+        )
+        .open(root.join(STORAGE_LOCK))?;
+        lock.lock()?;
         orcharness_kernel_platform::private_dir(&self.dir)?;
         let part = self.dir.join(PART);
         remove(&part);
+        let header = serde_json::to_vec(header).map_err(io::Error::from)?;
+        let bytes = (header.len() + 1 + payload.len()) as u64;
+        if snapshot_bytes(root)?.saturating_add(bytes) > limit {
+            return Err(Keep::StorageLimit);
+        }
         let mut file = orcharness_kernel_platform::private_file(
             OpenOptions::new().write(true).create_new(true),
         )
         .open(&part)?;
-        serde_json::to_writer(&mut file, header)?;
+        file.write_all(&header)?;
         file.write_all(b"\n")?;
         file.write_all(payload)?;
         file.sync_all()?;
@@ -399,8 +429,8 @@ impl KernelState {
     }
 
     /// Loads the snapshot into `kernel`, just started. `None`: there is none. A
-    /// refused or failed one is removed; a kernel that died or hung loading it is
-    /// killed, and the caller starts another.
+    /// Invalid snapshots are removed. A failed filesystem operation preserves the snapshot.
+    /// A kernel that died or hung loading it is killed, and the caller starts another.
     pub(crate) fn restore_into(
         &mut self,
         kernel: &mut Kernel,
@@ -409,15 +439,19 @@ impl KernelState {
         let file = match File::open(self.dir.join(SNAPSHOT)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(_) => return Some(self.refuse(Refusal::Damaged)),
+            Err(_) => return Some(self.unavailable()),
         };
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
-        let header = (&mut reader)
+        if (&mut reader)
             .take(HEADER_LIMIT)
             .read_until(b'\n', &mut line)
+            .is_err()
+        {
+            return Some(self.unavailable());
+        }
+        let header = serde_json::from_slice::<Header>(&line)
             .ok()
-            .and_then(|_| serde_json::from_slice::<Header>(&line).ok())
             .filter(|header| header.format == FORMAT);
         let Some(header) = header else {
             return Some(self.refuse(Refusal::Damaged));
@@ -442,7 +476,11 @@ impl KernelState {
             {
                 payload
             }
-            _ => return Some(self.refuse(Refusal::Damaged)),
+            Ok(_) => return Some(self.refuse(Refusal::Damaged)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Some(self.refuse(Refusal::Damaged))
+            }
+            Err(_) => return Some(self.unavailable()),
         };
         let exchange = config.scratch_dir.join(RESTORE_EXCHANGE);
         remove(&exchange);
@@ -453,7 +491,7 @@ impl KernelState {
         .and_then(|mut file| file.write_all(&payload));
         if written.is_err() {
             remove(&exchange);
-            return Some(Restored::refused(Refusal::Damaged));
+            return Some(self.unavailable());
         }
         kernel.next_exec += 1;
         let id = kernel.next_exec;
@@ -499,18 +537,65 @@ impl KernelState {
         self.discard();
         Restored::refused(refusal)
     }
+
+    fn unavailable(&mut self) -> Restored {
+        self.unavailable = true;
+        Restored::refused(Refusal::Unavailable)
+    }
 }
 
 /// Why a snapshot was not kept.
 enum Keep {
     Failed,
     Secret,
+    StorageLimit,
 }
 
 impl From<io::Error> for Keep {
     fn from(_: io::Error) -> Self {
         Keep::Failed
     }
+}
+
+/// Persistent storage usage for the machine's settings. Unknown usage stays null.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateStorage {
+    pub used_bytes: Option<u64>,
+    pub limit_bytes: u64,
+}
+
+impl StateStorage {
+    pub fn read(data_dir: &Path) -> Self {
+        Self {
+            used_bytes: snapshot_bytes(&data_dir.join(STATE_DIR)).ok(),
+            limit_bytes: STATE_STORAGE_LIMIT,
+        }
+    }
+}
+
+fn snapshot_bytes(root: &Path) -> io::Result<u64> {
+    let items = match std::fs::read_dir(root) {
+        Ok(items) => items,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0u64;
+    for item in items {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        for name in [SNAPSHOT, PART] {
+            match std::fs::symlink_metadata(item.path().join(name)) {
+                Ok(metadata) if metadata.is_file() => total = total.saturating_add(metadata.len()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(total)
 }
 
 enum Answer {
@@ -534,7 +619,24 @@ impl Kernel {
                 );
             }
         };
-        let answer = next_answer(&self.events, id, timeout, grace, interrupt);
+        let answer = next_answer(
+            |wait| self.events.recv_timeout(wait),
+            id,
+            timeout,
+            grace,
+            interrupt,
+            |call| {
+                self.send(&ToKernel::HostReply {
+                    id: call,
+                    ok: false,
+                    result: None,
+                    error: Some(
+                        "host calls are unavailable during a Python snapshot or restore".into(),
+                    ),
+                })
+                .is_ok()
+            },
+        );
         if matches!(answer, Answer::Dead) {
             self.kill();
         }
@@ -545,20 +647,26 @@ impl Kernel {
 /// Waits on the kernel's events for the answer `id`: past `timeout`, `interrupt` once,
 /// then `grace` more.
 fn next_answer(
-    events: &std::sync::mpsc::Receiver<Event>,
+    receive: impl Fn(Duration) -> Result<Event, RecvTimeoutError>,
     id: u64,
     timeout: Duration,
     grace: Duration,
     interrupt: impl Fn(),
+    refuse_call: impl Fn(u64) -> bool,
 ) -> Answer {
     let mut deadline = Instant::now() + timeout;
     let mut interrupted = false;
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
-        match events.recv_timeout(wait) {
+        match receive(wait) {
             Ok(Event::Frame(
                 answer @ (FromKernel::Saved { id: got, .. } | FromKernel::Restored { id: got, .. }),
             )) if got == id => return Answer::Frame(answer),
+            Ok(Event::Frame(FromKernel::HostCall { id: call, .. })) => {
+                if !refuse_call(call) {
+                    return Answer::Dead;
+                }
+            }
             // A CPU cap flagged for the cell that just ended: not this kernel's end.
             Ok(
                 Event::Frame(_)
@@ -584,6 +692,42 @@ fn next_answer(
 mod tests {
     use super::*;
     use crate::KernelSupervisor;
+
+    #[test]
+    fn concurrent_state_writes_share_one_limit_and_keep_existing_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(STATE_DIR);
+        let bytes = b"old variables";
+        let header = header(bytes);
+        let record_bytes = (serde_json::to_vec(&header).unwrap().len() + 1 + bytes.len()) as u64;
+        let retained = KernelState::new(root.join("retained"));
+        assert!(retained.write(&header, bytes, 2 * record_bytes).is_ok());
+        let expected = std::fs::read(retained.dir.join(SNAPSHOT)).unwrap();
+        let counts = std::thread::scope(|scope| {
+            let first = KernelState::new(root.join("first"));
+            let second = KernelState::new(root.join("second"));
+            let header = &header;
+            let first = scope.spawn(move || first.write(header, bytes, 2 * record_bytes));
+            let second = scope.spawn(move || second.write(header, bytes, 2 * record_bytes));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(counts.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            counts
+                .iter()
+                .filter(|result| matches!(result, Err(Keep::StorageLimit)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            StateStorage::read(dir.path()).used_bytes,
+            Some(2 * record_bytes)
+        );
+        assert_eq!(
+            std::fs::read(retained.dir.join(SNAPSHOT)).unwrap(),
+            expected
+        );
+    }
 
     fn header(payload: &[u8]) -> Header {
         Header {
@@ -685,7 +829,14 @@ mod tests {
         sent.send(saved(7)).unwrap();
         let wait = Duration::from_secs(5);
         assert!(matches!(
-            next_answer(&events, 7, wait, wait, || {}),
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                7,
+                wait,
+                wait,
+                || {},
+                |_| true
+            ),
             Answer::Frame(FromKernel::Saved { id: 7, .. })
         ));
         let memory = Breach::Memory {
@@ -698,18 +849,61 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            next_answer(&events, 8, wait, wait, || {}),
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                8,
+                wait,
+                wait,
+                || {},
+                |_| true
+            ),
             Answer::Dead
         ));
         // No answer: interrupted once, then given up, the kernel left alone.
         let interrupts = std::cell::Cell::new(0);
         let short = Duration::from_millis(20);
         assert!(matches!(
-            next_answer(&events, 9, short, short, || interrupts
-                .set(interrupts.get() + 1)),
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                9,
+                short,
+                short,
+                || interrupts.set(interrupts.get() + 1),
+                |_| true
+            ),
             Answer::TimedOut
         ));
         assert_eq!(interrupts.get(), 1);
+    }
+
+    #[test]
+    fn a_host_call_during_a_snapshot_is_rejected_without_holding_up_the_answer() {
+        let (sender, events) = std::sync::mpsc::channel();
+        sender
+            .send(Event::Frame(FromKernel::HostCall {
+                id: 2,
+                exec_id: 1,
+                method: "env.info".into(),
+                params: serde_json::Value::Null,
+            }))
+            .unwrap();
+        sender.send(Event::Closed(None)).unwrap();
+        let refused = std::cell::Cell::new(None);
+        assert!(matches!(
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+                || {},
+                |call| {
+                    refused.set(Some(call));
+                    true
+                },
+            ),
+            Answer::Dead
+        ));
+        assert_eq!(refused.get(), Some(2));
     }
 
     /// A FIFO planted where the kernel's file should be neither blocks the harness

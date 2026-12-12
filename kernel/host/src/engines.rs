@@ -842,7 +842,7 @@ pub fn connect(
     program: Option<Choice>,
 ) -> Result<Box<dyn Engine>, String> {
     connect_ahead(
-        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp,
+        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp, false,
         mcp_tools, program, false, false,
     )
 }
@@ -859,6 +859,7 @@ pub(crate) fn connect_ahead(
     delegates: bool,
     workers: bool,
     mcp: bool,
+    host_command: bool,
     mcp_tools: Vec<orcharness_kernel_core::engine::ToolSpec>,
     program: Option<Choice>,
     ahead: bool,
@@ -869,6 +870,7 @@ pub(crate) fn connect_ahead(
         agents: delegates,
         workers,
         mcp,
+        host_command,
         mcp_tools: mcp_tools.into(),
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),

@@ -66,7 +66,7 @@ pub struct Skill {
 /// A skill's files with their digests, relative to its folder.
 type Listing = Vec<(String, String)>;
 
-/// A skill there but not loaded, and why, for the user.
+/// Why a skill was adjusted or could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillWarning {
     pub path: String,
@@ -130,7 +130,13 @@ impl Skills {
         let mut skills: Vec<Skill> = Vec::new();
         for candidate in candidates {
             let skill = match read(&candidate) {
-                Ok(read) => read.skill,
+                Ok(read) => {
+                    warnings.extend(read.warnings.into_iter().map(|reason| SkillWarning {
+                        path: read.skill.path.clone(),
+                        reason,
+                    }));
+                    read.skill
+                }
                 Err(reason) => {
                     warnings.push(SkillWarning {
                         path: candidate.path,
@@ -454,6 +460,7 @@ struct Read {
     skill: Skill,
     text: String,
     files: Vec<(String, String)>,
+    warnings: Vec<String>,
 }
 
 /// The skill `candidate` read whole, with its `SKILL.md` and its files; why not, for
@@ -479,7 +486,7 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
     }
     let text = String::from_utf8(data).map_err(|_| "SKILL.md is not UTF-8".to_owned())?;
     let name = folder.rsplit('/').next().unwrap_or(folder);
-    let front = frontmatter::parse(&text, name)?;
+    let (front, warnings) = frontmatter::parse_with_warnings(&text, name)?;
     let skill = Skill {
         name: front.name,
         description: front.description,
@@ -492,7 +499,12 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
         folder: folder.clone(),
         captured: None,
     };
-    Ok(Read { skill, text, files })
+    Ok(Read {
+        skill,
+        text,
+        files,
+        warnings,
+    })
 }
 
 /// How deep the folder holding `folder`'s skills is: 0 at the root, 2 for `a/b/.claude/skills/x`.
@@ -520,6 +532,41 @@ mod tests {
 
     fn skill_md(name: &str, description: &str) -> String {
         format!("---\nname: {name}\ndescription: {description}\n---\n# {name}\n\nDo it well.\n")
+    }
+
+    #[test]
+    fn compatible_headers_keep_their_declared_names_and_cut_long_descriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "other-folder/SKILL.md",
+            &skill_md("declared", &"é".repeat(1500)),
+        );
+        write(
+            root,
+            "nameless/SKILL.md",
+            "---\ndescription: required name missing\n---\n",
+        );
+        let skills = Skills::resolve(root, &[], &[root], &[]);
+        assert_eq!(skills.skills.len(), 1);
+        let skill = &skills.skills[0];
+        assert_eq!(skill.name, "declared");
+        assert_eq!(skill.description, "é".repeat(1024));
+        assert!(skills.open("declared").unwrap().0["content"]
+            .as_str()
+            .unwrap()
+            .contains(&"é".repeat(1500)));
+        for expected in [
+            "differs from its folder",
+            "longer than 1024",
+            "name is missing",
+        ] {
+            assert!(
+                skills.warnings.iter().any(|w| w.reason.contains(expected)),
+                "{expected}"
+            );
+        }
     }
 
     fn names(skills: &Skills) -> Vec<(&str, &str)> {

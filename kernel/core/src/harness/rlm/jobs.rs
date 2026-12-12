@@ -6,7 +6,7 @@ use crate::secret_values::{stream, Hit, SecretValues};
 use crate::taint::TaintSource;
 use orcharness_kernel_frames::Stream;
 use orcharness_kernel_python::{
-    Breach, ExecHandler, Interrupter, KernelConfig, KernelSupervisor, Outcome,
+    Breach, ExecHandler, Interrupter, KernelConfig, KernelError, KernelSupervisor, Outcome,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -58,7 +58,23 @@ struct Start {
     argv: Option<Vec<String>>,
     #[serde(default)]
     command: Option<String>,
-    timeout: u64,
+    timeout: JobTimeout,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum JobTimeout {
+    Seconds(u64),
+    Fractional(f64),
+}
+
+impl JobTimeout {
+    fn seconds(&self) -> u64 {
+        match *self {
+            Self::Seconds(n) => n,
+            Self::Fractional(n) => n.ceil() as u64,
+        }
+    }
 }
 
 impl Start {
@@ -122,6 +138,8 @@ struct Completion {
     duration_ms: u128,
     /// The kernel cap that stopped it, for `cpu_limit` and `memory_limit`.
     limit: Option<Breach>,
+    /// What prevented the job kernel from starting, when it timed out.
+    error: Option<&'static str>,
 }
 
 impl Completion {
@@ -129,6 +147,9 @@ impl Completion {
         let mut payload = json!({"id": id, "status": self.status, "exitCode": self.exit_code, "durationMs": self.duration_ms});
         if let Some(limit) = self.limit {
             payload["limit"] = json!(limit);
+        }
+        if let Some(error) = self.error {
+            payload["error"] = json!(error);
         }
         payload
     }
@@ -163,7 +184,7 @@ impl Jobs {
             return Err("background commands are unavailable with this sandbox backend".into());
         }
         let start: Start = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
-        let timeout = start.timeout;
+        let timeout = start.timeout.seconds();
         let argv = start.argv()?;
         if argv.first().is_none_or(String::is_empty)
             || argv.len() > 128
@@ -209,7 +230,7 @@ impl Jobs {
         config.task_id = format!("{task}-job-{id}");
         config.scratch_dir = scratch.join("jobs").join(&id);
         config.helpers.clear();
-        config.startup_timeout = Duration::from_secs(timeout.min(5));
+        config.startup_timeout = config.startup_timeout.min(Duration::from_secs(timeout));
         config.interrupt_grace = JOB_INTERRUPT_GRACE;
         // The runner is part of the kernel image. Only the validated argv is data.
         let encoded =
@@ -257,6 +278,7 @@ impl Jobs {
                     exit_code: None,
                     duration_ms: 0,
                     limit: None,
+                    error: None,
                 }),
             ),
         };
@@ -511,6 +533,7 @@ impl Job {
                 exit_code: None,
                 duration_ms: 0,
                 limit: None,
+                error: None,
             }));
         }
     }
@@ -636,6 +659,7 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
         .ok()
         .and_then(Option::as_ref)
         .and_then(|outcome| outcome.limit);
+    let startup_timed_out = matches!(outcome, Err(KernelError::StartupTimeout));
     let (status, exit_code) = match outcome {
         Ok(Some(outcome)) if outcome.status == Outcome::Ok => {
             let code = outcome.value.and_then(|value| value.parse().ok());
@@ -651,6 +675,7 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
         Ok(Some(ref outcome)) if outcome.status == Outcome::CpuLimit => ("cpu_limit", None),
         Ok(Some(ref outcome)) if outcome.status == Outcome::MemoryLimit => ("memory_limit", None),
         _ if handler.is_interrupted() => ("interrupted", None),
+        Err(KernelError::StartupTimeout) => ("launch_failed", None),
         _ if Instant::now() >= handler.deadline => ("timed_out", None),
         Err(_) => ("launch_failed", None),
         _ => ("failed", None),
@@ -660,6 +685,8 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
         exit_code,
         duration_ms: started.elapsed().as_millis(),
         limit,
+        error: (status == "launch_failed" && startup_timed_out)
+            .then_some("The job kernel did not start in time. The command did not run."),
     }
 }
 

@@ -14,7 +14,7 @@ use crate::permissions::{Decision, PermissionMode, PermissionRequest, RequestKin
 use crate::secret_values::{SecretValues, StreamMasker};
 use crate::taint::TaintSource;
 use orcharness_kernel_frames::Stream;
-use orcharness_kernel_python::ExecHandler;
+use orcharness_kernel_python::{ExecHandler, CELL_OUTPUT_LIMIT, HOST_OUTPUT_TRUNCATION};
 use orcharness_kernel_sandbox as sandbox;
 use orcharness_kernel_search::WorktreeSearch;
 use serde_json::{json, Value};
@@ -32,6 +32,8 @@ const REPORT_KIND_CHARS: usize = 32;
 /// What `problem.reported` keeps of its `detail`: room for a path, the error line and why
 /// it matters, as much as a goal claim keeps of its summary.
 const REPORT_DETAIL_CHARS: usize = 2000;
+/// `JournalEventView` replaces payloads over this many JSON characters.
+const REPORT_PAYLOAD_CHARS: usize = 4 * 1024;
 
 pub(super) struct TurnHandler<'a> {
     pub host_command: bool,
@@ -46,6 +48,8 @@ pub(super) struct TurnHandler<'a> {
     pub held: &'a [String],
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
     pub output: String,
+    pub journal_output_bytes: usize,
+    pub output_truncated: bool,
     /// First journal failure; the turn aborts once the cell returns.
     pub failure: Option<HarnessError>,
     /// `None` when neither `search.grep` nor `search.index` is on.
@@ -158,6 +162,13 @@ impl TurnHandler<'_> {
             };
             self.published(stream, &text, hits);
         }
+        if self.output_truncated {
+            self.output.push_str(HOST_OUTPUT_TRUNCATION);
+            self.record(
+                "kernel.output",
+                json!({"toolId": self.tool_id, "stream": Stream::Stderr, "text": HOST_OUTPUT_TRUNCATION}),
+            );
+        }
     }
 
     /// Output masked by the values of the task: kept for the engine and journaled.
@@ -169,13 +180,20 @@ impl TurnHandler<'_> {
         if text.is_empty() {
             return;
         }
-        if self.output.len() < ENGINE_OUTPUT_LIMIT {
-            self.output.push_str(text);
+        let room = ENGINE_OUTPUT_LIMIT.saturating_sub(self.output.len());
+        self.output
+            .push_str(&text[..text.floor_char_boundary(room.min(text.len()))]);
+        let room = CELL_OUTPUT_LIMIT - self.journal_output_bytes;
+        let end = text.floor_char_boundary(room.min(text.len()));
+        self.output_truncated |= end < text.len();
+        if end == 0 {
+            return;
         }
+        self.journal_output_bytes += end;
         let tool_id = self.tool_id.clone();
         self.record(
             "kernel.output",
-            json!({ "toolId": tool_id, "stream": stream, "text": text }),
+            json!({ "toolId": tool_id, "stream": stream, "text": &text[..end] }),
         );
     }
 
@@ -275,15 +293,26 @@ impl TurnHandler<'_> {
             .filter(|detail| !detail.is_empty())
             .ok_or("detail must say what failed")?;
         let mask = |text: &str| super::messages::masked_message(text, self.secrets.values());
+        let mut payload = json!({"kind": mask(kind), "detail": ""});
+        let room = REPORT_PAYLOAD_CHARS - payload.to_string().chars().count();
         let detail = mask(detail);
-        let detail = match detail.char_indices().nth(REPORT_DETAIL_CHARS) {
-            Some((end, _)) => format!("{}…", &detail[..end]),
+        let mut escaped = 0;
+        let cut = detail
+            .char_indices()
+            .enumerate()
+            .find_map(|(chars, (bytes, c))| {
+                escaped += match c {
+                    '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+                    '\0'..='\u{1f}' => 6,
+                    _ => 1,
+                };
+                (chars == REPORT_DETAIL_CHARS || escaped >= room).then_some(bytes)
+            });
+        payload["detail"] = json!(match cut {
+            Some(end) => format!("{}…", &detail[..end]),
             None => detail,
-        };
-        if !self.record(
-            "problem.reported",
-            json!({"kind": mask(kind), "detail": detail}),
-        ) {
+        });
+        if !self.record("problem.reported", payload) {
             return Err("journal unavailable: problem not recorded".into());
         }
         Ok(Value::Null.into())
@@ -715,6 +744,11 @@ impl ExecHandler for TurnHandler<'_> {
         if self.secrets.due() {
             self.look();
         }
+    }
+
+    fn on_output_truncated(&mut self) {
+        self.output_truncated = true;
+        self.captured = None;
     }
 
     fn wake_in(&self) -> Option<Duration> {

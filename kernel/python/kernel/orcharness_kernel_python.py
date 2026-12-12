@@ -377,12 +377,12 @@ _ROOT = os.getcwd()
 
 def _worktree_relative(path):
     """`/app/src/x.py` or `./src/x.py` -> `src/x.py` when it lies in the
-    worktree (task instructions often give absolute paths). Anything else is
-    sent as given, for the harness to refuse. Always with `/`: the harness
+    worktree (task instructions often give absolute paths). Paths outside it
+    stay absolute, for the harness to refuse. Always with `/`: the harness
     refuses `\\`, so that a protected path has a single spelling."""
-    path = os.fspath(path)
+    path = os.path.abspath(path)
     try:
-        relative = os.path.relpath(os.path.normpath(os.path.join(_ROOT, path)), _ROOT)
+        relative = os.path.relpath(path, _ROOT)
     except ValueError:  # Another drive on Windows: no relative path exists.
         return path
     if relative == "." or relative == ".." or relative.startswith(".." + os.sep):
@@ -484,7 +484,8 @@ class Host:
         An existing file whose lines all end with CRLF keeps CRLF endings."""
         path = _worktree_relative(path)
         text = str(text)
-        if "\r" not in text and _ends_lines_with_crlf(os.path.join(_ROOT, path)):
+        if ("\r" not in text and not os.path.isabs(path)
+                and _ends_lines_with_crlf(os.path.join(_ROOT, path))):
             text = text.replace("\n", "\r\n")
         return self.call("fs.write", path=path, text=text)
 
@@ -518,7 +519,7 @@ class Host:
             "max_results": int(max_results),
         }
         # The worktree itself (`/app`, `.`) is the default; a path inside it is sent relative.
-        if path is not None and os.path.normpath(os.path.join(_ROOT, os.fspath(path))) != _ROOT:
+        if path is not None and os.path.abspath(path) != _ROOT:
             params["path"] = _worktree_relative(path)
         return GrepResult(self.call("search.grep", **params))
 
@@ -1021,7 +1022,7 @@ class McpSearch(list):
             ranked = found[:1]
         else:
             ranked = _mcp_rank(tools, query) or _mcp_substring(tools, query)
-            if not ranked and scoped and tools:
+            if not ranked and scoped and tools and _mcp_words(query):
                 # One server's tools are few: show them all rather than nothing.
                 self.unmatched = True
                 ranked = sorted(tools, key=lambda item: (item[0], str(item[1].get("name"))))
@@ -1074,10 +1075,19 @@ def _mcp_stem(word):
 def _mcp_words(text):
     """Words split at case changes and non-alphanumerics (`listUserGroups` -> list, user,
     groups), accented letters kept, plus each camelCase word whole, stemmed."""
-    text = str(text or "")
-    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", split).lower())
-    words += [w.lower() for w in re.findall(r"[A-Za-z0-9]*[a-z0-9][A-Z][A-Za-z0-9]*", text)]
+    text = unicodedata.normalize("NFC", str(text or ""))
+    words = []
+    for word in re.findall(r"[^\W_]+", text):
+        start = 0
+        for i in range(1, len(word)):
+            previous, char = word[i - 1], word[i]
+            if char.isupper() and (previous.islower() or previous.isdigit()
+                    or (previous.isupper() and i + 1 < len(word) and word[i + 1].islower())):
+                words.append(word[start:i].lower())
+                start = i
+        if start:
+            words.append(word[start:].lower())
+        words.append(word.lower())
     return [_mcp_stem(word) for word in words]
 
 
@@ -1096,7 +1106,7 @@ def _mcp_rank(tools, query):
     by_path = lambda item: (item[0], str(item[1].get("name")))
     terms = _mcp_words(query)
     if not terms:
-        return sorted(tools, key=by_path)
+        return [] if query else sorted(tools, key=by_path)
     if not tools:
         return []
     fields = [{"name": _mcp_words(tool.get("name")), "server": _mcp_words(server),
@@ -1548,6 +1558,8 @@ def _job(self, job_id):
 
 
 def _run_job(encoded, host):
+    import select
+
     # HOME is the job's scratch directory, unless the sandbox shows the user's home.
     scratch = os.environ.get("ORCHARNESS_KERNEL_SCRATCH", os.environ["HOME"])
     env = dict(os.environ, ORCHARNESS_KERNEL_JOB_SCRATCH=scratch)
@@ -1559,7 +1571,20 @@ def _run_job(encoded, host):
     # Await each receipt: a fast writer cannot queue unbounded frames in the host.
     with proc.stdout:
         try:
-            while chunk := proc.stdout.read1(8192):
+            poll = select.poll()
+            poll.register(proc.stdout, select.POLLIN)
+            drain_until = None
+            while True:
+                if drain_until is None and proc.poll() is not None:
+                    # A descendant can keep the pipe open after the command exits.
+                    drain_until = time.monotonic() + 0.2
+                if drain_until is not None and time.monotonic() >= drain_until:
+                    break
+                if not poll.poll(50):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 8192)
+                if not chunk:
+                    break
                 host.call("job.output", text=decode.decode(chunk))
             if rest := decode.decode(b"", final=True):
                 host.call("job.output", text=rest)
@@ -1696,6 +1721,7 @@ def _run(message, namespace):
 STATE_KEEP_OUT = frozenset(("orcharness", "HostError"))
 # Names listed in an answer; what a frame carries stays far under MAX_FRAME.
 STATE_NAMES = 500
+STATE_NAME_CHARS = 64
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 # The snapshot file: this line, then records `kind (m: module, v: value), name length
 # (u16), name, blob length (u64), blob`, little-endian. No pickle frames the records.
@@ -1739,6 +1765,16 @@ class _CappedFile:
 def _state_name(name):
     return (isinstance(name, str) and name.isidentifier() and not name.startswith("_")
             and name not in STATE_KEEP_OUT)
+
+
+def _state_display_name(name):
+    return name if len(name) <= STATE_NAME_CHARS else name[:STATE_NAME_CHARS] + "…"
+
+
+def _state_summary(names, skipped):
+    shown = [_state_display_name(name) for name in sorted(names)[:STATE_NAMES]]
+    failures = [dict(skip, name=_state_display_name(skip["name"])) for skip in skipped[:STATE_NAMES]]
+    return shown, failures
 
 
 def _defined_in_cell(value):
@@ -1880,7 +1916,8 @@ def _snapshot(message, namespace):
     budget = message.get("budget_ms")
     if budget is None or time.monotonic() - started <= int(budget) / 1000:
         _slow_snapshot = None
-    return {"saved": sorted(saved)[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
+    saved, skipped = _state_summary(saved, skipped)
+    return {"saved": saved, "skipped": skipped,
             "bytes": out.used, "sha256": digest.hexdigest()}
 
 
@@ -1921,19 +1958,20 @@ def _restore(message, namespace):
         pass
     if len(data) > limit or hashlib.sha256(data).hexdigest() != message["sha256"]:
         return {"refused": True}
-    restored, failed = [], []
+    restored, failed = {}, []
     for module, name, blob in _records(data):
         if not _state_name(name):
             continue
         try:
             if module:
-                namespace[name] = importlib.import_module(str(blob, "utf-8"))
+                restored[name] = importlib.import_module(str(blob, "utf-8"))
             else:
-                namespace[name] = pickle.loads(blob)
-            restored.append(name)
-        except Exception:
+                restored[name] = pickle.loads(blob)
+        except (Exception, SystemExit):
             failed.append({"name": name, "reason": "load_failed"})
-    return {"restored": sorted(restored)[:STATE_NAMES], "failed": failed[:STATE_NAMES]}
+    namespace.update(restored)
+    names, failures = _state_summary(restored, failed)
+    return {"restored": names, "failed": failures}
 
 
 def _state_operation(message, namespace):

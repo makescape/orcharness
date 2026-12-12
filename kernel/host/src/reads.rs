@@ -91,6 +91,9 @@ impl HarnessHost {
                 .then_some(1);
                 api::StatusView {
                     runtime_protocol: 1,
+                    kernel_state: Some(orcharness_kernel_python::StateStorage::read(
+                        &ready.data_dir,
+                    )),
                     review_protocol: REVIEW_PROTOCOL,
                     question_protocol: 1,
                     approvals: orcharness_rpc::session::ApprovalCapabilities {
@@ -150,6 +153,7 @@ impl HarnessHost {
             }
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
+                kernel_state: None,
                 review_protocol: REVIEW_PROTOCOL,
                 question_protocol: 1,
                 approvals: orcharness_rpc::session::ApprovalCapabilities {

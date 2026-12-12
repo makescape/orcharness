@@ -42,6 +42,8 @@ the engine:
 - A command that exits with an error, outlives its timeout (it is killed) or leaves its output open gives no
   context; an unreadable or invalid file gives none at all. The message goes all the same, and the thread says
   why (`context hook … had no effect`, `context hooks skipped`).
+- Stop interrupts the current context hook and ends the turn before later hooks or the engine run. On Unix,
+  a hook has its own process group. A timeout or Stop sends SIGTERM to the group, then SIGKILL after 50 ms.
 
 ## Guards: `PreToolUse`
 

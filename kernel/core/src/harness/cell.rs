@@ -90,6 +90,8 @@ impl Harness {
             placement: &task.worktree,
             held: &task.held,
             output: String::new(),
+            journal_output_bytes: 0,
+            output_truncated: false,
             failure: None,
             search: task.search.as_ref(),
             mcp: task.mcp.as_mut(),

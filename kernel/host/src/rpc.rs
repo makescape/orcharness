@@ -3265,6 +3265,26 @@ Body.
         }
     }
 
+    #[test]
+    fn status_reports_persistent_kernel_snapshot_bytes_and_limit() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir
+            .path()
+            .join(orcharness_kernel_python::STATE_DIR)
+            .join("task-fixture");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("snapshot"), b"fixture").unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let status = dispatch(&host, "harness_status", Value::Null).unwrap();
+        assert_eq!(
+            status["kernelState"],
+            json!({"usedBytes": 7, "limitBytes": 1_073_741_824})
+        );
+    }
+
     /// What the window's own commands checked before they all went through here.
     #[test]
     fn the_window_s_former_checks_hold_on_every_path() {

@@ -284,6 +284,8 @@ pub struct Capabilities {
     /// `orcharness.service(...)` is in the kernel (flag `secrets.broker`): the instructions
     /// say so. Off, they are those without it, byte for byte.
     pub service: bool,
+    /// The task can ask the operator to approve a one-time host command.
+    pub host_command: bool,
 }
 
 /// « `codex` or `claude` », « `a`, `b` or `c` ».
@@ -310,6 +312,7 @@ impl Capabilities {
             workers: false,
             agent_engines: &[],
             service: flags.on(Flag::SecretsBroker),
+            host_command: false,
         }
     }
 
@@ -373,6 +376,11 @@ impl Capabilities {
         }
         if self.service {
             helpers.push_str(", orcharness.service(identity, url, method=\"GET\", …)");
+        }
+        if self.host_command {
+            helpers.push_str(
+                ", orcharness.host_command(argv, reason) (one operator-approved host command)",
+            );
         }
         TOOL_DESCRIPTION.replace("orcharness.info().", &format!("{helpers}."))
     }
@@ -1371,6 +1379,7 @@ mod tests {
                 workers: bits & 4 != 0,
                 agent_engines: &["codex", "claude"],
                 service: bits & 2 != 0,
+                host_command: bits & 4 != 0,
                 mcp_tools: Default::default(),
             };
             texts.push(capabilities.instructions());
@@ -1443,6 +1452,19 @@ mod tests {
         assert!(on.instructions().starts_with(INSTRUCTIONS));
         assert!(on.instructions().contains("orcharness.grep("));
         assert!(on.tool_description().contains("orcharness.grep("));
+    }
+
+    #[test]
+    fn run_code_announces_host_commands_only_when_available() {
+        let off = Capabilities::default();
+        assert_eq!(off.tool_description(), TOOL_DESCRIPTION);
+        let on = Capabilities {
+            host_command: true,
+            ..off
+        };
+        assert!(on.tool_description().contains(
+            "orcharness.host_command(argv, reason) (one operator-approved host command)"
+        ));
     }
 
     /// DEV-ESC-83: Codex ran `rg` through `subprocess`, absent from the kernel's PATH. The
@@ -1520,6 +1542,7 @@ mod tests {
             workers: false,
             agent_engines: &[],
             service: false,
+            host_command: false,
             mcp_tools: Default::default(),
         };
         let text = container.instructions();

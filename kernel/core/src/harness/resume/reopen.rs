@@ -1786,6 +1786,47 @@ mod tests {
             .0
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_restore_file_leaves_the_snapshot_available_for_a_later_reopen() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let mut task = harness
+            .create_task(&repo, "state-exchange", "HEAD")
+            .unwrap();
+        turn(&harness, &mut task, "x = 41");
+        harness.close_task(task).unwrap();
+        let snapshot = snapshot_of(dir.path(), "state-exchange");
+        let bytes = std::fs::read(&snapshot).unwrap();
+
+        let mut task = harness.reopen_task("state-exchange").unwrap().task;
+        let obstacle = task.kernel.config.scratch_dir.join(".orcharness-restore");
+        std::fs::create_dir_all(&obstacle).unwrap();
+        let output = first_cell(&harness, &mut task);
+        assert_eq!(output["value"], "False");
+        assert!(output["variablesRestored"]
+            .as_str()
+            .unwrap()
+            .contains("filesystem error"));
+        turn(&harness, &mut task, "x = 99");
+        harness.close_task(task).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), bytes);
+        std::fs::remove_dir(&obstacle).unwrap();
+
+        let mut task = harness.reopen_task("state-exchange").unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "read-x", "x", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "41");
+        harness.close_task(task).unwrap();
+    }
+
     /// A secret the harness knows, read without naming its file (as `load_dotenv()`
     /// does: nothing taints the task), is never written to disk: the snapshot holding
     /// it is not kept and the one before is removed.

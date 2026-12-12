@@ -21,7 +21,10 @@ kernel. It can do nothing a cell could not, so it needs no extra confinement; in
 own (« Lancer en arrière-plan : … »). Its `HOME` is its own scratch directory, also in `ORCHARNESS_KERNEL_JOB_SCRATCH`. Before
 21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
 
-**Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); at most the latest 1 MiB of combined output
+**Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); positive fractions are rounded up
+to seconds. The job kernel gets the task kernel's startup budget (15 s), capped by the job timeout.
+If it runs out of startup time, the result says `launch_failed` and explains that the command never ran.
+At most the latest 1 MiB of combined output is
 kept in a rolling buffer, `tail()` replies capped at 16 KiB with detected credentials masked; the kernel's memory cap and a CPU time cap in
 proportion to the command's own timeout, as a cell's is to `exec_timeout` (4 x the timeout by default: before
 03/12/2026 a command had the cell's 240 s and ended `failed` past it, with no reason); the last 32 records keep their output in
@@ -29,7 +32,9 @@ memory while the session is open, and the journal keeps status, exit code and du
 covers startup and output drainage. Backends: Seatbelt, Landlock and the bench container (whose process-group
 cleanup is the kernel's own). Windows waits for AppContainer validation and the SSH host fallback for its own.
 
-**Ending.** Close, a mode change (profile change), Git restore, rebase and task revocation cancel running
+**Ending.** After the command exits, the runner drains any remaining output for up to 200 ms, even if a descendant
+keeps the pipe open. The harness then kills the remaining processes in the job group.
+Close, a mode change (profile change), Git restore, rebase and task revocation cancel running
 commands. A cancelled or timed-out command first gets SIGTERM, sent to its kernel's process group, and up to 3 s to clean
 up (git's `index.lock`, a half-written file); then the group is killed, 4 s after the stop at the latest. Reopen reconciles unfinished entries to interrupted without replaying them. On macOS, cleanup
 covers the process group; a program that deliberately calls `setsid` can orcharness it while remaining sandboxed. Linux

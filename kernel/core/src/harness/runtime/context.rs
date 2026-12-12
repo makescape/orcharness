@@ -198,7 +198,7 @@ pub(super) fn checkpoint(events: &[Event]) -> String {
             "Summary: {}\nRecent exchanges: {}\nLater events: {}",
             last.payload["summary"],
             last.payload["recent"],
-            project(events, last.seq)
+            project_compaction_range(events, Some(last), 0..i64::MAX)
         ),
         None => project(events, 0),
     }
@@ -256,13 +256,30 @@ pub(super) fn output_edits<'a>(
 /// Resolve references and tool pairs against the complete journal before selecting
 /// rows for a compaction range. Mail can precede the first retained turn.
 pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String {
+    project_rows(events, |e| e.seq > after && e.seq < before)
+}
+
+/// A compaction at turn start omits that turn from the summary. Its user request
+/// belongs with the rest of that turn even though it predates the compaction row.
+pub(super) fn project_compaction_range(
+    events: &[Event],
+    last: Option<&Event>,
+    range: std::ops::Range<i64>,
+) -> String {
+    let after = last.map_or(0, |event| event.seq);
+    let carried_turn = last.and_then(|event| event.turn);
+    project_rows(events, |e| {
+        range.contains(&e.seq)
+            && (e.seq > after
+                || (carried_turn.is_some() && e.turn == carried_turn && e.kind == "turn.started"))
+    })
+}
+
+fn project_rows(events: &[Event], includes: impl Fn(&Event) -> bool) -> String {
     let edits = TurnEdits::read(events);
     let replacements = output_edits(events, &edits);
     let mut rows = Vec::new();
-    for event in events
-        .iter()
-        .filter(|e| e.seq > after && e.seq < before && edits.keeps(e))
-    {
+    for event in events.iter().filter(|e| includes(e) && edits.keeps(e)) {
         let p = &event.payload;
         let row = match event.kind.as_str() {
             "task.created" if p["forkedFrom"].is_object() => Some(

@@ -16,6 +16,8 @@ const MAX_CONSIGNE: usize = 64 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct StatusView {
     pub runtime_protocol: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_state: Option<orcharness_kernel_python::StateStorage>,
     pub review_protocol: u32,
     pub question_protocol: u32,
     #[serde(flatten)]

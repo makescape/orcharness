@@ -191,8 +191,9 @@ impl Harness {
     }
 
     /// Stops every worker of `coordinator` whose session is open, when the coordinator
-    /// is interrupted, closed or deleted. Nothing of them is deleted: each stays a
-    /// session the user can resume, apply or delete. Returns the workers stopped.
+    /// is interrupted or deleted, or its plan is stopped. Closing the coordinator
+    /// leaves its workers running. Each stopped worker stays a session the user can
+    /// resume, apply or delete. Returns the workers stopped.
     pub fn stop_workers(
         &self,
         coordinator: &str,

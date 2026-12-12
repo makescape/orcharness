@@ -35,7 +35,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Seconds a command may run when its entry gives no `timeout`.
@@ -115,6 +115,7 @@ struct Hook {
 pub(super) struct HookRun {
     pub context: Option<String>,
     pub events: Vec<Value>,
+    pub interrupted: bool,
 }
 
 /// The file, `None` when there is none; why it does not read otherwise.
@@ -151,8 +152,13 @@ impl Harness {
             ("UserPromptSubmit", &file.user_prompt_submit, true),
         ];
         let mut parts = Vec::new();
-        for (event, hooks, due) in events {
+        let stopped =
+            || task.turn_control.turn_stopped().is_some() || task.turn_control.interrupted();
+        'phase: for (event, hooks, due) in events {
             for (index, hook) in hooks.iter().enumerate().filter(|_| due) {
+                if stopped() {
+                    break 'phase;
+                }
                 let mut input =
                     json!({ "hook_event_name": event, "session_id": task.id, "cwd": cwd });
                 match event {
@@ -161,7 +167,12 @@ impl Harness {
                 }
                 let timeout = hook.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
                 let started = Instant::now();
-                let outcome = run_command(&hook.command, &input, Duration::from_secs(timeout));
+                let outcome = run_command(
+                    &hook.command,
+                    &input,
+                    Duration::from_secs(timeout),
+                    &stopped,
+                );
                 let mut journaled = json!({
                     "event": event, "index": index,
                     "ms": started.elapsed().as_millis() as u64,
@@ -181,6 +192,7 @@ impl Harness {
                 run.events.push(journaled);
             }
         }
+        run.interrupted = stopped();
         run.context = (!parts.is_empty()).then(|| parts.join("\n\n"));
         run
     }
@@ -239,7 +251,12 @@ impl Harness {
             }
             let timeout = guard.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
             let started = Instant::now();
-            let outcome = spawn(&guard.command, &input, Duration::from_secs(timeout));
+            let outcome = spawn(
+                &guard.command,
+                &input,
+                Duration::from_secs(timeout),
+                &|| false,
+            );
             journaled["ms"] = json!(started.elapsed().as_millis() as u64);
             let refusal = match outcome {
                 Ok(done) => match refusal(tool, &done) {
@@ -355,8 +372,13 @@ fn context_of(output: &str) -> String {
 
 /// Runs `command` in the user's shell with `input` on its standard input, and gives its
 /// context, or why it gave none.
-fn run_command(command: &str, input: &Value, timeout: Duration) -> Result<String, String> {
-    let done = spawn(command, input, timeout)?;
+fn run_command(
+    command: &str,
+    input: &Value,
+    timeout: Duration,
+    stopped: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let done = spawn(command, input, timeout, stopped)?;
     match done.code {
         Some(0) => Ok(context_of(&done.stdout)),
         Some(code) => Err(format!("exit code {code}")),
@@ -373,8 +395,13 @@ struct Finished {
 }
 
 /// Runs `command` in the user's shell with `input` on its standard input. Past `timeout`,
-/// the shell is killed: why it gave nothing, as when it does not start.
-fn spawn(command: &str, input: &Value, timeout: Duration) -> Result<Finished, String> {
+/// the hook is killed: why it gave nothing, as when it does not start.
+fn spawn(
+    command: &str,
+    input: &Value,
+    timeout: Duration,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Finished, String> {
     let mut shell = match cfg!(windows) {
         true => {
             let mut shell = Command::new("cmd");
@@ -387,6 +414,11 @@ fn spawn(command: &str, input: &Value, timeout: Duration) -> Result<Finished, St
             shell
         }
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        shell.process_group(0);
+    }
     let mut child = shell
         .arg(command)
         .stdin(Stdio::piped())
@@ -414,31 +446,85 @@ fn spawn(command: &str, input: &Value, timeout: Duration) -> Result<Finished, St
     let stdout = read(Box::new(child.stdout.take().expect("piped")));
     let stderr = read(Box::new(child.stderr.take().expect("piped")));
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("timed out after {} s", timeout.as_secs()));
+    let (mut output, mut errors) = (None, None);
+    let mut exited = false;
+    loop {
+        if stopped() {
+            stop_hook(&mut child);
+            return Err("interrupted".to_owned());
+        }
+        if !exited {
+            match hook_exited(&mut child) {
+                Ok(done) => exited = done,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    stop_hook(&mut child);
+                    return Err(format!("cannot wait for hook: {error}"));
+                }
             }
         }
+        if output.is_none() {
+            output = stdout.try_recv().ok();
+        }
+        if errors.is_none() {
+            errors = stderr.try_recv().ok();
+        }
+        if exited && output.is_some() && errors.is_some() {
+            let status = child.wait().map_err(|error| error.to_string())?;
+            return Ok(Finished {
+                code: status.code(),
+                stdout: output.unwrap_or_default(),
+                stderr: errors.unwrap_or_default(),
+            });
+        }
+        if Instant::now() >= deadline {
+            stop_hook(&mut child);
+            return Err(if exited {
+                "output left open after the command ended".to_owned()
+            } else {
+                format!("timed out after {} s", timeout.as_secs())
+            });
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn hook_exited(child: &mut Child) -> std::io::Result<bool> {
+    // Keep the leader waitable until both pipes drain: its reserved PID
+    // prevents signaling a reused process group on timeout or Stop.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as _,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
     };
-    // A process it left behind may hold its output open: wait no longer than the deadline.
-    let left = || {
-        deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(100))
-    };
-    let open = || "output left open after the command ended".to_owned();
-    let stdout = stdout.recv_timeout(left()).map_err(|_| open())?;
-    let stderr = stderr.recv_timeout(left()).map_err(|_| open())?;
-    Ok(Finished {
-        code: status.code(),
-        stdout,
-        stderr,
-    })
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { info.si_pid() } == child.id() as i32)
+}
+
+#[cfg(not(unix))]
+fn hook_exited(child: &mut Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+fn stop_hook(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The unreaped child is still the leader of the hook's process group.
+        let group = -(child.id() as i32);
+        unsafe { libc::kill(group, libc::SIGTERM) };
+        std::thread::sleep(Duration::from_millis(50));
+        unsafe { libc::kill(group, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -731,18 +817,100 @@ mod tests {
         let input = json!({ "prompt": "salut" });
         let prompt = r#"sed 's/.*"prompt":"\([^"]*\)".*/\1/'"#;
         assert_eq!(
-            run_command(prompt, &input, Duration::from_secs(5)).unwrap(),
+            run_command(prompt, &input, Duration::from_secs(5), &|| false).unwrap(),
             "salut"
         );
         assert_eq!(
-            run_command("exit 3", &input, Duration::from_secs(5)).unwrap_err(),
+            run_command("exit 3", &input, Duration::from_secs(5), &|| false).unwrap_err(),
             "exit code 3"
         );
         let started = Instant::now();
         assert_eq!(
-            run_command("sleep 5", &input, Duration::from_secs(1)).unwrap_err(),
+            run_command("sleep 5", &input, Duration::from_secs(1), &|| false).unwrap_err(),
             "timed out after 1 s"
         );
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_hook_kills_its_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived");
+        let command = format!(
+            "(trap '' TERM; sleep 1.4; touch '{}') & wait",
+            marker.display()
+        );
+        assert_eq!(
+            run_command(&command, &json!({}), Duration::from_secs(1), &|| false).unwrap_err(),
+            "timed out after 1 s"
+        );
+        // The child's post-timeout action would have happened if it were alive.
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_interrupts_the_current_context_hook_and_skips_later_hooks_and_the_engine() {
+        use crate::permissions::{Decision, StaticApprover};
+        use std::sync::Arc;
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let ready = dir.path().join("ready");
+        let second_hook = dir.path().join("second-hook");
+        let hooks = dir.path().join("hooks.json");
+        std::fs::write(
+            &hooks,
+            json!({"UserPromptSubmit": [
+                {"command": format!("touch '{}'; sleep 5", ready.display())},
+                {"command": format!("touch '{}'", second_hook.display())}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = crate::HarnessConfig::new(dir.path().join("data"));
+        config.user_hooks = Some(hooks);
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(crate::harness::NullSink),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task_in_folder(&project, "stop-context-hook")
+            .unwrap();
+        let control = task.turn_control();
+        let admission = control.admit();
+        let mut engine = Recorder::default();
+        let stopped = std::thread::scope(|scope| {
+            let (done, ended) = std::sync::mpsc::channel();
+            let (harness, task, engine) = (&harness, &mut task, &mut engine);
+            scope.spawn(move || {
+                let result = harness.run_turn(task, "pending request", engine);
+                done.send(result).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "the first hook did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(control.stop_admitted("fixture stop"));
+            ended
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the turn stopped during the hook")
+        });
+        drop(admission);
+        assert!(matches!(stopped, Err(HarnessError::Stopped(reason)) if reason == "fixture stop"));
+        assert!(engine.0.is_empty());
+        assert!(!second_hook.exists());
+        let events = harness.journal().task_events(&task.id).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "task.hook_context" && e.payload["error"] == "interrupted"));
     }
 }

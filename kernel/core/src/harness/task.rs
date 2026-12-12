@@ -179,7 +179,7 @@ pub(super) static FOLDER_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new((
 pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
-const KERNEL_STATE_DIR: &str = "kernel-state";
+const KERNEL_STATE_DIR: &str = orcharness_kernel_python::STATE_DIR;
 
 /// The entries of orcharness's data that hold logins and secrets (from the reset's
 /// ownership list, `orcharness-kernel-host` `reset/ownership.rs`): a file in them with
@@ -617,6 +617,9 @@ impl Task {
         Self::context(&[
             kernel,
             self.host_command_available(self.mode).then_some(super::host_command::INSTRUCTIONS),
+            (self.coordinator.is_some() && self.mode.sandboxed()).then_some(
+                "If the sandbox refuses a required host command, tell your coordinator its exact argv and purpose in your report so the coordinator can request orcharness.host_command(argv, reason) from the operator."
+            ),
             git_read_only,
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
@@ -649,7 +652,7 @@ impl Task {
         Self::context(&[kernel, python, rules, skills.block()])
     }
 
-    pub(super) fn host_command_available(&self, mode: PermissionMode) -> bool {
+    pub fn host_command_available(&self, mode: PermissionMode) -> bool {
         matches!(mode, PermissionMode::Auto)
             && self.system.is_none()
             && self.coordinator.is_none()

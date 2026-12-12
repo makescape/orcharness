@@ -91,8 +91,13 @@ fn finished_note(pending: Vec<&Event>, title: &str) -> (Vec<String>, String) {
                 .map(|code| format!(" (exit {code})"))
                 .unwrap_or_default()
                 + &stopped_by(&event.payload["limit"]);
+            note.push_str(&format!("- {id}: {status}{exit}. "));
+            if let Some(error) = event.payload["error"].as_str() {
+                note.push_str(error);
+                note.push(' ');
+            }
             note.push_str(&format!(
-                "- {id}: {status}{exit}. To inspect retained output, use orcharness.job({id:?}).tail().\n"
+                "To inspect retained output, use orcharness.job({id:?}).tail().\n"
             ));
         }
     }

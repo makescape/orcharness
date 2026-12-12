@@ -3,9 +3,11 @@
 use crate::limits::After;
 use crate::{
     Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
-    KillDiagnostic, LimitsReport, Outcome,
+    KillDiagnostic, LimitsReport, Outcome, CELL_OUTPUT_LIMIT,
 };
-use orcharness_kernel_frames::{self as protocol, ExecStatus, FrameError, FromKernel, ToKernel};
+use orcharness_kernel_frames::{
+    self as protocol, ExecStatus, FrameError, FromKernel, Stream, ToKernel,
+};
 use orcharness_kernel_sandbox as sandbox;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
@@ -44,9 +46,10 @@ impl Kernel {
             .unwrap_or_default()
     }
 
-    /// False once killed, or stopped by its watcher for a cap even between cells.
+    /// False once killed, its channel closes, or it is stopped for a cap.
     pub fn is_alive(&self) -> bool {
         self.alive
+            && self.open.load(Ordering::SeqCst)
             && self
                 .watch
                 .as_ref()
@@ -116,6 +119,9 @@ impl Kernel {
             if let Some((_, breach)) = self.watch.as_ref().and_then(|w| w.stopped()) {
                 return Ok(self.over(breach, After::StoppedBefore, started));
             }
+            if matches!(error, FrameError::Io(_)) {
+                self.kill();
+            }
             return Err(error.into());
         }
         self.current.store(id, Ordering::SeqCst);
@@ -163,6 +169,7 @@ impl Kernel {
         // The CPU cap the cell went over, once interrupted for it.
         let mut over_cpu: Option<Breach> = None;
         let elapsed = || started.elapsed().as_millis() as u64;
+        let mut output_remaining = Some(CELL_OUTPUT_LIMIT);
         loop {
             if handler.cancelled() {
                 self.kill();
@@ -188,7 +195,7 @@ impl Kernel {
                     stream,
                     text,
                 })) if exec_id == id => {
-                    handler.on_output(stream, &text);
+                    forward_output(&mut output_remaining, handler, stream, &text);
                 }
                 Ok(Event::Frame(FromKernel::HostCall {
                     id: call,
@@ -406,6 +413,7 @@ impl Kernel {
             return;
         }
         self.alive = false;
+        self.open.store(false, Ordering::SeqCst);
         // The watcher first: no kill of its own once the child may be reaped.
         let watch = self.watch.take().map(|mut watch| {
             watch.stop();
@@ -424,6 +432,63 @@ impl Kernel {
         drop(watch);
         sandbox::release(&self.profile);
     }
+}
+
+fn forward_output(
+    remaining: &mut Option<usize>,
+    handler: &mut dyn ExecHandler,
+    stream: Stream,
+    text: &str,
+) {
+    if let Some(room) = remaining {
+        if text.len() <= *room {
+            *room -= text.len();
+            handler.on_output(stream, text);
+        } else {
+            *remaining = None;
+            handler.on_output_truncated();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn host_output_uses_one_byte_budget_for_both_streams() {
+    #[derive(Default)]
+    struct Output(Vec<(Stream, String)>, usize);
+    impl ExecHandler for Output {
+        fn on_output(&mut self, stream: Stream, text: &str) {
+            self.0.push((stream, text.into()));
+        }
+        fn on_output_truncated(&mut self) {
+            self.1 += 1;
+        }
+        fn on_host_call(
+            &mut self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+    }
+    let mut handler = Output::default();
+    let mut remaining = Some(6);
+    for (stream, text) in [
+        (Stream::Stdout, "été"),
+        (Stream::Stderr, "\n"),
+        (Stream::Stdout, "x"),
+        (Stream::Stderr, "y"),
+    ] {
+        forward_output(&mut remaining, &mut handler, stream, text);
+    }
+    assert_eq!(
+        handler.0,
+        [
+            (Stream::Stdout, "été".into()),
+            (Stream::Stderr, "\n".into())
+        ]
+    );
+    assert_eq!(handler.1, 1);
 }
 
 impl Drop for Kernel {

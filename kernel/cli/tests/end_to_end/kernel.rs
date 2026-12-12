@@ -368,6 +368,112 @@ fn a_kernel_crash_is_reported_and_the_restart_budget_is_bounded() {
 }
 
 #[test]
+fn a_kernel_that_exits_between_cells_is_restarted_with_state_loss() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(10));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap().unwrap();
+    let monitor = kernel.interrupter();
+    let code = "import os, threading, time\nkept = 42\n\
+                def stop_between_cells():\n    while not os.path.exists('stop'):\n        time.sleep(0.01)\n    os._exit(3)\n\
+                threading.Thread(target=stop_between_cells, daemon=True).start()";
+    let first = kernel.exec(code, &mut Recorder::default()).unwrap();
+    assert_eq!(first.status, Outcome::Ok);
+    std::fs::write(env.worktree.join("stop"), "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while monitor.kernel_alive() {
+        assert!(std::time::Instant::now() < deadline, "kernel did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let restarted = kernel.ensure_started().unwrap().expect("a new kernel");
+    assert!(restarted.state_lost);
+    let next = kernel
+        .exec("'kept' in globals()", &mut Recorder::default())
+        .unwrap();
+    assert_eq!(next.status, Outcome::Ok);
+    assert_eq!(next.value.as_deref(), Some("False"));
+}
+
+#[test]
+fn write_file_follows_the_cell_working_directory_but_stays_in_the_worktree() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let root = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::default(),
+    );
+    let mut t = h.create_task(&root, "write-cwd", "HEAD").unwrap();
+    std::fs::create_dir(t.worktree.path.join("pkg")).unwrap();
+    std::fs::write(t.worktree.path.join("pkg/a.txt"), "existing\r\n").unwrap();
+    let written = cell(
+        &h,
+        &mut t,
+        "import os\nos.chdir('pkg')\norcharness.write_file('a.txt', 'x\\n')",
+    );
+    assert_eq!(written["status"], "ok", "{written}");
+    assert_eq!(
+        std::fs::read(t.worktree.path.join("pkg/a.txt")).unwrap(),
+        b"x\r\n"
+    );
+    assert!(!t.worktree.path.join("a.txt").exists());
+    let escaped = cell(
+        &h,
+        &mut t,
+        "orcharness.write_file('../../outside.txt', 'must be refused')",
+    );
+    assert_eq!(escaped["status"], "error", "{escaped}");
+    assert!(!t
+        .worktree
+        .path
+        .parent()
+        .unwrap()
+        .join("outside.txt")
+        .exists());
+    h.close_task(t).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_full_access_kernel_has_a_separate_session_and_git_auth_fails_without_a_prompt() {
+    let Some(python) = python() else { return };
+    let mut env = sandbox(python, Duration::from_secs(5));
+    env.config.sandboxed = false;
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let result = kernel.exec(r#"
+import os, subprocess, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class AuthRequired(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(401)
+        self.send_header('WWW-Authenticate', 'Basic realm="fixture"')
+        self.end_headers()
+with HTTPServer(('127.0.0.1', 0), AuthRequired) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        url = f'http://127.0.0.1:{server.server_port}/repo'
+        subprocess.run(['git', 'init', '-q'], env=env, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '--allow-empty', '-qm', 'init'], env=env, check=True)
+        result = subprocess.run(['git', '-c', 'credential.helper=', '-c', 'http.proxy=',
+                                 'push', url, 'HEAD'], env=env, capture_output=True, text=True, timeout=3)
+    finally:
+        server.shutdown()
+assert os.getsid(0) == os.getpid()
+assert os.environ['GIT_TERMINAL_PROMPT'] == '0'
+assert result.returncode != 0 and 'could not read Username' in result.stderr, result.stderr
+True
+"#, &mut Recorder::default()).unwrap();
+    assert_eq!(result.status, Outcome::Ok, "{result:?}");
+    assert_eq!(result.value.as_deref(), Some("True"));
+}
+
+#[test]
 fn host_calls_round_trip_and_refusals_raise_in_python() {
     let Some(python) = python() else { return };
     let env = sandbox(python, Duration::from_secs(20));

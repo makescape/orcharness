@@ -17,6 +17,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 const STDERR_TAIL: usize = 16 * 1024;
+/// A full queue applies backpressure to the kernel's frame pipe.
+const FRAME_QUEUE_LIMIT: usize = 8;
+
+pub(super) struct Events {
+    received: mpsc::Receiver<Event>,
+    slots: mpsc::SyncSender<()>,
+}
+
+impl Events {
+    pub(super) fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Event, mpsc::RecvTimeoutError> {
+        let event = self.received.recv_timeout(timeout);
+        if matches!(event, Ok(Event::Frame(_))) {
+            let _ = self.slots.try_send(());
+        }
+        event
+    }
+}
+
+/// The watcher sends limit notifications even when the protocol reader is
+/// waiting for the host to free a slot.
+fn event_channel() -> (mpsc::Sender<Event>, Events, mpsc::Receiver<()>) {
+    let (sender, received) = mpsc::channel();
+    let (slots, reader_slots) = mpsc::sync_channel(FRAME_QUEUE_LIMIT);
+    for _ in 0..FRAME_QUEUE_LIMIT {
+        slots.try_send(()).expect("a new frame slot");
+    }
+    (sender, Events { received, slots }, reader_slots)
+}
 
 fn install_script(runtime_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(runtime_dir)?;
@@ -128,13 +159,13 @@ impl Kernel {
                 }
             });
         }
-        let (sender, events) = mpsc::channel();
+        let (sender, events, slots) = event_channel();
         let watcher = sender.clone();
         let open = Arc::new(AtomicBool::new(true));
         let reader_open = Arc::clone(&open);
         std::thread::spawn(move || {
             let mut reader = from_kernel_r;
-            loop {
+            while slots.recv().is_ok() {
                 match protocol::read_frame::<_, FromKernel>(&mut reader) {
                     Ok(Some(frame)) => {
                         if sender.send(Event::Frame(frame)).is_err() {
@@ -222,7 +253,7 @@ impl Kernel {
             }
             Err(_) => {
                 kernel.kill();
-                Err(KernelError::Handshake("start timed out".into()))
+                Err(KernelError::StartupTimeout)
             }
         }
     }
@@ -346,6 +377,8 @@ impl Kernel {
         // runs in its cgroup, and so does everything it starts.
         #[cfg(target_os = "linux")]
         let cgroup = setup.cgroup_procs();
+        #[cfg(unix)]
+        let sandboxed = config.sandboxed;
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         #[cfg(unix)]
         unsafe {
@@ -357,7 +390,13 @@ impl Kernel {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Own process group: a kill reaches whatever the cell spawned.
-                if libc::setpgid(0, 0) < 0 {
+                // In Full access, also detach from the user's controlling terminal.
+                let grouped = if sandboxed {
+                    libc::setpgid(0, 0)
+                } else {
+                    libc::setsid()
+                };
+                if grouped < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 #[cfg(target_os = "linux")]
@@ -464,9 +503,23 @@ fn set_environment(
         }
     };
     if !config.sandboxed {
-        // A terminal of the user, without what belongs to the engines.
+        // Keep the user's environment without engine variables or interactive prompts.
         command.env("PATH", kernel_path(python, &config.tool_dirs, &[path()]));
         withhold_engine_variables(command);
+        let refuse = if cfg!(windows) {
+            "false"
+        } else {
+            "/usr/bin/false"
+        };
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", refuse)
+            .env("SSH_ASKPASS", refuse)
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_EDITOR", refuse)
+            .env("EDITOR", refuse)
+            .env("DEBIAN_FRONTEND", "noninteractive");
     } else if unwrapped {
         // The container or the host is the sandbox: cells inherit the image's
         // environment (PATH, CARGO_HOME, JAVA_HOME…) like a shell in it would, but
@@ -675,5 +728,42 @@ mod tests {
         for name in ["PATH", "HOME", "USERPROFILE", "GITHUB_TOKEN"] {
             assert!(!is_engine_variable(std::ffi::OsStr::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn protocol_frames_have_a_fixed_number_of_slots_and_limits_can_still_wake_the_host() {
+        let (sender, events, slots) = event_channel();
+        let frame = || {
+            Event::Frame(FromKernel::Ready {
+                protocol: protocol::PROTOCOL_VERSION,
+                python: "3.14".into(),
+                pid: 1,
+            })
+        };
+        for _ in 0..FRAME_QUEUE_LIMIT {
+            slots.try_recv().unwrap();
+            sender.send(frame()).unwrap();
+        }
+        assert!(matches!(slots.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        sender
+            .send(Event::Limit {
+                exec_id: 1,
+                breach: crate::Breach::Cpu {
+                    limit_ms: 10,
+                    used_ms: 20,
+                },
+            })
+            .unwrap();
+        for _ in 0..FRAME_QUEUE_LIMIT {
+            assert!(matches!(
+                events.recv_timeout(std::time::Duration::ZERO),
+                Ok(Event::Frame(_))
+            ));
+        }
+        assert!(matches!(
+            events.recv_timeout(std::time::Duration::ZERO),
+            Ok(Event::Limit { .. })
+        ));
+        assert_eq!(slots.try_iter().count(), FRAME_QUEUE_LIMIT);
     }
 }

@@ -18,7 +18,7 @@ pub use verification::{CompletionStatus, VerificationCheck};
 use super::{Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError};
 use crate::flags::Flag;
-use context::{boundary, digest, project, Saved, MAX_CHECKPOINT_CHARS};
+use context::{boundary, digest, Saved, MAX_CHECKPOINT_CHARS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -425,14 +425,13 @@ impl Harness {
             .collect();
         let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(&old);
         let last = context::latest_compaction(&old);
-        let after = last.map_or(0, |e| e.seq);
         let split = old
             .iter()
             .rev()
             .filter(|e| e.kind == "turn.started" && edits.keeps(e))
             .nth(1)
             .map_or(i64::MAX, |e| e.seq);
-        let mut history = context::project_range(&old, after, split);
+        let mut history = context::project_compaction_range(&old, last, 0..split);
         if let Some(last) = last {
             history = format!(
                 "Previous summary: {}\nPrevious retained exchanges: {}\n{history}",
@@ -453,7 +452,7 @@ impl Harness {
         if summary.chars().count() > 32_000 {
             return Err(EngineError("summary too large".into()).into());
         }
-        let recent = project(&old, after.max(split.saturating_sub(1)));
+        let recent = context::project_compaction_range(&old, last, split..i64::MAX);
         if recent.len() > MAX_CHECKPOINT_CHARS {
             return Err(EngineError("recent exchanges too large".into()).into());
         }
@@ -492,6 +491,10 @@ mod tests {
 
             fn supports_runtime(&self) -> bool {
                 true
+            }
+
+            fn runtime_session(&self) -> Option<String> {
+                Some("fixture-session".into())
             }
 
             fn auxiliary(&self, _: &str) -> Result<Box<dyn Engine>, EngineError> {
@@ -582,6 +585,17 @@ mod tests {
         harness.run_turn(&mut task, "Next", &mut driver).unwrap();
         assert!(driver.prompt.contains("Scripted summary"));
         assert!(driver.prompt.contains("Next"));
+        // A compaction requested before the new turn excludes its request from the
+        // summary. Reopening the context must still show that request exactly once.
+        harness.request_compaction(&task).unwrap();
+        let current = "Request that starts the compaction turn";
+        harness.run_turn(&mut task, current, &mut driver).unwrap();
+        let events = harness.journal().task_events(&task.id).unwrap();
+        let compacted = context::latest_compaction(&events).unwrap();
+        assert_eq!(compacted.turn, Some(task.turn()));
+        assert!(!compacted.payload.to_string().contains(current));
+        let checkpoint = context::checkpoint(&events);
+        assert_eq!(checkpoint.matches(current).count(), 1, "{checkpoint}");
         // A smaller target uses a durable handoff and a whole recent turn, without
         // resetting the source engine. A reopen can use that handoff without the source.
         let older = "old evidence ".repeat(600);

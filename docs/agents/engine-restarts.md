@@ -263,8 +263,8 @@ measured between 5 and 6 minutes, and the observations show stalls, not a bound 
 `--include-partial-messages` in this mode (`ClaudeConfig::agent_command`, `kernel/claude-sdk/src/protocol.ts` for the bridge), so
 visible thinking streams `thinking_delta` frames (fake `reasoning_cut_with_marker`); with its text omitted, the fake
 (`reasoning_cut_once`) sends only the block's start and stop, and what a real Claude Code sends in between is not
-recorded. The continuations stay four (`MAX_CONTINUED`), not pi's three retries: one Terminal-Bench turn met five stalled
-streams. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_stall_watchdog_waits_300_seconds`,
+recorded. The turn allows four consecutive continuations (`MAX_CONTINUED`). A completed message, plan, question or
+tool request resets that allowance and its backoff. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_stall_watchdog_waits_300_seconds`,
 `a_stalled_request_is_interrupted_through_the_sdk_bridge` (fake Claude Code `FAKE_TURN=stall_once`).
 
 A refusal ends the turn because orcharness turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,

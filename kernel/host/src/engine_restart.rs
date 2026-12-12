@@ -176,6 +176,7 @@ impl Launch {
             self.delegates,
             self.workers,
             task.has_mcp(),
+            task.host_command_available(task.mode()),
             mcp_tools,
             program,
             ahead,

@@ -81,6 +81,7 @@ struct Run {
     interrupter: Interrupter,
     control: orcharness_kernel::harness::TurnControl,
     stop: Arc<AtomicBool>,
+    context: String,
 }
 
 /// The host of the test: each worker runs the cells its prompt names, then reports;
@@ -170,6 +171,9 @@ impl WorkerSource for Workers {
             interrupter: task.interrupter(),
             control: task.turn_control(),
             stop: Arc::clone(&stop),
+            context: task
+                .project_context(orcharness_kernel::harness::RulesFor::of("scripted"))
+                .unwrap_or_default(),
         };
         self.runs.lock().unwrap().insert(task.id.clone(), run);
         let prompt = start.prompt.clone();
@@ -298,6 +302,43 @@ pub(crate) fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 
 pub(crate) fn write(path: &str, text: &str) -> String {
     format!("orcharness.write_file({path:?}, {text:?})")
+}
+
+#[test]
+fn a_coordinator_with_a_maximum_length_id_can_start_a_worker() {
+    let Some(at) = setup() else { return };
+    let id = "c".repeat(64);
+    let mut task = coordinator(&at, &id);
+    let mut engine = ScriptedEngine::new(vec![
+        tool(
+            "long-id",
+            "spawn_task",
+            json!({"title": "Writer", "prompt": write("long.txt", "done")}),
+        ),
+        tool("wait", "wait", json!({})),
+    ]);
+    let summary = at
+        .harness
+        .run_turn(&mut task, "Start the writer", &mut engine)
+        .unwrap();
+    assert_eq!(summary.denied, 0, "{:?}", summary.messages);
+    let spawned = kinds(&at.harness, &id, "worker.spawned");
+    assert_eq!(spawned.len(), 1);
+    let worker = spawned[0]["task"].as_str().unwrap();
+    assert!(worker.len() <= 64 && worker.ends_with("-w1"), "{worker}");
+    let created = kinds(&at.harness, worker, "task.created");
+    assert_eq!(created[0]["worker"]["coordinator"], id);
+    assert_eq!(at.harness.workers_of(&id).unwrap()[0].task, worker);
+    let context = at.workers.runs.lock().unwrap()[worker].context.clone();
+    assert!(
+        context.contains("tell your coordinator its exact argv and purpose in your report"),
+        "{context}"
+    );
+    assert!(!context.contains("operator's own route to approve one command"));
+    at.harness
+        .stop_workers(&id, at.workers.as_ref(), "fixture complete")
+        .unwrap();
+    at.harness.close_task(task).unwrap();
 }
 
 #[test]

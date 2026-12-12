@@ -15,7 +15,7 @@ pub use home::HomeAccess;
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
-pub use state::{Refusal, Restored, Saved, STATE_LIMIT};
+pub use state::{Refusal, Restored, Saved, StateStorage, STATE_DIR, STATE_LIMIT};
 pub use supervisor::{Interrupter, KernelStart, KernelSupervisor};
 
 use crate::supervisor::MAX_RESTARTS;
@@ -28,7 +28,6 @@ use std::io::PipeWriter;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +35,10 @@ use std::time::Duration;
 pub use orcharness_kernel_sandbox::default_denied_roots;
 
 pub const KERNEL_SOURCE: &str = include_str!("../kernel/orcharness_kernel_python.py");
+/// The Python output limit allows its truncation marker after the last byte.
+pub const CELL_OUTPUT_LIMIT: usize = 1024 * 1024 + "\n[output truncated at 1 MiB]\n".len();
+/// Marks output dropped by the host.
+pub const HOST_OUTPUT_TRUNCATION: &str = "\n[output truncated by the harness]\n";
 
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
@@ -45,6 +48,8 @@ pub enum KernelError {
     Spawn(std::io::Error),
     #[error("the kernel did not announce itself: {0}")]
     Handshake(String),
+    #[error("the kernel did not announce itself: start timed out")]
+    StartupTimeout,
     #[error("kernel channel: {0}")]
     Channel(#[from] FrameError),
     #[error("{MAX_RESTARTS} kernel crashes in 5 min: restart suspended")]
@@ -169,6 +174,9 @@ pub struct KillDiagnostic {
 /// Callbacks of one execution; host calls block the cell until they return.
 pub trait ExecHandler {
     fn on_output(&mut self, stream: Stream, text: &str);
+    fn on_output_truncated(&mut self) {
+        self.on_output(Stream::Stderr, HOST_OUTPUT_TRUNCATION);
+    }
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String>;
 
     /// A long-lived host call returns no reply if the kernel is interrupted or gone.
@@ -218,7 +226,7 @@ pub struct InterruptHandle {
 pub struct Kernel {
     child: Child,
     writer: Arc<Mutex<PipeWriter>>,
-    events: Receiver<Event>,
+    events: spawn::Events,
     stderr_tail: Arc<Mutex<String>>,
     current: Arc<AtomicU64>,
     interrupted: Arc<AtomicU64>,
@@ -371,6 +379,19 @@ fresh = {}
 assert _restore({'path': path, 'sha256': saved['sha256'], 'limit': len(data)}, fresh) == \
     {'restored': ['os', 'x', 'y'], 'failed': []}
 assert fresh == {'os': os, 'x': 41, 'y': 'kept'} and not os.path.exists(path)
+
+# A value whose loader raises SystemExit is reported, and other values come back.
+class Exiting:
+    def __reduce__(self):
+        return (sys.exit, ('could not load fixture',))
+long_name = 'long_' + 'x' * 90
+ns = {'first': 41, 'exits': Exiting(), long_name: 42, 'last': 43}
+saved = _snapshot({'path': path, 'limit': 1000}, ns)
+fresh = {}
+restored = _restore({'path': path, 'sha256': saved['sha256'], 'limit': 1000}, fresh)
+assert restored == {'restored': ['first', 'last', long_name[:64] + '…'],
+                    'failed': [{'name': 'exits', 'reason': 'load_failed'}]}, restored
+assert fresh == {'first': 41, long_name: 42, 'last': 43}
 
 # A value that writes a file when unpickled, behind a hash that is not its own.
 marker = os.path.join(root, 'ran')

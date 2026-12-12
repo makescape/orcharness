@@ -22,20 +22,33 @@ pub(super) fn socket_refusal(output: &str) -> bool {
 pub(super) fn request(params: &Value, cwd: &Path) -> Result<Value, String> {
     let argv = params["argv"].as_array().ok_or("argv must be a list")?;
     let reason = params["reason"].as_str().ok_or("missing reason")?;
-    let safe = |s: &str| {
-        !s.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-    };
+    let unsafe_char =
+        |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let safe = |s: &str| !s.chars().any(unsafe_char);
     let cwd = cwd
         .to_str()
         .filter(|s| safe(s))
         .ok_or("working directory cannot be displayed")?;
+    if let Some((index, c)) = argv.iter().enumerate().find_map(|(index, arg)| {
+        arg.as_str()?
+            .chars()
+            .find(|c| unsafe_char(*c))
+            .map(|c| (index, c))
+    }) {
+        let character = if c == '\t' {
+            "a tab".into()
+        } else {
+            format!("a non-printable character (U+{:04X})", u32::from(c))
+        };
+        return Err(format!(
+            "argv[{index}] contains {character}: use a printable separator"
+        ));
+    }
     if params.as_object().is_none_or(|o| o.len() != 2)
         || params.to_string().len() > 4096
         || reason.trim().is_empty()
         || !safe(reason)
-        || !argv.iter().all(|v| v.as_str().is_some_and(safe))
+        || !argv.iter().all(Value::is_string)
         || !argv
             .first()
             .and_then(Value::as_str)
@@ -51,7 +64,10 @@ pub(super) fn run(params: &Value, cwd: &Path, stopped: &dyn Fn() -> bool) -> Res
     const LIMIT: usize = 65536;
     use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
-    use std::os::unix::{net::UnixStream, process::CommandExt};
+    use std::os::unix::{
+        net::UnixStream,
+        process::{CommandExt, ExitStatusExt},
+    };
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -163,19 +179,28 @@ pub(super) fn run(params: &Value, cwd: &Path, stopped: &dyn Fn() -> bool) -> Res
         );
     }
     let exit_code = (!timed_out && !truncated).then(|| status.code()).flatten();
+    let signal = (!timed_out && !truncated)
+        .then(|| status.signal())
+        .flatten();
+    let mut value = json!({
+        "exitCode": exit_code,
+        "output": String::from_utf8_lossy(&bytes),
+        "timedOut": timed_out,
+        "truncated": truncated,
+    });
+    let mut journal = json!({
+        "exitCode": exit_code,
+        "bytes": bytes.len(),
+        "timedOut": timed_out,
+        "truncated": truncated,
+    });
+    if let Some(signal) = signal {
+        value["signal"] = json!(signal);
+        journal["signal"] = json!(signal);
+    }
     Ok(Reply {
-        value: json!({
-            "exitCode": exit_code,
-            "output": String::from_utf8_lossy(&bytes),
-            "timedOut": timed_out,
-            "truncated": truncated,
-        }),
-        journal: Some(json!({
-            "exitCode": exit_code,
-            "bytes": bytes.len(),
-            "timedOut": timed_out,
-            "truncated": truncated,
-        })),
+        value,
+        journal: Some(journal),
     })
 }
 
@@ -188,6 +213,31 @@ pub(super) fn run(_: &Value, _: &Path, _: &dyn Fn() -> bool) -> Result<Reply, St
 mod tests {
     use super::*;
     use crate::permissions::{PermissionMode, PermissionRequest, Policy, RequestKind, Rule};
+
+    #[test]
+    fn a_tab_refusal_names_its_argv_index_and_other_controls_are_refused() {
+        let path = Path::new("/worktree");
+        let params = |arg| json!({"argv": ["/usr/bin/printf", "%s", arg], "reason": "show text"});
+        assert_eq!(
+            request(&params("a\tb"), path).unwrap_err(),
+            "argv[2] contains a tab: use a printable separator"
+        );
+        for arg in ["a\nb", "a\u{202e}b", "a\u{2066}b"] {
+            assert!(request(&params(arg), path).is_err());
+        }
+    }
+
+    #[test]
+    fn a_signal_that_stops_the_command_appears_in_its_result_and_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = json!({"argv": ["/bin/sh", "-c", "kill -9 $$"], "reason": "fixture"});
+        let reply = run(&params, dir.path(), &|| false).unwrap();
+        assert_eq!(reply.value["signal"], 9);
+        assert_eq!(reply.value["exitCode"], Value::Null);
+        assert_eq!(reply.value["timedOut"], false);
+        assert_eq!(reply.value["truncated"], false);
+        assert_eq!(reply.journal.unwrap()["signal"], 9);
+    }
 
     #[test]
     fn one_card_per_command_in_ask_and_auto_only() {

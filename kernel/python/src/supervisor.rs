@@ -82,6 +82,9 @@ impl KernelSupervisor {
     /// task kernel.
     pub fn save_state(&mut self, turn: u32, holds_secret: &dyn Fn(&[u8]) -> bool) -> Option<Saved> {
         let state = self.state.as_mut()?;
+        if state.unavailable {
+            return None;
+        }
         match self.kernel.as_mut() {
             Some(kernel) if kernel.is_alive() => state
                 .dirty
@@ -115,7 +118,9 @@ impl KernelSupervisor {
         let now = Instant::now();
         if let Some(previous) = self.kernel.take() {
             // Its variables are gone: so is their snapshot.
-            self.discard_state();
+            if let Some(state) = self.state.as_mut().filter(|state| !state.unavailable) {
+                state.discard();
+            }
             let stopped_for = previous.stopped_for();
             self.lost = Some((stopped_for, previous.unreported()));
             if stopped_for.is_none() {

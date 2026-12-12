@@ -30,7 +30,8 @@ use serde_json::{json, Value};
 /// (or waits, then sends it, for a temporary refusal) as a new prompt in the session: one
 /// more request that reads the whole context again. Raised from 2 to 4 on 22/11/2026
 /// (commit 94728aa): one Terminal-Bench turn met five stalled API streams
-/// (freight-dispatch-shift). Past it the turn fails with the engine's own error.
+/// (freight-dispatch-shift). The budget resets on a completed message, plan, or tool
+/// request. Past it the turn fails with the engine's own error.
 pub(super) const MAX_CONTINUED: u32 = 4;
 /// Continuations after a response cut by the output limit while the model was still
 /// reasoning, before any text or tool call (`Engine::output_cut_before_answer`), counted
@@ -345,6 +346,13 @@ impl Harness {
         // A turn waits for a place of its engine; it holds it to its end.
         let mut accepted = false;
         let ran = self.budget_left(task).and_then(|()| {
+            if hooks.interrupted {
+                return Err(HarnessError::Stopped(
+                    task.turn_control
+                        .turn_stopped()
+                        .unwrap_or_else(|| "context hooks interrupted".into()),
+                ));
+            }
             let _place = self.take_place(task, turn, engine.id())?;
             if task.system.is_some() {
                 self.set_mode(task, task.mode())?;
@@ -667,6 +675,18 @@ impl Harness {
                 step => step?,
             };
             self.save_runtime(task, engine, false)?;
+            // Partial text and usage can arrive during an answer that still fails.
+            if matches!(
+                step,
+                EngineStep::Say { .. }
+                    | EngineStep::Plan { .. }
+                    | EngineStep::Question { .. }
+                    | EngineStep::UseTool { .. }
+                    | EngineStep::ToolPermission { .. }
+                    | EngineStep::NativePermission { .. }
+            ) {
+                continued = 0;
+            }
             // Asked while the engine was thinking: what it wants next is not run.
             let acts = matches!(
                 step,

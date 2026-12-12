@@ -178,6 +178,13 @@ may take a moment." to output when this takes over 5 s (slow disk).
 
 ### What a command run from a cell prints
 
+On Unix, a Full access kernel starts in its own session without a controlling terminal. Full access sets
+`GIT_TERMINAL_PROMPT=0`, a failing askpass helper and editor, `PAGER=cat`, `GIT_PAGER=cat`,
+and `DEBIAN_FRONTEND=noninteractive` for the kernel and its commands.
+
+Relative paths passed to `orcharness.write_file` and the optional path passed to `orcharness.grep` resolve from
+the cell's current working directory. The harness still checks the resolved path against the task worktree.
+
 04/12/2026. A cell's output includes what the commands it runs write, as in a terminal or a notebook:
 `subprocess.run('git checkout x', shell=True)` without `capture_output` now shows git's output and error. Before, the
 kernel's fd 1 was `/dev/null` and its fd 2 the harness's diagnostic pipe, so a failed command looked like a silent
@@ -185,7 +192,8 @@ success to the model. The kernel turns fds 1 and 2 into pipes that one thread ea
 stderr; `sys.stdout` and `sys.stderr` write to the same pipes, so a print and the output of a command it then runs
 keep their order. Each read of a pipe is one output frame (lines written close together may share one); the 1 MiB
 limit (`OUTPUT_LIMIT`) covers both streams, and past it the threads keep reading so that no command blocks on a full
-pipe. Before a host call and at the end of a cell, a marker written behind the pending output waits until all of it
+pipe. The host queues at most eight protocol frames and also bounds a cell's output and the journaled text to
+1 MiB plus truncation markers. Before a host call and at the end of a cell, a marker written behind the pending output waits until all of it
 is sent (`_flush_outputs`, 5 s at most). Output a command writes after its cell ended is dropped, as Python's was.
 The kernel's own fatal errors keep reaching the harness's stderr tail: `faulthandler` writes them on a copy of the
 original fd 2. A `Fatal Python error` line that the interpreter writes itself goes to the pipe and may be lost with
@@ -331,13 +339,15 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   sub-agent's kernel. The harness never unpickles. A header that does not match is refused (`other_task`,
   `python_changed`, `mode_changed`), a payload whose hash differs is refused (`damaged`) without being given to the
   kernel; the kernel checks the hash again on the bytes it loads (copied as `.orcharness-restore`, read once, then
-  deleted), and every record's frame before it loads any. Each value loads on its own; a failure is `load_failed`. A
+  deleted), and every record's frame before it loads any. Each value loads on its own; exceptions, including
+  `SystemExit`, are reported as `load_failed`. A
   load that takes longer than a cell or stops the kernel (memory cap) kills that new kernel; a clean one starts, not
-  counted as a crash. Every refused snapshot is deleted, so the next opening does not meet it again.
+  counted as a crash. An invalid snapshot is deleted. A filesystem error leaves the previous snapshot available
+  on a later opening and suspends snapshot writes for the current session while preserving it.
 - **What the model reads**: one line, `variablesRestored` in the first cell's result (`NOTE:`), composed by the
   harness from names checked as identifiers: what came back, from which turn, and what did not with why; or why
   nothing came back. The reopened recap says the kernel is new except for what that line names. The transcript shows a
-  notice from `kernel.started.state` (French).
+  notice from `kernel.started.state`. Names longer than 64 characters are abbreviated in notices.
 - **Secrets**: a task tainted by a secret (`taint.md`) writes no snapshot and removes the one it had (`kernel.snapshot`
   with `withheld: secrets`; also at a reopening). A secret read without naming its file (`load_dotenv()`) taints
   nothing: the harness looks for the task's known secret values, in every form the masking knows
@@ -350,8 +360,9 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   in the kernel's sandbox; a MAC key kept beside the file would not stop it. A library upgraded in the machine's
   Python passes the identity check (only its values fail to load). A secret held in a form the masking does not know
   (an array of UCS-4 characters, compressed bytes) is not found. The variables of a turn cut by a crash of the
-  harness are lost; the previous turn's come back. Up to 64 MiB per task closed and not deleted, with no global cap
-  nor display of the space used.
+  harness are lost; the previous turn's come back. A snapshot holds up to 64 MiB of values. A machine-wide 1 GiB
+  cap covers persisted snapshots and their staging files. At the cap a save reports `storage_limit` and keeps
+  earlier snapshots. Settings can read `kernelState.usedBytes` and `kernelState.limitBytes` from `harness_status`.
 - Tests: in `resume/reopen.rs` with a real kernel, `variables_come_back_after_a_reopening_and_the_others_are_named`,
   `a_tampered_snapshot_is_refused_without_running_and_secrets_are_never_saved`,
   `a_snapshot_holding_a_known_secret_value_is_not_kept`, `a_slow_snapshot_is_abandoned_without_killing_the_kernel`

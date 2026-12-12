@@ -8,10 +8,22 @@ use crate::harness::{Harness, HarnessError, Identity, Task};
 use crate::taint::TaintSource;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Shown to the user in the sidebar: a few words.
 const TITLE_LIMIT: usize = 80;
+
+fn worker_id(coordinator: &str, number: usize) -> String {
+    let suffix = format!("-w{number}");
+    let room = 64 - suffix.len();
+    if coordinator.len() <= room {
+        return format!("{coordinator}{suffix}");
+    }
+    let digest = format!("{:x}", Sha256::digest(coordinator.as_bytes()));
+    let prefix = &coordinator[..room - 17];
+    format!("{prefix}-{}{suffix}", &digest[..16])
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,7 +310,7 @@ the user resumes them.",
         let spawned = self.workers_of(&task.id)?;
         let first = spawned.len() + 1;
         for next in first..=first + MAX_SKIPPED {
-            let id = format!("{}-w{next}", task.id);
+            let id = worker_id(&task.id, next);
             // Taken by a worker journaled already: after a step over, numbers and count part.
             if spawned.iter().any(|w| w.task == id) {
                 continue;

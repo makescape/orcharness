@@ -104,8 +104,13 @@ impl Direct {
         if models.is_empty() {
             return Err(format!("{} catalog empty", service.name()));
         }
+        let run_code_description = if capabilities.host_command {
+            capabilities.tool_description()
+        } else {
+            TOOL_DESCRIPTION.to_owned()
+        };
         let mut tools = vec![
-            json!({"type":"function","function":{"name":"run_code","description":TOOL_DESCRIPTION,"parameters":tool_input_schema()}}),
+            json!({"type":"function","function":{"name":"run_code","description":run_code_description,"parameters":tool_input_schema()}}),
         ];
         tools.extend(capabilities.tools().into_iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.input_schema}})));
         let instructions = compose_instructions(&capabilities.instructions(), rules, notes);
@@ -346,15 +351,18 @@ impl Direct {
                         response.finish(&self.capabilities, &self.models[self.selected].id)?;
 
                     self.response_index += 1;
+                    let mut measurement = json!({"responseIndex": self.response_index});
                     if self.capabilities.meter {
                         let input = response.usage.as_ref().map(|u| u.total() - u.output);
-                        self.ready.push_back(EngineStep::Event {
-                            kind: format!("{}.response_usage", self.service.id),
-                            payload: json!({"responseIndex":self.response_index,"inputTokens":input,
-                                "cachedInputTokens":cached_input,
-                                "outputTokens":response.usage.as_ref().map(|u|u.output)}),
-                        });
+                        measurement["inputTokens"] = json!(input);
+                        measurement["cachedInputTokens"] = json!(cached_input);
+                        measurement["outputTokens"] =
+                            json!(response.usage.as_ref().map(|u| u.output));
                     }
+                    self.ready.push_back(EngineStep::Event {
+                        kind: format!("{}.response_usage", self.service.id),
+                        payload: measurement,
+                    });
                     if let Some(usage) = response.usage {
                         self.report_usage(usage);
                     }
@@ -1077,6 +1085,82 @@ mod tests {
         engine.abandon_turn("cancel");
         assert!(engine.exited().is_some());
         assert!(engine.start_turn("retry without recap").is_err());
+    }
+
+    #[test]
+    fn a_direct_reply_with_two_tools_gets_one_elapsed_note_with_the_meter_off() {
+        use orcharness_kernel_core::engine::Engine;
+        use orcharness_kernel_core::harness::NullSink;
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        use orcharness_kernel_core::{Harness, HarnessConfig};
+        use std::sync::Arc;
+
+        struct ReplyFixture {
+            direct: Direct,
+            results: Vec<Value>,
+        }
+        impl Engine for ReplyFixture {
+            fn name(&self) -> &str {
+                "direct-reply-fixture"
+            }
+            fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+                self.direct.start_turn(prompt)?;
+                self.direct.request = Some(Request::scripted(vec![json!({"choices":[{"delta":{
+                    "tool_calls":[
+                        {"index":0,"id":"one","function":{"name":"run_code","arguments":"{\"code\":\"1 + 1\"}"}},
+                        {"index":1,"id":"two","function":{"name":"run_code","arguments":"{\"code\":\"2 + 2\"}"}}
+                    ]},"finish_reason":"tool_calls"}]})]));
+                Ok(())
+            }
+            fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+                if let Some(ToolResult::Completed { id, output, .. }) = &last {
+                    self.results.push(output.clone());
+                    if id == "two" {
+                        self.direct.request = Some(Request::scripted(vec![
+                            json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}),
+                        ]));
+                    }
+                }
+                self.direct.next(last)
+            }
+        }
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let config = HarnessConfig::new(dir.path().join("data"));
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task_in_folder(&project, "direct-elapsed")
+            .unwrap();
+        let mut driver = ReplyFixture {
+            direct: engine(),
+            results: Vec::new(),
+        };
+        assert!(!driver.direct.capabilities.meter);
+        let summary = harness
+            .run_turn(&mut task, "Run both cells", &mut driver)
+            .unwrap();
+        assert_eq!(summary.executed, 2);
+        assert_eq!(driver.results.len(), 2);
+        assert!(driver.results[0]["turnLimit"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Turn elapsed:"));
+        assert!(!driver.results[1]["turnLimit"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Turn elapsed:"));
     }
     /// The request body exactly as 319c157 built it (`max_tokens` always present, `0`
     /// included), plus the prompt cache hints: the golden OpenRouter must keep producing
