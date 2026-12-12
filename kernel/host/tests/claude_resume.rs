@@ -974,8 +974,9 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
     setup.switch("hang_turns");
     let second = Daemon::start(&setup);
     second.call("harness_resume", full.clone());
-    wait_started(&second, "MARKER-ADMITTED");
+    wait_dispatched(&second, "MARKER-ADMITTED");
     let session = journaled_session_of(&second);
+    assert_ne!(session, plan, "the recovered message needs a new session");
     drop(second);
     std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
     let before = setup.launches().len();
@@ -1029,7 +1030,7 @@ fn an_older_full_resume_replayed_never_overrides_a_newer_plan() {
     let mut plan = turn("claude", "MARKER-PLAN");
     plan["permissionMode"] = json!("plan");
     third.call("harness_resume", plan);
-    wait_started(&third, "MARKER-ADMITTED");
+    wait_dispatched(&third, "MARKER-ADMITTED");
     drop(third);
     std::fs::remove_file(setup.dir.path().join("hang_turns")).unwrap();
 
@@ -1049,15 +1050,27 @@ fn keyed_full(consigne: &str) -> Value {
     full
 }
 
-/// Until the turn whose message holds `marker` started.
-fn wait_started(daemon: &Daemon, marker: &str) {
+/// `turn.started` precedes session reservation. A crash before dispatch can leave
+/// another start for the same admission. Wait for the latest turn's own dispatch
+/// so the recovered session is in the journal before the next crash.
+fn wait_dispatched(daemon: &Daemon, marker: &str) {
     let deadline = Instant::now() + WAIT;
-    while !daemon
-        .kinds("turn.started")
-        .iter()
-        .any(|p| p["consigne"].to_string().contains(marker))
-    {
-        assert!(Instant::now() < deadline, "{marker} never started");
+    loop {
+        let events = daemon.events();
+        if let Some(started) = events
+            .iter()
+            .rfind(|e| e["kind"] == "turn.started" && e["payload"]["consigne"] == marker)
+        {
+            let id = started["payload"]["admissionId"].as_str().unwrap();
+            if events.iter().any(|e| {
+                e["kind"] == "turn.admission_dispatched"
+                    && e["turn"] == started["turn"]
+                    && e["payload"]["admissionId"] == id
+            }) {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "{marker} never dispatched");
         std::thread::sleep(Duration::from_millis(100));
     }
 }
