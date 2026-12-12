@@ -123,6 +123,41 @@ impl Daemon {
             .collect()
     }
 
+    /// The RPC returns a display preview above 4096 characters. Check that
+    /// preview against the exact durable event before inspecting its recap.
+    fn engine_changes(&self, setup: &Setup) -> Vec<Value> {
+        let visible: Vec<_> = self
+            .events()
+            .into_iter()
+            .filter(|e| e["kind"] == "task.engine_changed")
+            .collect();
+        let journal = orcharness_kernel_store::journal::Journal::open_query_only(
+            setup.data.join("journal.sqlite3"),
+        )
+        .unwrap();
+        let recorded = journal
+            .task_kinds(&[TASK], &["task.engine_changed"])
+            .unwrap();
+        assert_eq!(visible.len(), recorded.len());
+        visible
+            .into_iter()
+            .zip(recorded)
+            .map(|(view, event)| {
+                assert_eq!(view["seq"], event.seq);
+                let text = event.payload.to_string();
+                if text.chars().count() > 4096 {
+                    assert_eq!(
+                        view["payload"],
+                        json!({"truncated":text.chars().take(4096).collect::<String>()})
+                    );
+                } else {
+                    assert_eq!(view["payload"], event.payload);
+                }
+                event.payload
+            })
+            .collect()
+    }
+
     /// Until `count` turns of the task ended, finished or failed, and the task is idle.
     fn ended(&self, count: usize) {
         let deadline = Instant::now() + WAIT;
@@ -383,8 +418,12 @@ fn on(engine: &str, consigne: &str) -> Value {
 
 /// The first turn, on `engine`, in a new daemon.
 fn first_turn(setup: &Setup, engine: &str) -> Daemon {
+    first_turn_with(setup, engine, "Write hello.txt")
+}
+
+fn first_turn_with(setup: &Setup, engine: &str, prompt: &str) -> Daemon {
     let daemon = Daemon::start(setup);
-    let mut start = on(engine, "Write hello.txt");
+    let mut start = on(engine, prompt);
     for (key, value) in [
         ("repo", json!(setup.repo)),
         ("placement", json!("worktree")),
@@ -621,7 +660,8 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     let Some(setup) = Setup::new() else {
         return;
     };
-    let daemon = first_turn(&setup, "codex");
+    let prompt = format!("Write hello.txt. {} END-FIRST-TURN", "context ".repeat(600));
+    let daemon = first_turn_with(&setup, "codex", &prompt);
     daemon.finished(1);
     let status = daemon.call("harness_status", Value::Null);
     assert_eq!(status["engineSwitchProtocol"], 1, "{status}");
@@ -640,7 +680,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(task["engine"], "claude", "{task}");
     assert_eq!(task["instance"], "claude", "{task}");
     assert_eq!(task["repo"], worktree, "same task folder");
-    let changes = daemon.kinds("task.engine_changed");
+    let changes = daemon.engine_changes(&setup);
     assert_eq!(changes.len(), 1, "{changes:?}");
     let change = &changes[0];
     assert_eq!(
@@ -651,7 +691,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(change["afterTurn"], 1);
     let recap = change["recap"].as_str().unwrap();
     assert!(
-        recap.contains("from Codex to you (Claude Code)") && recap.contains("Write hello.txt"),
+        recap.contains("from Codex to you (Claude Code)") && recap.contains(&prompt),
         "{recap}"
     );
     assert!(recap.len() <= RECAP_MAX, "{}", recap.len());
@@ -660,7 +700,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(launches.len(), 1, "{launches:?}");
     let system = flag(&launches[0], "--append-system-prompt").unwrap();
     assert!(
-        system.contains(SWITCHED) && system.contains("Write hello.txt"),
+        system.contains(SWITCHED) && system.contains(&prompt),
         "{system}"
     );
     assert_eq!(setup.claude_prompts().last().unwrap(), "MARKER-CLAUDE");
@@ -796,7 +836,7 @@ fn a_switch_whose_engine_cannot_start_keeps_the_session_on_its_engine() {
     assert_eq!(task["engine"], "claude", "{task}");
     assert_eq!(task["state"], "idle", "{task}");
     assert_eq!(daemon.kinds("turn.started").len(), 1);
-    let changes = daemon.kinds("task.engine_changed");
+    let changes = daemon.engine_changes(&setup);
     assert_eq!(changes.len(), 2, "{changes:?}");
     assert_eq!(changes[1]["to"], "claude");
     assert_eq!(changes[1]["reverted"], true);
