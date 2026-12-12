@@ -215,12 +215,13 @@ pub enum MissionReport {
     Running,
     /// A declaration that still needs a verified stop and independent checks.
     Reported(MissionWorkerReport),
-    /// A runtime failure distinguished from a worker's own failure declaration.
+    /// An engine refusal after its own bounded turn continuations are exhausted.
+    /// A quota or spending cap requires the operator to resume this attempt.
+    ProviderRefusal(crate::refusal::Refusal),
+    /// A runtime failure that requires an operator decision.
     Failed {
         /// Reported cause of the failure.
         reason: String,
-        /// Whether a fresh attempt may be considered after a proven stop.
-        retryable: bool,
     },
     /// The existing operator permission card is still pending.
     AwaitingAuthorization {
@@ -300,6 +301,11 @@ impl MissionWorkerReport {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionContinuation {
+    /// Another turn in the same attempt, after the operator resumed a quota pause.
+    ResumeProvider {
+        /// Durable identity of this specific pause, reused after a lost reply.
+        id: String,
+    },
     /// A single request for the missing report.
     Reminder {
         /// Stable identifier for replay after interruption.
@@ -1144,16 +1150,23 @@ impl Harness {
         if run.ledger.violated || run.ledger.spent.exhausted(limit) {
             return self.stop_budget_mission(coordinator, run, backend, now_ms());
         }
-        if run.state != "running" {
-            return Ok(());
-        }
         if plan["unattended"] == true
             && run.trials.iter().any(|trial| {
                 !run.abandoned.contains(&trial.attempt.node)
-                    && matches!(trial.phase, Phase::Question { .. } | Phase::Held)
+                    && matches!(
+                        trial.phase,
+                        Phase::Question { .. }
+                            | Phase::Held
+                            | Phase::Continuation {
+                                request: MissionContinuation::ResumeProvider { .. },
+                            }
+                    )
             })
         {
             return self.stop_mission_run(coordinator, run, backend, "unattended_failed");
+        }
+        if run.state != "running" {
+            return Ok(());
         }
         for task in &ordered {
             let node = task["id"].as_str().ok_or_else(|| fail("missing node id"))?;
@@ -1352,15 +1365,21 @@ impl Harness {
                     MissionReport::Reported(report) => {
                         observe_report(trial, &mut run.ledger, backend, report);
                     }
-                    MissionReport::Failed { reason, retryable } => {
+                    MissionReport::ProviderRefusal(refusal) if !refusal.transient() => {
+                        let id = sha(&json!({
+                            "attempt": trial.attempt.task_id, "generation": run.generation,
+                            "providerLimit": refusal.kind(),
+                        }));
+                        trial.reason = Some(refusal.kind().into());
+                        trial.phase = Phase::Continuation {
+                            request: MissionContinuation::ResumeProvider { id },
+                        };
+                        run.change_state("paused")?;
+                    }
+                    MissionReport::Failed { reason } => {
                         trial.counted = true;
                         if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
-                            if retryable {
-                                trial.phase = Phase::Closed;
-                                trial.reason = Some(reason);
-                            } else {
-                                trial.hold(reason);
-                            }
+                            trial.hold(reason);
                         }
                     }
                     MissionReport::NoReport if !trial.reminded => {
@@ -1371,14 +1390,16 @@ impl Harness {
                             request: MissionContinuation::Reminder { id },
                         };
                     }
-                    MissionReport::NoReport | MissionReport::Unknown => {
+                    MissionReport::NoReport
+                    | MissionReport::Unknown
+                    | MissionReport::ProviderRefusal(_) => {
                         trial.counted = true;
                         if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
                             trial.phase = Phase::Closed;
-                            let reason = if matches!(report, MissionReport::Unknown) {
-                                "crash"
-                            } else {
-                                "no_report"
+                            let reason = match report {
+                                MissionReport::Unknown => "crash",
+                                MissionReport::ProviderRefusal(_) => "provider",
+                                _ => "no_report",
                             };
                             trial.reason = Some(reason.into());
                         }

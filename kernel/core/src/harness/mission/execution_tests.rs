@@ -121,6 +121,7 @@ struct Scripted {
     restage_git_tree: bool,
     preparation_interrupted: AtomicBool,
     first_attempt_failed: bool,
+    provider_refusal: Mutex<Option<crate::refusal::Refusal>>,
     recoverable_stop_failure: AtomicBool,
     wrong_stop_domain: AtomicBool,
     decision: DecisionFixture,
@@ -332,6 +333,9 @@ impl MissionExecutor for Scripted {
     }
 
     fn poll(&self, attempt: &MissionAttempt) -> MissionReport {
+        if let Some(refusal) = self.provider_refusal.lock().unwrap().take() {
+            return MissionReport::ProviderRefusal(refusal);
+        }
         if attempt.node == "d" && self.decision.delay_d.load(Ordering::Acquire) {
             return MissionReport::Running;
         }
@@ -341,7 +345,6 @@ impl MissionExecutor for Scripted {
         if self.first_attempt_failed && attempt.node == "a" && attempt.number == 1 {
             return MissionReport::Failed {
                 reason: "scripted worker failure".into(),
-                retryable: false,
             };
         }
         if self.omit_report && attempt.node == "a" {
@@ -384,6 +387,10 @@ impl MissionExecutor for Scripted {
         continuation: &MissionContinuation,
     ) -> Result<(), String> {
         match continuation {
+            MissionContinuation::ResumeProvider { id } => {
+                assert_eq!(id.len(), 64);
+                self.record("provider_resume", attempt);
+            }
             MissionContinuation::Reminder { id } => {
                 assert_eq!(id.len(), 64);
                 self.record("reminder", attempt);
@@ -3204,4 +3211,5 @@ fn losing_the_coordinator_session_retains_the_reservation_until_the_stop_is_prov
     assert_eq!(stopped["execution"]["ledger"]["spent"], json!(amounts(10)));
     assert_eq!(executor.decision.submissions.lock().unwrap().len(), 1);
 }
+mod provider_limits;
 mod recovery;
