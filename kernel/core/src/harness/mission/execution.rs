@@ -28,6 +28,7 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String>;
     /// Start once in the reserved, confined domain. It must enforce the ceiling.
     fn launch(&self, attempt: &MissionAttempt, definition: &Value) -> Result<(), String>;
+    /// Read progress from the existing attempt without launching another one.
     fn poll(&self, attempt: &MissionAttempt) -> MissionReport;
     /// Open a bounded turn in the existing attempt. The continuation identity
     /// stays attached to the request so that its receipt is recoverable.
@@ -67,33 +68,53 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Durable identity, scope and resource reservation for a single node attempt.
 pub struct MissionAttempt {
+    /// Coordinating task that owns the mission.
     pub task_id: String,
+    /// Node identifier in the approved plan.
     pub node: String,
+    /// One-based attempt number for this node.
     pub number: u64,
+    /// Mission lifecycle generation under which this attempt was admitted.
     pub generation: u64,
+    /// Approved mission revision.
     pub revision: String,
+    /// Commit from which the worker must start.
     pub base: String,
+    /// Host process domain reserved for this attempt.
     pub domain: String,
+    /// Maximum resources reserved for work and verification.
     pub ceiling: MissionAmounts,
 }
 
+/// Outcome reported by the executor before the host verifies the submitted work.
 pub enum MissionReport {
+    /// The worker is still active.
     Running,
     /// The tool returned a success declaration. The coordinator must still prove
     /// stop and verify the actual checkpoint.
     Succeeded {
+        /// Unique session that produced this output.
         worker_session: String,
+        /// Worker provider used to check reviewer independence.
         worker_provider: String,
     },
+    /// The worker reported a failure.
     Failed {
+        /// Reported cause of the failure.
         reason: String,
+        /// Whether a fresh attempt may be considered after a proven stop.
         retryable: bool,
     },
+    /// The worker needs an operator decision.
     Blocked {
+        /// Untrusted question to present to the operator.
         question: String,
     },
+    /// The worker returned without an outcome.
     NoReport,
+    /// The executor cannot establish the state of the worker.
     Unknown,
 }
 
@@ -101,16 +122,31 @@ pub enum MissionReport {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionContinuation {
-    Reminder { id: String },
-    Answer { question_id: String, text: String },
+    /// A single request for the missing report.
+    Reminder {
+        /// Stable identifier for replay after interruption.
+        id: String,
+    },
+    /// An operator answer for the waiting worker.
+    Answer {
+        /// Question this answer resolves.
+        question_id: String,
+        /// Text supplied by the operator.
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// An isolated integration result awaiting acceptance by the coordinator.
 pub struct MissionCandidate {
+    /// Previous accepted candidate or initial base commit.
     pub parent: String,
+    /// Commit containing the staged integration.
     pub commit: String,
+    /// Approved checks run on the integrated tree.
     pub checks: Vec<MissionCheck>,
+    /// Independent verdict required on the last candidate.
     pub final_review: Option<MissionReview>,
 }
 

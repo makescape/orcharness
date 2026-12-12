@@ -33,7 +33,9 @@ use std::ops::Range;
 /// A match: the file the value comes from and the form it was found in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hit {
+    /// File or source label associated with the masked value.
     pub file: String,
+    /// Representation of the value found in the output.
     pub form: Form,
 }
 
@@ -52,7 +54,9 @@ pub struct Sanitized {
 /// What [`SecretValues::sanitize_value`] found in the strings of a JSON value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cleaned {
+    /// Whether a string contained a secret matching a generic redaction rule.
     pub redacted: bool,
+    /// Deduplicated known secret matches found among the strings.
     pub hits: Vec<Hit>,
 }
 
@@ -134,6 +138,7 @@ impl SecretValues {
         }
     }
 
+    /// Whether no known secret values are loaded into the masker.
     pub fn is_empty(&self) -> bool {
         self.automaton.is_none()
     }

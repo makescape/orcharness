@@ -691,6 +691,7 @@ fn run(config: KernelConfig, code: String, mut handler: Capture, started: Instan
 }
 
 impl Harness {
+    /// Collects finished job results, journals them and reports whether any became available.
     pub fn collect_rlm_jobs(&self, task: &mut Task) -> Result<bool, HarnessError> {
         task.rlm.jobs.collect(self, &task.id)
     }

@@ -39,6 +39,7 @@ const REMOVED: &str =
     "The project rules were removed: the folder has no AGENTS.md or CLAUDE.md any \
 more. The project rules given earlier no longer apply.";
 
+/// Source of a loaded rule file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
@@ -52,8 +53,11 @@ pub enum Origin {
 /// would read natively ([`Audience`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RulesFor {
+    /// Rule audience for a Claude Code engine.
     Claude,
+    /// Rule audience for a Codex engine.
     Codex,
+    /// Common project rules for engines without a provider-specific file.
     #[default]
     Other,
 }
@@ -79,6 +83,7 @@ impl RulesFor {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Audience {
+    /// Offer this file regardless of engine audience.
     #[default]
     All,
     /// A file only Claude Code reads natively: the user's `CLAUDE.md`, or a project
@@ -128,8 +133,11 @@ impl Audience {
 pub struct RuleFile {
     /// Relative to the task's folder with `/`; the absolute path of the user's file.
     pub path: String,
+    /// Whether the rules came from project or user settings.
     pub origin: Origin,
+    /// SHA-256 digest of the bytes read from the file.
     pub sha256: String,
+    /// Size of the rule text read from the file, in bytes.
     pub bytes: usize,
     /// Absent: every engine.
     #[serde(rename = "for", skip_serializing_if = "Audience::is_all")]
@@ -139,7 +147,9 @@ pub struct RuleFile {
 /// A file of the folder that is there but was not read: a link, a folder, a read error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Skipped {
+    /// Path of the rule file that could not be loaded.
     pub path: String,
+    /// Reason the entry was excluded from the task instructions.
     pub reason: String,
 }
 
@@ -148,7 +158,9 @@ pub struct Skipped {
 pub struct Rules {
     /// The folder of the session, relative to the root of the task's folder: `""` at the root.
     pub dir: String,
+    /// Files that supplied instructions to at least one audience.
     pub files: Vec<RuleFile>,
+    /// Located rule files the harness could not use.
     pub skipped: Vec<Skipped>,
     /// Text given to each engine ([`RulesFor`]); `None` without any rule for it.
     blocks: [Option<String>; 3],
@@ -160,6 +172,7 @@ pub struct Rules {
     unread: Vec<(Audience, String)>,
 }
 
+/// A configured user rules file could not be read.
 #[derive(Debug, thiserror::Error)]
 #[error("unreadable user rules ({path}): {source}")]
 pub struct RulesError {

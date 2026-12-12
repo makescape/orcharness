@@ -24,10 +24,13 @@ pub(in crate::harness) fn pending_restore(events: &[Event]) -> Option<&Event> {
         })?
 }
 
+/// Reverted or redone turn identified for the client's transcript.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnEdit {
+    /// Turn number affected by the edit.
     pub turn: u32,
+    /// Original user prompt for the affected turn.
     pub prompt: String,
 }
 

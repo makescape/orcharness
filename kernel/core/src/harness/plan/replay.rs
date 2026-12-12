@@ -17,15 +17,18 @@ pub enum NodeState {
     Pending,
     /// A launch was reserved, but no worker is durably associated with it yet.
     Uncertain,
+    /// The node is associated with a worker that is still in progress.
     Working,
     /// A card of its worker waits for the user: what it asks.
     WaitingForUser {
+        /// Summary of the worker action awaiting approval.
         request: String,
     },
     /// Its worker's last turn ended.
     Done,
     /// Its worker's last turn failed, or the node could not start (then it has no task).
     Failed {
+        /// Reason the node could not start or its last turn failed.
         error: String,
     },
     /// Its worker's session stopped before the end of its turn (the app stopped, or the
@@ -81,15 +84,20 @@ impl NodeState {
 /// A node, the task of its worker once started, and its state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeView {
+    /// Node declaration from the coordinator's plan.
     pub node: PlanNode,
+    /// Worker task identifier after a launch is recorded.
     pub task: Option<String>,
+    /// Current execution state reconstructed for the node.
     pub state: NodeState,
 }
 
 /// A plan of a coordinator, as its journal says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanView {
+    /// Identifier of the declared coordinator plan.
     pub id: String,
+    /// Nodes with their observed task associations and states.
     pub nodes: Vec<NodeView>,
 }
 

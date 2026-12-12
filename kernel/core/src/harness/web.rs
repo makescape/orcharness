@@ -19,12 +19,18 @@ pub const MAX_SEARCH_RESPONSE: usize = 256 * 1024;
 pub type Fetch = fn(&str, usize, &dyn Fn() -> bool) -> Result<WebPage, String>;
 pub type SearchFallback = fn(&Path, &Path, &AgentDeadline) -> Result<Box<dyn Engine>, EngineError>;
 
+/// Bounded page returned through the host-side fetch adapter.
 #[derive(Debug, Serialize)]
 pub struct WebPage {
+    /// HTTP status returned by the final response.
     pub status: u16,
+    /// Final response URL after any redirects accepted by the fetcher.
     pub url: String,
+    /// Media type of the downloaded response.
     pub content_type: String,
+    /// Decoded document text sent back to the kernel.
     pub text: String,
+    /// Whether the read or response bound cut the returned text.
     pub truncated: bool,
 }
 
@@ -375,27 +381,14 @@ mod tests {
                     let mut cards = cards.0.lock().unwrap();
                     if mode == PermissionMode::Full {
                         assert!(cards.is_empty());
-                    } else if mode == PermissionMode::Auto {
+                    } else {
                         // Clean calls run without a card; each tainted one keeps its own.
                         assert_eq!(cards.len(), 2, "only the tainted calls are asked");
                         assert_eq!(cards[0].name, request.name);
-                        assert_eq!(cards[1].name, other.name);
-                        for card in cards.iter() {
-                            assert!(!card.groupable);
-                            assert!(card
-                                .taint
-                                .as_deref()
-                                .is_some_and(|taint| taint.contains(".env")));
-                        }
-                        cards.clear();
-                    } else {
-                        assert_eq!(cards.len(), 3, "task grant covers turn 2 only while clean");
-                        assert!(cards[0].groupable);
                         assert!(cards[0].summary.contains(shown));
                         assert_eq!(cards[0].input, request.input);
-                        assert_eq!(cards[1].name, request.name);
-                        assert_eq!(cards[2].name, other.name);
-                        for card in &cards[1..] {
+                        assert_eq!(cards[1].name, other.name);
+                        for card in cards.iter() {
                             assert!(!card.groupable);
                             assert!(card
                                 .taint

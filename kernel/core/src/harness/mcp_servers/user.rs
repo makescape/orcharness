@@ -104,7 +104,9 @@ fn write(data_dir: &Path, value: &Value) -> std::io::Result<()> {
 /// Codex's `[mcp_servers]` of `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeMcp {
+    /// Native engine whose MCP configuration format applies.
     pub engine: RulesFor,
+    /// Native engine file read for the task's MCP declarations.
     pub file: PathBuf,
 }
 

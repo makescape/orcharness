@@ -30,7 +30,9 @@ pub fn user_rules_path() -> Option<PathBuf> {
 /// the first of `candidates` that exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeUserRules {
+    /// Engine audience that uses this user's native rules.
     pub audience: Audience,
+    /// Ordered paths to try before choosing the first existing file.
     pub candidates: Vec<PathBuf>,
 }
 

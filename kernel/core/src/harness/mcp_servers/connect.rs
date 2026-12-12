@@ -58,8 +58,11 @@ impl McpRuntime {
 /// A server of a task and its status, projected for a display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpServerStatus {
+    /// Stable identifier shared with the server catalog and journal events.
     pub id: String,
+    /// Display name projected through the secret redactor.
     pub name: String,
+    /// Current task-local connection status.
     pub status: Status,
 }
 
@@ -67,14 +70,18 @@ pub struct McpServerStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpLoginView {
+    /// Identifier used by the client to look up, complete or cancel this login.
     pub login: u64,
+    /// Display name of the server requesting credentials.
     pub server: String,
     /// The authorization URL: the client opens it (or shows it); the harness never does.
     pub url: String,
     /// Where the browser comes back; a user whose browser cannot reach this machine
     /// pastes the URL it lands on (`harness_mcp_login_paste`).
     pub redirect_uri: String,
+    /// How OAuth selected or registered its client.
     pub registration: Registration,
+    /// Current outcome of this login attempt, with any error redacted.
     pub state: LoginState,
 }
 
@@ -331,6 +338,7 @@ impl Harness {
         act(started)
     }
 
+    /// Reads a snapshot of a previously started login by its attempt ID.
     pub fn mcp_login_status(&self, id: u64) -> Result<McpLoginView, HarnessError> {
         self.with_login(id, |started| Ok(view(id, started)))
     }
@@ -346,6 +354,7 @@ impl Harness {
         self.mcp_login_status(id)
     }
 
+    /// Cancels a pending login and returns the state after signaling its callback thread.
     pub fn mcp_login_cancel(&self, id: u64) -> Result<McpLoginView, HarnessError> {
         self.with_login(id, |started| {
             started.login.cancel();

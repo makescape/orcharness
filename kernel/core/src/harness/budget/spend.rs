@@ -14,13 +14,16 @@ pub const WARNING_RATIO: f64 = 0.8;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
+    /// Maximum reported tokens allowed before refusing further turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// Maximum priced spend in US dollars, when model prices are known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd: Option<f64>,
 }
 
 impl Budget {
+    /// Whether neither a token limit nor a dollar limit is configured.
     pub fn is_empty(&self) -> bool {
         self.tokens.is_none() && self.usd.is_none()
     }
@@ -41,19 +44,25 @@ impl Budget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Limit {
+    /// The measured token total reached a budget threshold.
     Tokens,
+    /// The estimated dollar spend reached a budget threshold.
     Usd,
 }
 
 /// A limit reached: the share warned at, or the whole of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Crossing {
+    /// Budget dimension that reached the threshold.
     pub limit: Limit,
+    /// Current usage in the units of the selected limit.
     pub used: f64,
+    /// Configured ceiling in the same units as `used`.
     pub budget: f64,
 }
 
 impl Crossing {
+    /// Serializes the crossing data for the journal.
     pub fn journal(&self) -> Value {
         json!({ "limit": self.limit, "used": self.used, "budget": self.budget })
     }
@@ -159,6 +168,7 @@ impl Spend {
         })
     }
 
+    /// Starts accounting with the supplied budget and no accrued usage.
     pub fn new(budget: Budget) -> Self {
         Self {
             budget,
@@ -166,10 +176,12 @@ impl Spend {
         }
     }
 
+    /// The task's configured spending and token ceilings.
     pub fn budget(&self) -> &Budget {
         &self.budget
     }
 
+    /// Tokens counted so far, excluding any unreported use.
     pub fn tokens(&self) -> u64 {
         self.tokens
     }
@@ -179,6 +191,7 @@ impl Spend {
         self.unpriced.is_empty().then_some(self.usd)
     }
 
+    /// Models whose usage could not be priced.
     pub fn unpriced(&self) -> &[String] {
         &self.unpriced
     }
@@ -194,6 +207,7 @@ impl Spend {
         self.warned.clear();
     }
 
+    /// Clears turn-local reports when the engine starts a new turn.
     pub fn start_turn(&mut self) {
         self.turn.clear();
         self.measured = false;

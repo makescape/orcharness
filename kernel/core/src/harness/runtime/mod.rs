@@ -58,10 +58,12 @@ pub(super) fn delete_session_files(
     context::delete_cache(data, task_id, &context::Cache { path, session })
 }
 
+/// Derives a stable engine runtime session key from a task identifier.
 pub fn runtime_session_key(task_id: &str) -> String {
     format!("orcharness-task-{}", digest(task_id))
 }
 
+/// Per-session choices for the engine transport and harness runtime features.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeOptions {
@@ -69,12 +71,15 @@ pub struct RuntimeOptions {
     /// experimental loop must not switch Claude's transport by omission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_sdk: Option<bool>,
+    /// Use the harness-managed conversation context.
     #[serde(default)]
     pub context: bool,
+    /// Apply the runtime's turn verification loop.
     #[serde(default)]
     pub verify: bool,
 }
 impl RuntimeOptions {
+    /// Captures the runtime choices currently selected in the effective flags.
     pub fn from_flags(flags: &crate::flags::Flags) -> Self {
         Self {
             claude_sdk: Some(flags.on(Flag::ClaudeSdk)),
@@ -128,6 +133,7 @@ impl Harness {
 }
 
 impl Harness {
+    /// Updates and journals the selected runtime settings for this task.
     pub fn configure_runtime(
         &self,
         task: &mut Task,
@@ -146,6 +152,7 @@ impl Harness {
         task.runtime = options;
         Ok(())
     }
+    /// Records a request to compact the task's context when the runtime next can.
     pub fn request_compaction(&self, task: &Task) -> Result<(), HarnessError> {
         self.record(&task.id, None, "runtime.compaction_requested", json!({}))?;
         Ok(())

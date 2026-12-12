@@ -206,7 +206,9 @@ const DATA_SECRETS: [&str; 10] = [
 /// journals nothing of it; a reader then resolves it from the engine and the account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identity {
+    /// Identifier of the selected account within the engine, when explicit.
     pub account: Option<String>,
+    /// Identifier of the selected provider instance, when explicit.
     pub instance: Option<String>,
     /// The registry id of the engine the task runs on, when the caller knows it: its
     /// agent's own user files (rules, skills, MCP servers) are read for it from the
@@ -325,6 +327,7 @@ impl Drop for AdmittedTurn {
 }
 
 impl TurnControl {
+    /// Returns the control shared with the host for steering this task's active turn.
     pub fn steering(&self) -> super::Steering {
         self.steering.clone()
     }
@@ -429,9 +432,12 @@ impl TurnControl {
     }
 }
 
+/// A live task with its checkout, permission mode, runtime and kernel state.
 pub struct Task {
     pub(super) runtime: super::RuntimeOptions,
+    /// Task identifier used by the journal and host.
     pub id: String,
+    /// Task checkout and its checkpoint baseline.
     pub worktree: Worktree,
     pub(super) scratch: PathBuf,
     /// The git places of worktree tasks this folder holds (`held_git_dirs`), relative
@@ -548,14 +554,17 @@ impl Task {
         self.goal_turn = None;
     }
 
+    /// Current turn number recorded by the task.
     pub fn turn(&self) -> u32 {
         self.turn
     }
 
+    /// Orchestration system binding, if the task was created with one.
     pub fn system_binding(&self) -> Option<&super::systems::SystemBinding> {
         self.system.as_ref().map(|system| &system.binding)
     }
 
+    /// Current operator-selected permission mode.
     pub fn mode(&self) -> PermissionMode {
         self.mode
     }
@@ -664,6 +673,7 @@ impl Task {
         Self::context(&[kernel, hidden_worktrees, python, rules, skills.block()])
     }
 
+    /// Whether the task can ask the operator to authorize one host command in this mode.
     pub fn host_command_available(&self, mode: PermissionMode) -> bool {
         matches!(mode, PermissionMode::Auto)
             && self.system.is_none()
@@ -694,6 +704,7 @@ impl Task {
         &self.runtime
     }
 
+    /// Appends an operator note to the material queued for the next turn.
     pub fn add_note(&mut self, note: String) {
         self.note = Some(match self.note.take() {
             Some(earlier) => format!("{earlier}\n\n{note}"),
@@ -711,6 +722,7 @@ impl Task {
         &self.kernel.config
     }
 
+    /// Task-local worktree search, when that feature is enabled.
     pub fn search(&self) -> Option<&WorktreeSearch> {
         self.search.as_ref()
     }
@@ -792,6 +804,7 @@ impl Task {
 }
 
 impl Harness {
+    /// Creates a detached task checkout at `base` using default mode and account.
     pub fn create_task(
         &self,
         repo: &Path,
@@ -827,6 +840,7 @@ impl Harness {
         self.create_task_with_system(repo, task_id, base, mode, identity, None)
     }
 
+    /// Creates a detached task checkout with the supplied mode, identity and optional system.
     pub fn create_task_with_system(
         &self,
         repo: &Path,
@@ -928,6 +942,7 @@ impl Harness {
         self.create_task_in_folder_with(dir, task_id, PermissionMode::default(), None)
     }
 
+    /// Starts a task in an ordinary folder under the supplied mode and optional engine account.
     pub fn create_task_in_folder_with(
         &self,
         dir: &Path,
@@ -950,6 +965,7 @@ impl Harness {
         self.create_folder_with_system(dir, task_id, mode, identity, None)
     }
 
+    /// Starts a folder task with the supplied mode, identity and optional orchestration system.
     pub fn create_folder_with_system(
         &self,
         dir: &Path,
@@ -1724,6 +1740,7 @@ impl Harness {
         }
     }
 
+    /// Stops jobs and the kernel, saves eligible state, and records the task as closed.
     pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
         let jobs = self.stop_rlm_jobs(&mut task);
         self.save_kernel_state(&mut task);

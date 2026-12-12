@@ -56,14 +56,18 @@ fn request(event: &Event) -> Option<Request<'_>> {
 pub struct CacheTrace {
     /// What each prompt repeats of the previous one, and what of it came from the cache.
     pub resent: u64,
+    /// Resent prompt tokens that were served by the cache.
     pub reused: u64,
     /// Cache reads of each conversation's first request, by model when the event says.
     pub carried: Vec<(Option<String>, u64)>,
+    /// Count of requests whose cache reuse decreased relative to the preceding request.
     pub breaks: u64,
+    /// Prompt-token count of the first observed request in the trace.
     pub first_request: Option<u64>,
 }
 
 impl CacheTrace {
+    /// Sums cached tokens carried in from earlier conversations or runs.
     pub fn carried_total(&self) -> u64 {
         self.carried.iter().map(|(_, n)| n).sum()
     }
@@ -104,10 +108,13 @@ pub fn cache_trace(events: &[Event]) -> Option<CacheTrace> {
 pub struct CacheMiss {
     /// Tokens of the previous request's prompt sent again but not read from the cache.
     pub missed_tokens: u64,
+    /// Total prompt tokens sent by the observed request.
     pub prompt_tokens: u64,
+    /// Prompt tokens read from the cache by the observed request.
     pub cached_tokens: u64,
     /// The model is not the previous request's: its cache is another one.
     pub model_changed: bool,
+    /// Model used for the observed request, if known.
     pub model: Option<String>,
     /// Since the previous request, which last refreshed the cache.
     pub idle_ms: i64,

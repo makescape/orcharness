@@ -79,7 +79,9 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessE
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
+    /// Task checkpoint whose changes were applied.
     pub commit: String,
+    /// Project-relative paths updated in the user's working tree.
     pub files: Vec<String>,
 }
 

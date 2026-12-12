@@ -25,10 +25,13 @@ use std::collections::HashMap;
 /// model there is one of its own.
 pub(super) const CLAUDE_CODE_ENGINE: &str = "claude";
 
+/// Named model tier selected by an agent declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    /// Use the configured higher-capability model for this engine.
     Strong,
+    /// Use the configured faster model for this engine.
     Fast,
 }
 
@@ -121,9 +124,11 @@ impl ModelSpec {
 /// What a sub-agent runs on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Resolved {
+    /// Engine registry ID chosen for the agent.
     pub engine: String,
     /// `None`: the engine's default.
     pub model: Option<String>,
+    /// Optional reasoning effort selected for that model.
     pub effort: Option<String>,
     /// No `model:` or `inherit`: on the session's own engine the agent takes the
     /// session's model and effort when it starts ([`crate::harness::Task`]). An

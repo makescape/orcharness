@@ -52,6 +52,7 @@ impl ActiveAgents {
 }
 
 impl Harness {
+    /// Requests interruption of the matching live sub-agent and reports whether it was found.
     pub fn interrupt_agent(
         &self,
         task_id: &str,

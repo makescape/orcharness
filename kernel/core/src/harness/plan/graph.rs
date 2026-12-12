@@ -10,15 +10,22 @@ const ID_LIMIT: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanNode {
+    /// Unique node identifier used to declare dependencies within the plan.
     pub id: String,
+    /// Short label shown alongside the worker task.
     pub title: String,
+    /// Self-contained initial prompt for the node's worker.
     pub prompt: String,
+    /// IDs of prerequisite nodes that must finish before this one can start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// Optional declared agent to run the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Optional worker engine override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// Optional worker model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Set by earlier versions on a node that combined the changes it came after.

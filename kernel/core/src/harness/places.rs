@@ -29,6 +29,7 @@ const POLL: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnginePlaces {
+    /// Engine registry ID to which this capacity applies.
     pub engine: String,
     /// `None`: no limit.
     pub limit: Option<usize>,
@@ -42,7 +43,9 @@ pub struct EnginePlaces {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedTurn {
+    /// Task whose turn is waiting for engine capacity.
     pub task: String,
+    /// Unix milliseconds when the turn entered the queue.
     pub since_ms: i64,
 }
 

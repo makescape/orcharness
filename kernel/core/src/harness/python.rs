@@ -28,6 +28,7 @@ type Rebuild = Box<dyn FnOnce() + Send>;
 type RebuildScheduler = Arc<dyn Fn(Rebuild) -> Result<(), String> + Send + Sync>;
 static REBUILD_SCHEDULERS: Mutex<Vec<(Weak<Harness>, RebuildScheduler)>> = Mutex::new(Vec::new());
 
+/// Discovery source that selected a task's Python interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PythonSource {
@@ -48,10 +49,13 @@ pub enum PythonSource {
 /// The interpreter of a task's kernel, chosen when the task is opened.
 #[derive(Debug, Clone)]
 pub struct KernelPython {
+    /// Executable initially chosen to run the task kernel.
     pub path: PathBuf,
+    /// Configuration or discovery source of the executable.
     pub source: PythonSource,
     /// `3.14.0`, when the interpreter said it.
     pub version: Option<String>,
+    /// Managed environment attached to the interpreter when available.
     pub env: Option<ManagedEnv>,
 }
 

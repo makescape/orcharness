@@ -14,9 +14,13 @@ use std::collections::BTreeMap;
 /// One rule, as a file wrote it, and the file (`source`) it came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpRule {
+    /// Action pattern matched against a normalized MCP tool call.
     pub action: String,
+    /// Resource pattern covered by the rule.
     pub resource: String,
+    /// Permission effect applied when the patterns match.
     pub effect: Rule,
+    /// Path or label of the configuration that provided this rule.
     pub source: String,
 }
 

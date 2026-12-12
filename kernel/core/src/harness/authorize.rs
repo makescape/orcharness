@@ -472,12 +472,13 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
                 input.get("server").and_then(Value::as_str).unwrap_or("?")
             )
         ),
-        (RequestKind::HostCall, "web.fetch") => {
-            format!("Fetch {}", input["url"].as_str().unwrap_or("?"),)
-        }
+        (RequestKind::HostCall, "web.fetch") => format!(
+            "Fetch {}",
+            orcharness_kernel_mcp::redact::printable(input["url"].as_str().unwrap_or("?")),
+        ),
         (RequestKind::HostCall, "web.search") => format!(
             "Search the web for \"{}\"",
-            input["query"].as_str().unwrap_or("?"),
+            orcharness_kernel_mcp::redact::printable(input["query"].as_str().unwrap_or("?")),
         ),
         (RequestKind::HostCall, "secret.call") => format!(
             "Call {} {} as {}",
@@ -489,6 +490,23 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             input.get("identity").and_then(Value::as_str).unwrap_or("?")
         ),
         _ => format!("{name} requested"),
+    }
+}
+
+#[test]
+fn web_card_summaries_keep_model_supplied_text_on_one_visible_line() {
+    let plain = "https://example.test/guide";
+    let controls = format!("{plain}\r\u{1b}[2K\u{202e}");
+    for (name, field, prefix, suffix) in [
+        ("web.fetch", "url", "Fetch ", ""),
+        ("web.search", "query", "Search the web for \"", "\""),
+    ] {
+        let summary = |value| summarize(RequestKind::HostCall, name, &json!({ (field): value }));
+        assert_eq!(summary(plain), format!("{prefix}{plain}{suffix}"));
+        assert_eq!(
+            summary(&controls),
+            format!(r"{prefix}{plain}\u{{d}}\u{{1b}}[2K\u{{202e}}{suffix}")
+        );
     }
 }
 

@@ -63,6 +63,7 @@ pub const SCAN_DUTY: u32 = 9;
 
 /// Where the masker reads the time: the system clock in a turn, a fake one in tests.
 pub trait Clock {
+    /// Current monotonic time used when deciding whether to flush delayed text.
     fn now(&self) -> Instant;
 }
 

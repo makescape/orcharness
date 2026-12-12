@@ -31,6 +31,7 @@ const REMOVED: &str =
 /// Shipped with orcharness, in its binary: never read from the user's folders.
 const BUILTIN: [(&str, &str); 1] = [("codex-review", include_str!("codex-review.md"))];
 
+/// Supplied source of a declared agent's instructions and model settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOrigin {
@@ -40,6 +41,7 @@ pub enum AgentOrigin {
     User,
     /// Shipped with orcharness.
     Builtin,
+    /// Agent definition imported with the bound orchestration system.
     System,
 }
 
@@ -47,12 +49,16 @@ pub enum AgentOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeclaredAgent {
+    /// Name accepted by the harness's delegation tools.
     pub name: String,
+    /// Summary taken from the agent's declaration.
     pub description: String,
     /// Its file: relative to the task's folder with `/`, absolute for the user's,
     /// `orcharness:<name>` for one shipped with orcharness.
     pub path: String,
+    /// Source that supplied the declaration.
     pub origin: AgentOrigin,
+    /// Digest of the declaration bytes used to detect changes.
     pub sha256: String,
     /// `model:` as written, empty when absent.
     pub model_spec: String,
@@ -74,17 +80,24 @@ pub struct DeclaredAgent {
 /// An agent there but not loaded as written, and why, for the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentWarning {
+    /// Path of the declaration that could not be loaded as written.
     pub path: String,
+    /// Explanation of the omitted or adjusted agent entry.
     pub reason: String,
 }
 
+/// Resolved agent catalog and any diagnostics for the current task.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclaredAgents {
+    /// Agents admitted for the task's current engine and mode.
     pub agents: Vec<DeclaredAgent>,
+    /// Located declarations that could not be loaded as written.
     pub warnings: Vec<AgentWarning>,
     /// For the model; `None` without any agent.
     block: Option<String>,
+    /// Size in bytes of the catalog text prepared for the engine.
     pub bytes: usize,
+    /// Whether the model's catalog exceeded its text bound.
     pub truncated: bool,
     /// Agents not loaded because their engine acts outside the isolated kernel of a
     /// kernel-isolated session ([`AgentSource::withheld`]): `delegate` and `spawn_task`
@@ -294,10 +307,12 @@ impl DeclaredAgents {
         self.block.as_deref()
     }
 
+    /// Whether the catalog contains neither resolved agents nor warnings.
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty() && self.warnings.is_empty()
     }
 
+    /// Looks up a resolved declaration by its stable agent name.
     pub fn find(&self, name: &str) -> Option<&DeclaredAgent> {
         self.agents.iter().find(|a| a.name == name)
     }

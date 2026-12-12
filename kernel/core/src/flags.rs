@@ -12,21 +12,31 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// File read from the harness data directory for persisted flag overrides.
 pub const FLAGS_FILE: &str = "flags.json";
+/// Environment variable containing comma-separated flag overrides.
 pub const FLAGS_ENV: &str = "ORCHARNESS_KERNEL_FLAGS";
 
+/// Feature switch with an explicit registry entry and default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Flag {
+    /// Use the Claude Agent SDK transport in orcharness mode.
     ClaudeSdk,
     /// Claude Code's Auto classifier for kernel tools in orcharness mode.
     ClaudeAutoClassifier,
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
+    /// Enable harness-managed context, resume and compaction.
     RuntimeContext,
+    /// Report context size, token usage, cost and timing with kernel results.
     RuntimeMeter,
+    /// Journal diagnostic adapter requests and tool results.
     RuntimeTrace,
+    /// Allow supported engines to shorten earlier tool results in rebuilt context.
     RuntimeEditableContext,
+    /// Propose a display title after the first finished turn.
     SessionAutoTitle,
+    /// Run independent turn verification and bounded corrections.
     RuntimeVerify,
     /// A goal persists across turns until the harness accepts the model's claim.
     RuntimeGoal,
@@ -36,6 +46,7 @@ pub enum Flag {
     KernelKeepOutputs,
     /// Use the generic kernel prompt as a comparison baseline.
     KernelGenericPrompt,
+    /// Require the model to send chat messages through the explicit kernel helper.
     KernelExplicitMessages,
     /// Engine processes (codex app-server, Claude Code) under their own sandbox profile.
     EngineSandbox,
@@ -72,6 +83,7 @@ pub enum Flag {
     ChangesPublish,
 }
 
+/// Maturity of a feature in the flag registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -81,17 +93,24 @@ pub enum Stage {
     Beta,
 }
 
+/// Registry entry for one flag and how it appears in configuration help.
 #[derive(Debug, Clone, Copy)]
 pub struct FlagSpec {
+    /// Typed flag resolved by the harness.
     pub flag: Flag,
+    /// Stable name used by the configuration file, environment and CLI.
     pub name: &'static str,
+    /// Value used when no override applies.
     pub default: bool,
+    /// Maturity classification shown in the flag list.
     pub stage: Stage,
     /// Block of the reference schema the flag belongs to.
     pub block: &'static str,
+    /// Short description of the behavior enabled by the flag.
     pub summary: &'static str,
 }
 
+/// Registry of the flags accepted by this build.
 pub const FLAGS: &[FlagSpec] = &[
     FlagSpec {
         flag: Flag::Missions,
@@ -381,6 +400,7 @@ pub const RETIRED_FLAGS: &[&str] = &[
 ];
 
 impl Flag {
+    /// Returns this flag's entry in the registry.
     pub fn spec(self) -> &'static FlagSpec {
         FLAGS
             .iter()
@@ -388,10 +408,12 @@ impl Flag {
             .expect("every flag has a spec")
     }
 
+    /// Returns the stable spelling accepted in an override.
     pub fn name(self) -> &'static str {
         self.spec().name
     }
 
+    /// Resolves a registered flag name, identifying retired names separately.
     pub fn parse(name: &str) -> Result<Self, FlagError> {
         if RETIRED_FLAGS.contains(&name) {
             return Err(FlagError::Retired(name.into()));
@@ -404,30 +426,48 @@ impl Flag {
     }
 }
 
+/// Configuration layer that supplied the effective flag value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
+    /// Value came from the built-in flag registry.
     Default,
+    /// Value came from the data directory's flag file.
     File,
+    /// Value came from the flag environment variable.
     Env,
+    /// Value came from an explicit CLI override.
     Cli,
+    /// Value came from persisted or selected session options.
     Session,
 }
 
+/// Invalid flag name, value or configuration source.
 #[derive(Debug, thiserror::Error)]
 pub enum FlagError {
+    /// No current flag has the supplied name.
     #[error("unknown flag: {0} (orcharness-kernel flags lists them)")]
     Unknown(String),
+    /// The name belongs to an explicitly retired feature.
     #[error("retired flag: {0} (its feature was removed)")]
     Retired(String),
+    /// The supplied override does not represent a boolean.
     #[error("flag {name}: invalid value {value} (on, off, true, false, 1, 0)")]
-    Value { name: String, value: String },
+    Value {
+        /// Name of the flag being set.
+        name: String,
+        /// Override value rejected by the parser.
+        value: String,
+    },
+    /// A flags file could not be read or parsed.
     #[error("{}: {}", .0.display(), .1)]
     File(PathBuf, String),
+    /// An environment override could not be parsed.
     #[error("{FLAGS_ENV}: {0}")]
     Env(String),
 }
 
+/// Resolved settings with the source of each effective value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flags(BTreeMap<Flag, (bool, Source)>);
 
@@ -452,6 +492,7 @@ impl Flags {
         flags
     }
 
+    /// Applies the session's runtime overrides to a copy of the machine settings.
     pub fn with_runtime(&self, options: &crate::harness::RuntimeOptions) -> Self {
         let mut flags = self.clone();
         // A session that does not name the transport keeps the machine's.
@@ -526,10 +567,12 @@ impl Flags {
         Ok(flags)
     }
 
+    /// Whether the flag is enabled in the resolved settings.
     pub fn on(&self, flag: Flag) -> bool {
         self.0.get(&flag).is_some_and(|(on, _)| *on)
     }
 
+    /// Reports the layer that chose the flag's effective value.
     pub fn source(&self, flag: Flag) -> Source {
         self.0.get(&flag).map_or(Source::Default, |(_, s)| *s)
     }

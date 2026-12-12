@@ -533,6 +533,7 @@ impl Harness {
         })
     }
 
+    /// Removes a server from the writable user configuration by its ID or configured name.
     pub fn remove_mcp_server(&self, name: &str) -> Result<(), HarnessError> {
         self.change_user_file("removed", |servers| {
             let actual = self.editable_server(servers, name)?;

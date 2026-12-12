@@ -30,6 +30,7 @@ const CHANGED: &str =
 they are as follows, and replace the earlier list:";
 const REMOVED: &str = "No skill is available any more: the skills listed earlier no longer apply.";
 
+/// Source of an available skill declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillOrigin {
@@ -37,22 +38,27 @@ pub enum SkillOrigin {
     User,
     /// The task's folder, trusted by the user (DEV-ESC-62).
     Project,
+    /// Skill shipped in the task's bound orchestration system.
     System,
 }
 
 /// One skill as the model and the journal know it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Skill {
+    /// Name accepted by skill invocations.
     pub name: String,
+    /// Short description from the skill front matter.
     pub description: String,
     /// Its folder: relative to the task's folder with `/`, or absolute for the user's.
     pub path: String,
+    /// Source that supplied the skill.
     pub origin: SkillOrigin,
     /// Left out of the model's list, and never loaded by it: the user's `/skill:name` only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disable_model_invocation: bool,
     /// Of every file of its folder, as in a declaration.
     pub sha256: String,
+    /// Number of files included in the skill's declaration digest.
     pub files: usize,
     /// Where its folder is read from, without following a link.
     #[serde(skip)]
@@ -69,18 +75,24 @@ type Listing = Vec<(String, String)>;
 /// Why a skill was adjusted or could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillWarning {
+    /// Path of the skill that could not be loaded.
     pub path: String,
+    /// Reason the candidate was withheld.
     pub reason: String,
 }
 
+/// Available skills and discovery diagnostics for a task.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Skills {
+    /// Resolved skills visible under the current configuration.
     pub skills: Vec<Skill>,
+    /// Located skills that did not satisfy the loader's requirements.
     pub warnings: Vec<SkillWarning>,
     /// For the model; `None` without any skill.
     block: Option<String>,
     /// Bytes of the list in the block.
     pub bytes: usize,
+    /// Whether the list given to the model reached its text bound.
     pub truncated: bool,
 }
 
@@ -250,6 +262,7 @@ impl Skills {
         self.block.as_deref()
     }
 
+    /// Whether no skills or discovery warnings are present.
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty() && self.warnings.is_empty()
     }

@@ -55,7 +55,9 @@ impl McpVariables {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerView {
+    /// Stable identifier accepted by management calls and carried in status events.
     pub id: String,
+    /// Display name, with any known secret values masked.
     pub name: String,
     /// `user` (the user's `mcp.json`), `opencode` (OpenCode's own file), `claude` or
     /// `codex` (that agent's own file, for a task of that engine only), or the project's
@@ -69,10 +71,13 @@ pub struct McpServerView {
     pub target: String,
     /// Turned off in its file.
     pub disabled: bool,
+    /// Declared HTTP header names, without values.
     pub headers: Vec<String>,
+    /// Declared environment variable names, without values.
     pub env: Vec<String>,
     /// Variables it reads, and those this machine lacks (without a default).
     pub variables: Vec<String>,
+    /// Referenced variables lacking a value and a fallback.
     pub missing: Vec<String>,
     /// A local server's `cwd`, as written.
     pub cwd: Option<String>,
@@ -80,7 +85,9 @@ pub struct McpServerView {
     pub timeout: Option<McpTimeoutView>,
     /// Carried for later steps, as declared; `oauth` with `client_secret` as `***`.
     pub codemode: Option<bool>,
+    /// Explicit protocol selection, when the declaration overrides automatic negotiation.
     pub protocol: Option<Protocol>,
+    /// OAuth settings safe to display, with the client secret masked.
     pub oauth: Option<Value>,
     /// A declaration that does not read: never reached.
     pub error: Option<String>,
@@ -114,7 +121,9 @@ impl McpTimeoutView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpFileView {
+    /// Path searched for an OpenCode MCP declaration file.
     pub file: String,
+    /// Whether a declaration file exists at that path.
     pub present: bool,
     /// It does not read: none of its servers is loaded.
     pub error: Option<String>,
@@ -124,21 +133,28 @@ pub struct McpFileView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMcpServers {
+    /// Canonical scope path of the project declaring these servers.
     pub project: String,
+    /// Trust decision currently recorded for this project's MCP declarations.
     pub state: TrustState,
+    /// Whether the project supplies an MCP declaration file.
     pub present: bool,
+    /// Project server declarations paired with their individual trust decisions.
     pub servers: Vec<ProjectMcpServer>,
 }
 
+/// One project server's declaration and trust decision.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMcpServer {
+    /// Display-safe configuration of this project server.
     #[serde(flatten)]
     pub server: McpServerView,
     /// The user trusted this declaration as it is now.
     pub trusted: bool,
 }
 
+/// User, native and project MCP configuration visible to a client.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSettings {
@@ -154,26 +170,35 @@ pub struct McpSettings {
     pub opencode: Vec<McpFileView>,
     /// The global bounds (`mcp.timeout` of those files merged) over the defaults.
     pub timeout: McpTimeoutView,
+    /// Project declarations and trust states for the requested folders.
     pub projects: Vec<ProjectMcpServers>,
 }
 
+/// Display metadata for a tool announced by a probed server.
 #[derive(Debug, Clone, Serialize)]
 pub struct McpTool {
+    /// Redacted tool name.
     pub name: String,
+    /// Redacted description, empty if the server provided none.
     pub description: String,
 }
 
 /// A user's server reached from the window, outside any task.
 #[derive(Debug, Clone, Serialize)]
 pub struct McpProbe {
+    /// Stable identifier of the probed declaration.
     pub id: String,
+    /// Display name of the probed server.
     pub name: String,
     /// `user`, `opencode`, `claude` or `codex`, and its file.
     pub source: String,
+    /// Declaration path when the probe resolved a server from a file.
     pub file: Option<String>,
+    /// Tools announced by the server during the probe.
     pub tools: Vec<McpTool>,
     /// Where the probe left it: `connected`, `failed`, `needs_auth`, `disabled`.
     pub status: Status,
+    /// Redacted error from resolving the configuration or running the probe.
     pub error: Option<String>,
 }
 

@@ -83,13 +83,16 @@ pub trait WorkerSource: Send + Sync {
 /// What a worker's session is told before its first message.
 #[derive(Debug, Clone)]
 pub struct WorkerStart {
+    /// Task ID of the coordinator that launched the worker.
     pub coordinator: String,
     /// Registry id.
     pub engine: String,
+    /// Effective model, effort and speed choices for the worker's engine.
     pub choice: ModelChoice,
     /// For the engine's instructions: [`crate::engine::WORKER_NOTE`], then the declared
     /// agent's own instructions.
     pub notes: String,
+    /// First user prompt assigned to the worker.
     pub prompt: String,
 }
 
@@ -109,8 +112,11 @@ pub enum WorkerState {
 /// A worker of a coordinator, as `worker.spawned` journaled it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRecord {
+    /// Identifier of the worker task.
     pub task: String,
+    /// Worker's label in the coordinator's journal.
     pub title: String,
+    /// Registry ID of the worker's selected engine.
     pub engine: String,
 }
 

@@ -69,12 +69,14 @@ pub fn folders(values: Vec<String>) -> Vec<PathBuf> {
 }
 
 impl HarnessHost {
+    /// Returns the display-safe MCP catalog and trust state for the requested folders.
     pub fn mcp_settings(&self, folders: &[PathBuf]) -> Result<McpSettings, String> {
         let harness = &self.ready_ref()?.harness;
         let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
         harness.mcp_settings(&folders).map_err(|e| e.to_string())
     }
 
+    /// Adds or replaces a server in the user-owned MCP configuration.
     pub fn add_mcp_server(&self, name: &str, config: &Value) -> Result<(), String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -82,11 +84,13 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Removes a user-declared server by its ID or configured name.
     pub fn remove_mcp_server(&self, name: &str) -> Result<(), String> {
         let harness = &self.ready_ref()?.harness;
         harness.remove_mcp_server(name).map_err(|e| e.to_string())
     }
 
+    /// Sets the persistent enabled state of a user-declared server.
     pub fn enable_mcp_server(&self, name: &str, enabled: bool) -> Result<(), String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -165,6 +169,7 @@ fn login(view: McpLoginView) -> McpLogin {
 }
 
 impl HarnessHost {
+    /// Returns the current MCP connection status for each server in a task.
     pub fn mcp_statuses(&self, task: &str) -> Result<Vec<McpServerStatus>, String> {
         let harness = &self.ready_ref()?.harness;
         let statuses = harness.mcp_statuses(task).map_err(|e| e.to_string())?;
@@ -189,6 +194,7 @@ impl HarnessHost {
         ))
     }
 
+    /// Disables the server for this task and arranges to close its task connection.
     pub fn mcp_disconnect(&self, task: &str, name: &str) -> Result<McpStatus, String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -197,6 +203,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Starts an OAuth login using the selected server scope and returns its authorization details.
     pub fn mcp_login(
         &self,
         name: &str,
@@ -220,6 +227,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Reads the current state of a previously started login attempt.
     pub fn mcp_login_status(&self, id: u64) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -228,6 +236,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Submits a pasted return URL to the login's callback validation.
     pub fn mcp_login_paste(&self, id: u64, url: &str) -> Result<McpLogin, String> {
         if url.len() > MAX_CONFIG || url.contains('\0') {
             return Err("invalid return address".into());
@@ -239,6 +248,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Requests cancellation and returns the latest login state.
     pub fn mcp_login_cancel(&self, id: u64) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -247,6 +257,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Removes the stored OAuth credential for the selected server scope.
     pub fn mcp_logout(
         &self,
         name: &str,

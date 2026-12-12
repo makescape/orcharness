@@ -8,21 +8,32 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+/// Policy rule applied before a request is executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
+    /// Execute without requesting a new decision.
     Allow,
+    /// Require a human decision through an approval card.
     Ask,
+    /// Refuse the request.
     Deny,
 }
 
+/// Concrete answer to a permission request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum Decision {
+    /// Approve the requested action.
     Allow,
-    Deny { reason: String },
+    /// Decline the request with a reason.
+    Deny {
+        /// Diagnostic describing why the action was declined.
+        reason: String,
+    },
 }
 
+/// Source of the request evaluated by the permission policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
@@ -35,15 +46,20 @@ pub enum RequestKind {
     Trust,
 }
 
+/// Request described to the harness permission evaluator.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionRequest {
+    /// Request category used to choose the policy namespace.
     pub kind: RequestKind,
+    /// Operation name within that category.
     pub name: String,
+    /// Arguments the policy may inspect before deciding.
     pub input: Value,
 }
 
 impl PermissionRequest {
+    /// Namespaced rule key for this kind and operation name.
     pub fn key(&self) -> String {
         match self.kind {
             RequestKind::Tool => format!("tool:{}", self.name),
@@ -57,12 +73,19 @@ impl PermissionRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Card {
+    /// Identifier returned by the client when answering the card.
     pub id: String,
+    /// Task that issued this approval request.
     pub task_id: String,
+    /// Turn number recorded for the request.
     pub turn: u32,
+    /// Kind of request that the user is deciding.
     pub kind: RequestKind,
+    /// Operation name that appears on the card.
     pub name: String,
+    /// Concise action description for the user.
     pub summary: String,
+    /// Display-safe request arguments with known secrets removed.
     pub input: Value,
     /// Whether an answer may cover the same request beyond this card.
     pub groupable: bool,
@@ -83,6 +106,7 @@ pub struct Card {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretRequest {
+    /// Identifier of the secret identity named by the request.
     pub identity: String,
     /// The hosts the identity may reach, as declared: what the value will be sent to.
     pub hosts: Vec<String>,
@@ -93,14 +117,19 @@ pub struct SecretRequest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
+    /// Apply the answer only to the current card.
     #[default]
     Once,
+    /// Reuse an eligible decision on matching requests for the current turn.
     Turn,
+    /// Reuse an eligible decision on matching requests for the current task.
     Task,
+    /// Keep the eligible rule for matching future requests in this project.
     Project,
 }
 
 impl Scope {
+    /// Parses an approval scope from the client protocol.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "once" => Some(Self::Once),
@@ -139,6 +168,7 @@ impl Confinement {
     }
 }
 
+/// Operator-selected permission boundary for this task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -155,6 +185,7 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
+    /// Parses the mode spelling accepted by the task interface.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "plan" => Some(Self::Plan),
@@ -173,6 +204,7 @@ impl PermissionMode {
         }
     }
 
+    /// Keeps the narrower of the requested mode and its ceiling.
     pub fn narrowest(self, ceiling: Self) -> Self {
         use PermissionMode::{Auto, Full, Plan};
         match (self, ceiling) {
@@ -182,6 +214,7 @@ impl PermissionMode {
         }
     }
 
+    /// Whether the mode requests sandbox confinement for the task kernel.
     pub fn sandboxed(self) -> bool {
         self != Self::Full
     }
@@ -335,7 +368,9 @@ pub fn apply_mcp(
 /// groupable card; anything else reaches this card only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
+    /// Concrete approval or refusal chosen for the card.
     pub decision: Decision,
+    /// Requested reuse scope for an eligible decision.
     pub scope: Scope,
 }
 
@@ -351,29 +386,49 @@ impl From<Decision> for Answer {
 /// A bounded JSON view, kept only while an interactive card is pending.
 #[derive(Debug, Clone)]
 pub struct CardPayload {
+    /// Serialized redacted action inputs shown to the user.
     pub payload: String,
+    /// Whether the payload exceeded the display bound.
     pub truncated: bool,
+    /// Optional preview of a proposed file write.
     pub write_diff: Option<CardWriteDiff>,
+    /// Exact project rule that can be saved for this action, when eligible.
     pub project_rule: Option<ProjectRuleMatch>,
 }
 
+/// Preview available for a pending file write.
 #[derive(Debug, Clone)]
 pub enum CardWriteDiff {
-    Text { diff: String, truncated: bool },
+    /// A textual change can be shown as a diff.
+    Text {
+        /// Bounded unified diff for the proposed write.
+        diff: String,
+        /// Whether part of the diff was omitted.
+        truncated: bool,
+    },
+    /// The proposed change affects a binary file.
     Binary,
-    Unavailable { truncated: bool },
+    /// The textual change could not be rendered.
+    Unavailable {
+        /// Whether a size bound prevented generating the preview.
+        truncated: bool,
+    },
 }
 
 /// Exact, argument-free invocation of an unauthenticated HTTPS MCP endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRuleMatch {
+    /// Configured MCP server name for the persistent rule.
     pub server: String,
+    /// Exact tool name the rule accepts.
     pub tool: String,
+    /// Digest of the endpoint identity the rule permits.
     pub endpoint_sha256: String,
 }
 
 impl CardPayload {
+    /// Builds a display-bounded view of a payload that the caller has already redacted.
     pub fn from_redacted(input: &Value) -> Self {
         let mut payload = input.to_string();
         let limit = 64 * 1024;
@@ -392,6 +447,7 @@ impl CardPayload {
 
 /// Resolves cards. Implementations must fail closed (deny) on timeout or error.
 pub trait Approver: Send + Sync {
+    /// Returns the user's decision for the pending card or denies on failure.
     fn decide(&self, card: &Card) -> Answer;
 
     /// A human can inspect and answer a fresh card for an individual host command.
@@ -426,7 +482,9 @@ impl Approver for StaticApprover {
 /// What the policy says about a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evaluation {
+    /// Permission rule effective for this request.
     pub rule: Rule,
+    /// Diagnostic attached to a specific refusal or card requirement.
     pub reason: Option<String>,
     /// For `Ask`: whether an answer may cover later identical requests.
     pub groupable: bool,
@@ -450,11 +508,13 @@ impl Evaluation {
     }
 }
 
+/// Rules and protected paths used to evaluate a task's requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Policy {
     /// Keys `tool:<name>` or `host:<method>`.
     pub rules: BTreeMap<String, Rule>,
+    /// Fallback rule for operations with no explicit or built-in rule.
     pub default: Rule,
     /// Worktree prefixes the kernel may never write through the harness.
     pub denied_paths: Vec<String>,
@@ -549,6 +609,7 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// Evaluates category-specific safeguards before applying the configured operation rule.
     pub fn evaluate(&self, request: &PermissionRequest) -> Evaluation {
         if request.kind == RequestKind::HostCall {
             if !HOST_METHODS.contains(&request.name.as_str()) {

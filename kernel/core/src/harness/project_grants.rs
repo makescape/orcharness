@@ -57,10 +57,13 @@ fn anonymous(spec: &orcharness_kernel_mcp::ServerSpec) -> bool {
         && spec.oauth == Some(orcharness_kernel_mcp::OAuth::Off)
 }
 
+/// Saved project approval for one eligible MCP invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRule {
+    /// Identifier used by the client when revoking this grant.
     pub id: String,
+    /// Exact server, tool and endpoint identity accepted by the grant.
     #[serde(flatten)]
     pub rule: ProjectRuleMatch,
 }
@@ -105,6 +108,7 @@ impl Harness {
         Ok(rules)
     }
 
+    /// Lists the active persistent approval rules for the resolved project.
     pub fn project_grants(&self, project: &Path) -> Result<Vec<ProjectRule>, HarnessError> {
         let _guard = self.project_grants_guard();
         Ok(self
@@ -113,6 +117,7 @@ impl Harness {
             .collect())
     }
 
+    /// Revokes the matching project approval and says whether it was active.
     pub fn revoke_project_grant(&self, project: &Path, id: &str) -> Result<bool, HarnessError> {
         let _guard = self.project_grants_guard();
         let stream = stream(project);

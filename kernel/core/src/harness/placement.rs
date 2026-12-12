@@ -24,10 +24,13 @@ const WORKTREES: &str = "worktrees";
 const MAX_FOLDER_FILES: usize = 20_000;
 const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Whether a task writes in its own checkout or works in a supplied folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Placement {
+    /// Task files live in a separate Git worktree.
     Worktree,
+    /// Task files are read and written in the selected folder.
     Folder,
 }
 
@@ -54,8 +57,11 @@ pub enum FolderReason {
 /// folder is not given a worktree, none for one that is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FolderInfo {
+    /// Placement selected for a new session in this location.
     pub kind: Placement,
+    /// Current project branch, if it can be identified.
     pub branch: Option<String>,
+    /// Reason a worktree is not offered for this folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<FolderReason>,
 }
@@ -122,6 +128,7 @@ pub fn confirmed(data_dir: &Path, folder: &Path, expected: Placement) -> Result<
     }
 }
 
+/// Classifies where a new task would run for the supplied project path.
 pub fn placement(data_dir: &Path, folder: &Path) -> Result<Placement, String> {
     placement_and_reason(data_dir, folder).map(|(placement, _)| placement)
 }

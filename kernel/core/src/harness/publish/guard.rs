@@ -106,17 +106,21 @@ pub struct SecretScan {
     pub secret_files: usize,
     /// A walk for secret files stopped at its bounds: a deeper file is not known.
     pub walk_cut: bool,
+    /// Number of changed files examined by the publication scan.
     pub scanned_files: usize,
+    /// Total bytes examined by the publication scan.
     pub scanned_bytes: u64,
     /// Published paths not read to their end (size, total or time bound), at most
     /// [`JOURNALED`]: the human reads them before the platform's review.
     pub unscanned: Vec<String>,
+    /// Count of all unscanned paths, including those omitted from the bounded list.
     pub unscanned_count: usize,
     /// Published paths that hold a known value the same file already held, in the
     /// same form, at a base `origin` has ([`held_at_base`]), at most [`JOURNALED`]:
     /// published, since nothing new is readable there. Absent when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub already_published: Vec<String>,
+    /// Count of all files containing only previously published known secret values.
     #[serde(skip_serializing_if = "is_zero")]
     pub already_published_count: usize,
 }

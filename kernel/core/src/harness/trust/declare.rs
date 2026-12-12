@@ -43,13 +43,17 @@ const CODEX_CONFIG: &str = ".codex/config.toml";
 /// may never write ([`crate::harness::skills`]).
 pub(crate) const SKILL_DIRS: [&str; 2] = [".agents/skills", ".claude/skills"];
 
+/// Kind of a project-provided declaration requiring a trust decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeclarationKind {
+    /// MCP server declaration.
     Mcp,
+    /// Skill directory and its instruction file.
     Skill,
     /// An agent file (DEV-ESC-70), [`crate::harness::declared_agents`].
     Agent,
+    /// Orchestration system package declared by the project.
     System,
     /// The `permissions` of a project's OpenCode file (issue #137): rules that can allow
     /// MCP tools in Auto and Plan without a card, so they load only once trusted.
@@ -60,6 +64,7 @@ pub enum DeclarationKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Declaration {
+    /// Kind of artifact the declaration describes.
     pub kind: DeclarationKind,
     /// The server's name, or the skill's folder.
     pub name: String,
@@ -90,13 +95,18 @@ impl Declaration {
 /// A declaration there but not read, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skipped {
+    /// Relative source path of the skipped declaration.
     pub source: String,
+    /// Reason the source could not be admitted for trust.
     pub reason: String,
 }
 
+/// Current project declarations and scanner diagnostics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Declarations {
+    /// Declarations the scanner could read and represent.
     pub items: Vec<Declaration>,
+    /// Located declarations that were skipped.
     pub skipped: Vec<Skipped>,
 }
 
@@ -167,6 +177,7 @@ impl Declarations {
         }
     }
 
+    /// Whether the project presented no readable declarations.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

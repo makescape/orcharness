@@ -3,8 +3,10 @@ use crate::engine::EngineError;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+/// Maximum serialized JSON size of an output schema.
 pub const MAX_OUTPUT_SCHEMA_BYTES: usize = 64 * 1024;
 
+/// Validated structured-reply schema and the original JSON document.
 #[derive(Debug)]
 pub struct OutputSchema {
     document: Value,
@@ -31,6 +33,7 @@ enum Shape {
 }
 
 impl OutputSchema {
+    /// Parses the supported schema subset and rejects documents beyond the size bound.
     pub fn parse(document: Value) -> Result<Self, String> {
         if document.to_string().len() > MAX_OUTPUT_SCHEMA_BYTES {
             return Err("outputSchema exceeds 64 KiB".into());
@@ -43,6 +46,7 @@ impl OutputSchema {
         Ok(Self { document, root })
     }
 
+    /// Original JSON schema passed to the engine for structured replies.
     pub fn document(&self) -> &Value {
         &self.document
     }

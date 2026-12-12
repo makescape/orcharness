@@ -67,6 +67,7 @@ enum Action {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Operator action bound to one revision and an idempotency key.
 pub struct OperatorDecision {
     operator: String,
     idempotency_key: String,
@@ -230,6 +231,7 @@ fn opened(view: &Value) -> bool {
 }
 
 impl Harness {
+    /// Whether this harness accepts mission proposals and operator decisions.
     pub fn missions_enabled(&self) -> bool {
         self.config.flags.on(Flag::Missions)
     }
@@ -238,6 +240,7 @@ impl Harness {
         Ok(self.journal.task_kinds(&[task_id], EVENT_KINDS)?)
     }
 
+    /// Reconstruct the current mission and its approvals from journaled events.
     pub fn mission_state(&self, task_id: &str) -> Result<Value, HarnessError> {
         Ok(project(&self.mission_events(task_id)?))
     }
@@ -542,6 +545,7 @@ impl Harness {
         Ok(Ok(()))
     }
 
+    /// Whether a configured executor may reconcile and launch approved work.
     pub fn mission_execution_enabled(&self) -> bool {
         self.missions_enabled() && self.config.mission_executor.is_some()
     }

@@ -14,11 +14,13 @@ pub const WAIT_TOOL: &str = "wait";
 pub const RESULT_TOOL: &str = "result";
 /// Declares a plan: workers and their dependencies (DEV-ESC-72).
 pub const PLAN_TOOL: &str = "plan_tasks";
+/// Names of the dynamic tools that manage this task's workers.
 pub const WORKER_TOOLS: [&str; 4] = [SPAWN_TASK_TOOL, PLAN_TOOL, WAIT_TOOL, RESULT_TOOL];
 
 /// Workers of one coordinator working at once, and over its whole life: each one
 /// keeps a worktree until the user deletes it.
 pub const MAX_RUNNING_WORKERS: usize = 4;
+/// Maximum workers one coordinator may start over its lifetime.
 pub const MAX_WORKERS: usize = 8;
 /// Longest `wait`, in seconds: the model then decides to wait again or not.
 pub const MAX_WAIT_SECS: u64 = 600;
@@ -29,8 +31,11 @@ pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orc
 /// One tool of the engine: what `tools/list` (MCP) or `dynamicTools` (Codex) give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
+    /// Name the model supplies when calling the tool.
     pub name: String,
+    /// Description of the tool's purpose and expected use.
     pub description: String,
+    /// JSON schema for tool-call arguments.
     pub input_schema: Value,
 }
 
@@ -94,6 +99,7 @@ impl Capabilities {
     }
 }
 
+/// Description sent to the model for the background worker tool.
 pub const SPAWN_TASK_DESCRIPTION: &str = "Starts a worker: another agent that changes files in its own copy of \
 this repository (a git worktree started from `base`, by default your working directory as it is now). It works in \
 the background, as a session the user sees, and this call returns its task id at once. Nothing it writes reaches the \

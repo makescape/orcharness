@@ -9,13 +9,17 @@ use serde_json::json;
 
 pub(super) const MAX_TITLE_CHARS: usize = 120;
 
+/// Effective display title and archive state reconstructed for one session.
 #[derive(Default)]
 pub struct SessionMetadata {
+    /// Explicit title or default inferred from an active user turn.
     pub title: Option<String>,
+    /// Whether the newest archive event marks the session archived.
     pub archived: bool,
 }
 
 impl SessionMetadata {
+    /// Reads title and archive status from this task's ordered journal.
     pub fn read(events: &[Event]) -> Self {
         let title = explicit_title(events).or_else(|| {
             let edits = TurnEdits::read(events);
@@ -45,6 +49,7 @@ pub(super) fn explicit_title(events: &[Event]) -> Option<&str> {
 }
 
 impl Harness {
+    /// Validates and records an explicit display title.
     pub fn set_task_title(&self, task_id: &str, title: &str) -> Result<(), HarnessError> {
         self.write_task_title(task_id, title, false)
     }
@@ -82,6 +87,7 @@ impl Harness {
         Ok(())
     }
 
+    /// Updates the session's archived status when the task exists.
     pub fn set_task_archived(&self, task_id: &str, archived: bool) -> Result<(), HarnessError> {
         let events = self
             .journal

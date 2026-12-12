@@ -4,6 +4,7 @@ use orcharness_kernel_store::journal::Event;
 
 /// Receives events after they are committed to the journal (a client, the CLI…).
 pub trait EventSink: Send + Sync {
+    /// Publishes one committed journal event to observers.
     fn publish(&self, event: &Event);
 
     /// Text as the model writes it, the one thing shown before the journal has
@@ -12,6 +13,7 @@ pub trait EventSink: Send + Sync {
     fn delta(&self, _task_id: &str, _kind: DeltaKind, _text: &str) {}
 }
 
+/// Event sink for callers that require no live event delivery.
 pub struct NullSink;
 
 impl EventSink for NullSink {

@@ -5,8 +5,11 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MissionAmounts {
+    /// Total tokens, including prompts and generated output.
     pub tokens: u64,
+    /// Cost in millionths of a US dollar, without floating-point rounding.
     pub micro_dollars: u64,
+    /// Time charged while the attempt is active, in seconds.
     pub active_seconds: u64,
 }
 

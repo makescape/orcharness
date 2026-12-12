@@ -6,6 +6,7 @@
 //! events of a multi-turn task counted the first turns again.
 use serde_json::Value;
 
+/// Accumulates Claude turn costs while recognizing legacy session-total events.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClaudeCost {
     turns: f64,
@@ -15,6 +16,7 @@ pub struct ClaudeCost {
 }
 
 impl ClaudeCost {
+    /// Adds a usage record or updates its legacy running total, if it carries a cost.
     pub fn add(&mut self, usage: &Value) {
         let Some(cost) = usage.get("costUsd").and_then(Value::as_f64) else {
             return;

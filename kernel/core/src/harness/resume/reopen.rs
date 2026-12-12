@@ -12,7 +12,9 @@ use orcharness_kernel_store::journal::Event;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+/// Reopened task and the journal recap prepared for the engine.
 pub struct Reopened {
+    /// Task state reconstructed from the existing folder and journal.
     pub task: Task,
     /// For the engine's instructions: what the earlier turns asked and answered.
     pub recap: String,

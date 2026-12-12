@@ -34,6 +34,7 @@ pub struct TokenUsage {
 pub const FAST_SUFFIX: &str = "@fast";
 
 impl TokenUsage {
+    /// Total input, cache and output tokens including all reported cache durations.
     pub fn total(&self) -> u64 {
         self.input + self.cache_read + self.cache_write + self.cache_write_long + self.output
     }

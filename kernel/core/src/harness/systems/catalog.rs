@@ -14,26 +14,36 @@ const INDEX: &str = "index.json";
 const MAX_SYSTEMS: usize = 256;
 const INDEX_LIMIT: u64 = 512 * 1024;
 
+/// Identity of the exact imported package used by a system task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemBinding {
+    /// System identifier from the package manifest.
     pub id: String,
+    /// Version declared by the imported package.
     pub version: String,
+    /// Content digest pinning the package bytes.
     pub digest: String,
 }
 
+/// Current catalog entry for one imported orchestration system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogEntry {
+    /// Identity of the latest imported package under this system ID.
     #[serde(flatten)]
     pub binding: SystemBinding,
+    /// Display name from the selected package's manifest.
     pub name: String,
+    /// Unix milliseconds when this package version was imported.
     pub imported_at_ms: u64,
+    /// Whether the user revoked this system and its bindings.
     pub revoked: bool,
 }
 
 type Index = BTreeMap<String, CatalogEntry>;
 
 impl Harness {
+    /// Validates a package snapshot and publishes it in the local system catalog.
     pub fn import_system(&self, path: &Path) -> Result<CatalogEntry, HarnessError> {
         let root = self.systems_root()?;
         let snapshot = Snapshot::capture(path).map_err(HarnessError::System)?;
@@ -76,16 +86,19 @@ impl Harness {
         Ok(entry)
     }
 
+    /// Lists catalogued systems, including revoked entries.
     pub fn systems(&self) -> Result<Vec<CatalogEntry>, HarnessError> {
         let root = self.systems_root()?;
         Ok(read_index(&root)?.into_values().collect())
     }
 
+    /// Reads the catalog entry for a system ID.
     pub fn inspect_system(&self, id: &str) -> Result<CatalogEntry, HarnessError> {
         let root = self.systems_root()?;
         read_index(&root)?.remove(id).ok_or_else(|| unknown(id))
     }
 
+    /// Marks the system revoked so its packages cannot be loaded by bound tasks.
     pub fn revoke_system(&self, id: &str) -> Result<CatalogEntry, HarnessError> {
         let root = self.systems_root()?;
         let _lock = lock_catalog(&root)?;
@@ -100,6 +113,7 @@ impl Harness {
         Ok(entry)
     }
 
+    /// Reads and verifies the exact snapshot named by an active system binding.
     pub fn system_snapshot(&self, binding: &SystemBinding) -> Result<Snapshot, HarnessError> {
         let root = self.systems_root()?;
         require_active_system(&root, &binding.id)?;

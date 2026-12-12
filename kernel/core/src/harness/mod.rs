@@ -184,6 +184,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Owns task configuration and shared state for journals, permissions and runtimes.
 pub struct Harness {
     config: HarnessConfig,
     /// Shared with a rebuild of the Python environment on its own thread.
@@ -210,6 +211,7 @@ pub struct Harness {
 }
 
 impl Harness {
+    /// Opens the private data directory and journal, and validates shared settings.
     pub fn open(
         mut config: HarnessConfig,
         approver: Arc<dyn Approver>,
@@ -249,6 +251,7 @@ impl Harness {
         })
     }
 
+    /// Access to the journal used for this harness's tasks.
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -258,6 +261,7 @@ impl Harness {
         &self.transcripts
     }
 
+    /// Reports the detected interpreter, sandbox backend and data path.
     pub fn status(&self) -> HarnessStatus {
         HarnessStatus {
             // Shown, not chosen: no digest of the managed environment per status.

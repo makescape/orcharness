@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// Submission handle shared with the host for adding input to an active turn.
 #[derive(Clone, Default)]
 pub struct Steering(Arc<Mutex<Option<Active>>>);
 
@@ -44,6 +45,7 @@ impl Steering {
         ActiveTurn(self.clone())
     }
 
+    /// Offers input to the specified turn and waits briefly for the provider's decision.
     pub fn submit(&self, turn: u32, text: String) -> SteeringResult {
         self.submit_with_wait(turn, text, Duration::from_secs(2))
     }

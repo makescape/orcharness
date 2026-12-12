@@ -804,7 +804,7 @@ impl TurnHandler<'_> {
                 if !self.host_command {
                     return Err("one-time host commands are unavailable in this session".into());
                 }
-                super::host_command::request(params, &self.worktree)?
+                super::host_command::request(params, &self.worktree, self.scratch)?
             }
             "image.show" => show_params_summary(params),
             _ => params.clone(),
@@ -1072,7 +1072,7 @@ impl TurnHandler<'_> {
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
             Decision::Allow if method == "command.once" => {
-                super::host_command::run(params, &self.worktree, &|| {
+                super::host_command::run(params, &self.worktree, self.scratch, &|| {
                     interrupted()
                         || self.turn_control.interrupted()
                         || self.turn_control.stopped().is_some()

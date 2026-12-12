@@ -10,10 +10,23 @@ use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+/// Result of checking or releasing a linked worktree without deleting its session.
 pub enum WorktreeRelease {
-    Ready { checkpoint: String },
-    Retained { reason: String },
-    Released { checkpoint: String },
+    /// Preview found no blocker.
+    Ready {
+        /// Commit that would be retained.
+        checkpoint: String,
+    },
+    /// The folder must stay in place.
+    Retained {
+        /// Why the task cannot safely release its files.
+        reason: String,
+    },
+    /// The checkout was removed and can be recreated.
+    Released {
+        /// Commit used for recreation.
+        checkpoint: String,
+    },
 }
 
 fn retained(reason: impl Into<String>) -> WorktreeRelease {

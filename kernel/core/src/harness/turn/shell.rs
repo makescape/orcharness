@@ -5,16 +5,22 @@ use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+/// Captured result of a command submitted by the user to the task kernel.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserShellResult {
+    /// Kernel outcome or permission refusal code.
     pub status: String,
+    /// Captured command output after masking.
     pub output: String,
+    /// Reason for refusal or execution failure, when reported.
     pub error: Option<String>,
+    /// Command exit status when the shell process returned one.
     pub exit_code: Option<i32>,
 }
 
 impl Harness {
+    /// Evaluates and runs a user-submitted shell command through the task's kernel permissions.
     pub fn user_shell(
         &self,
         task: &mut Task,

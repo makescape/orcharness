@@ -40,13 +40,18 @@ const LABEL_LIMIT: usize = 200;
 /// The formats both providers read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
+    /// PNG raster image.
     Png,
+    /// JPEG raster image.
     Jpeg,
+    /// GIF raster image.
     Gif,
+    /// WebP raster image.
     Webp,
 }
 
 impl ImageFormat {
+    /// MIME type for the encoded image format.
     pub fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -56,6 +61,7 @@ impl ImageFormat {
         }
     }
 
+    /// Extension used in the task's image storage path.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Png => "png",
@@ -79,15 +85,22 @@ impl ImageFormat {
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolImage {
+    /// Hexadecimal SHA-256 digest of the encoded image.
     pub sha256: String,
+    /// Media type supplied when rendering the image.
     pub mime_type: &'static str,
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
+    /// Size of the encoded image in bytes.
     pub bytes: usize,
     /// What the cell showed: a path, `figure 2`, `mcp server/tool`.
     pub label: String,
+    /// Detected image format retained in memory.
     #[serde(skip)]
     pub format: ImageFormat,
+    /// Encoded image bytes shared between tool responses and storage.
     #[serde(skip)]
     pub data: Arc<[u8]>,
 }
@@ -194,6 +207,7 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
         })
     }
 
+    /// Encodes the image bytes for providers that accept a base64 tool result.
     pub fn base64(&self) -> String {
         encode_base64(&self.data)
     }

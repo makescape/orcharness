@@ -174,15 +174,23 @@ fn retry_wait(refusal: &crate::refusal::Refusal, attempt: u32) -> std::time::Dur
         .min(MAX_RETRY_WAIT)
 }
 
+/// Recorded outcome of an engine turn, including its task checkpoint.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSummary {
+    /// Task that ran the turn.
     pub task_id: String,
+    /// Number assigned to this turn in the task journal.
     pub turn: u32,
+    /// Number of tool calls executed by the harness.
     pub executed: usize,
+    /// Number of tool requests the harness refused.
     pub denied: usize,
+    /// Finalized text responses recorded during the turn.
     pub messages: Vec<String>,
+    /// Git checkpoint marking the resulting task files.
     pub checkpoint: Checkpoint,
+    /// Reported completion status when the runtime provided one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion: Option<CompletionStatus>,
 }
@@ -199,6 +207,7 @@ fn folders_present(task: &Task) -> Result<(), HarnessError> {
 }
 
 impl Harness {
+    /// Runs a user prompt to completion with the supplied engine and task state.
     pub fn run_turn(
         &self,
         task: &mut Task,

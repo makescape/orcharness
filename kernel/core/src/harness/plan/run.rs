@@ -113,6 +113,7 @@ fn only_retired_open(plans: &[ReplayedPlan]) -> bool {
 }
 
 impl Harness {
+    /// Reports whether the coordinator's journal currently pauses new plan launches.
     pub fn plan_is_paused(&self, task_id: &str) -> Result<bool, HarnessError> {
         Ok(plan_paused(&self.events_of(task_id)?))
     }

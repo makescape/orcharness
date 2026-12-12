@@ -128,34 +128,51 @@ const MAX_PATH: usize = 200;
 pub enum TaintSource {
     /// A file marked secret: named by a cell's code or a native tool's call, or
     /// matched by `orcharness.grep` or a native search.
-    File { path: String },
+    File {
+        /// Path attributed to the secret file access.
+        path: String,
+    },
     /// The redaction removed a value: from a cell's output (`cell`), from the
     /// parameters (`host.call`) or the result (`host.result`) of a host
     /// `method`, from a sub-agent's cell (`agent`), from an event of the
     /// native tool `method` (`native`), or from Claude Code's notes (`native_memory`).
     Redacted {
+        /// Where the data was redacted, such as a cell or host result.
         at: String,
+        /// Host or native tool method associated with the redaction, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         method: Option<String>,
     },
     /// A value of the secret file `file` was masked, found in `form`, at the same
     /// places as [`Self::Redacted`]. Never the value itself.
     Masked {
+        /// Where the known secret was masked.
         at: String,
+        /// Host or native tool method associated with the match, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         method: Option<String>,
+        /// Originating file or store that supplied the known secret.
         file: String,
+        /// Encoding of the matched secret value.
         form: Form,
     },
     /// The worker `task` was tainted when its coordinator read its result or mail.
-    Worker { task: String },
+    Worker {
+        /// Worker task whose result or message carried the taint.
+        task: String,
+    },
     /// The coordinator `task` was tainted when it started or messaged this worker:
     /// its prompt or mail may carry what it saw.
-    Coordinator { task: String },
+    Coordinator {
+        /// Coordinator task from which the worker received the taint.
+        task: String,
+    },
     /// An image went to the model from a secret context, `file` when one is known.
     /// Never its bytes: an image is neither redacted nor read.
     Image {
+        /// Source context the model-visible image came from.
         from: ImageFrom,
+        /// Originating secret path if the image's provenance names one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<String>,
     },
@@ -175,6 +192,7 @@ pub enum ImageFrom {
 }
 
 impl TaintSource {
+    /// Builds a redaction source without retaining the matching value.
     pub fn redacted(at: &str, method: Option<&str>) -> Self {
         Self::Redacted {
             at: at.into(),
@@ -368,6 +386,7 @@ pub fn holds_secret(text: &str) -> bool {
     orcharness_kernel_store::redact::redact(text) != text
 }
 
+/// Reports whether applying the journal's secret filters changes any JSON string value.
 pub fn value_holds_secret(value: &Value) -> bool {
     let mut redacted = value.clone();
     orcharness_kernel_store::redact::redact_value(&mut redacted);

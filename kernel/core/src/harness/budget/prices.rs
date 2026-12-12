@@ -15,12 +15,15 @@ pub const PRICES_AS_OF: &str = "2026-12-01";
 /// price is not known; tokens of that kind then leave the cost unknown.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rates {
+    /// Price per million uncached input tokens, in US dollars.
     pub input: f64,
+    /// Price per million input tokens read from the cache, in US dollars.
     pub cache_read: f64,
     /// The provider's shorter cache write (5 minutes at Anthropic).
     pub cache_write: Option<f64>,
     /// Its longer cache write (one hour at Anthropic), or of a duration not said.
     pub cache_write_long: Option<f64>,
+    /// Price per million output tokens, in US dollars.
     pub output: f64,
 }
 
@@ -28,14 +31,18 @@ pub struct Rates {
 /// `above` tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tier {
+    /// Prompt-token count above which this tier applies.
     pub above: u64,
+    /// Rates to use for requests in this tier.
     pub rates: Rates,
 }
 
 /// The price of a model: its standard rates, then its tiers by ascending threshold.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Price {
+    /// Rates used when the request does not meet a tier threshold.
     pub standard: Rates,
+    /// Alternative rates searched by ascending prompt-token threshold.
     pub tiers: Vec<Tier>,
 }
 
@@ -55,7 +62,9 @@ impl Price {
 /// exactly.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cost {
+    /// API-equivalent cost in US dollars.
     pub usd: f64,
+    /// Whether the priced amount is an estimate.
     pub estimated: bool,
 }
 

@@ -25,6 +25,7 @@ impl Harness {
         self.jobs_flag() && jobs::supported()
     }
 
+    /// Checks whether a completed background command can wake this task under its current preferences.
     pub fn rlm_wake_pending(&self, task: &str) -> Result<bool, HarnessError> {
         if !self.jobs_flag() || !self.job_wake_allowed(task)? {
             return Ok(false);
@@ -195,6 +196,7 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
 }
 
 impl Task {
+    /// Whether any of the task's background jobs are still active.
     pub fn has_rlm_jobs(&self) -> bool {
         self.rlm.jobs.active()
     }

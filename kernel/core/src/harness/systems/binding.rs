@@ -6,6 +6,7 @@ use crate::harness::{Declaration, DeclarationKind, Harness, HarnessError, Task};
 use crate::permissions::PermissionMode;
 use serde_json::{json, Value};
 
+/// Verified system package selected for a task, with its manifest and captured files.
 pub struct BoundSystem {
     pub(in crate::harness) binding: SystemBinding,
     pub(in crate::harness) manifest: Manifest,
@@ -14,6 +15,7 @@ pub struct BoundSystem {
 }
 
 impl BoundSystem {
+    /// Returns the package identity and digest recorded for the task binding.
     pub fn binding(&self) -> &SystemBinding {
         &self.binding
     }
@@ -53,6 +55,7 @@ impl BoundSystem {
 }
 
 impl Harness {
+    /// Opens the currently catalogued system package for binding to a new task.
     pub fn bind_system(&self, id: &str) -> Result<BoundSystem, HarnessError> {
         let binding = self.inspect_system(id)?.binding;
         self.open_bound_system(binding)

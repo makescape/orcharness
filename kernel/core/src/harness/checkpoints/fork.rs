@@ -15,7 +15,9 @@ use orcharness_kernel_git::{export_tree, Worktree};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// Task forked from a previous checkpoint, along with context for its engine.
 pub struct Forked {
+    /// New task initialized from the selected source snapshot.
     pub task: Task,
     /// For the engine's instructions, as for a reopened task: what the turns of
     /// the source up to the checkpoint asked and answered.

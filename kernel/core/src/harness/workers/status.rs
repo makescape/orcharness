@@ -19,34 +19,43 @@ type WaitResult = (Vec<WorkerStatus>, WorkerReply);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum WorkerStep {
+    /// The worker is running its turn.
     Working,
     /// Its turn waits for a place of its engine (`HarnessConfig::max_agents`).
     Queued {
+        /// Engine registry ID whose capacity the worker is waiting for.
         engine: String,
     },
     /// A card waits for the user, in the worker's session: what it asks.
     WaitingForUser {
+        /// Summary of the action awaiting a human decision.
         request: String,
     },
     /// Its last turn ended.
     Done,
     /// Its last turn failed, or it never started.
     Failed {
+        /// Diagnostic from the failed worker launch or turn.
         error: String,
     },
     /// Its session is closed (stopped, or by an earlier launch of the app), its
     /// worktree kept. `finished`: whether its last turn ended before.
     Closed {
+        /// Whether the last worker turn finished before the session closed.
         finished: bool,
     },
 }
 
+/// Worker session status projected for its coordinator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkerStatus {
+    /// Identifier of the worker task.
     pub task: String,
+    /// Display title recorded when the worker was started.
     pub title: String,
     /// Its last turn, 0 before the first one.
     pub turn: u32,
+    /// Most recent execution state reconstructed for the worker.
     #[serde(flatten)]
     pub step: WorkerStep,
 }

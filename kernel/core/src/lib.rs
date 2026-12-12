@@ -20,6 +20,7 @@
 //!
 //! Concrete engines live in `orcharness-engine-*` and depend on this crate, never
 //! the other way round. The crate depends on no user interface.
+#![deny(missing_docs)]
 pub mod analysis;
 pub mod compat;
 pub mod engine;

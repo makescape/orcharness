@@ -5,6 +5,7 @@
 //! Without a value of the task, nothing waits.
 use super::{Hit, SecretValues};
 
+/// Masks known values across separately buffered stdout and stderr chunks.
 #[derive(Debug, Default)]
 pub struct StreamMasker {
     /// What waits, for stdout (0) and stderr (1).

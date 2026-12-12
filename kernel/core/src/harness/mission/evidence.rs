@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Host evidence that no process of this attempt can act again.
 pub struct MissionStopProof {
+    /// Launch domain assigned to the attempt before it started.
     pub domain: String,
     /// Host observation after sealing the launch domain against new processes.
     pub receipt: String,
@@ -12,18 +14,27 @@ pub struct MissionStopProof {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Frozen Git state produced after the worker has stopped.
 pub struct MissionCheckpoint {
+    /// Commit containing the output being assessed.
     pub commit: String,
+    /// Starting commit against which changes were measured.
     pub base: String,
+    /// Repository-relative paths in the measured change.
     pub changed_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Result of an approved check against one frozen commit.
 pub struct MissionCheck {
+    /// Identifier of the check in the approved definition.
     pub id: String,
+    /// Revision of the mission that authorized this check.
     pub revision: String,
+    /// Commit that was actually checked.
     pub checkpoint: String,
+    /// Whether the check met its acceptance condition.
     pub passed: bool,
 }
 
@@ -49,20 +60,29 @@ pub(super) fn check_receipts(
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Evidence required to accept a frozen worker result.
 pub struct MissionVerification {
+    /// Receipts for the checks approved for the node.
     pub checks: Vec<MissionCheck>,
+    /// Independent verdict on the same revision and commit.
     pub review: MissionReview,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// A reviewer identity and verdict bound to the exact input it examined.
 pub struct MissionReview {
+    /// Mission revision supplied to the reviewer.
     pub revision: String,
+    /// Commit inspected in the read-only review.
     pub checkpoint: String,
     /// A unique ID for the independent review session.
     pub session: String,
+    /// Provider of the review session.
     pub provider: String,
+    /// Model used by the reviewer.
     pub model: String,
+    /// Whether the reviewer accepted the result.
     pub passed: bool,
 }
 

@@ -10,92 +10,131 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Failure reported by the harness while preparing, running or managing a task.
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
+    /// The journal did not accept the requested read or write.
     #[error(transparent)]
     Journal(#[from] JournalError),
+    /// Git could not perform the requested repository operation.
     #[error(transparent)]
     Git(#[from] GitError),
+    /// The task's Python kernel failed to start or execute.
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    /// The model adapter could not complete its operation.
     #[error(transparent)]
     Engine(#[from] EngineError),
+    /// A task already owns this ID in the journal.
     #[error("task {0} already exists")]
     TaskExists(String),
+    /// The selected toolchain could not be found or prepared.
     #[error("{0}")]
     Toolchain(String),
     /// Said in the thread as the turn's failure: what stopped, what became of the
     /// checkpoint, what to do.
     #[error("{}", step_limit_message(*.0, *.1))]
     StepLimit(usize, LimitCheckpoint),
+    /// The model ended the turn without sending the required final message.
     #[error("The model finished without sending its final answer with orcharness.say().")]
     MissingFinalMessage,
+    /// The task's execution or spending budget has been exhausted.
     #[error("budget spent: {0}")]
     Budget(String),
+    /// The requested budget could not be validated.
     #[error("{0}")]
     InvalidBudget(String),
+    /// The turn was interrupted while waiting for an engine slot.
     #[error("turn interrupted while queued: no free slot for engine {0}")]
     Queued(String),
+    /// The operator or harness stopped the turn before it finished.
     #[error("turn stopped before its end: {0}")]
     Stopped(String),
+    /// This build or sandbox backend cannot admit in-place repository execution.
     #[error("--in-place only works in a dedicated container (ORCHARNESS_KERNEL_SANDBOX=container, bench binary built with --features tbench): elsewhere, the task would change the repository without review")]
     InPlace,
+    /// The supplied project directory belongs to another task's checkout.
     #[error("{0} is the worktree of a session: open its project")]
     TaskWorktree(std::path::PathBuf),
+    /// The repository was previously run in place and cannot be adopted as a project.
     #[error("{0}: a session worked in place there, its git repository is not taken up")]
     WorkedInPlace(std::path::PathBuf),
+    /// A Git configuration include could not be safely held read-only for a confined session.
     #[error("the git configuration of {1} includes {0}, which a session confined to this folder could write (file missing, reached through a link of the folder, or unreadable configuration), and git would run it for another session. Create this file, remove the include, or open the session with full access")]
     UnholdableInclude(std::path::PathBuf, std::path::PathBuf),
+    /// Session history or current placement prevented reopening the task.
     #[error("task not reopened: {0}")]
     Reopen(String),
     /// The project's folder, or the worktree of the task, deleted or moved
     /// since the task began: said as such, never as git's "cannot change to".
     #[error("{}: the session cannot go on, its messages stay readable", super::placement::missing(.0))]
     FolderGone(std::path::PathBuf),
+    /// The task changes could not be applied to the project checkout.
     #[error("changes not applied: {0}")]
     Apply(String),
+    /// The worker plan could not be declared, scheduled or combined.
     #[error("plan: {0}")]
     Plan(String),
+    /// Task mail could not be validated, delivered or read.
     #[error("mail: {0}")]
     Mail(String),
+    /// The requested goal operation could not be applied.
     #[error("goal: {0}")]
     Goal(String),
+    /// The requested change could not be published to the project's remote.
     #[error("publish refused: {0}")]
     Publish(String),
+    /// The requested operation must wait for the numbered turn to finish.
     #[error("turn {0} of this task is not finished (or orcharness stopped during that turn: reopen the session first): nothing is done during a turn")]
     TurnRunning(u32),
+    /// The requested checkpoint does not belong to this task's known history.
     #[error("{0}")]
     UnknownCheckpoint(String),
+    /// The task state could not be restored to the requested checkpoint.
     #[error("cannot go back to the checkpoint: {0}")]
     Restore(String),
+    /// The task could not be forked from the selected state.
     #[error("cannot fork: {0}")]
     Fork(String),
+    /// Required session metadata was invalid or missing.
     #[error("{0}")]
     SessionMetadata(String),
+    /// Task changes could not be replayed onto the current project tree.
     #[error("cannot replay on the project: {0}")]
     Rebase(String),
+    /// The applicable project or user rules could not be read.
     #[error(transparent)]
     Rules(#[from] super::rules::RulesError),
+    /// A project trust declaration or decision could not be processed.
     #[error("project trust: {0}")]
     Trust(String),
+    /// MCP configuration, connection or another server operation failed.
     #[error("MCP servers: {0}")]
     Mcp(String),
+    /// A selected orchestration system could not be applied.
     #[error("orchestration system: {0}")]
     System(String),
+    /// The task's managed Python environment could not be prepared.
     #[error("kernel Python environment: {0}")]
     PythonEnv(String),
+    /// A task transcript could not be read or written.
     #[error(transparent)]
     Transcript(#[from] orcharness_kernel_store::transcript::TranscriptError),
+    /// A filesystem operation on harness data failed.
     #[error("data folder: {0}")]
     Io(#[from] std::io::Error),
 }
 
+/// Configuration shared by tasks running in one harness.
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
+    /// Directory containing the journal, task checkouts and managed runtimes.
     pub data_dir: PathBuf,
     /// `None`: discovered with `kernel::find_python`.
     pub python: Option<PathBuf>,
+    /// Default permission rules and protected paths for tasks.
     pub policy: Policy,
+    /// Default wall time allowed for a Python cell.
     pub exec_timeout: Duration,
     /// Memory of each kernel and its processes (DEV-ESC-87): by default half the
     /// machine's, between 2 and 32 GiB ([`orcharness_kernel_python::KernelLimits::resolve`]).
@@ -194,7 +233,9 @@ pub struct HarnessConfig {
     /// The machine's vault, where the secret broker reads identities' credentials
     /// (flag `secrets.broker`); `None`: every `orcharness.service` call is refused.
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
+    /// Optional host-provided URL fetch implementation for the kernel web helper.
     pub web_fetch: Option<super::web::Fetch>,
+    /// Optional web search implementation used when no native engine search is available.
     pub web_search_fallback: Option<super::web::SearchFallback>,
     /// Removes secret-bearing native sessions from an engine's shared store.
     pub native_session_cleanup: Option<super::resume::NativeSessionCleanup>,
@@ -210,7 +251,10 @@ pub enum LimitCheckpoint {
     Pending,
     /// Made, as at any end of turn; a background command still running may change files
     /// after it (`kernel.jobs`, which outlive the turn).
-    Created { jobs_running: bool },
+    Created {
+        /// Whether a background job was still active after the checkpoint.
+        jobs_running: bool,
+    },
     /// Skipped: the native engine did not confirm its own tools stopped.
     Unconfirmed,
     /// Tried and failed.
@@ -293,6 +337,7 @@ pub fn toolchain(dir: &Path, data_dir: &Path) -> Result<PathBuf, String> {
 }
 
 impl HarnessConfig {
+    /// Builds default harness settings rooted at the supplied data directory.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -339,11 +384,15 @@ impl HarnessConfig {
     }
 }
 
+/// Resolved interpreter, sandbox and data directory reported by the harness.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessStatus {
+    /// Selected Python executable, when one was discovered.
     pub python: Option<String>,
+    /// Name of the active sandbox backend, if available.
     pub sandbox: Option<&'static str>,
+    /// Display path of the harness data directory.
     pub data_dir: String,
 }
 

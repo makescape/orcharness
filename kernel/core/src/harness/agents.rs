@@ -80,6 +80,7 @@ pub trait AgentSource: Send + Sync {
     }
 }
 
+/// Shared wall-clock and task-stop bound for an auxiliary agent operation.
 #[derive(Clone)]
 pub struct AgentDeadline {
     pub(crate) at: Instant,
@@ -87,6 +88,7 @@ pub struct AgentDeadline {
 }
 
 impl AgentDeadline {
+    /// Creates a deadline relative to now and attaches the supplied stop control.
     pub fn with_timeout(timeout: Duration, turn: super::TurnControl) -> Self {
         Self {
             at: Instant::now() + timeout,
@@ -94,6 +96,7 @@ impl AgentDeadline {
         }
     }
 
+    /// Returns the remaining duration or the stop or timeout reason.
     pub fn remaining(&self) -> Result<Duration, String> {
         if let Some(reason) = self.turn.stopped() {
             return Err(reason);

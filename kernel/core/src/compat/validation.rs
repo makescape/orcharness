@@ -10,17 +10,23 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// Name of the local store for successful adapter contract results.
 pub const FILE: &str = "compat-validations.json";
+/// Maximum size of the validation store the reader accepts, in bytes.
 pub const MAX_BYTES: u64 = 32 * 1024;
 
 /// A result is valid only for this adapter's source and this platform.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Validation {
+    /// Adapter identifier whose contract passed.
     #[serde(default = "legacy_codex")]
     pub engine: String,
+    /// Engine version reported during that contract run.
     pub version: String,
+    /// Digest binding the result to the tested adapter sources.
     pub contract: String,
+    /// Architecture and operating system on which the contract ran.
     pub platform: String,
 }
 
@@ -28,6 +34,7 @@ fn legacy_codex() -> String {
     "codex".into()
 }
 
+/// Local platform identifier used to key contract results.
 pub fn platform() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
@@ -91,9 +98,13 @@ pub(super) fn supports(
 /// sources a result of it holds for. Declared by each engine crate (`CONTRACT`), so that
 /// orcharness-kernel-host and the CLI compute the same digest.
 pub struct Contract {
+    /// Cargo package that owns the adapter's contract test.
     pub package: &'static str,
+    /// Integration test target used when validating the adapter.
     pub suite: &'static str,
+    /// Environment variable supplying the version expected by the suite.
     pub version_env: &'static str,
+    /// Named source bytes used to compute this contract's digest.
     pub sources: &'static [(&'static str, &'static [u8])],
     /// Cargo features of `package` the suite needs ([`Self::with_features`]); none by default.
     pub features: &'static [&'static str],
@@ -112,6 +123,7 @@ macro_rules! contract_source {
 }
 
 impl Contract {
+    /// Defines an adapter contract, initially without feature overrides.
     pub const fn new(
         package: &'static str,
         suite: &'static str,

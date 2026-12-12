@@ -11,35 +11,51 @@ use serde_json::json;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewTrigger {
+    /// Request review for every candidate the verification loop considers.
     Always,
+    /// Request review when a verification check fails.
     #[default]
     OnFailure,
+    /// Leave review to an explicit request.
     Manual,
 }
 
+/// Selection of the independent reviewer that evaluates the candidate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reviewer {
+    /// Use the task's own engine and model in an auxiliary session.
     #[default]
     Inherit,
+    /// Use a specific engine, with optional model and effort overrides.
     Engine {
+        /// Engine registry ID to use for review.
         engine: String,
+        /// Optional model for this reviewer.
         #[serde(default)]
         model: Option<String>,
+        /// Optional reasoning effort for this reviewer.
         #[serde(default)]
         effort: Option<String>,
     },
+    /// Use a named agent declaration as the reviewer.
     Agent {
+        /// Declared agent name, resolved in the task context.
         name: String,
     },
 }
 
+/// Settings controlling when to ask for review and how much work it may do.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReviewConfig {
+    /// Condition under which the verification loop asks for review.
     pub trigger: ReviewTrigger,
+    /// Source of the reviewer's engine and instructions.
     pub reviewer: Reviewer,
+    /// Additional instructions sent to the reviewer.
     pub instructions: String,
+    /// Maximum number of correction attempts for one turn.
     pub max_corrections: u8,
     /// Kernel cells of one review (default 24). With 8, on Terminal-Bench (21/11/2026) most
     /// reviewers were stopped before running the work and approved it from reading alone.
@@ -62,6 +78,7 @@ impl Default for ReviewConfig {
 }
 
 impl ReviewConfig {
+    /// Checks reviewer selectors and the configured bounds before the runtime uses them.
     pub fn validate(&self) -> Result<(), EngineError> {
         let text = |s: &str| !s.trim().is_empty() && s.len() <= 256;
         let reviewer_valid = match &self.reviewer {

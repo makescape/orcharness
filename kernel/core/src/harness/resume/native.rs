@@ -15,6 +15,7 @@ pub type NativeSessionCleanup = fn(&Path, &str, &BTreeSet<&str>) -> Result<(), S
 /// The session a task last ran in on one engine, as the journal names it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeSession {
+    /// Provider session ID needed to resume the conversation.
     pub id: String,
     /// The most its usage said that session cost (`sessionUsd` of an ACP agent,
     /// `sessionCostUsd` of Claude Code, in `engine.<id>.usage`).

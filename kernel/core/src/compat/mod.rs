@@ -57,6 +57,7 @@ impl Status {
         }
     }
 
+    /// Stable status string used in manifests and compatibility responses.
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Supported => "supported",
@@ -72,17 +73,23 @@ impl Status {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compatibility {
+    /// Compatibility judgment for the chosen engine and version.
     pub status: Status,
     /// Said to the user, in French; `None` for a supported version.
     pub message: Option<String>,
+    /// Exact engine version recommended by the applicable policy, if given.
     pub recommended_version: Option<String>,
+    /// Engine version range recommended by the applicable policy, if given.
     pub recommended_range: Option<String>,
 }
 
+/// Compatibility rule for one range of engine versions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RangeStatus {
+    /// Semantic-version range matched against the observed engine version.
     pub range: String,
+    /// Status applied if this entry is the first matching range.
     pub status: Status,
 }
 
@@ -94,21 +101,26 @@ pub struct Policy {
     pub engine: String,
     /// The orcharness versions it is for.
     pub orcharness_range: String,
+    /// Engine version range the policy recommends for installations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_range: Option<String>,
+    /// Specific engine version the policy recommends for installations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_version: Option<String>,
     /// The first range holding a version gives its status.
     pub ranges: Vec<RangeStatus>,
 }
 
+/// Versioned compatibility rules distributed for the supported adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     /// Its revision: a manifest of a lower one never replaces a higher one.
     pub version: u64,
+    /// Optional publication date carried by the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Engine policies consulted to classify installed versions.
     #[serde(default)]
     pub compatibility: Vec<Policy>,
     /// Populated only from local contract results, never deserialized from a remote manifest.
@@ -297,6 +309,7 @@ impl Policy {
 /// as the app would.
 #[derive(Debug, Clone)]
 pub struct Offline {
+    /// Effective manifest assembled from the offline inputs.
     pub manifest: Manifest,
     /// What was found and ignored, in French: said on stderr and in the journal.
     pub ignored: Vec<String>,
