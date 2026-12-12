@@ -143,30 +143,46 @@ on their own login, by design, as Codex's renewal always was:
 Everything else stays in the sandbox: from the CLI binary, the status reads of orcharness's own accounts and Codex's
 app-server for its own home, its sign-in included (Linux and macOS); and every engine.
 
-**ChatGPT's sign-in, by entry point** (02/12/2026):
+**ChatGPT sign-in** (DEV-TOAUTH-6, 11/12/2026)
+
+Orcharness uses the [Codex CLI path in T3 Code](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/CodexCliAuth.ts).
+The official [app-server account methods](https://developers.openai.com/codex/app-server/)
+already own the browser callback, device authorization and token exchange. This keeps
+one credential owner per account and avoids implementing a second OAuth client.
+Claude Code likewise handles its own login, with a final `auth status` check.
 - `orcharness-kernel login --engine codex` (CLI binary): app-server under the engine profile on Linux and macOS (flag
   `engine.sandbox`, on by default), without one on Windows. By device code on Linux (`auth::DEVICE_CODE_ONLY`), where the profile listens on no port so the
   browser's localhost callback never comes back, and wherever `--device` is given; elsewhere the browser and its
   localhost callback. The URL and code are printed.
-- `harness_login` (RPC, `accounts::login_chatgpt` in `orcharness-kernel-host`): app-server without an engine profile on every
-  platform (above). By device code on Linux too, the same rule (before 02/12/2026 it used the browser and its localhost
-  callback there); elsewhere the browser and its localhost callback. The URL and the code to type are read with
+- A local daemon advertises `loginMethods: ["browser", "device"]` for Codex in `harness_engines`.
+  `harness_login` accepts `provider: "chatgpt"`, an optional `account` and an optional
+  `loginMethod`. An explicit browser flow uses the official helper on that machine,
+  including Linux. The device flow opens no browser. Omitting the method preserves
+  the platform default (device on Linux, browser elsewhere). The SSH server only
+  accepts explicit `device` for ChatGPT. The URL and the code to type are read with
   `harness_login_device_code` (same params as `harness_login_url`: `provider`, optional `account`), which answers `null`
   until app-server gave them, then `{ "url": "...", "code": "..." }` until ChatGPT authorizes the sign-in
   (`account/login/completed`): the code and the link are spent then and both reads answer `null`, while the account
   stays reserved for the checks that follow. `harness_login_url` keeps answering the bare URL, the device code's one
-  included. Outside Linux `harness_login_device_code` stays `null`. **Client prerequisite**: a client must call
-  `harness_login_device_code` and show the code; one that reads only `harness_login_url` (any protocol 2 client
-  written before 02/12/2026) shows the verification page without its code and cannot finish a Linux sign-in. No client
-  in this repository calls it; orcli and the desktop app have to.
+  included. Both reads project one prompt. Cancellation clears it immediately.
+  A successful notification must carry the active login ID. A final `account/read`
+  must confirm a ChatGPT account before the client sees a successful sign-in.
 
-**Where Codex keeps a orcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
+**Where Codex keeps an Orcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
 on Linux and Windows, `auth.json` in the account's `CODEX_HOME` (a folder private to the user); `keyring` on macOS. The
 sandboxed app-server that runs the turns reaches no system keyring on Linux (the engine profile grants neither the D-Bus
 session bus nor `/run/user`; measured by a review with Codex 0.171.0 under `--landlock-only`: `login status` failed
 with `failed to load CLI auth from keyring … Operation not permitted`, and reached `Not logged in` with `file`) nor on
 Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier build left in the keyring is not
 migrated, since the sandbox could never use it; sign that account in again.
+
+On file-backed ChatGPT accounts the CLI owns the private credential file. The daemon
+checks the file after sign-in and restricts it to the user (0600 on Unix). The Kernel
+turn uses a separate `engine/` home with ephemeral credentials. Only the access token
+and account ID cross the app-server connection. The refresh token stays with Codex in
+the parent home, outside the turn's grants. The official CLI refresh runs on the host.
+Orcharness serializes refreshes across processes, rechecks the credential after locking
+and refuses a different account. This lock coordinates Orcharness callers only.
 Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
 the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
 `orcharness-kernel login` alone says "Already logged in to ChatGPT through the Codex CLI". To get A back, sign the managed account

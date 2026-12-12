@@ -164,6 +164,15 @@ impl HarnessHost {
         let provider = self::provider(provider)?;
         refuse_borrowed(account)?;
         let _held = self.reserve(provider, account, AccountOp::SignOut)?;
+        if let Some(engine) = EngineChoice::of_provider(provider) {
+            if self.sessions()?.values().any(|session| {
+                let view = session.view();
+                works_on(&view, engine, account)
+                    && matches!(view.state, TaskState::Starting | TaskState::Running)
+            }) {
+                return Err("Wait for the current turn to finish before signing out".into());
+            }
+        }
         sign_out(provider, &ready.data_dir)
     }
 
@@ -177,25 +186,46 @@ impl HarnessHost {
         email: Option<&str>,
         on_url: impl Fn(&str) + Send + 'static,
     ) -> Result<LoginEnd, String> {
+        self.login_with_method(provider, account, email, None, on_url)
+    }
+
+    pub(crate) fn login_with_method(
+        &self,
+        provider: &str,
+        account: &AccountId,
+        email: Option<&str>,
+        method: Option<orcharness_rpc::accounts::LoginMethod>,
+        on_url: impl Fn(&str) + Send + 'static,
+    ) -> Result<LoginEnd, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let provider = self::provider(provider)?;
         refuse_borrowed(account)?;
-        let (login, codes) = accounts::Login::new();
+        if method.is_some() && provider != "chatgpt" {
+            return Err("loginMethod is only available for ChatGPT".into());
+        }
+        let (mut login, codes) = accounts::Login::new();
+        login.method = method;
         let login = Arc::new(login);
         let _held = self.reserve_sign_in(provider, account, &login)?;
-        let seen = Arc::clone(&login);
-        let on_url = move |url: &str| {
-            seen.set_url(url);
-            on_url(url);
-        };
         let run = || {
             orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
             if provider == "chatgpt" {
                 accounts::login_chatgpt(&ready.data_dir, account, &login, on_url)
                     .map(|()| LoginEnd::Connected)
             } else {
-                accounts::login_claude(&ready.data_dir, account, email, &login, &codes, on_url)
+                let seen = Arc::clone(&login);
+                accounts::login_claude(
+                    &ready.data_dir,
+                    account,
+                    email,
+                    &login,
+                    &codes,
+                    move |url| {
+                        seen.set_url(url);
+                        on_url(url);
+                    },
+                )
             }
         };
         #[cfg(test)]
@@ -205,6 +235,7 @@ impl HarnessHost {
         };
         #[cfg(not(test))]
         let result = run();
+        login.clear_prompt();
         // ChatGPT's sign-in has no cancel of its own: a cancelled one ends in some error.
         let end = match result {
             Err(_) if login.is_cancelled() => Ok(LoginEnd::Cancelled),

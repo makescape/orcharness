@@ -283,6 +283,7 @@ impl CodexEngine {
         search: Option<WebSearchSandbox>,
     ) -> Result<Self, EngineError> {
         orcharness_kernel_sandbox::require().map_err(err)?;
+        let config = config.for_turn().map_err(err)?;
         // Its turn timeout is then the sub-call's own deadline: activity never extends it.
         let activity_window = match deadline {
             Some(_) => Duration::ZERO,
@@ -641,8 +642,20 @@ impl CodexEngine {
             Message::Request { id, method, .. }
                 if method == "account/chatgptAuthTokens/refresh" =>
             {
-                match self.config.renew_cli_login() {
-                    Ok(login) => self.server.respond(&id, login.refreshed()),
+                let refreshed = self
+                    .server
+                    .borrowed_login
+                    .as_ref()
+                    .ok_or_else(|| "No external Codex login to renew".to_owned())
+                    .and_then(|previous| {
+                        self.config.renew_for(previous).map_err(|e| e.to_string())
+                    });
+                match refreshed {
+                    Ok(login) => {
+                        let reply = login.refreshed();
+                        self.server.borrowed_login = Some(login);
+                        self.server.respond(&id, reply)
+                    }
                     Err(e) => self.server.respond_error(&id, -32000, &e.to_string()),
                 }
                 .map_err(err)?;

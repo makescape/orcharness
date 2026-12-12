@@ -29,15 +29,21 @@ pub fn login_chatgpt(
     login: &Login,
     on_url: impl Fn(&str) + Send + 'static,
 ) -> Result<(), String> {
-    let mut server = own(data_dir, account)?
-        .connect()
-        .map_err(|e| e.to_string())?;
-    sign_in(&mut server, login, on_url)
+    let config = own(data_dir, account)?;
+    let mut server = config.connect().map_err(|e| e.to_string())?;
+    sign_in(&mut server, login, on_url)?;
+    if config.credentials_store.as_deref() == Some("file") {
+        let file = config.codex_home.join("auth.json");
+        if !file.symlink_metadata().is_ok_and(|info| info.is_file()) {
+            return Err("Codex did not persist its sign-in in the account directory".into());
+        }
+        orcharness_kernel_platform::restrict_file(&file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
-/// By device code on Linux (`auth::DEVICE_CODE_ONLY`): its URL and code wait in `login`
-/// for the window (`harness_login_device_code`) until ChatGPT authorizes it, the URL
-/// also goes to `on_url`. Elsewhere the browser opens and hands the login back on localhost.
+/// The daemon's sign-in helper runs outside the engine profile. A local client
+/// can request a loopback callback even on Linux, or use a code on any device.
 fn sign_in(server: &mut AppServer, login: &Login, on_url: impl Fn(&str)) -> Result<(), String> {
     if auth::account(server)
         .map_err(|e| e.to_string())?
@@ -47,15 +53,17 @@ fn sign_in(server: &mut AppServer, login: &Login, on_url: impl Fn(&str)) -> Resu
     }
     auth::login_cancellable(
         server,
-        auth::DEVICE_CODE_ONLY,
+        login.method.map_or(auth::DEVICE_CODE_ONLY, |method| {
+            method == orcharness_rpc::accounts::LoginMethod::Device
+        }),
         auth::LOGIN_TIMEOUT,
         &login.cancelled,
         |prompt| match prompt {
             auth::LoginPrompt::Browser { url } => {
+                login.set_url(url);
                 on_url(url);
                 let _ = orcharness_kernel_platform::open_https(url);
             }
-            // The code first: a window that sees the URL finds its code too.
             auth::LoginPrompt::DeviceCode { url, code } => {
                 login.set_device_code(url, code);
                 on_url(url);
@@ -144,6 +152,44 @@ mod tests {
 
     const URL: &str = "https://auth.openai.com/codex/device";
 
+    fn fake(script: &str) -> Option<AppServer> {
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip("the fake app-server requires Python 3");
+            return None;
+        };
+        let mut command = std::process::Command::new(python);
+        command.args(["-c", script]);
+        Some(AppServer::spawn(command).unwrap())
+    }
+
+    #[test]
+    fn a_completed_login_requires_the_requested_chatgpt_account() {
+        let Some(mut server) = fake(&FAKE.replace("signed_in = True", "signed_in = False")) else {
+            return;
+        };
+        let (login, _) = Login::new();
+        assert!(sign_in(&mut server, &login, |_| {}).is_err());
+        assert!(login.device_code().is_none());
+    }
+
+    #[test]
+    fn an_unrelated_completion_cannot_finish_the_chatgpt_login() {
+        let Some(mut server) = fake(&FAKE.replace("signed_in = True", r#"send({"method":"account/login/completed", "params":{"loginId":None, "success":False}})
+        signed_in = True"#)) else {return};
+        let (login, _) = Login::new();
+        sign_in(&mut server, &login, |_| {}).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_device_prompt_never_reaches_diagnostics() {
+        let Some(mut server) = fake(&FAKE.replace("verificationUrl", "missing")) else {
+            return;
+        };
+        let (login, _) = Login::new();
+        let error = sign_in(&mut server, &login, |_| panic!("unexpected prompt")).unwrap_err();
+        assert!(!error.contains("ABCD-1234") && !error.contains(URL));
+    }
+
     /// app-server as the sign-in sees it: signed out until a login by device code
     /// completes; any other request is refused, a browser login included.
     const FAKE: &str = r#"
@@ -172,20 +218,11 @@ for line in sys.stdin:
     /// authorizes it: then the code and the link are spent and read nothing.
     #[test]
     fn a_linux_sign_in_asks_for_a_device_code_and_keeps_it_for_the_window() {
-        let Some(python) = orcharness_kernel_python::find_python() else {
-            orcharness_kernel_sandbox::testing::skip(
-                "the fake app-server is a Python 3 script, not found here",
-            );
-            return;
-        };
-        let mut command = std::process::Command::new(python);
-        command.args(["-c", FAKE]);
-        let mut server = AppServer::spawn(command).unwrap();
+        let Some(mut server) = fake(FAKE) else { return };
         let (login, _codes) = Login::new();
         let seen = Mutex::new(Vec::new());
-        // As `HarnessHost::login` hands it: the link kept for `harness_login_url`.
         sign_in(&mut server, &login, |url| {
-            login.set_url(url);
+            assert_eq!(login.url().as_deref(), Some(url));
             seen.lock()
                 .unwrap()
                 .push((url.to_owned(), login.device_code()))

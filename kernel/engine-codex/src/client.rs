@@ -74,7 +74,7 @@ pub struct AppServer {
     stderr_done: Arc<AtomicBool>,
     closed: Option<String>,
     /// Signed in with the login of the Codex CLI, see `auth::borrow_cli_login`.
-    pub(crate) borrowed_login: bool,
+    pub(crate) borrowed_login: Option<crate::auth::CliLogin>,
 }
 
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
@@ -194,7 +194,7 @@ impl AppServer {
             stderr,
             stderr_done,
             closed: None,
-            borrowed_login: false,
+            borrowed_login: None,
         })
     }
 
@@ -248,7 +248,7 @@ impl AppServer {
     }
 
     pub fn borrows_cli_login(&self) -> bool {
-        self.borrowed_login
+        self.borrowed_login.is_some()
     }
 
     pub fn stderr_tail(&self) -> String {

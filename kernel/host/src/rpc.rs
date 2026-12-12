@@ -1155,8 +1155,7 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         "harness_install_codex" => json(host.install_codex(|_, _| {})?),
         "harness_install_cancel" => json(host.cancel_install()?),
         // The login stays on the machine: the window relays its link and its code.
-        // ChatGPT answers on the machine's localhost, out of the window's reach, except
-        // by device code on Linux, whose URL and code the window reads.
+        // A remote machine may only use ChatGPT's explicit device code flow.
         "harness_login" => {
             #[derive(Deserialize)]
             struct Call {
@@ -1164,15 +1163,27 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 provider: Provider,
                 #[serde(default)]
                 email: Option<String>,
+                #[serde(rename = "loginMethod")]
+                login_method: Option<orcharness_rpc::accounts::LoginMethod>,
             }
             let call: Call = args(params)?;
-            // `orcharness-kerneld` runs on this machine: ChatGPT's localhost is the window's.
-            if REMOTE && call.provider.provider != "claude" {
-                return Err("only Claude signs in from the app on a remote machine".into());
+            if REMOTE
+                && call.provider.provider != "claude"
+                && call.login_method != Some(orcharness_rpc::accounts::LoginMethod::Device)
+            {
+                return Err(
+                    "only Claude or ChatGPT with a device code can sign in remotely".into(),
+                );
             }
             let email = email(call.email.as_deref())?;
             let account = call.provider.account()?;
-            json(host.login(&call.provider.provider, &account, email.as_deref(), |_| {})?)
+            json(host.login_with_method(
+                &call.provider.provider,
+                &account,
+                email.as_deref(),
+                call.login_method,
+                |_| {},
+            )?)
         }
         "harness_login_url" => {
             let call: Provider = args(params)?;
@@ -3727,9 +3738,41 @@ Body.
             .any(|event| event.kind == "worker.stopped"));
     }
 
-    /// A ChatGPT sign-in by device code on the local daemon: the window reads its URL
+    #[test]
+    fn codex_login_methods_are_explicit_and_never_accepted_for_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let engines = dispatch(&host, "harness_engines", Value::Null).unwrap();
+        let codex = engines
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "codex")
+            .unwrap();
+        assert_eq!(
+            codex["loginMethods"],
+            if REMOTE {
+                json!(["device"])
+            } else {
+                json!(["browser", "device"])
+            }
+        );
+        for (provider, method) in [("chatgpt", "unknown"), ("claude", "device")] {
+            assert!(dispatch(
+                &host,
+                "harness_login",
+                json!({
+                    "provider":provider,"loginMethod":method
+                })
+            )
+            .is_err());
+        }
+        assert_eq!(host.provider_busy("chatgpt"), Ok(false));
+        assert_eq!(host.provider_busy("claude"), Ok(false));
+    }
+
+    /// A ChatGPT sign-in by device code: the window reads its URL
     /// and code while it waits, and `harness_login_url` keeps answering the bare URL.
-    #[cfg(not(feature = "server"))]
     #[test]
     fn a_device_code_sign_in_reaches_the_window_and_the_url_keeps_its_shape() {
         use std::time::{Duration, Instant};
@@ -3737,21 +3780,24 @@ Body.
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().join("data"));
         *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|_, login| {
+            assert_eq!(
+                login.method,
+                Some(orcharness_rpc::accounts::LoginMethod::Device)
+            );
             login.set_device_code(URL, "ABCD-1234");
-            login.set_url(URL);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !login.is_cancelled() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
             }
             Ok(crate::accounts::LoginEnd::Cancelled)
         });
-        let chatgpt = json!({ "provider": "chatgpt" });
+        let chatgpt = json!({ "provider": "chatgpt", "loginMethod":"device" });
         let read = |method| dispatch(&host, method, chatgpt.clone()).unwrap();
         assert_eq!(read("harness_login_device_code"), Value::Null);
         std::thread::scope(|scope| {
             let login = scope.spawn(|| dispatch(&host, "harness_login", chatgpt.clone()));
             let deadline = Instant::now() + Duration::from_secs(5);
-            // The runner sets the code, then the link: both, before either is read.
+            // Both reads use the same published prompt.
             while read("harness_login_device_code").is_null() || read("harness_login_url").is_null()
             {
                 assert!(
@@ -3772,16 +3818,19 @@ Body.
         assert_eq!(read("harness_login_url"), Value::Null);
     }
 
-    /// The SSH server never signs ChatGPT in (its localhost is not the window's): refused
-    /// before any sign-in starts, so no device code is ever there to read.
+    /// A callback on a remote server cannot reach the local browser.
     #[cfg(feature = "server")]
     #[test]
-    fn the_ssh_server_refuses_a_chatgpt_sign_in_and_has_no_device_code() {
+    fn the_ssh_server_requires_explicit_device_login_for_chatgpt() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().join("data"));
         let chatgpt = json!({ "provider": "chatgpt" });
         let error = dispatch(&host, "harness_login", chatgpt.clone()).unwrap_err();
         assert!(error.contains("only Claude"), "{error}");
+        let browser = json!({"provider":"chatgpt","loginMethod":"browser"});
+        assert!(dispatch(&host, "harness_login", browser)
+            .unwrap_err()
+            .contains("device code"));
         assert_eq!(
             dispatch(&host, "harness_login_device_code", chatgpt).unwrap(),
             Value::Null

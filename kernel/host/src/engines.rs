@@ -495,6 +495,15 @@ impl Serialize for Entry {
         view.serialize_field("provider", self.provider)?;
         view.serialize_field("providerName", self.provider_name)?;
         view.serialize_field("accounts", &self.accounts.is_some())?;
+        if self.provider == "chatgpt" {
+            use orcharness_rpc::accounts::LoginMethod::{Browser, Device};
+            let methods: &[_] = if orcharness_kernel_sandbox::HOST_BUILD {
+                &[Device]
+            } else {
+                &[Browser, Device]
+            };
+            view.serialize_field("loginMethods", methods)?;
+        }
         view.serialize_field("modeNames", &ModeNames(self.mode_names))?;
         // An ACP agent is on trial: the window offers it under dev mode only.
         if self.native {
@@ -1541,6 +1550,11 @@ mod tests {
                   "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false,
                   "isolation": "kernel", "apiEndpoints": [], "terminalLogin": true },
         ]);
+        expected[0]["loginMethods"] = if orcharness_kernel_sandbox::HOST_BUILD {
+            json!(["device"])
+        } else {
+            json!(["browser", "device"])
+        };
         if cfg!(feature = "agy") {
             expected.as_array_mut().unwrap().push(json!(
                 { "id": "agy", "name": "Antigravity", "logo": "antigravity", "provider": "agy",

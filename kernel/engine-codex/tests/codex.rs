@@ -282,6 +282,37 @@ fn a_signed_in_home_never_touches_the_cli_login() {
 
 const GIVEN_TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.fake";
 
+#[test]
+fn a_managed_chatgpt_session_has_only_the_access_token_in_its_runtime_home() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    fake.config.credentials_store = Some("file".into());
+    let managed = fake.config.codex_home.clone();
+    orcharness_kernel_platform::private_dir(&managed).unwrap();
+    let path = managed.join("auth.json");
+    let original = serde_json::json!({"auth_mode":"chatgpt","tokens":{
+        "account_id":"managed", "access_token":GIVEN_TOKEN, "refresh_token":"unused-synthetic-refresh"
+    }}).to_string();
+    std::fs::write(&path, &original).unwrap();
+    fake.config.cli_home = Some(fake.dir.path().join("unrelated-user"));
+    let _engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    let start = &fake.log()[0];
+    let runtime = PathBuf::from(start["codex_home"].as_str().unwrap());
+    assert!(!path.starts_with(&runtime));
+    assert!(!runtime.join("auth.json").exists());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let params = &fake.received("account/login/start")["params"];
+    assert_eq!(params["type"], "chatgptAuthTokens");
+    assert_eq!(params["chatgptAccountId"], "managed");
+    assert!(params["accessToken"] == GIVEN_TOKEN);
+    assert!(!params.to_string().contains("unused-synthetic-refresh"));
+}
+
 fn given_login() -> auth::CliLogin {
     auth::CliLogin {
         access_token: GIVEN_TOKEN.into(),

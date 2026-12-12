@@ -1,7 +1,7 @@
 //! Several ChatGPT subscriptions, one `CODEX_HOME` each, as Claude has one
 //! `CLAUDE_CONFIG_DIR` per account. Codex keeps one login per home (the keychain
-//! item is named after it; `auth.json` inside on Windows), signed in and renewed by
-//! Codex itself in that home: orcharness only names the folders, never holds a token.
+//! item is named after it, or `auth.json` on Linux and Windows). Codex signs in
+//! and renews there. File-backed turns receive only the current access token.
 //!
 //! The account `default` is `codex-home`, as before, and keeps its fallback on the
 //! CLI's login when it has none of its own. The others live in `codex-accounts/<id>/`

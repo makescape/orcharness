@@ -182,6 +182,7 @@ fn contract() -> String {
     declare::<accounts::UsageWindow>(&cfg, &mut out);
     declare::<accounts::ConfiguredView>(&cfg, &mut out);
     declare::<accounts::LoginEnd>(&cfg, &mut out);
+    declare::<accounts::LoginMethod>(&cfg, &mut out);
     declare::<accounts::DeviceCode>(&cfg, &mut out);
     declare::<accounts::TerminalLogin>(&cfg, &mut out);
     declare::<accounts::InstallProgress>(&cfg, &mut out);

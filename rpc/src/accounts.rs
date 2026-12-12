@@ -41,7 +41,19 @@ pub enum LoginEnd {
     Cancelled,
 }
 
-/// A ChatGPT sign-in by device code (Linux): open `url` on any device and type `code`.
+/// An explicit ChatGPT sign-in method from the engine's `loginMethods` list.
+/// Omit `loginMethod` on `harness_login` for the daemon's platform default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum LoginMethod {
+    /// Ask the official CLI to handle its local browser callback.
+    Browser,
+    /// Display a link and a one-time code, including from another machine.
+    Device,
+}
+
+/// A ChatGPT sign-in by device code: open `url` on any device and type `code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DeviceCode {

@@ -222,12 +222,73 @@ fn engine_profile(
     writable: &[PathBuf],
 ) -> orcharness_kernel_sandbox::SandboxProfile {
     let install = engine_install(binary);
-    let mut profile = sandbox.profile(&install, writable);
-    if !orcharness_kernel_sandbox::is_script(binary) {
-        let support = orcharness_kernel_sandbox::program_support(&install);
-        profile.readable.retain(|root| !support.contains(root));
+    if orcharness_kernel_sandbox::is_script(binary) {
+        sandbox.profile(&install, writable)
+    } else {
+        sandbox.native_profile(&install, writable)
     }
-    profile
+}
+
+/// Serialize refresh across the CLI driver and the daemon, including a second
+/// session whose request was already on the way when the first token rotated.
+fn renew_once(
+    home: &Path,
+    previous: &auth::CliLogin,
+    timeout: Duration,
+    renew: impl FnOnce() -> Result<(), ClientError>,
+) -> Result<auth::CliLogin, ClientError> {
+    let setup = |text: &str| ClientError::Setup(std::io::Error::other(text.to_owned()));
+    // Lock the folder, not auth.json: Codex replaces that file by rename.
+    #[cfg(unix)]
+    let lock = std::fs::File::open(home).map_err(ClientError::Setup)?;
+    // Windows cannot lock a directory handle. One per-user gate protects all
+    // local CLI homes without writing a file inside the user's Codex settings.
+    #[cfg(windows)]
+    let lock = {
+        let parent = PathBuf::from(
+            std::env::var_os("LOCALAPPDATA")
+                .ok_or_else(|| setup("no local data directory for Codex refresh"))?,
+        )
+        .join("orcharness");
+        orcharness_kernel_platform::private_dir(&parent).map_err(ClientError::Setup)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(parent.join("codex-refresh.lock"))
+            .map_err(ClientError::Setup)?
+    };
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(setup("Codex sign-in refresh busy"))
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ClientError::Setup(error)),
+        }
+    }
+    let read = || {
+        let login =
+            auth::read_cli_login(home).ok_or_else(|| setup("Codex CLI login unreadable"))?;
+        if login.account_id != previous.account_id {
+            return Err(setup("Codex account changed: start a new session"));
+        }
+        Ok(login)
+    };
+    let current = read()?;
+    if current != *previous && !current.expires_within(Duration::ZERO) {
+        return Ok(current);
+    }
+    renew()?;
+    let renewed = read()?;
+    if renewed.expires_within(Duration::ZERO) {
+        return Err(setup("Codex CLI login expired: sign in again"));
+    }
+    Ok(renewed)
 }
 
 impl CodexConfig {
@@ -291,6 +352,44 @@ impl CodexConfig {
         self
     }
 
+    /// Only the short-lived sign-in helper uses the file-backed account home.
+    /// A turn has an independent writable directory and an in-memory login.
+    pub(crate) fn for_turn(mut self) -> std::io::Result<Self> {
+        if self.mode != Mode::Orcharness
+            || self.credentials_store.as_deref() != Some("file")
+            || self.gateway.is_some()
+            || !self.secret_env.is_empty()
+            || self.given_login.is_some()
+        {
+            return Ok(self);
+        }
+        let auth_file = self.codex_home.join("auth.json");
+        if auth_file.try_exists()? {
+            if !auth_file.symlink_metadata()?.is_file() {
+                return Err(std::io::Error::other(
+                    "Codex credentials must be a regular file",
+                ));
+            }
+            if auth::read_cli_login(&self.codex_home).is_none() {
+                return Err(std::io::Error::other(
+                    "Codex account unreadable: sign in again",
+                ));
+            }
+            self.cli_home = Some(self.codex_home.clone());
+        }
+        if self.cli_home.is_some() {
+            let runtime = self.codex_home.join("engine");
+            if runtime.is_symlink() {
+                return Err(std::io::Error::other(
+                    "Codex runtime directory cannot be a link",
+                ));
+            }
+            self.codex_home = runtime;
+            self.credentials_store = Some("ephemeral".into());
+        }
+        Ok(self)
+    }
+
     /// `codex --version`; `ClientError::Spawn` when Codex is not there.
     pub fn installed_version(&self) -> Result<Option<String>, ClientError> {
         let (program, leading) = self
@@ -316,7 +415,7 @@ impl CodexConfig {
     fn cli_login(&self) -> Option<auth::CliLogin> {
         let login = auth::read_cli_login(self.cli_home.as_deref()?)?;
         if login.expires_within(Duration::from_secs(5 * 60)) {
-            return self.renew_cli_login().ok();
+            return self.renew_for(&login).ok();
         }
         Some(login)
     }
@@ -324,6 +423,18 @@ impl CodexConfig {
     /// Asks Codex, outside the sandbox and in the CLI's own home, to refresh
     /// its login: a single-use refresh token must have a single user.
     pub fn renew_cli_login(&self) -> Result<auth::CliLogin, ClientError> {
+        let login = self
+            .cli_home
+            .as_deref()
+            .and_then(auth::read_cli_login)
+            .ok_or_else(|| ClientError::Setup(std::io::Error::other("no CLI login to renew")))?;
+        self.renew_for(&login)
+    }
+
+    pub(crate) fn renew_for(
+        &self,
+        previous: &auth::CliLogin,
+    ) -> Result<auth::CliLogin, ClientError> {
         let setup = |text: &str| ClientError::Setup(std::io::Error::other(text.to_owned()));
         if self.given_login.is_some() {
             return Err(setup(auth::GIVEN_LOGIN_EXPIRED));
@@ -332,14 +443,25 @@ impl CodexConfig {
             .cli_home
             .as_deref()
             .ok_or_else(|| setup("no CLI login to renew"))?;
+        renew_once(home, previous, self.request_timeout, || {
+            self.refresh_with_codex(home)
+        })
+    }
+
+    fn refresh_with_codex(&self, home: &Path) -> Result<(), ClientError> {
         let (program, leading) = self
             .program
             .split_first()
-            .ok_or_else(|| setup("programme codex vide"))?;
+            .ok_or_else(|| ClientError::Setup(std::io::Error::other("empty Codex program")))?;
         let mut command = Command::new(program);
         command
             .args(leading)
             .args(["app-server", "-c", "check_for_update_on_startup=false"]);
+        if self.credentials_store.as_deref() == Some("ephemeral")
+            && self.codex_home.parent() == Some(home)
+        {
+            command.args(["-c", "cli_auth_credentials_store=\"file\""]);
+        }
         withhold_inherited_identity(&mut command);
         command.env("CODEX_HOME", home);
         orcharness_kernel_core::engine_env::withhold(&mut command);
@@ -350,7 +472,7 @@ impl CodexConfig {
             json!({ "refreshToken": true }),
             self.request_timeout,
         )?;
-        auth::read_cli_login(home).ok_or_else(|| setup("Codex CLI login unreadable"))
+        Ok(())
     }
 
     /// `codex <subcommand…>` with this CODEX_HOME (0700), without configuration flags.
@@ -659,6 +781,46 @@ mod gateway_tests {
     /// OpenRouter as its documentation sets Codex up: the provider block in the
     /// instance's `config.toml`, the key in `OPENROUTER_API_KEY`, never in the file.
     #[test]
+    fn a_rotated_login_is_refreshed_once_and_never_switches_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let write = |token: &str, id: &str| {
+            std::fs::write(
+                &path,
+                json!({
+                    "auth_mode":"chatgpt", "tokens":{"access_token":token,"account_id":id}
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        write("old", "first");
+        let previous = auth::read_cli_login(dir.path()).unwrap();
+        let both_ready = std::sync::Barrier::new(2);
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let refresh = || {
+            both_ready.wait();
+            let result = renew_once(dir.path(), &previous, Duration::from_secs(5), || {
+                passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                write("renewed", "first");
+                Ok(())
+            })
+            .unwrap();
+            assert!(result.access_token == "renewed");
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(refresh);
+            refresh();
+        });
+        assert_eq!(passes.into_inner(), 1);
+        write("other", "second");
+        let refused = renew_once(dir.path(), &previous, Duration::from_secs(1), || {
+            panic!("wrong account")
+        });
+        assert!(refused.unwrap_err().to_string().contains("account changed"));
+    }
+
+    #[test]
     fn openrouter_is_set_in_the_home_and_its_key_only_in_the_environment() {
         std::env::set_var("OPENROUTER_API_KEY", "inherited-key");
         let dir = tempfile::tempdir().unwrap();
@@ -837,10 +999,27 @@ mod tests {
         }
     }
 
-    /// A Codex package chosen inside a global `node_modules` (`vendor/<target>/bin/codex`,
-    /// its manifest beside `bin`) is read whole, not as the program alone; a lone native
-    /// binary there (`~/outils/node_modules/.bin/codex`, copied) reads its own file only,
-    /// never the `node_modules` around it: checked on the profile's read roots.
+    /// The installation grants no root by itself beyond the native binary, but a
+    /// separately granted task directory stays readable if it is the same tree.
+    #[test]
+    fn a_native_codex_keeps_a_package_root_also_granted_by_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path())
+            .unwrap()
+            .join("node_modules");
+        let binary = root.join(".bin/codex");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"\x7fELF native").unwrap();
+        let sandbox = EngineSandbox {
+            readable: vec![root.clone()],
+            ..EngineSandbox::default()
+        };
+        assert!(engine_profile(&sandbox, &binary, &[])
+            .readable
+            .contains(&root));
+    }
+
+    /// Only the package or lone binary is granted by a native installation.
     #[test]
     fn a_native_codex_inside_node_modules_reads_its_package_or_its_file_only() {
         let dir = tempfile::tempdir().unwrap();
