@@ -161,6 +161,7 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     /// Cumulative wall time in milliseconds during which an inference or command
     /// in this attempt was active. Overlap counts once and idle waits count zero.
     /// The executor owns the clock and recovers its cumulative value on restart.
+    /// Return Some(0) before the first active interval. None requires a stop.
     fn active_ms(&self, _attempt: &MissionAttempt) -> Option<u64> {
         None
     }
@@ -842,7 +843,7 @@ impl Run {
             .ok_or_else(|| {
                 HarnessError::Plan("unknown or already answered mission question".into())
             })?;
-        if backend.active_ms(&trial.attempt).is_some_and(|active| {
+        if backend.active_ms(&trial.attempt).is_none_or(|active| {
             trial.active_ms.is_some_and(|previous| active < previous)
                 || active >= trial.attempt.ceiling.active_seconds.saturating_mul(1000)
         }) {
@@ -1953,7 +1954,11 @@ impl Harness {
             return Ok(false);
         }
         let Some(active_ms) = backend.active_ms(&trial.attempt) else {
-            return Ok(false);
+            if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                trial.hold("worker active time is unavailable");
+            }
+            self.persist_mission_run(coordinator, run)?;
+            return Ok(true);
         };
         let regressed = trial.active_ms.is_some_and(|previous| active_ms < previous);
         let changed = !regressed && trial.active_ms != Some(active_ms);

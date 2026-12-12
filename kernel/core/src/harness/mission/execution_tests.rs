@@ -115,6 +115,7 @@ struct Scripted {
     coordinator_usage_ready: AtomicBool,
     coordinator_cost: u64,
     activity_ms: AtomicU64,
+    clock_unavailable: AtomicBool,
     grace_deadlines: Mutex<Vec<i64>>,
     grace_pending: bool,
     capability_lost: AtomicBool,
@@ -511,8 +512,14 @@ impl MissionExecutor for Scripted {
     }
 
     fn active_ms(&self, attempt: &MissionAttempt) -> Option<u64> {
-        let amount = self.activity_ms.load(Ordering::Acquire);
-        (amount > 0 && attempt.node == "a").then_some(amount)
+        if self.clock_unavailable.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(if attempt.node == "a" {
+            self.activity_ms.load(Ordering::Acquire)
+        } else {
+            0
+        })
     }
 
     fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String> {
@@ -1899,6 +1906,46 @@ fn a_crash_after_freezing_keeps_the_stop_receipt_and_reconciles_the_same_checkpo
     assert_eq!(executor.calls("freeze"), ["a", "a", "b"]);
     assert_eq!(executor.calls("freeze_effect"), ["a", "b"]);
     assert_eq!(executor.calls("launch"), ["a", "b"]);
+}
+
+#[test]
+fn losing_the_active_clock_blocks_an_answer_and_holds_unknown_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ask: true,
+        activity_ms: AtomicU64::new(1_000),
+        no_usage: true,
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    harness.sweep_missions().unwrap();
+    let view = harness.mission_state("mission-test").unwrap();
+    let question = &view["execution"]["trials"][0]["phase"]["question"]["id"];
+    assert!(question.is_string());
+    executor.clock_unavailable.store(true, Ordering::Release);
+    let answer = serde_json::from_value(json!({
+        "operator":"fixture","revision":"fixture-revision","idempotencyKey":"unknown","action":"answer",
+        "questionId":question,"answer":"Use a neutral label",
+    })).unwrap();
+    assert!(harness.decide_mission("mission-test", answer).is_err());
+    harness.sweep_ready_missions().unwrap();
+    let view = harness.mission_state("mission-test").unwrap();
+    assert_eq!(view["state"], "held");
+    let trial = &view["execution"]["trials"][0];
+    assert_eq!(trial["active_ms"], 1_000);
+    assert_eq!(trial["proof"]["receipt"], "stop-a");
+    assert_eq!(
+        view["execution"]["ledger"]["reservations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(executor.calls("answer").is_empty());
+    assert_eq!(executor.calls("launch"), ["a"]);
 }
 
 #[test]

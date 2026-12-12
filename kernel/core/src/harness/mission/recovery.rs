@@ -159,6 +159,10 @@ impl MissionExecutor for RecoveryExecutor {
         self.scripted.poll(attempt)
     }
 
+    fn active_ms(&self, attempt: &MissionAttempt) -> Option<u64> {
+        self.scripted.active_ms(attempt)
+    }
+
     fn continue_attempt(
         &self,
         attempt: &MissionAttempt,
