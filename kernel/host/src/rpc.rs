@@ -993,14 +993,53 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
                     call.kind.as_deref(),
                 )?,
             };
-            json(
-                events
-                    .into_iter()
-                    .map(JournalEventView::from)
-                    .collect::<Vec<_>>(),
-            )
+            let mut rows: Vec<_> = events.into_iter().map(JournalEventView::from).collect();
+            if call.task_id.is_some() && call.kinds.is_some() {
+                grok_context_for_display(&mut rows, crate::accounts::grok::model_windows);
+            }
+            json(rows)
         }
         _ => Err("unknown method".into()),
+    }
+}
+
+/// A past task's latest Grok request may predate context reporting. The model
+/// picker requires sign-in, but a display estimate needs only local metadata.
+/// Join the two adjacent records in this task view, never edit the journal.
+fn grok_context_for_display(
+    rows: &mut [JournalEventView],
+    windows: impl FnOnce() -> std::collections::BTreeMap<String, u64>,
+) {
+    let Some(at) = rows.iter().position(|row| row.kind == "engine.grok.usage") else {
+        return;
+    };
+    let [report, budget, ..] = &mut rows[at..] else {
+        return;
+    };
+    let usage = &report.payload["usage"];
+    if !usage["contextWindow"].is_null()
+        || budget.kind != "budget.usage"
+        || budget.task_id != report.task_id
+        || budget.turn.is_none()
+        || budget.turn != report.turn
+        || budget.seq >= report.seq
+        || budget.payload["engine"] != "orcharness-grok"
+        || !usage["totalTokens"].is_u64()
+        || usage["totalTokens"] != budget.payload["added"]["tokens"]
+    {
+        return;
+    }
+    let Some([one]) = budget.payload["models"].as_array().map(Vec::as_slice) else {
+        return;
+    };
+    let Some(model) = one["model"].as_str() else {
+        return;
+    };
+    if !usage["model"].is_null() && usage["model"] != model {
+        return;
+    }
+    if let Some(window) = windows().get(model) {
+        report.payload["usage"]["contextWindow"] = Value::from(*window);
     }
 }
 
@@ -1730,6 +1769,66 @@ fn route(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grok_history_can_show_its_catalog_estimate_without_a_connected_model_picker() {
+        let rows = || {
+            let row = |seq, kind: &str, payload| JournalEventView {
+                seq,
+                ts_ms: 0,
+                task_id: "desk-grok".into(),
+                turn: Some(2),
+                kind: kind.into(),
+                payload,
+            };
+            [
+                row(
+                    316,
+                    "engine.grok.usage",
+                    json!({"usage":{"totalTokens":7038,"inputTokens":7003}}),
+                ),
+                row(
+                    315,
+                    "budget.usage",
+                    json!({"engine":"orcharness-grok","tokens":99123,
+                    "added":{"tokens":7038},"models":[{"model":"grok-4.7-build-fast"}]}),
+                ),
+            ]
+        };
+        let catalog = || {
+            std::collections::BTreeMap::from([
+                ("grok-4.7".to_owned(), 500000),
+                ("grok-4.7-build-fast".to_owned(), 256000),
+            ])
+        };
+        let mut history = rows();
+        grok_context_for_display(&mut history, catalog);
+        assert_eq!(history[0].payload["usage"]["contextWindow"], 256000);
+        assert_eq!(history[0].payload["usage"]["totalTokens"], 7038);
+        assert_eq!(history[1].payload, rows()[1].payload);
+        grok_context_for_display(&mut history, || panic!("never replace a recorded window"));
+        let mut missing = rows();
+        grok_context_for_display(&mut missing, Default::default);
+        assert!(missing[0].payload["usage"]["contextWindow"].is_null());
+        for case in 0..8 {
+            let mut pair = rows();
+            match case {
+                0 => pair[1].turn = Some(1),
+                1 => pair[1].task_id = "another".into(),
+                2 => pair[1].payload["engine"] = json!("orcharness-openrouter"),
+                3 => pair[1].payload["added"]["tokens"] = json!(42),
+                4 => pair[1].payload["models"] = json!([{"model":"grok-4.7"},{"model":"other"}]),
+                5 => pair[1].kind = "turn.started".into(),
+                6 => pair[0].kind = "engine.openrouter.usage".into(),
+                _ => pair[0].payload["usage"]["model"] = json!("another"),
+            }
+            grok_context_for_display(&mut pair, catalog);
+            assert!(
+                pair[0].payload["usage"]["contextWindow"].is_null(),
+                "case {case}"
+            );
+        }
+    }
 
     #[cfg(feature = "orchestration")]
     #[test]

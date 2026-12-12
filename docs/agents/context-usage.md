@@ -16,6 +16,13 @@ Missing or inconsistent metadata leaves the window unknown. No catalog lookup st
 model turn. OpenRouter uses `context_length` and compatible endpoints use the declared
 `contextTokens` when present. These values only affect reporting.
 
+A task-scoped, multi-kind `harness_journal` view can fill the latest Grok report's
+missing `contextWindow` from the local model cache. This is a catalog estimate.
+The preceding budget entry must match the request's task, turn, engine, token
+increment and sole model. This view does not change the stored events, fetch
+models or require an active login. The model picker and new requests still
+require sign-in.
+
 The Bash session journal exposes the last model request separately from its per-turn
 token and cache totals. Codex reports the last request and its window, Claude reports
 the model's context limit alongside the last request, and Grok reads its isolated CLI
