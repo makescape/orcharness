@@ -90,10 +90,20 @@ pub struct Added {
     pub per_model: Vec<(Option<f64>, bool)>,
 }
 
+/// A separate ceiling for one caller message. Engine restarts reset deltas
+/// but cannot replenish this allowance or the durable task budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct RequestLimit {
+    pub(super) steps: Option<u32>,
+    pub(super) cost: Option<f64>,
+    charged: f64,
+}
+
 /// The spending of a task, over all its turns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Spend {
     budget: Budget,
+    pub(super) request: RequestLimit,
     tokens: u64,
     /// The cost of the tokens that have a price.
     usd: f64,
@@ -114,6 +124,41 @@ pub struct Spend {
 }
 
 impl Spend {
+    pub(in crate::harness) fn request_limits(&self) -> Option<Value> {
+        let mut limits = json!({});
+        if let Some(steps) = self.request.steps {
+            limits["maxSteps"] = json!(steps);
+        }
+        if let Some(usd) = self.request.cost {
+            limits["maxCostUsd"] = json!(usd);
+        }
+        (self.request.steps.is_some() || self.requires_cost()).then_some(limits)
+    }
+
+    pub(in crate::harness) fn step_limit(&self, host: usize) -> usize {
+        self.request
+            .steps
+            .map_or(host, |steps| host.min(steps as usize))
+    }
+
+    pub(in crate::harness) fn requires_cost(&self) -> bool {
+        self.request.cost.is_some()
+    }
+
+    pub(super) fn charge_request(&mut self, added: &Added) -> Option<String> {
+        let limit = self.request.cost?;
+        let Some(cost) = added.usd else {
+            return Some("cannot enforce maxCostUsd: a reported model has no price".into());
+        };
+        self.request.charged += cost;
+        (self.request.charged >= limit).then(|| {
+            format!(
+                "maxCostUsd reached: {} USD reported for this turn (limit {limit} USD)",
+                self.request.charged
+            )
+        })
+    }
+
     pub fn new(budget: Budget) -> Self {
         Self {
             budget,

@@ -140,6 +140,8 @@ fn contract() -> String {
     declare::<session::ImageInput>(&cfg, &mut out);
     declare::<session::OutputSchemaFields>(&cfg, &mut out);
     declare::<session::OutputSchemaCapabilities>(&cfg, &mut out);
+    declare::<session::TurnLimitFields>(&cfg, &mut out);
+    declare::<session::TurnLimitCapabilities>(&cfg, &mut out);
 
     section(&mut out, "approvals");
     declare::<session::ApprovalCapabilities>(&cfg, &mut out);

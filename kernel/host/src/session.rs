@@ -1793,6 +1793,7 @@ pub(crate) fn run_with_images(
 ) -> Result<(), String> {
     let images = std::mem::take(&mut turn.images);
     let output_schema = turn.output_schema.take().map(|schema| *schema);
+    let limits = turn.limits;
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
     let prompt = turn.into_prompt(&task.worktree.path)?;
     engine.attach_images(images).map_err(|e| e.to_string())?;
@@ -1802,13 +1803,15 @@ pub(crate) fn run_with_images(
     let ran = if automatic {
         harness.run_automatic_turn(task, &prompt, engine)
     } else {
-        harness.run_admitted_turn_with_editor_prompt(
-            task,
-            &prompt,
-            engine,
-            admission_id,
-            editor_prompt.as_deref(),
-        )
+        task.with_turn_limits(limits.max_steps, limits.max_cost_usd, |task| {
+            harness.run_admitted_turn_with_editor_prompt(
+                task,
+                &prompt,
+                engine,
+                admission_id,
+                editor_prompt.as_deref(),
+            )
+        })
     }
     .map(drop)
     .map_err(|e| e.to_string());
@@ -2247,6 +2250,7 @@ mod prepared_tests {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: consigne.into(),
             attachments: Vec::new(),
             images: Vec::new(),

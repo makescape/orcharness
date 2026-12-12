@@ -43,6 +43,8 @@ struct TurnFields {
     request_review: bool,
     #[serde(flatten)]
     structured_reply: orcharness_rpc::session::OutputSchemaFields,
+    #[serde(flatten)]
+    limits: orcharness_rpc::session::TurnLimitFields,
     consigne: String,
     #[serde(deserialize_with = "attachment_list")]
     attachments: Vec<AttachmentInput>,
@@ -58,6 +60,7 @@ struct TurnFields {
 impl TurnFields {
     fn into_turn(self) -> Result<Turn, String> {
         refuse_plan(self.permission_mode)?;
+        let limits = self.limits.checked()?;
         let output_schema = self
             .structured_reply
             .output_schema
@@ -75,6 +78,7 @@ impl TurnFields {
         .map(|turn| turn.with_runtime(self.runtime))
         .and_then(|turn| turn.with_review(self.review, self.request_review))?;
         turn.output_schema = output_schema.map(Box::new);
+        turn.limits = limits;
         Ok(turn)
     }
 }
@@ -1764,6 +1768,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_turn_limits_never_reach_admission() {
+        for (field, invalid) in [
+            ("maxSteps", json!(0)),
+            ("maxSteps", json!(-1)),
+            ("maxSteps", json!(1.5)),
+            ("maxCostUsd", json!(-0.2)),
+            ("maxCostUsd", json!(0)),
+            ("maxCostUsd", json!("1")),
+        ] {
+            let mut input = json!({"consigne":"do the work","attachments":[]});
+            input[field] = invalid;
+            assert!(
+                args::<TurnFields>(input)
+                    .and_then(TurnFields::into_turn)
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn turn_fields_read_the_names_of_the_console() {
         let fields: TurnFields = args(json!({
             "consigne": "Hello", "attachments": [], "model": null, "effort": null,
@@ -2242,6 +2267,7 @@ mod tests {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: "Hello".into(),
             attachments: Vec::new(),
             images: Vec::new(),

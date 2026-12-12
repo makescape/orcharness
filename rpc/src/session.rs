@@ -443,6 +443,48 @@ pub struct ImageInput {
     pub content: String,
 }
 
+/// Optional limits on a single admitted message, including model continuations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLimitFields {
+    /// Stop at this many tool calls, or the host's lower ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub max_steps: Option<u32>,
+    /// Stop after a usage report reaches this API-equivalent dollar cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub max_cost_usd: Option<f64>,
+}
+
+impl TurnLimitFields {
+    /// Check both newly submitted limits and limits recovered from a pending request.
+    pub fn checked(self) -> Result<Self, String> {
+        if self.max_steps == Some(0) {
+            return Err("maxSteps must be a positive integer".into());
+        }
+        if self
+            .max_cost_usd
+            .is_some_and(|cost| !cost.is_finite() || cost <= 0.0)
+        {
+            return Err("maxCostUsd must be a positive finite amount".into());
+        }
+        Ok(self)
+    }
+}
+
+/// Per-message limits advertised by `harness_status`.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLimitCapabilities {
+    /// Version 1 accepts maxSteps and maxCostUsd at start, send and resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub turn_limits_protocol: Option<u32>,
+}
+
 /// Optional caller-defined final reply for `harness_start`, `harness_send` and `harness_resume`.
 #[derive(Debug, Default, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

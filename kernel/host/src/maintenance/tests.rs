@@ -196,6 +196,7 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
         review: None,
         request_review: false,
         output_schema: None,
+        limits: Default::default(),
         consigne: "Compute".into(),
         attachments: Vec::new(),
         images: Vec::new(),

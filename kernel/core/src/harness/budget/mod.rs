@@ -28,6 +28,29 @@ use serde_json::{json, Value};
 /// in `agent.started`), and its usage, `None` when its engine reported nothing.
 pub(super) type AgentUsage = (String, String, Option<Vec<TokenUsage>>);
 
+impl Task {
+    /// Apply caller ceilings to this message only. The task ledger survives
+    /// both success and failure, while later messages get their own limits.
+    pub fn with_turn_limits<T>(
+        &mut self,
+        steps: Option<u32>,
+        cost: Option<f64>,
+        run: impl FnOnce(&mut Self) -> Result<T, HarnessError>,
+    ) -> Result<T, HarnessError> {
+        if steps == Some(0) || cost.is_some_and(|usd| usd <= 0.0 || !usd.is_finite()) {
+            return Err(HarnessError::InvalidBudget(
+                "turn limits must be positive and finite".into(),
+            ));
+        }
+        let previous = std::mem::take(&mut self.spend.request);
+        self.spend.request.steps = steps;
+        self.spend.request.cost = cost;
+        let result = run(self);
+        self.spend.request = previous;
+        result
+    }
+}
+
 impl Harness {
     /// Sets the budget of `task` from its next report on, journaled (`budget.set`) and
     /// read again when the task is reopened. What it spent stays; an empty budget
@@ -97,8 +120,8 @@ impl Harness {
         if !receipt.report.is_empty() {
             let _ = self.engine_usage(task, turn, engine.name(), &receipt.report)?;
         }
-        if !receipt.complete {
-            self.turn_measured(task, turn, engine.name())?;
+        if !receipt.complete && !task.spend.measured() {
+            self.note_unmeasured(task, turn, engine.name())?;
         }
         self.record(
             &task.id,
@@ -124,10 +147,15 @@ impl Harness {
             let source = json!({
                 "source": "agent", "toolId": tool_id, "agentId": agent, "engine": engine,
             });
-            match usage {
+            match usage.as_ref().filter(|usage| !usage.is_empty()) {
                 Some(usage) => stop = self.count(task, spend, turn, source, usage)?.or(stop),
-                None if !spend.budget().is_empty() => {
+                None if !spend.budget().is_empty() || spend.requires_cost() => {
                     self.record(task, Some(turn), "budget.unmeasured", source)?;
+                    if spend.requires_cost() {
+                        stop = Some(HarnessError::Budget(
+                            "cannot enforce maxCostUsd: missing sub-agent usage".into(),
+                        ));
+                    }
                 }
                 None => {}
             }
@@ -143,7 +171,20 @@ impl Harness {
         turn: u32,
         engine: &str,
     ) -> Result<(), HarnessError> {
-        if task.spend.measured() || task.spend.budget().is_empty() {
+        if task.spend.measured() {
+            return Ok(());
+        }
+        self.note_unmeasured(task, turn, engine)?;
+        if task.spend.requires_cost() {
+            return Err(HarnessError::Budget(
+                "cannot enforce maxCostUsd: missing engine usage".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn note_unmeasured(&self, task: &Task, turn: u32, engine: &str) -> Result<(), HarnessError> {
+        if task.spend.budget().is_empty() && !task.spend.requires_cost() {
             return Ok(());
         }
         let source = json!({ "source": "engine", "engine": engine });
@@ -196,8 +237,19 @@ impl Harness {
             payload["ratio"] = json!(WARNING_RATIO);
             self.record(task, Some(turn), "budget.warning", payload)?;
         }
+        let request_stop = spend.charge_request(&added);
+        if let Some(reason) = &request_stop {
+            self.record(
+                task,
+                Some(turn),
+                "budget.turn_exceeded",
+                json!({
+                    "maxCostUsd":spend.request.cost, "reason":reason
+                }),
+            )?;
+        }
         let Some(exceeded) = exceeded else {
-            return Ok(None);
+            return Ok(request_stop.map(HarnessError::Budget));
         };
         if !spent_before {
             self.record(task, Some(turn), "budget.exceeded", exceeded.journal())?;

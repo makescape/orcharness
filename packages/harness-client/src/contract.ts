@@ -882,6 +882,28 @@ export type OutputSchemaCapabilities = {
  */
 outputSchemaProtocol?: number, };
 
+/**
+ * Optional limits on a single admitted message, including model continuations.
+ */
+export type TurnLimitFields = {
+/**
+ * Stop at this many tool calls, or the host's lower ceiling.
+ */
+maxSteps?: number,
+/**
+ * Stop after a usage report reaches this API-equivalent dollar cost.
+ */
+maxCostUsd?: number, };
+
+/**
+ * Per-message limits advertised by `harness_status`.
+ */
+export type TurnLimitCapabilities = {
+/**
+ * Version 1 accepts maxSteps and maxCostUsd at start, send and resume.
+ */
+turnLimitsProtocol?: number, };
+
 // ---------- approvals ----------
 
 /**

@@ -123,6 +123,9 @@ impl Queue {
         if let Some(digest) = schema_digest {
             request["outputSchemaDigest"] = json!(digest);
         }
+        if turn.limits != Default::default() {
+            request["turnLimits"] = json!(turn.limits);
+        }
         if let Some(response) = response {
             request["idempotentResponse"] = response.clone();
         }
@@ -283,6 +286,9 @@ impl Queue {
             turn.output_schema = Some(Box::new(Turn::recover_output_schema(&root, id, digest)?));
         }
         turn.runtime = decode(&p["runtime"])?;
+        if let Some(limits) = p.get("turnLimits") {
+            turn.limits = decode::<orcharness_rpc::session::TurnLimitFields>(limits)?.checked()?;
+        }
         turn.review = decode(&p["review"])?;
         turn.request_review = decode(&p["requestReview"])?;
         turn.permission_mode = if p["permissionMode"] == "ask" {

@@ -324,6 +324,24 @@ fn keyed_rpc_send_retries_return_the_original_result_and_reject_conflicts() {
 }
 
 #[test]
+fn pending_turn_limits_survive_reopening_without_limiting_a_later_message() {
+    let fixture = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&fixture.harness),
+        dir: fixture._dir.path().join("data"),
+    };
+    let mut turn = Turn::goal("Limited".into());
+    turn.limits = orcharness_rpc::session::TurnLimitFields {
+        max_cost_usd: Some(0.25),
+        max_steps: Some(3),
+    };
+    accept(&queue, "c", &turn);
+    let recovered = reopen(&queue, "c", Turn::goal("Another".into()));
+    assert_eq!(recovered[0].0.limits, turn.limits);
+    assert_eq!(recovered[1].0.limits, Default::default());
+}
+
+#[test]
 fn pending_output_schema_is_recovered_exactly_or_the_admission_fails() {
     let fixture = Fixture::new();
     let data = fixture._dir.path().join("data");

@@ -314,6 +314,9 @@ impl Harness {
             prompt = format!("{job_note}\n{prompt}");
         }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        if let Some(limits) = task.spend.request_limits() {
+            started["turnLimits"] = limits;
+        }
         if let Some(editor_prompt) = editor_prompt {
             started["editorPrompt"] = json!(editor_prompt);
         }
@@ -503,6 +506,7 @@ impl Harness {
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
+        let max_tool_calls = task.spend.step_limit(self.config.max_tool_calls);
         // Budget limits the model was told of in this turn (`budget_note`).
         let mut budget_told = Vec::new();
         // Set when the budget is spent: the turn ends after its checkpoint.
@@ -716,7 +720,10 @@ impl Harness {
             }
             match step {
                 EngineStep::Done => {
-                    self.turn_measured(task, turn, engine.name())?;
+                    if let Err(error) = self.turn_measured(task, turn, engine.name()) {
+                        stopped = Some(error);
+                        break;
+                    }
                     if !refused_cells.is_empty() && !task.turn_control.interrupted() {
                         // Claude Code has finished its response to the refusal. Continue
                         // its session before finalizing this harness turn.
@@ -839,9 +846,9 @@ impl Harness {
                 EngineStep::Plan { text, tool_id } => {
                     if let Some(id) = &tool_id {
                         tool_calls += 1;
-                        if tool_calls > self.config.max_tool_calls {
+                        if tool_calls > max_tool_calls {
                             stopped = Some(HarnessError::StepLimit(
-                                self.config.max_tool_calls,
+                                max_tool_calls,
                                 LimitCheckpoint::Pending,
                             ));
                             continue;
@@ -874,9 +881,9 @@ impl Harness {
                 }
                 EngineStep::Question { id, questions } => {
                     tool_calls += 1;
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                         continue;
@@ -969,11 +976,11 @@ impl Harness {
                         .into());
                     }
                     tool_calls += 1;
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         // Returned, not `stopped`: the engine's own tools may still run, so the
                         // checkpoint waits until it confirms they stopped (`run_admitted_turn`).
                         return Err(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                     }
@@ -981,9 +988,9 @@ impl Harness {
                         Some(self.native_permission(task, id, name, input, exit, &mut denied)?);
                 }
                 EngineStep::ToolPermission { id, name, input } => {
-                    if tool_calls >= self.config.max_tool_calls {
+                    if tool_calls >= max_tool_calls {
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                         continue;
@@ -1014,20 +1021,20 @@ impl Harness {
                          or use orcharness.write_file once per file. Do not end the turn with the work undone \
                          unless a smaller step is refused too."
                     ));
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                     }
                 }
                 EngineStep::UseTool { id, name, input } => {
                     tool_calls += 1;
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         // Not run. The turn ends like any other stop, after the checkpoint of
                         // what the earlier calls wrote; the engine's stop drops this call.
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                         continue;
@@ -1046,11 +1053,7 @@ impl Harness {
                             let notes: Vec<String> = [
                                 meter.note(&task.spend),
                                 budget_note(&task.spend, &mut budget_told, explicit.is_some()),
-                                tool_calls_note(
-                                    tool_calls,
-                                    self.config.max_tool_calls,
-                                    explicit.is_some(),
-                                ),
+                                tool_calls_note(tool_calls, max_tool_calls, explicit.is_some()),
                             ]
                             .into_iter()
                             .flatten()

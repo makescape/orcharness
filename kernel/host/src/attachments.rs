@@ -48,6 +48,8 @@ pub struct Turn {
     pub review: Option<Box<orcharness_kernel_core::harness::ReviewConfig>>,
     pub request_review: bool,
     pub output_schema: Option<Box<OutputSchema>>,
+    /// Enforced only for this message, including its continuations.
+    pub limits: orcharness_rpc::session::TurnLimitFields,
     pub consigne: String,
     pub attachments: Vec<Attachment>,
     /// Shown to the model with the consigne ([`Engine::attach_images`]), checked here once.
@@ -270,6 +272,7 @@ impl Turn {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: String::new(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -478,6 +481,7 @@ pub(crate) mod tests {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             model: None,
             permission_mode: None,
             consigne: consigne.into(),

@@ -116,6 +116,9 @@ impl HarnessHost {
                     output_schema: orcharness_rpc::session::OutputSchemaCapabilities {
                         output_schema_protocol: Some(1),
                     },
+                    turn_limits: orcharness_rpc::session::TurnLimitCapabilities {
+                        turn_limits_protocol: Some(1),
+                    },
                     agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
                         model_ran_protocol: 1,
@@ -175,6 +178,7 @@ impl HarnessHost {
                 output_schema: orcharness_rpc::session::OutputSchemaCapabilities {
                     output_schema_protocol: None,
                 },
+                turn_limits: Default::default(),
                 agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,
                     model_ran_protocol: 1,

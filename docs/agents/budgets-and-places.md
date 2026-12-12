@@ -2,6 +2,16 @@
 
 ## Budgets and engine places
 
+The Kernel advertises `turnLimitsProtocol: 1`. The start, send and resume RPCs accept
+`maxSteps` (positive 32-bit integer) and `maxCostUsd` (finite positive number).
+The limits belong to this message, including a queued message recovered after a restart.
+They do not change the durable task budget. Steps count the main turn's tool calls.
+The host stops before executing a call above the smaller of the two step limits.
+Cost counts usage deltas for this message, including reported sub-agent usage.
+A missing report at completion or continuation, an unpriced model or a cost at or above
+the ceiling ends the turn with an error. An in-flight request can cross the limit before
+its cost arrives. Workers are separate tasks with separate budgets.
+
 A task has a budget in tokens and dollars, and an engine has a limit on concurrent turns (DEV-ESC-32, 08/11/2026). Sole owner, `orcharness-kernel-core`: `harness/budget/` (`prices.rs`, `spend.rs`, `mod.rs`) and `harness/places.rs`; the engine does not apply the rule, and the model is only told of it at 80% (below, **Model note**).
 
 - **Tokens**: each engine reports the tokens for the current turn, by model, in one shape (`EngineStep::Usage`, `TokenUsage` from `orcharness-kernel-core/src/usage.rs`: uncached input, cache read, cache write for 5 min, cache write for 1 h or unspecified duration, output with reasoning); each report replaces the previous one, and `Spend::report` adds only the difference. Codex: `tokenUsage.last` of each request. Claude: each request (`claude.request`), then the result's `usage`, which adds output and anything the requests did not report, including on failure. A streamed request (`--include-partial-messages`, the orcharness mode and the SDK bridge) is journaled and reported when its stream ends (`message_stop`, or the next request's start, or the turn's result), with its whole output (`outputTokens`) and the time its stream started (`startedAtMs`, Unix ms, at `message_start`): before 04/12/2026 it was journaled at its first frame, so its output was reported with the next request's cache, and one `budget.usage` mixed two requests. A request that is not streamed (native mode on the CLI) is still journaled at its first frame, without these two fields. ACP: end-of-turn `usage` (input and cache read counted separately, reasoning added to output: the broadest reading). Fast mode is a separate model (`modèle@fast`), priced for Claude only (below).

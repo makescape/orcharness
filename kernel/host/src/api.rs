@@ -26,6 +26,9 @@ pub struct StatusView {
     pub steering: orcharness_rpc::session::SteeringCapabilities,
     #[serde(flatten)]
     pub output_schema: orcharness_rpc::session::OutputSchemaCapabilities,
+    /// Support for cost and tool-call limits on one message.
+    #[serde(flatten)]
+    pub turn_limits: orcharness_rpc::session::TurnLimitCapabilities,
     #[serde(flatten)]
     pub shell: orcharness_rpc::session::ShellCapabilities,
     #[serde(flatten)]
@@ -173,6 +176,7 @@ pub fn turn(
         review: None,
         request_review: false,
         output_schema: None,
+        limits: Default::default(),
         consigne,
         attachments,
         images,
