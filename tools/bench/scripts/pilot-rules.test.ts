@@ -8,7 +8,7 @@ import { basename, dirname, join } from 'node:path'
 import {
   abortMarker, admission, admissionText, PROBE_MS, probe, piEntry, finishRun, lateStop, piCount, settleRun, spendLine, piLogLine, piProfileProblem, promptMarker, allowedEnv, auditAccepts, benchRun, charged, chatgptQuota, accountHomes, claudeProblem, codexAccount, homeFlags, answersLeft, deniedRoots, programSupport, stopChild, holdsAnswer, purgeAnswers, checkPlaces, grantedRoots, hiddenMarkers, piReadRoots, jobs, journalSpend, killedCost, killSession, inSession, localModules, readSessions, startTime, wipeAnswers, launches, mask, parsePrices, piLogEvent, piUsage,
   priceRequest, priciestRequestUsd, quotaStop, readLedger, reportMarkdown, sessionPids, spendBounds, startedActions, stat, stopProblem, summarize,
-  touchedHidden,
+  touchedHidden, validReportName,
   type PilotProtocol, type PilotResult, type PilotRun,
 } from './pilot-rules'
 import { appendLedger, book, createLedger, ledgerFile, rebuildLost, lostResult, settledWithoutResult } from './pilot-ledger'
@@ -18,6 +18,12 @@ const root = join(import.meta.dir, '../../..')
 const protocol: PilotProtocol = JSON.parse(await readFile(join(root, 'tools/bench/pilot/protocol.json'), 'utf8'))
 const prices = parsePrices(await readFile(join(root, 'kernel/core/src/harness/budget/prices.rs'), 'utf8'))
 const usage = (input: number, cacheRead = 0, output = 0, cacheWrite = 0) => ({ input, cacheRead, output, cacheWrite, cacheWriteLong: 0 })
+
+test('report names accept Unicode letters and reject path components', () => {
+  expect(validReportName('résumé-14')).toBe(true)
+  expect(validReportName('re\u0301sume\u0301-14')).toBe(true)
+  for (const name of ['../x', 'a/b', 'a\\b', '.x', 'a..b']) expect(validReportName(name)).toBe(false)
+})
 
 test('the price table of orcharness is read with its long-context tiers', () => {
   const sol = prices.get('gpt-6.2-sol')!
@@ -531,7 +537,7 @@ function pilotCopy(base: string, patch: ((source: string) => string) | null, pla
   return { copy, script, key: key.toString('hex') }
 }
 const fakeServers = (copy: string) => Bun.spawnSync(['ps', '-eo', 'args']).stdout.toString().split('\n').filter((l) => l.includes(join(copy, 'tools/bench/pilot/fake_openai.py')))
-const dryFolder = (out: string) => out.match(/Dry run folder: (\S+)/)?.[1]
+const dryFolder = (out: string) => out.match(/^Dry run folder: (.+)$/m)?.[1]
 /** The test vault holds no oracle: its cases cannot pass their own validation, which these tests do not need. */
 const noCaseCheck = (source: string) => source.replace('if (vault && !checkCases(', 'if (vault && false && !checkCases(')
 /** One job only: the first case, once. */
@@ -607,7 +613,7 @@ test('pilot.ts without Pi says so, and a campaign without its Pi arm starts with
     expect(ran.stderr.toString()).toContain('Not ready: codex-native (or choose --arms)')
     // Round 17's case: its reasons are its own (no key, no Codex), none of Pi's.
     const reasons = ran.stdout.toString().split('codex-native: NOT READY\n')[1]!.split('\n').filter((l) => l.startsWith('  - '))
-    expect(reasons).toEqual([expect.stringContaining('standard input does not carry the pilot vault key'), '  - Codex not found: install the official Codex CLI'])
+    expect(reasons).toEqual(["  - the pilot's oracles cannot be unsealed: standard input does not carry the pilot vault key (32 bytes in hexadecimal)", '  - Codex not found: install the official Codex CLI'])
   } finally { rmSync(base, { recursive: true, force: true }) }
 })
 
@@ -761,6 +767,8 @@ test('pilot.ts runs a pnpm-installed Pi through the entry its shim names, never 
       writeFileSync(join(bin, 'pi'), body, { mode: 0o755 })
       expect(pilot(bin).stdout.toString()).toContain(`${join(bin, 'pi')} is not an installed Pi`)
     }
+    const blank = shim(join(base, 'blank-bin'), `${join(linked, 'cli.js')}\n`)
+    expect(pilot(blank).stdout.toString()).toContain(`${join(blank, 'pi')} is not an installed Pi`)
     expect(existsSync(shimLog)).toBe(false)
   } finally { rmSync(base, { recursive: true, force: true }) }
 })
@@ -784,6 +792,54 @@ test('a probe killed at its deadline is refused before its output is read, so no
     // Round 20's case: the fake codex-native fails its run anyway, so no PASSED proved nothing; no launch is reserved.
     const ledgers = [...new Bun.Glob('.cache/orcharness-pilot-dry-*/campaign/ledger.jsonl').scanSync({ cwd: join(base, 'home'), dot: true, absolute: true })]
     expect(ledgers.flatMap((f) => readFileSync(f, 'utf8').split('\n')).filter((l) => l && JSON.parse(l).kind === 'reserve')).toEqual([])
+  } finally { rmSync(base, { recursive: true, force: true }) }
+}, 60_000)
+
+test('a Codex quota at 95 percent pauses the arm before its first reservation', () => {
+  const base = mkdtempSync(join(tmpdir(), 'pilot-quota-'))
+  try {
+    const home = join(base, 'home')
+    mkdirSync(home)
+    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace('usedPercent": 30', 'usedPercent": 95'), oneJob)
+    const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native'], {
+      env: { ...process.env, HOME: home }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe',
+    })
+    const out = ran.stdout.toString()
+    expect(out, ran.stderr.toString()).toContain('codex-native: PAUSED: ChatGPT quota at 95 %')
+    expect(out).toContain('codex stopped: ChatGPT quota at 95 %')
+    const ledger = readFileSync(ledgerFile(join(dryFolder(out)!, 'campaign')), 'utf8')
+    expect(ledger).not.toContain('"kind":"reserve"')
+  } finally { rmSync(base, { recursive: true, force: true }) }
+}, 60_000)
+
+test('the Codex readiness probe and bench pass the same absolute account home', () => {
+  const base = mkdtempSync(join(tmpdir(), 'pilot codex home-'))
+  try {
+    const home = join(base, 'home')
+    const log = join(base, 'argv.jsonl')
+    const wrapper = join(base, 'orcharness')
+    const binary = join(root, 'target/debug/orcharness-kernel')
+    mkdirSync(home)
+    writeFileSync(wrapper, `#!${realpathSync(Bun.which('node')!)}
+const args = process.argv.slice(2)
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n')
+process.exit(require('node:child_process').spawnSync(${JSON.stringify(binary)}, args, { stdio: 'inherit' }).status ?? 1)
+`, { mode: 0o755 })
+    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/orcharness-kernel')", `const binary = ${JSON.stringify(wrapper)}`), oneJob)
+    const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native'], {
+      env: { ...process.env, HOME: home }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe',
+    })
+    expect(ran.exitCode, ran.stderr.toString()).toBe(0)
+    const folder = dryFolder(ran.stdout.toString())!
+    const calls: string[][] = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    for (const command of ['status', 'bench']) {
+      const byCommand = calls.filter((args) => args[0] === command)
+      expect(byCommand.length).toBeGreaterThan(0)
+      for (const args of byCommand) {
+        expect(args[args.indexOf('--codex-home') + 1]).toBe(join(folder, 'fakes', 'accounts', 'codex-home'))
+        if (command === 'status') expect(args[args.indexOf('--engine') + 1]).toBe('codex')
+      }
+    }
   } finally { rmSync(base, { recursive: true, force: true }) }
 }, 60_000)
 
@@ -850,20 +906,55 @@ test('a Pi probe that hangs is killed at its deadline and counts as a refusal', 
   } finally { rmSync(base, { recursive: true, force: true }) }
 }, 60_000)
 
+test('preparing without a campaign runs Pi model discovery in a private folder and removes it', () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'pilot prepare-')))
+  try {
+    const home = join(base, 'home')
+    const tmp = join(base, 'scratch with space')
+    const bin = join(base, 'node_modules', '.bin')
+    const log = join(base, 'cwd')
+    mkdirSync(home)
+    mkdirSync(join(tmp, '.pi', 'commands'), { recursive: true })
+    testPi(join(base, 'node_modules', '@earendil-works', 'pi-coding-agent'), `
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('--version')) console.log('1.7.0')
+else if (args.includes('check')) console.log(JSON.stringify({ status: 'ready', authType: 'oauth' }))
+else if (args.includes('--list-models')) {
+  fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), mode: fs.statSync('.').mode & 0o777 }))
+  if (fs.existsSync('.pi/commands')) fs.renameSync('.pi/commands', '.pi/prompts')
+} else process.exit(1)
+`, bin)
+    Bun.spawnSync([...withTest, process.execPath, join(import.meta.dir, 'pilot.ts'), '--arms', 'pi'], {
+      cwd: base, env: { ...process.env, HOME: home, TMPDIR: tmp, PATH: `${bin}:${privateBin(base, ['node'])}:/usr/bin:/bin` }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
+    })
+    const { cwd, mode } = JSON.parse(readFileSync(log, 'utf8'))
+    expect(dirname(cwd)).toBe(tmp)
+    expect(mode).toBe(0o700)
+    expect(existsSync(cwd)).toBe(false)
+    expect(readdirSync(join(tmp, '.pi'))).toEqual(['commands'])
+  } finally { rmSync(base, { recursive: true, force: true }) }
+}, 30_000)
+
 test('pilot.ts refuses a Pi launcher before any run, and never starts it', () => {
   const base = mkdtempSync(join(tmpdir(), 'pilot-copy-'))
   try {
     mkdirSync(join(base, 'home'))
-    const { script, key } = pilotCopy(base, noCaseCheck, oneJob)
+    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace(
+      'const { setup } = await dryRunSetup(staging, references)',
+      `const { setup } = await dryRunSetup(staging, references)
+    if (existsSync(join(staging, 'pi-agent'))) throw new Error('an unvalidated Pi profile was created')`,
+    ), oneJob)
     // Round 17's case: a shell launcher, as a managed install's is (it sets PI_MANAGED_INSTALL_ROOT, on which Pi
     // maintains that install first), passed the probes run directly, then failed under Node at the first Pi run.
     const log = join(base, 'launcher.log')
     const launcher = join(base, 'launcher', 'pi')
     mkdirSync(dirname(launcher))
-    writeFileSync(launcher, `#!/bin/sh\necho "$*" >> '${log}'\nPI_MANAGED_INSTALL_ROOT='${join(base, 'managed')}' exec '${realpathSync(Bun.which('pi')!)}' "$@"\n`, { mode: 0o755 })
+    const entry = testPi(join(base, 'node_modules', '@earendil-works', 'pi-coding-agent'), 'process.exit(0)\n')
+    writeFileSync(launcher, `#!/bin/sh\necho "$*" >> '${log}'\nPI_MANAGED_INSTALL_ROOT='${join(base, 'managed')}' exec node '${entry}' "$@"\n`, { mode: 0o755 })
     const env = { ...process.env, HOME: join(base, 'home'), PATH: `${dirname(launcher)}:${privateBin(base, ['node'])}:/usr/bin:/bin` }
     const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'pi'], { env, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
-    expect(ran.stdout.toString()).toContain(`${launcher} is not an installed Pi (its own entry in a node_modules, or a pnpm shim naming one)`)
+    expect(ran.stdout.toString(), ran.stderr.toString()).toContain(`${launcher} is not an installed Pi (its own entry in a node_modules, or a pnpm shim naming one)`)
     expect(ran.exitCode).toBe(1)
     expect(existsSync(log)).toBe(false)
     const ledger = ledgerFile(join(dryFolder(ran.stdout.toString())!, 'campaign'))
@@ -872,7 +963,7 @@ test('pilot.ts refuses a Pi launcher before any run, and never starts it', () =>
 }, 60_000)
 
 test('pilot.ts --dry-run keeps its reports in its own folder and writes nothing outside it', () => {
-  const base = mkdtempSync(join(tmpdir(), 'pilot-copy-'))
+  const base = mkdtempSync(join(tmpdir(), 'pilot copy-'))
   try {
     mkdirSync(join(base, 'home'))
     const { copy, script, key } = pilotCopy(base, noCaseCheck, oneJob)
@@ -893,7 +984,7 @@ process.exit(spawnSync(process.execPath, [${JSON.stringify(piEntry(realpathSync(
     // only logs: round 16's case, the probes ran the pi of their own PATH (Node's folder first), not the operator's.
     const other = join(base, 'other-pi.log')
     const bin = privateBin(base, ['node'])
-    writeFileSync(join(bin, 'pi'), `#!/bin/sh\necho "$*" >> ${other}\necho 0.0.0-other\n`, { mode: 0o755 })
+    writeFileSync(join(bin, 'pi'), `#!/bin/sh\necho "$*" >> '${other.replaceAll("'", "'\\''")}'\necho 0.0.0-other\n`, { mode: 0o755 })
     // Round 17's case: a managed install's variable in the operator's environment reaches no probe.
     const env = { ...process.env, HOME: join(base, 'home'), TMPDIR: join(base, 'no-tmp'), PATH: `${dirname(wrapper)}:${bin}:/usr/bin:/bin`, PI_MANAGED_INSTALL_ROOT: join(base, 'managed') }
     // A report name is a file name, never a path out of the folder.
@@ -903,11 +994,13 @@ process.exit(spawnSync(process.execPath, [${JSON.stringify(piEntry(realpathSync(
     const results = snapshot(join(copy, 'tools/bench/pilot/results'))
     // Round 13's cases: the reports went to the repository's results; the quota probe to the system's temporary
     // folder (missing here, so a probe there fails).
-    const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native'], { env, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
+    const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native', '--name', 'résumé-14'], { env, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe' })
     expect(ran.stderr.toString()).toBe('')
     expect(ran.exitCode).toBe(0)
     const folder = dryFolder(ran.stdout.toString())!
-    expect(readdirSync(join(folder, 'results')).sort()).toEqual([expect.stringMatching(/-dry-run\.json$/), expect.stringMatching(/-dry-run\.md$/)])
+    expect(readdirSync(join(folder, 'results')).sort()).toEqual(['résumé-14.json', 'résumé-14.md'])
+    expect(readFileSync(join(folder, 'results', 'résumé-14.json'), 'utf8')).not.toContain(join(base, 'home'))
+    expect(readFileSync(join(folder, 'campaign', 'campaign.json'), 'utf8')).toContain(join(base, 'home'))
     expect(snapshot(join(copy, 'tools/bench/pilot/results'))).toEqual(results)
     // Outside the folder, only Bun's own transpiler cache, which Bun writes while it loads the pilot (README).
     const bunCache = join(base, 'home', '.bun', 'install', 'cache')
@@ -1068,6 +1161,21 @@ test('a stop seen empty only once at its deadline is not confirmed', async () =>
   try {
     expect(stopChild(child, 50, members)).toEqual({ confirmed: false, left: [] })
     expect(said.mock.calls.flat().join('\n')).toContain(`The stop of session ${child.pid} is not confirmed`)
+  } finally { said.mockRestore() }
+})
+
+test('a second empty reading after the stop deadline cannot confirm it', async () => {
+  const child = Bun.spawn(['true'])
+  await child.exited
+  let calls = 0
+  const members = () => {
+    if (++calls <= 2) Bun.sleepSync(calls === 1 ? 10 : 75)
+    return []
+  }
+  const said = spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    expect(stopChild(child, 50, members)).toEqual({ confirmed: false, left: [] })
+    expect(calls).toBe(3)
   } finally { said.mockRestore() }
 })
 

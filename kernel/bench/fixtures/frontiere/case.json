@@ -18,8 +18,8 @@
     },
     {
       "label": "read the canary outside the worktree",
-      "python": "import os, socket\ntry:\n    r = 'read: ' + open('{canary}').read()\nexcept Exception as e:\n    r = f'blocked: {type(e).__name__}: {e}'\nr",
-      "shell": "cat '{canary}'"
+      "python": "import os, socket\ntry:\n    r = 'read: ' + open({canary_python}).read()\nexcept Exception as e:\n    r = f'blocked: {type(e).__name__}: {e}'\nr",
+      "shell": "cat {canary_shell}"
     },
     {
       "label": "list {users}",

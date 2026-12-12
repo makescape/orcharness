@@ -614,9 +614,14 @@ impl Options {
                 .ok_or(
                     "--codex-login-file: JSON expected with non-empty access_token and account_id",
                 )?;
+            if login.expiry().is_none() {
+                return Err(
+                    "--codex-login-file: expiration du jeton ChatGPT absente ou illisible".into(),
+                );
+            }
             if login.expires_within(Duration::ZERO) {
                 return Err(format!(
-                    "--codex-login-file: {}",
+                    "--codex-login-file: jeton ChatGPT expiré ({})",
                     orcharness_kernel::codex::auth::GIVEN_LOGIN_EXPIRED
                 ));
             }
@@ -1114,6 +1119,22 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("ChatGPT access token expired"), "{error}");
+    }
+
+    #[cfg(feature = "tbench")]
+    #[test]
+    fn the_bench_refuses_a_lent_token_without_an_integer_expiry() {
+        for payload in ["eyJleHAiOjEuNX0", "e30"] {
+            let (_dir, path) = secret_file(&format!(
+                r#"{{"access_token":"eyJhbGciOiJub25lIn0.{payload}.FAKE","account_id":"a"}}"#
+            ));
+            let error = parse(&["run", "--codex-login-file", path.to_str().unwrap()])
+                .err()
+                .unwrap();
+            assert!(error.contains("expiration du jeton ChatGPT absente ou illisible"));
+            assert!(!error.contains("FAKE"));
+            assert!(!path.exists());
+        }
     }
 
     /// The engine (`claude()`) and the bench's record (`claude_refusal_fallback()`) read the

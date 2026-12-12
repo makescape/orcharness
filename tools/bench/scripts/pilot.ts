@@ -20,7 +20,7 @@ import {
   admission, allowedEnv, auditAccepts, benchRun, CELL_RUNNER, charged, chatgptQuota, finals, hiddenMarkers, isFinal, jobs, journalSpend,
   abortMarker, admissionText, piEntry, probe, PROBE_MS, lateStop, realTarget, stopChild, accountHomes, deniedRoots, holdsAnswer, purgeAnswers, grantedRoots, piReadRoots, promptMarker, checkPlaces, piLogLine, piProfileProblem, finishRun, settleRun, killedCost, killSession, inSession, localModules, wipeAnswers, launchArgs, launches, mask, MAX_ATTEMPTS, parsePrices, piUsage, providerStuck, quotaStop, reportMarkdown,
   spendBounds, startedActions, stopProblem, touchedHidden, claudeProblem, codexAccount, homeFlags, type BenchArm, type Job, type Outcome, type PilotArm, type PilotProtocol, type PilotResult,
-  type PilotRun,
+  validReportName, type PilotRun,
 } from './pilot-rules'
 import { programChanges, programs, type Programs } from './runtime-rules'
 import { caseFiles, checkCases, unseal, VAULT, vaultKey, writeTree } from './pilot-vault'
@@ -68,7 +68,7 @@ for (const target of [resume, runArg ? option('--data') : undefined]) {
 }
 /** The reports' name: a file name, never a path out of their folder. */
 const reportName = option('--name')
-if (reportName !== undefined && (!/^[\w.-]+$/.test(reportName) || reportName.startsWith('.'))) throw new Error(`--name ${reportName}: a file name (letters, digits, . _ -), not a path.`)
+if (reportName !== undefined && !validReportName(reportName)) throw new Error(`--name ${reportName}: a file name (letters, digits, . _ -), not a path.`)
 // A dry run is never resumed, wherever its folder went: refused before anything is written.
 if (resume && (JSON.parse(readFileSync(join(resolve(resume), 'campaign.json'), 'utf8')) as { dryRun?: unknown }).dryRun !== false) {
   throw new Error(`${resume} is not a real campaign (a dry run, or campaign.json without dryRun: false): a dry run is not resumed, start a new one.`)
@@ -177,7 +177,7 @@ let piVersion: string | null = null
 function codexAccountQuota(setup: Setup, env: Record<string, string>, scratch: string): { percent: number } | { problem: string } {
   const dir = mkdtempSync(join(scratch, 'quota-probe-'))
   try {
-    const status = probe([binary, 'status', '--data', dir, ...(setup.homes ? ['--codex-home', setup.homes.codex] : [])], { cwd: scratch, env })
+    const status = probe([binary, 'status', '--engine', 'codex', '--data', dir, ...(setup.homes ? ['--codex-home', setup.homes.codex] : [])], { cwd: scratch, env })
     return codexAccount(status.code, status.out, status.err, !setup.homes)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
@@ -217,11 +217,20 @@ function probeEnv(setup: Setup, data: string | null): Record<string, string> {
 /** Readiness of every arm. The cases are checked against the vault only once a campaign folder `data` is locked,
  * one source case at a time in its `.preflight` folder (`checkCases`); without one, `pilot-vault.ts check` does it.
  * Only the providers of the arms the campaign plays (`played`) are probed. */
-async function readiness(setup: Setup, found: Programs, data: string | null, played: PilotArm[]): Promise<Record<string, { ready: boolean; missing: string[] }>> {
+async function readiness(setup: Setup, found: Programs, data: string | null, played: PilotArm[]) {
+  if (data) return inspectReadiness(setup, found, data, data, played)
+  const scratch = mkdtempSync(join(tmpdir(), 'orcharness-pilot-readiness-'))
+  try { return await inspectReadiness(setup, found, null, scratch, played) }
+  finally { rmSync(scratch, { recursive: true, force: true }) }
+}
+
+type ArmReadiness = { ready: boolean; missing: string[]; paused: string | null }
+
+async function inspectReadiness(setup: Setup, found: Programs, data: string | null, scratch: string, played: PilotArm[]): Promise<Record<string, ArmReadiness>> {
   const plays = (provider: string) => played.some((arm) => arm.provider === provider)
-  const env = probeEnv(setup, data)
+  const env = probeEnv(setup, scratch)
   const run = (cmd: string[], extra: Record<string, string> = {}) => {
-    return probe(cmd, { cwd: data ?? tmpdir(), env: { ...env, ...extra } })
+    return probe(cmd, { cwd: scratch, env: { ...env, ...extra } })
   }
   const common: string[] = []
   for (const program of [binary, launcher]) if (!existsSync(program)) common.push(`${program} absent: cargo build --bin orcharness-kernel && cargo build -p orcharness-kernel-sandbox --bin orcharness-kernel-sandbox-launch`)
@@ -244,14 +253,17 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
     if (problem) claude.push(homes ? `the dry run's fake Claude account is not signed in (${problem})` : `Claude Code's own login is not signed in to the Claude subscription (${problem}): claude auth login --claudeai`)
   }
   const codex: string[] = []
+  let codexPaused: string | null = null
   if (!plays('codex')) codex.push('not probed: the campaign plays no Codex arm')
   else if (!found.codex.path) codex.push('Codex not found: install the official Codex CLI')
   else if (found.codex.status === 'refused') codex.push(`Codex ${found.codex.version} refused by orcharness's manifest`)
   else {
-    const quota = codexAccountQuota(setup, env, data ?? tmpdir())
+    const quota = codexAccountQuota(setup, env, scratch)
     if ('problem' in quota) codex.push(setup.homes ? `the dry run's fake Codex account: ${quota.problem}` : `the Codex CLI's own login: ${quota.problem}; sign in with: codex login`)
+    else codexPaused = quotaStop(quota, protocol.quotaStopPercent)
   }
   const pi: string[] = []
+  let piPaused: string | null = null
   const [provider] = setup.piModel.split('/')
   // Under the pilot's profile: never the user's own (~/.pi/agent), even for its version. No probe of Pi at all when
   // the campaign plays no Pi arm.
@@ -269,19 +281,20 @@ async function readiness(setup: Setup, found: Programs, data: string | null, pla
     else if (!setup.dryRun && status.authType !== 'oauth') pi.push(`Pi reaches ${provider} with an API key, not the ChatGPT subscription: pi --agent-dir ${setup.piAgentDir} auth logout ${provider}, then auth login ${provider}`)
     else {
       // The limits the profile gives the model, overrides included: they must fit the reservation.
-      const limits = piProfileProblem(piCommand(), setup.piAgentDir, setup.piModel, protocol, env, data ?? tmpdir())
+      const limits = piProfileProblem(piCommand(), setup.piAgentDir, setup.piModel, protocol, env, scratch)
       if (limits) pi.push(limits)
-      const quota = await piAccountQuota(setup, env, data ?? tmpdir())
+      const quota = await piAccountQuota(setup, env, scratch)
       if ('problem' in quota) pi.push(`the quota of Pi's ChatGPT account is unreadable (${quota.problem}): Pi does not run without it`)
+      else piPaused = quotaStop(quota, protocol.quotaStopPercent)
     }
   }
-  const out: Record<string, { ready: boolean; missing: string[] }> = {}
+  const out: Record<string, ArmReadiness> = {}
   for (const arm of protocol.arms) {
     const missing = [...common, ...(arm.provider === 'claude' ? claude : arm.provider === 'codex' ? codex : pi)]
     if (arm.kind === 'bench' && setup.flags(arm).includes('claude.sdk=on') && !existsSync(sdk)) {
       missing.push(`the Claude Agent SDK bridge is not built (${sdk}): bun --cwd kernel/claude-sdk run build`)
     }
-    out[arm.id] = { ready: !missing.length, missing }
+    out[arm.id] = { ready: !missing.length, missing, paused: arm.provider === 'codex' ? codexPaused : arm.provider === 'pi' ? piPaused : null }
   }
   return out
 }
@@ -764,7 +777,12 @@ async function finish(data: string, campaign: Campaign) {
   const name = reportName ?? `${campaign.started.slice(0, 10)}-${campaign.dryRun ? 'dry-run' : 'pilot'}`
   // A dry run's reports stay in its own folder, beside its campaign; a campaign's go to the repository.
   const results = campaign.dryRun ? join(dirname(data), 'results') : join(pilot, 'results')
-  const report = { json: mask(JSON.stringify(campaign, null, 2), secrets) + '\n', md: mask(reportMarkdown(campaign), secrets) }
+  const portable = (value: string, prefix: string) => value.replaceAll(`${prefix}/`, '~/')
+  const encodedHome = JSON.stringify(home).slice(1, -1)
+  const report = {
+    json: portable(mask(JSON.stringify(campaign, null, 2), secrets), encodedHome) + '\n',
+    md: portable(mask(reportMarkdown(campaign), secrets), home),
+  }
   // Checked for the reference solutions before they are written.
   if (Object.values(report).some((text) => holdsAnswer(Buffer.from(text), dryAnswers))) throw new Error(`The dry run's results hold a reference solution: ${name}.json and .md are not published.`)
   await mkdir(results, { recursive: true })
@@ -873,10 +891,12 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
   await writeFile(quotaFile, '30')
   const quota = await serve({ FAKE_QUOTA_FILE: quotaFile })
   const agent = join(staging, 'pi-agent')
-  await mkdir(agent, { recursive: true })
   const models = (port: number) => writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { fake: { baseUrl: `http://127.0.0.1:${port}/v1`,
     api: 'openai-completions', apiKey: 'fake', models: [{ id: protocol.openai.model, reasoning: true, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }] } } }))
-  await models(quota.port)
+  if (PI) {
+    await mkdir(agent, { recursive: true })
+    await models(quota.port)
+  }
   // The reference solutions, from the vault: the fakes play them, outside every arm's sandbox. The fake provider reads
   // them from `references`, under the campaign folder (removed once the dry run ended). A harness
   // fake writes them through one `run_code` cell, half a second long.
@@ -943,8 +963,13 @@ const armIds = option('--arms')?.split(',') ?? protocol.arms.map((a) => a.id)
 for (const id of armIds) if (!protocol.arms.some((a) => a.id === id)) throw new Error(`Unknown arm ${id}`)
 const arms = protocol.arms.filter((a) => armIds.includes(a.id))
 /** The readiness of the arms the campaign plays (`played`: a resume's are its campaign's, whatever --arms says). */
-const report = (ready: Record<string, { ready: boolean; missing: string[] }>, played: PilotArm[]) => {
-  for (const arm of played) console.log(`${arm.id}: ${ready[arm.id]!.ready ? 'ready' : `NOT READY\n  - ${ready[arm.id]!.missing.join('\n  - ')}`}`)
+const report = (ready: Record<string, ArmReadiness>, played: PilotArm[]) => {
+  for (const arm of played) {
+    const state = ready[arm.id]!
+    const detail = !state.ready ? `NOT READY\n  - ${state.missing.join('\n  - ')}`
+      : state.paused ? `PAUSED: ${state.paused}` : 'ready'
+    console.log(`${arm.id}: ${detail}`)
+  }
 }
 if (dryRun) {
   if (option('--data')) throw new Error(`A dry run writes in a new folder of its own (${DRY_PREFIX}...): remove --data.`)

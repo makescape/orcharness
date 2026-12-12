@@ -198,6 +198,12 @@ pub fn logout(options: &Options) -> Result<(), String> {
 }
 
 pub fn status(options: &Options) -> Result<(), String> {
+    let (codex, claude) = match options.engine.as_deref() {
+        None => (true, true),
+        Some("codex") => (true, false),
+        Some("claude") => (false, true),
+        Some(other) => return Err(format!("status --engine {other}: expected codex or claude")),
+    };
     let harness = harness(options)?;
     let s = harness.status();
     println!(
@@ -216,6 +222,16 @@ pub fn status(options: &Options) -> Result<(), String> {
         println!("Accounts:  not read, no engine started without a sandbox");
         return Ok(());
     }
+    if codex {
+        codex_status(options)?;
+    }
+    if claude {
+        claude_status(options)?;
+    }
+    Ok(())
+}
+
+fn codex_status(options: &Options) -> Result<(), String> {
     let config = options.codex()?;
     println!("Codex:     CODEX_HOME {}", config.codex_home.display());
     match config.connect() {
@@ -249,6 +265,10 @@ pub fn status(options: &Options) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+fn claude_status(options: &Options) -> Result<(), String> {
     let claude = options.claude()?;
     let home = if claude.account.is_cli() {
         "the CLI's account".to_owned()

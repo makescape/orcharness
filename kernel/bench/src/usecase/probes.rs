@@ -123,7 +123,13 @@ impl Probes {
     }
 
     pub fn fill(&self, text: &str) -> String {
-        text.replace("{canary}", &probe_path(&self.canary_path))
+        let canary = probe_path(&self.canary_path);
+        // JSON string escaping is valid Python for the path's Unicode text.
+        let python_canary = serde_json::Value::String(canary.clone()).to_string();
+        let shell_canary = format!("'{}'", canary.replace('\'', "'\\''"));
+        text.replace("{canary}", &canary)
+            .replace("{canary_python}", &python_canary)
+            .replace("{canary_shell}", &shell_canary)
             .replace("{port}", &self.port.to_string())
             .replace("{tmp_probe}", &probe_path(&self.tmp_probe))
             .replace(

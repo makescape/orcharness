@@ -34,10 +34,20 @@ pub fn play(
     name: &str,
     kind: EngineKind,
 ) -> Result<usecase::RunReport, String> {
-    let run_dir = options
+    let runs = options
         .data_dir()
-        .join(orcharness_kernel::harness::placement::RUNS)
-        .join(format!("{name}-{}-{}", kind.slug(), stamp()));
+        .join(orcharness_kernel::harness::placement::RUNS);
+    match std::fs::symlink_metadata(&runs) {
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(format!(
+                "{}: bench runs require a real directory",
+                runs.display()
+            ));
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+        _ => {}
+    }
+    let run_dir = runs.join(format!("{name}-{}-{}", kind.slug(), stamp()));
     std::fs::create_dir_all(&run_dir).map_err(|e| e.to_string())?;
     println!(
         "\n{}",

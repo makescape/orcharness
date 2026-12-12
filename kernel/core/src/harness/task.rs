@@ -1163,6 +1163,13 @@ impl Harness {
         if sandbox::backend() != Some(sandbox::CONTAINER) {
             return Err(HarnessError::InPlace);
         }
+        if !repo.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("folder not found: {}", repo.display()),
+            )
+            .into());
+        }
         let identity = Identity {
             engine: engine.map(str::to_owned),
             ..Identity::default()

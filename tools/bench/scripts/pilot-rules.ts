@@ -149,6 +149,11 @@ export function jobs(protocol: PilotProtocol): Job[] {
 type Provider = PilotArm['provider']
 export const modelOf = (protocol: PilotProtocol, provider: Provider) => provider === 'claude' ? protocol.claude.model : protocol.openai.model
 
+/** A report name is a single visible filename; letters and marks may be Unicode. */
+export function validReportName(name: string): boolean {
+  return /^[\p{L}\p{M}\p{N}._-]+$/u.test(name) && !name.startsWith('.') && !name.includes('..')
+}
+
 /** The dearest single request of `model` at `contextTokens` of prompt and `outputTokens` of answer: the prompt priced
  * at each prompt rate the table has (input, both cache writes), tier included, the highest kept. */
 export function priciestRequestUsd(prices: Map<string, Price>, model: string, contextTokens: number, outputTokens: number): number {
@@ -810,7 +815,7 @@ export function piEntry(found: string, denied: string[]): string | null {
   try { const stat = statSync(found); if (!stat.isFile()) return null; size = stat.size } catch { return null }
   const head = size < 64 * 1024 ? readHead(found, 64 * 1024) : null
   if (!head || head.includes(0)) return null
-  const last = head.toString().trimEnd().split('\n').at(-1)!.trim()
+  const last = head.toString().replace(/\r?\n$/, '').split('\n').at(-1)!
   if (!last.startsWith('# cmd-shim-target=')) return null
   const named = last.slice('# cmd-shim-target='.length).trim()
   const target = named.startsWith('/') ? canonical(named) : null
@@ -1064,9 +1069,11 @@ export function stopChild(child: { pid: number; kill: (signal?: NodeJS.Signals) 
   }
   child.kill('SIGKILL')
   let empty = 0
-  for (const deadline = Date.now() + ms; empty < 2 && Date.now() < deadline;) {
+  for (const deadline = performance.now() + ms; empty < 2 && performance.now() < deadline;) {
     const seen = members(child.pid)
-    empty = !seen.length && !running() ? empty + 1 : 0
+    const stopped = !seen.length && !running()
+    if (performance.now() >= deadline) break
+    empty = stopped ? empty + 1 : 0
     for (const pid of seen) try { process.kill(pid, 'SIGKILL') } catch { /* gone */ }
     Bun.sleepSync(5)
   }

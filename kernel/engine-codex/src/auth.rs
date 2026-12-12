@@ -125,12 +125,18 @@ fn jwt_expiry(token: &str) -> Option<i64> {
 }
 
 impl CliLogin {
+    /// UTC expiry, in seconds since the Unix epoch, when the token declares one.
+    pub fn expiry(&self) -> Option<i64> {
+        jwt_expiry(&self.access_token)
+    }
+
     /// An unreadable expiry counts as valid: Codex then asks for a refresh itself.
     pub fn expires_within(&self, margin: Duration) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        jwt_expiry(&self.access_token).is_some_and(|exp| exp <= now + margin.as_secs() as i64)
+        self.expiry()
+            .is_some_and(|exp| exp <= now + margin.as_secs() as i64)
     }
 
     /// Answer to `account/chatgptAuthTokens/refresh`.
