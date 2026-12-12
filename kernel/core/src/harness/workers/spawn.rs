@@ -190,13 +190,17 @@ the user resumes them.",
         let base = match &spawn.base {
             Some(base) => checked_base(base).map_err(Refusal::Model)?,
             // The coordinator's folder as it is now, its last changes included.
-            None => task
-                .worktree
-                .freeze_now(
-                    &format!("orcharness {} · base of a worker", task.id),
-                    &task.scratch,
-                )
-                .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,
+            None => {
+                task.worktree
+                    .check_worker_snapshot_size()
+                    .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
+                task.worktree
+                    .freeze_now(
+                        &format!("orcharness {} · base of a worker", task.id),
+                        &task.scratch,
+                    )
+                    .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?
+            }
         };
         let mut worker = json!({
             "coordinator": task.id, "title": title, "engine": launch.engine,

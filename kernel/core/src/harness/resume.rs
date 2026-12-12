@@ -14,7 +14,7 @@ pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode};
 pub use reopen::{unfinished_turn, Reopened};
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use orcharness_kernel_store::journal::Event;
     use serde_json::Value;
     use std::path::{Path, PathBuf};

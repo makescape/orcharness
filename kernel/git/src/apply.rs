@@ -3,9 +3,9 @@
 //! or nothing, and a file the user has changed there is never overwritten. That
 //! tree is read and written with the line endings of the user's git.
 
-use crate::command::{command_checkout, command_direct, failed, git_checkout, git_direct, run};
+use crate::command::{command_checkout, command_direct, git_checkout, git_direct, run};
+use crate::limits::{bounded_stdout, check_patch_size};
 use crate::GitError;
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -66,6 +66,7 @@ fn dirty(repo: &Path, paths: &[String]) -> Result<Vec<String>, GitError> {
 }
 
 fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
+    check_patch_size(repo, from, to)?;
     // The prefixes are spelled out: `git apply` drops one segment, whatever
     // `diff.noprefix` or `diff.mnemonicPrefix` make `git diff` write.
     let mut args = vec![
@@ -77,15 +78,35 @@ fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
     ];
     args.extend(DIFF_OPTIONS);
     args.extend([from, to]);
-    let output = command_direct(repo)?
-        .args(&args)
-        .output()
-        .map_err(GitError::Spawn)?;
-    if !output.status.success() {
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        return Err(failed(&args, &output.stderr));
+    let (bytes, truncated) = bounded_stdout(command_direct(repo)?, &args, 64 * 1024 * 1024)?;
+    if truncated {
+        return Err(GitError::Failed {
+            command: "diff".into(),
+            stderr: "binary patch exceeds 64 MiB".into(),
+        });
     }
-    Ok(output.stdout)
+    Ok(bytes)
+}
+
+/// File summary and patch of a worker's change, with bounded output.
+pub fn worker_diff_preview(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    limit: usize,
+) -> Result<(String, String, bool), GitError> {
+    check_patch_size(repo, from, to)?;
+    let mut args = vec!["diff", "--name-status"];
+    args.extend(DIFF_OPTIONS);
+    args.extend([from, to]);
+    let (files, files_cut) = bounded_stdout(command_direct(repo)?, &args, limit)?;
+    args.remove(1);
+    let (patch, patch_cut) = bounded_stdout(command_direct(repo)?, &args, limit)?;
+    Ok((
+        String::from_utf8_lossy(&files).into_owned(),
+        String::from_utf8_lossy(&patch).into_owned(),
+        files_cut || patch_cut,
+    ))
 }
 
 /// Trees used to reconcile an interrupted application. Only `paths` are

@@ -12,6 +12,7 @@ mod apply;
 mod checkpoint;
 mod command;
 mod fork;
+mod limits;
 mod merge_tree;
 pub mod publish;
 mod rebase;
@@ -22,9 +23,9 @@ mod worktree;
 
 pub use apply::{
     apply_changes, matches_apply_image, pin_apply_commits, pin_apply_images, prepare_apply,
-    validate_apply_images, ApplyError, ApplyImages,
+    validate_apply_images, worker_diff_preview, ApplyError, ApplyImages,
 };
-pub use checkpoint::{read_history, Checkpoint, FileChange};
+pub use checkpoint::{read_history, read_history_prefix, Checkpoint, FileChange};
 pub use command::forget_separate;
 pub(crate) use command::resolved;
 pub use fork::export_tree;

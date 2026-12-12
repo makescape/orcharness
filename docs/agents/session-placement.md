@@ -2,6 +2,8 @@
 
 ## Where a session works
 
+The default for a Git repository with a commit is a detached worktree. An explicit `placement: "folder"` works in the existing checkout and keeps checkpoints in the harness's private history. Clients can show the source branch as context before opening the session. Starting a task never creates a named branch.
+
 For a new detached task at the repository HEAD, `task.created.branch` records
 the source branch if known. It is absent for a detached source, a fork, a
 worker, a different base or an in-place task. Resume uses that original

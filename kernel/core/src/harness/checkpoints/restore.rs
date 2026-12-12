@@ -7,10 +7,22 @@ use super::{resolve, short};
 use crate::harness::rebase::Bases;
 use crate::harness::resume::unfinished_turn;
 use crate::harness::{Harness, HarnessError, Reopened, Task};
-use orcharness_kernel_git::FileChange;
+use orcharness_kernel_git::{FileChange, Worktree};
 use orcharness_kernel_store::{journal::Event, turn_edits::TurnEdits};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub(in crate::harness) fn pending_restore(events: &[Event]) -> Option<&Event> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event.kind.as_str() {
+            "checkpoint.restore_started" => Some(Some(event)),
+            "checkpoint.restored" | "checkpoint.restore_failed" => Some(None),
+            _ => None,
+        })?
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +83,11 @@ impl Harness {
             .map(|repo| super::super::apply::project_file_lock(repo))
             .transpose()?;
         let events = self.journal.task_events(&task.id)?;
+        if pending_restore(&events).is_some() {
+            return Err(HarnessError::Restore(
+                "reopen this task to reconcile its interrupted checkpoint restore".into(),
+            ));
+        }
         super::super::apply::ensure_apply_resolved(&events)?;
         crate::harness::assembly_recovery::ensure_resolved(&events)?;
         if let Some(turn) = unfinished_turn(&events) {
@@ -94,6 +111,14 @@ impl Harness {
         let base = Bases::read(&events)
             .of(&known.commit)
             .map_or_else(|| before.clone(), str::to_owned);
+        let mut intent = json!({
+            "target": known.commit, "backup": backup.commit, "turn": known.turn,
+            "previousBase": before, "targetBase": base,
+        });
+        if let Some(edit) = edit {
+            intent["turnEdit"] = json!({"turn":edit.turn, "reverted":edit.reverted});
+        }
+        self.record(&task.id, None, "checkpoint.restore_started", intent.clone())?;
         task.worktree.base.clone_from(&base);
         let done = task
             .worktree
@@ -103,12 +128,13 @@ impl Harness {
             Err(error) => {
                 task.worktree.base = before;
                 let reason = error.to_string();
-                // Best effort: the error is what the caller must hear.
-                let _ = self.record(
+                // If Git left the files partly rewritten, the intent stays open.
+                // The original Git error is still what the caller must hear.
+                let _ = self.recover_checkpoint_restore(
                     &task.id,
-                    None,
-                    "checkpoint.restore_failed",
-                    json!({ "target": known.commit, "backup": backup.commit, "error": reason }),
+                    &task.worktree,
+                    &task.scratch,
+                    &intent,
                 );
                 return Err(HarnessError::Restore(format!(
                     "{reason} (checkpoint {} keeps the folder from before)",
@@ -141,19 +167,79 @@ impl Harness {
             files: done.files,
             changes: done.changes,
         };
-        let mut payload = serde_json::to_value(&restored).unwrap_or_default();
-        // Only when it moved: a journal without a rebase reads as it always did.
-        if base != before {
-            payload["base"] = json!(base);
-        }
-        payload["kernelRestarted"] = json!(true);
-        if let Some(edit) = edit {
-            payload["turnEdit"] = json!({"turn":edit.turn, "reverted":edit.reverted});
-        }
-        payload["note"] = json!(note);
-        self.record(&task.id, None, "checkpoint.restored", payload)?;
+        self.record_restore(&task.id, &restored, &intent, &note)?;
         task.add_note(note);
         Ok(restored)
+    }
+
+    fn record_restore(
+        &self,
+        task_id: &str,
+        restored: &CheckpointRestored,
+        intent: &Value,
+        note: &str,
+    ) -> Result<(), HarnessError> {
+        let mut payload = serde_json::to_value(restored).unwrap_or_default();
+        if intent["targetBase"] != intent["previousBase"] {
+            payload["base"] = intent["targetBase"].clone();
+        }
+        payload["kernelRestarted"] = json!(true);
+        if let Some(edit) = intent.get("turnEdit") {
+            payload["turnEdit"] = edit.clone();
+        }
+        payload["note"] = json!(note);
+        self.record(task_id, None, "checkpoint.restored", payload)?;
+        Ok(())
+    }
+
+    /// Recover from the checkpoint ref while holding the same project locks as restore.
+    pub(in crate::harness) fn recover_checkpoint_restore(
+        &self,
+        task_id: &str,
+        worktree: &Worktree,
+        scratch: &Path,
+        intent: &Value,
+    ) -> Result<(), HarnessError> {
+        let field = |key: &str| {
+            intent[key].as_str().ok_or_else(|| {
+                HarnessError::Restore(format!("checkpoint.restore_started without {key}"))
+            })
+        };
+        let (target, backup) = (field("target")?, field("backup")?);
+        let tree = |commit: &str| worktree.tree_of(commit);
+        let (target_tree, backup_tree) = (tree(target)?, tree(backup)?);
+        let commit = worktree
+            .commit_of(&worktree.checkpoint_ref)
+            .unwrap_or_else(|_| worktree.base.clone());
+        if commit == backup && target_tree != backup_tree {
+            let current = worktree.freeze_now("orcharness · check interrupted restore", scratch)?;
+            if tree(&current)? != backup_tree {
+                return Err(HarnessError::Restore(format!(
+                    "the folder changed before Git recorded the restore; checkpoint {} still keeps the earlier files",
+                    short(backup)
+                )));
+            }
+            self.record(task_id, None, "checkpoint.restore_failed", json!({
+                "target": target, "backup": backup, "error": "Git did not advance the checkpoint ref",
+            }))?;
+            return Ok(());
+        }
+        if tree(&commit)? != target_tree
+            || (commit != backup && worktree.commit_of(&format!("{commit}^"))?.as_str() != backup)
+        {
+            return Err(HarnessError::Restore(
+                "the checkpoint ref no longer identifies the interrupted restore".into(),
+            ));
+        }
+        let files = worktree.diff(backup, target)?;
+        let changes = worktree.diff(field("targetBase")?, target)?;
+        let turn = intent["turn"].as_u64().and_then(|n| u32::try_from(n).ok());
+        self.record_restore(
+            task_id,
+            &CheckpointRestored { target: target.into(), turn, backup: backup.into(), commit, files, changes },
+            intent,
+            &format!("The task folder was restored to checkpoint {} before the application stopped. Checkpoint {} keeps its earlier files.", short(target), short(backup)),
+        )
     }
 
     /// Accepting an unkeyed replacement also clears redo if its engine setup later fails.
@@ -220,7 +306,9 @@ impl Harness {
         if let Some(turn) = unfinished_turn(&events) {
             return Err(HarnessError::TurnRunning(turn));
         }
-        resolve(&events, checkpoint)?;
+        if pending_restore(&events).is_none() {
+            resolve(&events, checkpoint)?;
+        }
         let Reopened { mut task, .. } = self.reopen_task(task_id)?;
         let restored = self.restore_checkpoint(&mut task, checkpoint);
         self.close_task(task)?;
@@ -289,4 +377,70 @@ fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit),
             prompt: prompt.to_owned(),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::resume::tests::repo;
+    use crate::harness::{HarnessConfig, NullSink};
+    use crate::permissions::{Decision, StaticApprover};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_restored_checkpoint_is_recovered_if_its_outcome_cannot_be_journaled() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let data = dir.path().join("data");
+        let harness = Harness::open(
+            HarnessConfig::new(data.clone()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task(&repo, "recover-restore", "HEAD")
+            .unwrap();
+        let file = task.worktree.path.join("edits.txt");
+        std::fs::write(&file, "keep this edit").unwrap();
+        harness
+            .record(
+                &task.id,
+                None,
+                "engine.claude.session",
+                json!({ "sessionId": "before-restore" }),
+            )
+            .unwrap();
+        let db = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_outcome BEFORE INSERT ON events
+             WHEN NEW.kind = 'checkpoint.restored'
+             BEGIN SELECT RAISE(FAIL, 'injected checkpoint.restored refusal'); END;",
+        )
+        .unwrap();
+        let failure = harness.restore_checkpoint(&mut task, "base").unwrap_err();
+        assert!(failure
+            .to_string()
+            .contains("injected checkpoint.restored refusal"));
+        assert!(!file.exists(), "Git has already finished the restore");
+        let events = harness.journal.task_events(&task.id).unwrap();
+        assert!(!events.iter().any(|e| e.kind == "checkpoint.restored"));
+        let backup = task
+            .worktree
+            .commit_of("refs/orcharness/checkpoints/recover-restore^")
+            .unwrap();
+        harness.close_task(task).unwrap();
+
+        db.execute_batch("DROP TRIGGER reject_outcome").unwrap();
+        let Reopened { mut task, .. } = harness.reopen_task("recover-restore").unwrap();
+        let events = harness.journal.task_events(&task.id).unwrap();
+        assert!(crate::harness::native_session(&events, "claude").is_none());
+        harness.restore_checkpoint(&mut task, &backup).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep this edit");
+    }
 }

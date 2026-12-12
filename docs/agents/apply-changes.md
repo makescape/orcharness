@@ -73,3 +73,6 @@ depend on enumerating the mutable worktree. Applying or publishing an
 older change containing `.orcharness-attachments` is refused before its effects, including when its ignore file is absent.
 If a legacy base already tracks that directory, creating a new checkpoint is refused with an explicit error; existing
 files stay in place, and the project index must be corrected before checkpointing can resume.
+### Size limits
+
+A worker snapshot is checked before Git hashes its files. The limits are 20,000 files, 2 GiB total, and 64 MiB per file. Applying a change checks the changed Git objects on both sides before generating a binary patch. That check uses the same file count and per-object limits, with a 256 MiB total and a 64 MiB encoded patch limit. A refusal from the size check names the largest files. A worker result reads at most 16 KiB each of its diff and file summary.

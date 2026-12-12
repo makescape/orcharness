@@ -115,24 +115,46 @@ impl Harness {
         // `task.created.base`, unless a rebase moved it since.
         field("base")?;
         let base = crate::harness::rebase::task_base(&events).unwrap_or_default();
-        let worktree = match git_dir {
+        let mut worktree = match git_dir {
             Some(git_dir) => Worktree::reopen_in_place(
                 &PathBuf::from(field("worktree")?),
                 &PathBuf::from(git_dir),
                 task_id,
                 &base,
             )?,
-            None => Worktree::reopen(
-                &PathBuf::from(field("repo")?),
-                &PathBuf::from(field("worktree")?),
+            None => self.reopen_linked_worktree(
                 task_id,
+                &PathBuf::from(field("repo")?),
+                &folder,
                 &base,
+                &events,
             )?,
         };
         let scratch = self.scratch(task_id)?;
+        let recovered;
+        let events = if let Some(intent) = crate::harness::checkpoints::pending_restore(&events) {
+            let project = (worktree.repo != worktree.path).then_some(&worktree.repo);
+            let lock = project
+                .map(|repo| super::super::apply::project_lock(repo))
+                .transpose()?;
+            let _project = lock
+                .as_ref()
+                .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+            let _project_file = project
+                .map(|repo| super::super::apply::project_file_lock(repo))
+                .transpose()?;
+            self.recover_checkpoint_restore(task_id, &worktree, &scratch, &intent.payload)?;
+            recovered = self.journal.task_events(task_id)?;
+            if let Some(base) = crate::harness::rebase::task_base(&recovered) {
+                worktree.base = base;
+            }
+            &recovered
+        } else {
+            &events
+        };
         let turn = events.iter().filter_map(|e| e.turn).max().unwrap_or(0);
         // The app stopped mid-turn: that turn is closed in the journal before the next one.
-        if let Some(cut) = unfinished_turn(&events) {
+        if let Some(cut) = unfinished_turn(events) {
             self.record(
                 task_id,
                 Some(cut),
@@ -149,10 +171,10 @@ impl Harness {
             None => Held::default(),
         };
         held.refuse(kernel_confined(mode))?;
-        self.recover_rlm_jobs(task_id, &events)?;
-        let handoff = pending_engine_handoff(&events);
+        self.recover_rlm_jobs(task_id, events)?;
+        let handoff = pending_engine_handoff(events);
         let recap = handoff.map_or_else(
-            || recap(&events),
+            || recap(events),
             |text| text.replacen(LIVE_KERNEL_NOTE, NEW_KERNEL_NOTE, 1),
         );
         self.record(
@@ -164,7 +186,7 @@ impl Harness {
         // Read again: the engine starts over with the rules as they are now.
         let dir = p["rules"]["dir"].as_str().unwrap_or_default();
         let rules = Rules::read(&worktree.path, dir, &user);
-        if !rules.same_as(journaled_rules(&events)) {
+        if !rules.same_as(journaled_rules(events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
         let mut task =
@@ -180,18 +202,18 @@ impl Harness {
         task.rules = rules;
         task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
-        task.taint = crate::harness::taint::Taint::journaled(&events);
+        task.taint = crate::harness::taint::Taint::journaled(events);
         if !task.taint.sources().is_empty() {
             task.kernel.discard_state();
         }
         // Its budget and what it spent go on from where they were.
-        task.spend = crate::harness::budget::Spend::journaled(&events);
+        task.spend = crate::harness::budget::Spend::journaled(events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
         task.engine = engine;
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
-        self.take_skills(&mut task, journaled_skills(&events), false)?;
+        self.take_skills(&mut task, journaled_skills(events), false)?;
         Ok(Reopened { task, recap })
     }
 }

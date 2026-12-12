@@ -9,6 +9,7 @@ mod fork;
 mod restore;
 
 pub use fork::Forked;
+pub(super) use restore::pending_restore;
 pub use restore::{CheckpointRestored, TurnEdit};
 
 use super::HarnessError;

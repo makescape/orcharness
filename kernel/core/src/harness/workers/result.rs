@@ -2,7 +2,7 @@
 //! shares with its coordinator: its last report, its checkpoints and its diff.
 use super::status::worker_status;
 use super::{Refusal, WorkerReply};
-use crate::harness::secrets::values_strict;
+use crate::harness::secrets::{values_strict, MAX_FILE_BYTES};
 use crate::harness::{Harness, HarnessError, Task};
 use crate::secret_values::{parse::values_of, SecretValues};
 use crate::taint::{is_secret_path, TaintSource};
@@ -160,18 +160,25 @@ fn range(events: &[Event]) -> Option<(&str, String, &str)> {
 /// The values of the secret files changed from `base` to `last`, as each side holds
 /// them; a side that cannot be read is an error.
 fn committed(repo: &Path, base: String, last: &str) -> Result<Vec<(String, Vec<String>)>, String> {
-    let read = |args: &[&str]| {
-        orcharness_kernel_git::read_history(repo, None, args).map_err(|e| e.to_string())
-    };
-    let changed = read(&[
-        "diff",
-        "--name-status",
-        "--no-renames",
-        "--no-color",
-        "--no-ext-diff",
-        &base,
-        last,
-    ])?;
+    let (changed, truncated) = orcharness_kernel_git::read_history_prefix(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            &base,
+            last,
+        ],
+        2 * 1024 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
+    if truncated {
+        return Err(
+            "cannot inspect the changed files of a worker with more than 2 MiB of paths".into(),
+        );
+    }
     let mut found = Vec::new();
     for line in changed.lines() {
         let Some((kind, path)) = line.split_once('\t') else {
@@ -186,7 +193,17 @@ fn committed(repo: &Path, base: String, last: &str) -> Result<Vec<(String, Vec<S
             _ => &[base.as_str(), last],
         };
         for commit in sides {
-            let text = read(&["show", "--no-textconv", &format!("{commit}:{path}")])?;
+            let (text, truncated) = orcharness_kernel_git::read_history_prefix(
+                repo,
+                &["show", "--no-textconv", &format!("{commit}:{path}")],
+                MAX_FILE_BYTES as usize,
+            )
+            .map_err(|e| e.to_string())?;
+            if truncated {
+                return Err(format!(
+                    "{path} is over {MAX_FILE_BYTES} bytes and cannot be read whole"
+                ));
+            }
             found.push((path.to_owned(), values_of(path, &text)));
         }
     }
@@ -241,25 +258,17 @@ fn diff(events: &[Event]) -> String {
     let Some(last) = last.filter(|commit| *commit != base) else {
         return format!("no change from its base {base} yet");
     };
-    let read = |args: &[&str]| orcharness_kernel_git::read_history(Path::new(repo), None, args);
-    let diff = ["--no-color", "--no-ext-diff", "--no-textconv"];
-    let files = read(&[&["diff", "--name-status"][..], &diff, &[base, last]].concat());
-    let patch = read(&[&["diff"][..], &diff, &[base, last]].concat());
-    match (files, patch) {
-        (Ok(files), Ok(patch)) => {
-            let whole = patch.len() <= PATCH_LIMIT;
-            let mut text = format!(
-                "git diff {base} {last}\n{files}\n{}",
-                cut(&patch, PATCH_LIMIT)
-            );
-            if !whole {
+    match orcharness_kernel_git::worker_diff_preview(Path::new(repo), base, last, PATCH_LIMIT) {
+        Ok((files, patch, truncated)) => {
+            let mut text = format!("git diff {base} {last}\n{files}\n{patch}");
+            if truncated {
                 text += &format!(
                     "\n[The patch is cut. Its commits are in your repository: `git diff {base} {last}` in your kernel shows it whole.]"
                 );
             }
             text
         }
-        (Err(error), _) | (_, Err(error)) => format!("unreadable: {error}"),
+        Err(error) => format!("unreadable: {error}"),
     }
 }
 

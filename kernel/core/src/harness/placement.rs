@@ -254,6 +254,83 @@ mod tests {
     }
 
     #[test]
+    fn a_committed_project_defaults_to_a_detached_worktree_and_accepts_explicit_folder() {
+        use crate::engine::ScriptedEngine;
+        use crate::harness::{Harness, HarnessConfig, NullSink};
+        use crate::permissions::{Decision, StaticApprover};
+        use std::sync::Arc;
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let project = orcharness_kernel_platform::canonicalize(project.path()).unwrap();
+        run(&project, &["init", "-q", "-b", "trunk"]);
+        fs::write(project.join("edit.txt"), "base\n").unwrap();
+        run(&project, &["add", "edit.txt"]);
+        commit(&project);
+        let data = tempfile::tempdir().unwrap();
+        let harness = Harness::open(
+            HarnessConfig::new(data.path()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert_eq!(
+            placement(data.path(), &project).unwrap(),
+            Placement::Worktree
+        );
+        let detached = harness
+            .create_task(&project, "default-place", "HEAD")
+            .unwrap();
+        assert_ne!(detached.worktree.path, project);
+        assert_eq!(current_branch(&detached.worktree.path).unwrap(), None);
+        harness.close_task(detached).unwrap();
+        let paths = [
+            ".git/HEAD",
+            ".git/index",
+            ".git/config",
+            ".git/refs/heads/trunk",
+        ];
+        let before = paths.map(|path| fs::read(project.join(path)).unwrap());
+
+        assert_eq!(
+            confirmed(data.path(), &project, Placement::Folder).unwrap(),
+            Placement::Folder
+        );
+        let mut task = harness
+            .create_task_in_folder(&project, "explicit-folder")
+            .unwrap();
+        assert_eq!(task.worktree.path, project);
+        fs::write(project.join("edit.txt"), "changed in place\n").unwrap();
+        harness
+            .run_turn(
+                &mut task,
+                "Make the folder change",
+                &mut ScriptedEngine::from_cells::<&str>(&[]),
+            )
+            .unwrap();
+        let checkpoint = task
+            .worktree
+            .commit_of(&task.worktree.checkpoint_ref)
+            .unwrap();
+        assert_eq!(
+            task.worktree
+                .diff(&task.worktree.base, &checkpoint)
+                .unwrap()[0]
+                .path,
+            "edit.txt"
+        );
+        harness.close_task(task).unwrap();
+        assert_eq!(
+            before,
+            paths.map(|path| fs::read(project.join(path)).unwrap())
+        );
+    }
+
+    #[test]
     fn a_folder_says_why_it_gets_no_worktree() {
         let data = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();

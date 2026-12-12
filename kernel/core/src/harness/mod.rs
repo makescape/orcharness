@@ -70,6 +70,8 @@ mod publish;
 mod python;
 mod rebase;
 mod resume;
+mod retention;
+pub use retention::WorktreeRelease;
 mod rlm;
 mod rules;
 mod runtime;

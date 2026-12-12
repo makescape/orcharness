@@ -45,6 +45,20 @@ impl Worktree {
         .map_err(|_| refused(format!("{name} is not a commit of this task")))
     }
 
+    /// The tree of a revision in this task's own repository.
+    pub fn tree_of(&self, name: &str) -> Result<String, GitError> {
+        git(
+            &self.path,
+            [
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{name}^{{tree}}"),
+            ],
+            &[],
+        )
+    }
+
     /// Brings the folder back to `target`, a commit of the task's history (the
     /// base or an ancestor of `backup`). `backup` is the checkpoint just taken
     /// of the folder as it is: the checkpoint ref must point at it, or be absent
@@ -89,14 +103,9 @@ impl Worktree {
             }
             Err(error) => return Err(error),
         }
-        let tree_of = |commit: &str| {
-            git(
-                &self.path,
-                ["rev-parse", &format!("{commit}^{{tree}}")],
-                &[],
-            )
-        };
-        let (backup_tree, target_tree) = (tree_of(&backup)?, tree_of(&target)?);
+        let (backup_tree, target_tree) = (self.tree_of(&backup)?, self.tree_of(&target)?);
+        let files = self.diff(&backup, &target)?;
+        let changes = self.diff(&self.base, &target)?;
 
         let index = scratch.join("restore.index");
         let _ = std::fs::remove_file(&index);
@@ -147,8 +156,8 @@ impl Worktree {
         };
         Ok(Restored {
             commit,
-            files: self.diff(&backup, &target)?,
-            changes: self.diff(&self.base, &target)?,
+            files,
+            changes,
         })
     }
 }

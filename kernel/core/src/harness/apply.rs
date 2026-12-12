@@ -388,6 +388,72 @@ impl Harness {
 mod tests {
     use super::*;
 
+    #[test]
+    fn applying_a_workers_oversized_file_names_it_before_creating_an_apply_intent() {
+        use crate::harness::resume::tests::repo;
+        use crate::harness::task::{Identity, Start};
+        use crate::harness::{HarnessConfig, NullSink};
+        use crate::permissions::{Decision, PermissionMode, StaticApprover};
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let worker = "coordinator-w1";
+        let task = harness
+            .create_in_worktree(
+                &repo,
+                worker,
+                ("HEAD", None),
+                Start {
+                    worker: Some(
+                        json!({"coordinator": "coordinator", "title": "Synthetic worker"}),
+                    ),
+                    ..Start::new(PermissionMode::default(), Identity::default())
+                },
+            )
+            .unwrap();
+        let path = task.worktree.path.join("model.bin");
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        let refusal = task
+            .worktree
+            .check_worker_snapshot_size()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("model.bin") && refusal.contains("size limit"),
+            "{refusal}"
+        );
+        // Existing worker checkpoints can already hold objects above the limit.
+        task.worktree
+            .checkpoint("from an earlier harness", &task.scratch)
+            .unwrap();
+        harness.close_task(task).unwrap();
+        let refusal = harness.apply_changes(worker).unwrap_err().to_string();
+        assert!(
+            refusal.contains("model.bin") && refusal.contains("size limit"),
+            "{refusal}"
+        );
+        assert!(!repo.join("model.bin").exists());
+        assert!(
+            pending_apply(&harness.journal().task_events(worker).unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn interrupted_apply() -> (tempfile::TempDir, Harness, PathBuf, String, String) {
         use crate::harness::{HarnessConfig, NullSink};
         use crate::permissions::{Decision, StaticApprover};

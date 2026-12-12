@@ -437,6 +437,13 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
+        "harness_worktree_release_preview" | "harness_worktree_release" => {
+            let call: TaskCall = args(params)?;
+            json(host.release_worktree(
+                &task_id(&call.task_id)?,
+                method == "harness_worktree_release_preview",
+            )?)
+        }
         "harness_session_title_set" => {
             let call: orcharness_rpc::session::SessionTitleSet = args(params)?;
             json(host.set_session_title(&task_id(&call.task_id)?, &call.title)?)
@@ -1504,6 +1511,8 @@ fn route(
         | "harness_answer"
         | "harness_answer_question"
         | "harness_apply_changes"
+        | "harness_worktree_release_preview"
+        | "harness_worktree_release"
         | "harness_restore_checkpoint"
         | "harness_undo_turn"
         | "harness_redo_turn"

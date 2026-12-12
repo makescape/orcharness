@@ -181,13 +181,13 @@ pub struct Includes {
 }
 
 #[cfg(unix)]
-fn path_of_bytes(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path_of_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     PathBuf::from(OsStr::from_bytes(bytes))
 }
 
 #[cfg(not(unix))]
-fn path_of_bytes(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path_of_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -406,6 +406,58 @@ impl Worktree {
             &[],
         )?;
         Ok(resolved(dir))
+    }
+
+    /// Detects content a checkout of `checkpoint` cannot recreate, including ignored files.
+    /// A disposable index lets Git compare to the checkpoint without writing new objects.
+    pub fn clean_at_checkpoint(&self, checkpoint: &str, index: &Path) -> Result<bool, GitError> {
+        let admin = linked_git_dir(&self.repo, &self.path)?;
+        if admin.join("locked").exists() {
+            return Ok(false);
+        }
+        let head = git(&self.path, ["rev-parse", "--verify", "HEAD"], &[])?;
+        match git(
+            &self.path,
+            ["merge-base", "--is-ancestor", &head, checkpoint],
+            &[],
+        ) {
+            Ok(_) => {}
+            Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        git(&self.path, ["read-tree", checkpoint], &env)?;
+        let status = git(
+            &self.path,
+            [
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--no-renames",
+                "--ignore-submodules=none",
+            ],
+            &env,
+        )?;
+        // The first status column compares the checkpoint to HEAD. Only the
+        // second column (the actual files) matters here, as do ?? and !!.
+        Ok(!status
+            .split('\0')
+            .any(|entry| entry.as_bytes().get(1).is_some_and(|b| *b != b' ')))
+    }
+
+    /// Keep a pristine task's base reachable when it has not needed a checkpoint ref yet.
+    pub fn pin_checkpoint_if_absent(&self, checkpoint: &str) -> Result<(), GitError> {
+        if self.commit_of(&self.checkpoint_ref).as_deref().ok() == Some(checkpoint) {
+            return Ok(());
+        }
+        git(
+            &self.path,
+            ["update-ref", &self.checkpoint_ref, checkpoint, ""],
+            &[],
+        )
+        .map(drop)
     }
 
     /// Removes the worktree directory; checkpoints stay reachable by their ref.

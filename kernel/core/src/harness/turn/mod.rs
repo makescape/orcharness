@@ -255,6 +255,14 @@ impl Harness {
                 .journal
                 .task_events_matching(&task.id, "plan.assembly_*")?,
         )?;
+        let restores = self
+            .journal
+            .task_events_matching(&task.id, "checkpoint.restor*")?;
+        if super::checkpoints::pending_restore(&restores).is_some() {
+            return Err(HarnessError::Restore(
+                "reopen this task to reconcile its interrupted checkpoint restore".into(),
+            ));
+        }
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
         if task.system.is_some() {

@@ -31,7 +31,7 @@ pub(super) const MAX_ENTRIES: usize = 20_000;
 /// Secret files read for one task.
 pub(super) const MAX_FILES: usize = 32;
 /// Bytes read of one file: a `.env` or a key is far smaller.
-const MAX_FILE_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 64 * 1024;
 /// Folders of dependencies, builds, caches and virtual environments: nobody's
 /// secrets, and most of the entries of a repository.
 pub(super) const SKIPPED: &[&str] = &[

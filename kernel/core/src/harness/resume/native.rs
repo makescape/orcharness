@@ -53,7 +53,9 @@ pub fn native_resume_barred(events: &[Event]) -> bool {
 /// ([`native_resume_barred`]), or once something ended its sessions ([`ENDS_SESSIONS`]):
 /// a session journaled before that never counts again, even journaled anew after it.
 pub fn native_session(events: &[Event], engine: &str) -> Option<NativeSession> {
-    if native_resume_barred(events) {
+    if native_resume_barred(events)
+        || crate::harness::checkpoints::pending_restore(events).is_some()
+    {
         return None;
     }
     let (opened, usage) = (

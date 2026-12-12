@@ -84,6 +84,7 @@ pub const USER_STOP: &str = "stopped by the user";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
     Deletion,
+    ReleaseWorktree,
     /// Back to a checkpoint (DEV-ESC-81): its folder is being rewritten.
     Restore,
     Compact,
@@ -109,6 +110,7 @@ impl Hold {
     pub(crate) fn refusal(self, task_id: &str) -> String {
         match self {
             Self::Deletion => format!("task {task_id} is being deleted"),
+            Self::ReleaseWorktree => format!("task {task_id} is releasing its worktree"),
             Self::Restore => {
                 format!("task {task_id} is going back to a checkpoint: try again in a moment")
             }
@@ -1492,6 +1494,30 @@ impl HarnessHost {
         });
         ready.approver.deny_task(task_id, "the task was closed");
         closed
+    }
+
+    pub fn release_worktree(
+        &self,
+        task_id: &str,
+        preview: bool,
+    ) -> Result<orcharness_kernel_core::harness::WorktreeRelease, String> {
+        use orcharness_kernel_core::harness::WorktreeRelease;
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut open = false;
+        let _held = self.hold(task_id, Hold::ReleaseWorktree, |session| {
+            open = session.is_some_and(|session| !session.stopped());
+            Ok(())
+        })?;
+        if open || ready.prepared.hides(task_id) {
+            return Ok(WorktreeRelease::Retained {
+                reason: "close the session before releasing its worktree".into(),
+            });
+        }
+        ready
+            .harness
+            .release_worktree(task_id, preview)
+            .map_err(|error| error.to_string())
     }
 
     /// Stops the task if it runs, then removes all of it. A request the engine

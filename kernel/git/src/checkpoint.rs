@@ -1,6 +1,7 @@
 //! Checkpoints, snapshots and diffs of a worktree, and the history of a task.
 
 use crate::command::{bare, failed, git};
+use crate::limits::bounded_stdout;
 use crate::worktree::Worktree;
 use crate::GitError;
 use serde::Serialize;
@@ -11,15 +12,8 @@ use std::path::Path;
 /// for a task whose repository orcharness keeps. For commits only: it runs no filter,
 /// and needs none of the state of a work tree.
 pub fn read_history(dir: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result<String, GitError> {
-    let mut command = bare(dir, None);
-    if let Some(git_dir) = git_dir {
-        command.arg(format!("--git-dir={}", git_dir.display()));
-    }
-    let output = command
-        .args(["-c", "core.quotePath=false"])
+    let output = history_command(dir, git_dir)
         .args(args)
-        // A read runs nothing: the system's `safe.directory` still has its say.
-        .env_remove("GIT_CONFIG_NOSYSTEM")
         .output()
         .map_err(GitError::Spawn)?;
     if !output.status.success() {
@@ -27,6 +21,28 @@ pub fn read_history(dir: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result
         return Err(failed(&args, &output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Reads only the leading bytes of a Git history command and reports truncation.
+pub fn read_history_prefix(
+    dir: &Path,
+    args: &[&str],
+    limit: usize,
+) -> Result<(String, bool), GitError> {
+    let (bytes, truncated) = bounded_stdout(history_command(dir, None), args, limit)?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
+fn history_command(dir: &Path, git_dir: Option<&Path>) -> std::process::Command {
+    let mut command = bare(dir, None);
+    if let Some(git_dir) = git_dir {
+        command.arg(format!("--git-dir={}", git_dir.display()));
+    }
+    // A read runs nothing: the system's `safe.directory` still has its say.
+    command
+        .args(["-c", "core.quotePath=false"])
+        .env_remove("GIT_CONFIG_NOSYSTEM");
+    command
 }
 
 /// `git add -A -- .`, leaving out the files orcharness cannot read (a task may ship

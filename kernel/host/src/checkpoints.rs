@@ -234,6 +234,121 @@ mod tests {
     }
 
     #[test]
+    fn a_released_worktree_keeps_its_applied_checkpoint_and_can_work_again() {
+        use orcharness_kernel_core::engine::ScriptedEngine;
+        use serde_json::json;
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repository(dir.path());
+        let data = dir.path().join("data");
+        let task_id = "desk-source-1";
+        let host = HarnessHost::open(data.clone());
+        let harness = &host.ready_ref().unwrap().harness;
+        let worktree = data.join("worktrees").join(task_id);
+        let mut task = harness.create_task(&repo, task_id, "HEAD").unwrap();
+        std::fs::write(worktree.join("notes.txt"), "turn 1\n").unwrap();
+        harness
+            .run_turn(
+                &mut task,
+                "Write the notes",
+                &mut ScriptedEngine::from_cells::<&str>(&[]),
+            )
+            .unwrap();
+        harness.close_task(task).unwrap();
+        let call =
+            |method| crate::rpc::dispatch(&host, method, json!({"taskId": task_id})).unwrap();
+        let release = || call("harness_worktree_release");
+        let preview = || call("harness_worktree_release_preview");
+        assert_eq!(
+            release()["reason"],
+            "the task has unapplied checkpoint changes"
+        );
+        host.apply_changes(task_id).unwrap();
+        let before = call("harness_changes");
+        assert!(!before["files"].as_array().unwrap().is_empty());
+        let current = preview();
+        assert_eq!(current["status"], "ready", "{current}");
+
+        let journal = harness.journal();
+        journal
+            .append(task_id, Some(2), "turn.started", json!({}))
+            .unwrap();
+        assert_eq!(release()["reason"], "the task has an unfinished turn");
+        journal
+            .append(task_id, Some(2), "turn.interrupted", json!({}))
+            .unwrap();
+        let intent = journal
+            .append(
+                task_id,
+                None,
+                "task.apply_intent",
+                json!({"protocol": 1, "from": before["base"], "to": before["checkpoint"]}),
+            )
+            .unwrap();
+        assert_eq!(release()["reason"], "the task has an unresolved apply");
+        journal
+            .append(
+                task_id,
+                None,
+                "task.apply_aborted",
+                json!({"from": before["base"], "to": before["checkpoint"], "intentSeq": intent.seq}),
+            )
+            .unwrap();
+
+        let ignore = repo.join(".git/info/exclude");
+        std::fs::write(ignore, "local-cache\n").unwrap();
+        for file in ["local-cache", "untracked-notes"] {
+            let file = worktree.join(file);
+            std::fs::write(&file, "keep these bytes").unwrap();
+            assert_eq!(release()["status"], "retained");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep these bytes");
+            std::fs::remove_file(file).unwrap();
+        }
+        let registered = || {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args(["worktree", "list", "--porcelain"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).contains(task_id)
+        };
+        let current = preview();
+        assert_eq!(current["status"], "ready", "{current}");
+        assert!(worktree.exists() && registered());
+        let checkpoint = release()["checkpoint"].clone();
+        assert_eq!(checkpoint, before["checkpoint"]);
+        assert!(!worktree.exists() && !registered());
+        assert_eq!(release()["status"], "released");
+        assert_eq!(call("harness_changes"), before);
+
+        let mut task = harness.reopen_task(task_id).unwrap().task;
+        assert!(registered());
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("notes.txt")).unwrap(),
+            "turn 1\n"
+        );
+        assert_eq!(call("harness_changes"), before);
+        std::fs::write(worktree.join("after-reopen.txt"), "turn after reopening\n").unwrap();
+        harness
+            .run_turn(
+                &mut task,
+                "Make the next change",
+                &mut ScriptedEngine::from_cells::<&str>(&[]),
+            )
+            .unwrap();
+        harness.close_task(task).unwrap();
+        host.apply_changes(task_id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("after-reopen.txt")).unwrap(),
+            "turn after reopening\n"
+        );
+    }
+
+    #[test]
     fn undo_redo_restore_files_transcripts_and_the_engine_recap() {
         use orcharness_kernel_core::engine::{EngineStep, ScriptedEngine};
         use orcharness_kernel_core::permissions::PermissionMode;
