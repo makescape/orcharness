@@ -141,6 +141,136 @@ fn kernel_keeps_python_state_and_reports_errors_and_output() {
     );
 }
 
+/// Exercise the host reader with bounded Output frames from a synthetic producer.
+#[cfg(unix)]
+#[test]
+fn the_host_caps_protocol_output_in_the_journal_and_keeps_the_next_cell_intact() {
+    const FIXTURE_CELL: &str = "fixture_state = 41";
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    // Keep the interpreter's install prefix independent of the protected data folder.
+    let launcher = dir.path().join("fixture/bin/python");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    let python = python.to_str().unwrap().replace('\'', "'\\''");
+    // Install the fixture through the test's interpreter configuration. The normal
+    // kernel sender writes the synthetic frames to the protocol pipe, and both
+    // cells still execute with the real interpreter in the task's sandbox.
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$2" != "-B" ]; then
+    exec '{python}' "$@"
+fi
+exec '{python}' -I -B -X utf8 -c '
+import runpy
+import sys
+main = runpy.run_path(sys.argv[1])["main"]
+kernel = main.__globals__
+execute = kernel["_execute"]
+
+def execute_fixture(code, namespace):
+    if code == "{FIXTURE_CELL}":
+        exec_id = kernel["_state"]["exec_id"]
+        for index in range(18):
+            stream = "stdout" if index % 2 == 0 else "stderr"
+            text = ("x" if stream == "stdout" else "y") * (64 * 1024)
+            if index >= 16:
+                text = "outside fixture budget" + text
+            kernel["send"]({{"type": "output", "exec_id": exec_id, "stream": stream,
+                             "text": text}})
+    return execute(code, namespace)
+
+kernel["_execute"] = execute_fixture
+main()
+' "$5"
+"#
+    );
+    crate::executable_fixture::write(&launcher, &script, 0o755);
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.python = Some(launcher);
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "output-budget", "HEAD").unwrap();
+
+    let large = cell(&harness, &mut task, FIXTURE_CELL);
+    assert_eq!(large["status"], "ok", "{large}");
+    let ordinary = cell(
+        &harness,
+        &mut task,
+        "import sys\nprint(fixture_state + 1)\nprint('ordinary stderr', file=sys.stderr)",
+    );
+    assert_eq!(ordinary["status"], "ok", "{ordinary}");
+
+    let events = harness.journal().task_events(&task.id).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "kernel.started").count(),
+        1,
+        "reuse the installed kernel after overflowing the host output budget",
+    );
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "kernel.result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    // Both scripted turns use "cell-1". An output belongs to a turn as well as a call.
+    assert_ne!(results[0].turn, results[1].turn);
+    let output_for = |result: &orcharness_kernel::journal::Event| -> Vec<(&str, &str)> {
+        events
+            .iter()
+            .filter(|e| {
+                e.kind == "kernel.output"
+                    && e.turn == result.turn
+                    && e.payload["toolId"] == result.payload["toolId"]
+            })
+            .map(|e| {
+                (
+                    e.payload["stream"].as_str().unwrap(),
+                    e.payload["text"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let first = output_for(results[0]);
+    let marker = kernel::HOST_OUTPUT_TRUNCATION;
+    assert!(matches!(first.last(), Some(("stderr", text)) if *text == marker));
+    assert_eq!(first.iter().filter(|(_, text)| *text == marker).count(), 1);
+    let admitted = &first[..first.len() - 1];
+    let bytes: usize = admitted.iter().map(|(_, text)| text.len()).sum();
+    assert_eq!(bytes, 1024 * 1024);
+    assert!(bytes <= kernel::CELL_OUTPUT_LIMIT);
+    assert!(!admitted
+        .iter()
+        .any(|(_, text)| text.contains("outside fixture budget")));
+    for (stream, byte) in [("stdout", b'x'), ("stderr", b'y')] {
+        let chunks: Vec<_> = admitted
+            .iter()
+            .filter(|(name, _)| *name == stream)
+            .collect();
+        assert_eq!(
+            chunks.iter().map(|(_, text)| text.len()).sum::<usize>(),
+            bytes / 2
+        );
+        assert!(chunks
+            .iter()
+            .all(|(_, text)| text.bytes().all(|b| b == byte)));
+    }
+
+    let second = output_for(results[1]);
+    for (stream, expected) in [("stdout", "42\n"), ("stderr", "ordinary stderr\n")] {
+        let actual: String = second
+            .iter()
+            .filter(|(name, _)| *name == stream)
+            .map(|(_, text)| *text)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    harness.close_task(task).unwrap();
+}
+
 /// A command run without capture shows its output and errors in the cell's result, in
 /// order with the cell's prints: before, its stdout went to /dev/null and its stderr to the
 /// harness's diagnostic pipe, and a failed `git checkout` looked like a silent success.
