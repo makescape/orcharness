@@ -258,7 +258,15 @@ def startup_failure(error, reason):
 def open_session(args):
     """The session of this process, kept as Claude Code keeps it (see the module's doc)."""
     global SESSION, TRANSCRIPT
-    value = lambda flag: args[args.index(flag) + 1] if flag in args else None
+
+    def value(flag):
+        # Direct launches use two arguments. The Agent SDK joins them with '='.
+        for index, arg in enumerate(args):
+            name, joined, val = arg.partition("=")
+            if name == flag:
+                return val if joined else args[index + 1]
+        return None
+
     resume = value("--resume") or value("--orcharness-sdk-resume")
     requested = value("--session-id") or value("--orcharness-sdk-session")
     SESSION = resume or requested or "S1"

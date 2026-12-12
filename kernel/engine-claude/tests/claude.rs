@@ -3431,6 +3431,49 @@ fn flag(argv: &[String], name: &str) -> Option<String> {
     argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
+/// Run both SDK launches through the actual bridge. A scripted CLI that drops
+/// the joined session argument responds under a different id and loses the turn.
+#[test]
+fn the_sdk_opens_and_resumes_the_exact_journaled_session() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config.persist_session = true;
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo(fake.dir.path()), "sdk-kept", "HEAD")
+        .unwrap();
+    let connect = || ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    let mut first = connect();
+    first.set_cwd(task.worktree.path.clone());
+    let turn = harness
+        .run_turn(&mut task, "SDK marker", &mut first)
+        .unwrap();
+    assert_eq!((turn.executed, turn.denied), (1, 0));
+    let events = harness.journal().task_events("sdk-kept").unwrap();
+    let saved = orcharness_kernel_core::harness::native_session(&events, "claude").unwrap();
+    assert_eq!(first.session_id(), Some(saved.id.as_str()));
+    drop(first);
+
+    let mut second = connect();
+    second.set_cwd(task.worktree.path.clone());
+    second.restore_session(&saved.id).unwrap();
+    let turn = harness
+        .run_turn(&mut task, "Continue", &mut second)
+        .unwrap();
+    assert_eq!((turn.executed, turn.denied), (1, 0));
+    assert_eq!(second.session_id(), Some(saved.id.as_str()));
+    assert_eq!(fake.entry("resumed"), saved.id);
+    assert_eq!(fake.entry("history"), serde_json::json!(["SDK marker"]));
+}
+
 /// A kept session (`persist_session`) is opened with its own id (`--session-id`), journaled
 /// with the notes of its instructions and the folder of its transcript. A new engine loads
 /// it (`--resume`) with those notes, not the recap it was connected with, says so with its
