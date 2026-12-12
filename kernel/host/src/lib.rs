@@ -74,6 +74,8 @@ pub mod install;
 mod mail;
 pub mod maintenance;
 pub mod mcp;
+#[cfg(feature = "orchestration")]
+mod mission_reconciliation;
 pub mod model_catalog;
 pub mod modules;
 pub mod places;
@@ -107,6 +109,9 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 struct Ready {
+    /// Dropping the host disconnects the reconciliation thread, even if a client holds the hub.
+    #[cfg(feature = "orchestration")]
+    mission_wake: Option<Arc<std::sync::mpsc::SyncSender<()>>>,
     reset: Arc<reset::gate::Machine>,
     reset_data_dir: PathBuf,
     harness: Arc<Harness>,
@@ -158,6 +163,20 @@ impl HarnessHost {
         Self(Self::ready(data_dir, |config| {
             config.mission_executor = Some(executor)
         }))
+    }
+
+    /// Request reconciliation after an embedded executor durably records a report,
+    /// answer, or stop proof outside the harness journal. Wakes are coalesced and
+    /// the request has no effect when mission execution is disabled.
+    #[cfg(feature = "orchestration")]
+    pub fn notify_mission_reconciliation(&self) {
+        if let Ok(Ready {
+            mission_wake: Some(wake),
+            ..
+        }) = &self.0
+        {
+            let _ = wake.try_send(());
+        }
     }
 
     fn ready(
@@ -306,34 +325,24 @@ impl HarnessHost {
             }
         }
         let harness = Arc::new(harness);
-        #[cfg(feature = "orchestration")]
-        if harness.mission_execution_enabled() {
-            let weak = Arc::downgrade(&harness);
-            let reset = Arc::clone(&reset);
-            std::thread::Builder::new()
-                .name("mission-reconciliation".into())
-                .spawn(move || {
-                    while let Some(harness) = weak.upgrade() {
-                        if let Ok(_active) = reset.enter() {
-                            if let Err(error) = harness.sweep_missions() {
-                                eprintln!(
-                                    "[orcharness] mission reconciliation could not finish: {error}"
-                                );
-                            }
-                        }
-                        drop(harness);
-                        std::thread::sleep(std::time::Duration::from_secs(30));
-                    }
-                })
-                .map_err(|error| error.to_string())?;
-        }
         reset.register(&harness, &approver);
+        #[cfg(feature = "orchestration")]
+        let mission_wake = if harness.mission_execution_enabled() {
+            Some(
+                mission_reconciliation::start(&harness, &reset, &hub)
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
         let held = Arc::new(Mutex::default());
         let postman = mail::Postman::new(&harness, &reset.sessions, &reset, Arc::clone(&held));
         // What a killed harness left prepared and never used: gone before anything lists it.
         let prepared = Arc::new(prepare::Book::open(&data_dir));
         prepare::sweep(&harness, &data_dir, &prepared);
         Ok(Ready {
+            #[cfg(feature = "orchestration")]
+            mission_wake,
             harness,
             hub,
             approver,

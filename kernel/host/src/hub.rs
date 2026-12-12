@@ -10,6 +10,8 @@ use orcharness_kernel_store::journal::Event;
 use orcharness_kernel_store::transcript::{Entry, Projector};
 use serde::Serialize;
 use std::collections::HashMap;
+#[cfg(feature = "orchestration")]
+use std::sync::{mpsc::SyncSender, Arc, OnceLock, Weak};
 use std::sync::{Mutex, MutexGuard};
 
 pub use orcharness_rpc::session::TaskState;
@@ -136,6 +138,8 @@ pub struct Hub {
     /// updates (several orcli sessions on one data folder).
     channels: Mutex<Vec<(usize, Sink)>>,
     projectors: Mutex<HashMap<String, Projector>>,
+    #[cfg(feature = "orchestration")]
+    mission_wake: OnceLock<Weak<SyncSender<()>>>,
 }
 
 /// A panic elsewhere must not stop publication: the data under the lock stays usable.
@@ -146,6 +150,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Hub {
+    #[cfg(feature = "orchestration")]
+    pub(crate) fn set_mission_wake(&self, wake: &Arc<SyncSender<()>>) {
+        assert!(self.mission_wake.set(Arc::downgrade(wake)).is_ok());
+    }
+
     /// The window's channel (key 0): a reloaded window brings a new one, the old one is dropped.
     pub fn subscribe(&self, channel: impl Fn(Update) -> bool + Send + 'static) {
         self.subscribe_as(0, channel);
@@ -189,6 +198,16 @@ impl EventSink for Hub {
     }
 
     fn publish(&self, event: &Event) {
+        #[cfg(feature = "orchestration")]
+        if let Some(wake) = self
+            .mission_wake
+            .get()
+            .filter(|_| crate::mission_reconciliation::is_trigger(event))
+            .and_then(Weak::upgrade)
+        {
+            let _ = wake.try_send(());
+        }
+
         if let Some((turn, reverted)) = orcharness_kernel_store::turn_edits::change(event) {
             lock(&self.projectors).remove(&event.task_id);
             self.send(Update::TranscriptChanged {
