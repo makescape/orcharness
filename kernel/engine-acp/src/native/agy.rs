@@ -39,6 +39,7 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/native/tree.rs"),
         contract_source!("src/native/turn.rs"),
         contract_source!("src/opencode.rs"),
+        contract_source!("src/opencode/cleanup.rs"),
         contract_source!("src/opencode-read.ts"),
         contract_source!("src/rpc.rs"),
         contract_source!("src/setup.rs"),
