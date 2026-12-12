@@ -222,12 +222,16 @@ directory. The force-stop probe confirms its child entered a new session via
 `setsid`, reopens the cgroup by its captured identity, then checks the stop
 receipt, the child's reaped `SIGKILL` status and the removal of the cgroup. The
 child runs no external program or provider. These probes test the Linux process
-domain. A full daemon-crash test and certification of each engine and sandbox
-combination remain separate.
+domain. Certification of each engine and sandbox combination remains separate.
 
 The Linux host tests also require unprivileged Bubblewrap and the memory and
 pids controllers enabled for children of the delegated cgroup. Run them with
 `cargo test --locked -p orcharness-kernel-host --lib mission_checks -- --ignored --test-threads=1`.
 The end-to-end fixture uses a temporary Git repository, real RPC decisions,
 isolated worker commands and native stop receipts. It scripts the model
-responses, including the independent reviews. It cannot certify a live provider.
+responses, including the independent reviews. A second fixture kills the entire
+embedded host with SIGKILL after the worker journals its report and before the
+launch returns. A fresh host reopens the recorded process domain and worktree,
+stops and verifies that attempt once, and leaves the project untouched. This
+exercises a real host restart with scripted engines. It cannot certify a live
+provider or the standalone daemon with such a provider.
