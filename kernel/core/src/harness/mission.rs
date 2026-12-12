@@ -5,6 +5,7 @@ mod budget;
 mod coordinator;
 mod evidence;
 mod execution;
+mod limits;
 mod restriction;
 mod verification;
 pub use budget::{MissionAmounts, MissionBudgetPolicy};
@@ -18,6 +19,7 @@ pub use execution::{
     MissionDecisionReceipt, MissionDecisionResult, MissionDecisionTopic, MissionDecisionTurn,
     MissionExecutor, MissionOutcome, MissionQuestionContext, MissionReport, MissionWorkerReport,
 };
+pub use limits::MissionLimits;
 pub use verification::{
     MissionCheckDefinition, MissionCheckRequest, MissionEvidenceBinding, MissionReviewLimits,
     MissionReviewObjective, MissionReviewRequest, MissionReviewTarget, MissionReviewer,
@@ -48,7 +50,6 @@ const EVENT_KINDS: &[&str] = &[
 ];
 const STOP_UNAVAILABLE: &str =
     "No engine and sandbox combination proves that every process stops after a supervisor failure.";
-const MAX_NODES: usize = 8;
 const MAX_PROMPT: usize = 12 * 1024;
 const MAX_NOTE: usize = 6 * 1024;
 const DAY: u64 = 24 * 60 * 60;
@@ -611,14 +612,15 @@ impl Harness {
             .as_deref()
             .filter(|_| self.missions_enabled())
             .ok_or_else(|| STOP_UNAVAILABLE.to_owned())?;
-        Self::ensure_mission_verification(backend, plan)?;
+        self.ensure_mission_policy(backend, plan)?;
         if backend.certify(plan)? != policy {
             return Err("the executor no longer certifies the approved budget guarantee".into());
         }
         Ok(())
     }
 
-    fn ensure_mission_verification(
+    fn ensure_mission_policy(
+        &self,
         backend: &dyn MissionExecutor,
         plan: &Value,
     ) -> Result<(), String> {
@@ -627,6 +629,15 @@ impl Harness {
         if backend.verification_policy(Path::new(repo))? != pinned {
             return Err("the project no longer approves the pinned verification policy".into());
         }
+        let system = self.mission_system(plan)?;
+        let limits = MissionLimits::for_project(Some(backend), Path::new(repo), system.as_ref())?;
+        if MissionLimits::from_plan(plan)? != limits {
+            return Err("the approved mission limits changed".into());
+        }
+        limits.check_tasks(
+            plan["tasks"].as_array().ok_or("missing approved tasks")?,
+            system.as_ref(),
+        )?;
         Ok(())
     }
 
@@ -656,12 +667,16 @@ impl Harness {
                 "candidate checks must name distinct approved identifiers",
             ));
         }
-        let room = task
-            .system
-            .as_ref()
-            .and_then(|system| system.manifest.delegation.max_workers)
-            .map_or(MAX_NODES, |limit| limit.min(MAX_NODES));
-        let tasks = checked_tasks(input.tasks, room).map_err(Refusal::Model)?;
+        let limits = MissionLimits::for_project(
+            self.config.mission_executor.as_deref(),
+            &task.worktree.repo,
+            task.system.as_ref(),
+        )
+        .map_err(Refusal::Model)?;
+        let tasks = checked_tasks(input.tasks, limits.max_nodes).map_err(Refusal::Model)?;
+        limits
+            .check_tasks(&tasks, task.system.as_ref())
+            .map_err(Refusal::Model)?;
         let lock = plan::run::coordinator_lock(&task.id);
         let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file = plan::run::coordinator_file_lock(&self.config.data_dir, &task.id)
@@ -705,6 +720,7 @@ impl Harness {
             "repo": task.worktree.repo, "repoIdentity": repo_identity,
             "base": task.worktree.base, "permissionMode": task.mode(),
             "verificationPolicy": verification_policy,
+            "system":task.system_binding(), "limits":limits,
             "tainted": !task.taint.sources().is_empty()
         });
         MissionVerificationPolicy::from_plan(&plan).map_err(Refusal::Model)?;
@@ -981,7 +997,7 @@ impl Harness {
                         if plan["finalChecks"].as_array().is_none_or(Vec::is_empty) {
                             return Err("the revision names no approved candidate check".into());
                         }
-                        Self::ensure_mission_verification(backend, plan)?;
+                        self.ensure_mission_policy(backend, plan)?;
                         backend.certify(plan)
                     }) {
                     Ok(policy) => {
@@ -1063,6 +1079,7 @@ impl Harness {
                     sha(&json!({"task":task_id,"number":number,"planDigest":plan_digest}));
                 run.revision = revision.clone();
                 run.warned = run.ledger.spent.nearing(raised);
+                run.admission_holds.clear();
                 run.budget_stop_deadline_ms = None;
                 run.change_state("paused")?;
                 updated_revision = Some(json!({
@@ -1265,6 +1282,9 @@ impl Harness {
                         && event.payload["updatedRevision"].get("plan") == Some(plan))
             })
             .map_or(0, |event| event.seq);
+        if let Err(reason) = self.mission_system(plan) {
+            return Ok(Err(reason));
+        }
         if plan["permissionMode"] != "auto" || changes.iter().any(|e| e.seq > since) {
             return Ok(Err(
                 "coordinator authority changed after the proposal".into()

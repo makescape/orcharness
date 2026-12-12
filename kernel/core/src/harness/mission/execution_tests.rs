@@ -128,6 +128,7 @@ struct Scripted {
     verification_fault: Option<VerificationFault>,
     checks_only: bool,
     policy_revoked: AtomicBool,
+    project_limits: Mutex<MissionLimits>,
     correction: Option<correction_tests::Scenario>,
 }
 
@@ -169,6 +170,11 @@ fn fixture_verification_policy() -> MissionVerificationPolicy {
 }
 
 impl MissionExecutor for Scripted {
+    fn limits(&self, repo: &std::path::Path) -> Result<MissionLimits, String> {
+        assert_eq!(repo, self.repo);
+        Ok(self.project_limits.lock().unwrap().clone())
+    }
+
     fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String> {
         assert_eq!(plan["permissionMode"], "auto");
         if self.capability_lost.load(Ordering::Acquire) {
@@ -873,7 +879,8 @@ fn draft(harness: &Harness, executor: &Scripted) {
         "budget":amounts(executor.budget_limit.unwrap_or(
             if executor.conflict || executor.omit_report {100} else {60}
         )),
-        "finalChecks":["project"], "verificationPolicy":fixture_verification_policy()});
+        "finalChecks":["project"], "verificationPolicy":fixture_verification_policy(),
+        "limits":executor.limits(&executor.repo).unwrap()});
     harness
         .record(
             "mission-test",
@@ -1453,6 +1460,15 @@ fn the_operator_can_compare_both_texts_before_deciding_on_a_new_revision() {
 }
 
 fn start_scripted_task(harness: &Harness, executor: &Scripted, id: &str) -> Task {
+    start_bound_task(harness, executor, id, None)
+}
+
+fn start_bound_task(
+    harness: &Harness,
+    executor: &Scripted,
+    id: &str,
+    system: Option<crate::harness::systems::BoundSystem>,
+) -> Task {
     // The Worktree and task setup are real. This fixture has no Python process.
     let (path, scratch) = harness.worktree_slot(&executor.repo, id).unwrap();
     let worktree = orcharness_kernel_git::Worktree::create_at(
@@ -1469,11 +1485,15 @@ fn start_scripted_task(harness: &Harness, executor: &Scripted, id: &str) -> Task
         version: None,
         env: None,
     };
-    let start = crate::harness::task::Start::new(PermissionMode::Auto, Default::default());
+    let mut start = crate::harness::task::Start::new(PermissionMode::Auto, Default::default());
+    start.system = system;
     harness
         .start_task(worktree, scratch, id, python, None, start, ("", Vec::new()))
         .unwrap()
 }
+
+#[path = "admission_tests.rs"]
+mod admission_tests;
 
 #[test]
 fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {

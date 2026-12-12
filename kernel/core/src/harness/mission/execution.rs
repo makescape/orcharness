@@ -8,16 +8,13 @@ use super::verification::{
     MissionCheckRequest, MissionEvidenceBinding, MissionReviewObjective, MissionReviewRequest,
     MissionReviewTarget, MissionVerificationPolicy, VerificationMode,
 };
-use super::{now_ms, sha, Harness, HarnessError};
+use super::{now_ms, sha, Harness, HarnessError, MissionLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(super) const STATE_EVENT: &str = "mission.execution";
-const MAX_ACTIVE: usize = 4;
-const MAX_SESSIONS: usize = 16;
-const MAX_NODE_SECONDS: u64 = 45 * 60;
 const MAX_QUESTIONS: u8 = 3;
 const MAX_QUESTION_BYTES: usize = 2048;
 const BUDGET_STOP_GRACE_MS: i64 = 60_000;
@@ -37,6 +34,12 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     /// Check the exact plan's current stop guarantee and budget policy.
     /// This capability check starts no processes and changes no state.
     fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String>;
+
+    /// Operator settings for this project. The executor must resolve any engine
+    /// aliases and implicit worker engine consistently with its certification.
+    fn limits(&self, _repo: &Path) -> Result<MissionLimits, String> {
+        Ok(MissionLimits::default())
+    }
 
     /// Read the operator-approved policy for the exact local project. No model,
     /// worker checkout or worker-controlled file may supply its authority.
@@ -482,6 +485,8 @@ pub(super) struct Run {
     #[serde(default)]
     abandoned: BTreeSet<String>,
     #[serde(default)]
+    pub(super) admission_holds: BTreeMap<String, String>,
+    #[serde(default)]
     decisions: decisions::Decisions,
     pub(super) warned: bool,
 }
@@ -518,6 +523,7 @@ impl Run {
             review_sessions: BTreeSet::new(),
             retained: BTreeSet::new(),
             abandoned: BTreeSet::new(),
+            admission_holds: BTreeMap::new(),
             decisions: decisions::Decisions::default(),
             warned: false,
         })
@@ -588,7 +594,10 @@ impl Run {
                 let limit: MissionAmounts = serde_json::from_value(plan["budget"].clone())
                     .map_err(|error| invalid(&error.to_string()))?;
                 if spent_attempts >= task["max_attempts"].as_u64().unwrap_or(0)
-                    || self.started_sessions() >= MAX_SESSIONS
+                    || self.started_sessions()
+                        >= MissionLimits::from_plan(plan)
+                            .map_err(HarnessError::Plan)?
+                            .max_sessions
                     || self.ledger.violated
                     || self.ledger.spent.exhausted(limit)
                 {
@@ -724,6 +733,7 @@ impl Run {
         self.integrated.clear();
         self.candidate = base.into();
         self.revision = revision.into();
+        self.admission_holds.clear();
         self.budget_stop_deadline_ms = None;
         self.certification_reason = None;
         let limit: MissionAmounts = serde_json::from_value(revised["budget"].clone())
@@ -874,6 +884,35 @@ impl Run {
             .iter()
             .filter(|trial| trial.occupies_slot(&self.ledger))
             .count()
+    }
+
+    fn engine_available(
+        &self,
+        limits: &MissionLimits,
+        engine: Option<&str>,
+        loan: Option<usize>,
+    ) -> bool {
+        if limits.engine_slots.is_empty() {
+            return true;
+        }
+        let Some(capacity) = engine.and_then(|name| limits.engine_slots.get(name)) else {
+            return false;
+        };
+        // Synchronous reviews hold the coordinator lock. A node may lend its
+        // own slot to its review only after its worker has proved it stopped.
+        self.trials
+            .iter()
+            .enumerate()
+            .filter(|(index, trial)| {
+                Some(*index) != loan
+                    && trial.occupies_slot(&self.ledger)
+                    && trial
+                        .definition
+                        .as_ref()
+                        .is_none_or(|task| limits.engine(task) == engine)
+            })
+            .count()
+            < *capacity
     }
 
     fn started_sessions(&self) -> usize {
@@ -1124,6 +1163,7 @@ impl Harness {
         }
         let verification_policy =
             MissionVerificationPolicy::from_plan(plan).map_err(HarnessError::Plan)?;
+        let limits = MissionLimits::from_plan(plan).map_err(HarnessError::Plan)?;
         if run.ledger.violated || run.ledger.spent.exhausted(limit) {
             return self.stop_budget_mission(coordinator, run, backend, now_ms());
         }
@@ -1162,6 +1202,7 @@ impl Harness {
                         index,
                         &definition,
                         &verification_policy,
+                        &limits,
                     )?;
                 } else {
                     self.advance_mission_trial(
@@ -1227,7 +1268,8 @@ impl Harness {
                 || run.integrated.contains_key(node)
                 || run.retained.contains(node)
                 || !dependencies(task).all(|dep| run.integrated.contains_key(dep))
-                || run.active() >= MAX_ACTIVE
+                || run.active() >= limits.max_running
+                || !run.engine_available(&limits, limits.engine(task), None)
                 || complete_order.iter().any(|other| {
                     other["id"]
                         .as_str()
@@ -1245,18 +1287,38 @@ impl Harness {
                 .iter()
                 .filter(|trial| trial.attempt.node == node && trial.counted)
                 .count() as u64;
-            if counted >= max_attempts || run.started_sessions() >= MAX_SESSIONS {
-                run.state = "held".into();
-                return self.persist_mission_run(coordinator, run);
+            let exhausted = if counted >= max_attempts {
+                Some("attempts exhausted")
+            } else if run.started_sessions() >= limits.max_sessions {
+                Some("worker sessions exhausted")
+            } else {
+                None
+            };
+            if let Some(reason) = exhausted {
+                // Another worker may still be running, waiting for an answer or
+                // freezing its checkpoint. Only this admission is held.
+                if run
+                    .admission_holds
+                    .insert(node.into(), reason.into())
+                    .as_deref()
+                    != Some(reason)
+                {
+                    self.persist_mission_run(coordinator, run)?;
+                }
+                continue;
             }
             let definition = run.launch_definition(task)?;
             let amount = backend.ceiling(task, plan).map_err(HarnessError::Plan)?;
             let id = sha(&json!({"revision":run.revision,"node":node,"number":number}));
             let task_id = format!("mission-{}", &id[..48]);
-            if amount.active_seconds > MAX_NODE_SECONDS
+            if amount.active_seconds > limits.max_node_seconds
                 || run.ledger.reserve(limit, &task_id, amount).is_err()
             {
                 if run.active() == 0 && run.coordinator.is_none() {
+                    run.admission_holds.insert(
+                        node.into(),
+                        "reservation exceeds remaining budget or node duration".into(),
+                    );
                     run.state = "budget_held".into();
                     self.persist_mission_run(coordinator, run)?;
                 }
@@ -1314,10 +1376,12 @@ impl Harness {
             }
             .into();
             self.persist_mission_run(coordinator, run)?;
-        } else if run
-            .trials
-            .iter()
-            .any(|trial| matches!(trial.phase, Phase::Held))
+        } else if (!run.admission_holds.is_empty()
+            || run
+                .trials
+                .iter()
+                .any(|trial| matches!(trial.phase, Phase::Held)))
+            && run.state == "running"
             && !run.trials.iter().any(|trial| {
                 matches!(
                     trial.phase,
@@ -1474,6 +1538,7 @@ impl Harness {
         self.persist_mission_run(coordinator, run)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_frozen_mission_trial(
         &self,
         coordinator: &str,
@@ -1482,6 +1547,7 @@ impl Harness {
         index: usize,
         definition: &Value,
         policy: &MissionVerificationPolicy,
+        limits: &MissionLimits,
     ) -> Result<(), HarnessError> {
         let trial = &run.trials[index];
         let attempt = trial.attempt.clone();
@@ -1528,17 +1594,26 @@ impl Harness {
             run.correct_or_hold(index, backend, "approved node checks failed");
             return self.persist_mission_run(coordinator, run);
         }
-        let accepted: Result<MissionVerdict, String> = (|| {
+        let accepted: Result<Option<MissionVerdict>, String> = (|| {
             if VerificationMode::from_task(definition)? == VerificationMode::Checks {
-                return Ok(MissionVerdict::Pass);
+                return Ok(Some(MissionVerdict::Pass));
             }
             let provider = run.trials[index]
                 .worker_provider
                 .as_deref()
                 .ok_or("worker provider is unavailable")?;
+            let reviewer = policy.reviewer([provider])?;
+            if !limits.engine_slots.is_empty()
+                && !limits.engine_slots.contains_key(&reviewer.provider)
+            {
+                return Err("no approved engine slot for the reviewer".into());
+            }
+            if !run.engine_available(limits, Some(&reviewer.provider), Some(index)) {
+                return Ok(None);
+            }
             let request = MissionReviewRequest {
                 binding: request.binding.for_review(),
-                reviewer: policy.reviewer([provider])?,
+                reviewer,
                 limits: policy.review_limits,
                 target: MissionReviewTarget::Node,
                 mission_objective: None,
@@ -1551,11 +1626,12 @@ impl Harness {
             if let Some(proof) = &mut run.trials[index].verification {
                 proof.review = Some(review);
             }
-            Ok(verdict)
+            Ok(Some(verdict))
         })();
         match accepted {
-            Ok(MissionVerdict::Pass) => run.trials[index].phase = Phase::Verified,
-            Ok(MissionVerdict::Fail) => {
+            Ok(None) => return Ok(()),
+            Ok(Some(MissionVerdict::Pass)) => run.trials[index].phase = Phase::Verified,
+            Ok(Some(MissionVerdict::Fail)) => {
                 run.correct_or_hold(index, backend, "independent node review failed");
             }
             Err(reason) => run.trials[index].hold(reason),
@@ -1726,6 +1802,10 @@ impl Harness {
             let review_request =
                 final_review_request(run, plan, repo, policy, &request, &candidate);
             let verdict = review_request.and_then(|request| {
+                let limits = MissionLimits::from_plan(plan)?;
+                if !run.engine_available(&limits, Some(&request.reviewer.provider), Some(index)) {
+                    return Err("no approved engine slot for final review".into());
+                }
                 run_independent_review(backend, &staging, &request, run, coordinator)
             });
             match verdict {
