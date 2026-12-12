@@ -472,6 +472,9 @@ fn another_tool_in_system_init_stops_before_any_call() {
 fn the_tool_call_past_the_limit_is_not_run_and_the_turn_is_interrupted() {
     let steps: Vec<Value> = (1..=3)
         .map(|i| json!({"command": format!("echo c{i} >> calls.txt")}))
+        // The extra command can be answered before the fake's control
+        // thread handles the interrupt. Do not send a natural result first.
+        .chain([json!({"wait_interrupt": true})])
         .collect();
     let t = Trial::new("calls", json!({"steps": steps}));
     let out = t.run(&["--max-tool-calls", "1"], &[]);
@@ -539,6 +542,7 @@ fn max_turns_is_passed_to_claude_which_stops_before_the_next_request() {
 fn a_request_past_max_turns_interrupts_the_turn() {
     let steps: Vec<Value> = (1..=3)
         .map(|i| json!({"command": format!("echo t{i} >> turns.txt")}))
+        .chain([json!({"wait_interrupt": true})])
         .collect();
     // A Claude Code that would not honour --max-turns: orcharness-bash stops it.
     let t = Trial::new("turns", json!({"steps": steps, "ignore_max_turns": true}));
