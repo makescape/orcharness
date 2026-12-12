@@ -29,6 +29,34 @@ answer may be recorded during a pause. Its worker turn waits for resume and
 reuses the same continuation identity after a lost acknowledgement. A closed
 attempt or expired mission cannot accept its question.
 
+With a certified coordinator decision session, a worker question, a declared
+worker failure or the completion of a verified revision can queue a decision
+turn. Each fact has a durable identity. The harness groups facts observed
+within 30 seconds, then waits for the ongoing coordinator turn and the next
+reconciliation tick. Ten admissions in a rolling 30-minute window hold the
+next group and show one rate-limit hold in `execution.decisions` until
+admission is available again. Worker reconciliation continues.
+
+The decision message uses fixed instructions and typed identifiers. Question
+text is a separate, untrusted attachment bounded to 2 KiB and marked with the
+worker's provenance. The decision turn reserves all three budget dimensions
+before dispatch. It can submit answers only for its listed, still-open
+questions, and Core requires the exact turn's stop and usage receipt before
+committing an answer. The first valid operator or coordinator answer consumes
+the question. A coordinator answer carries its provenance to the worker. If
+the coordinator session is closed, no reservation is available, or a decision
+finishes without an answer, the open facts appear in
+`execution.decisions.operatorAttention`. After a lost dispatch acknowledgement,
+an unproved stop keeps the reservation and prevents another turn from starting.
+
+The executor receives verified Git references in `dependencyDiffs` for direct
+predecessors. Each reference has the originating worker's provenance. Any diff
+read from it must retain that provenance as separate untrusted data and use the
+existing 16 KiB display limit. The decision message carries no report or diff.
+An executor can also surface a worker's pending `authorization_card` in the
+execution state. The original host permission card handles the operator's
+decision and its timeout.
+
 After approval, another `plan_tasks` proposal appears as `pendingRevision`
 with its own revision identifier and a diff against the approved plan. The
 approved revision remains effective while the draft is pending. Approve or

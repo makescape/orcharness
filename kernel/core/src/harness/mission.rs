@@ -12,8 +12,9 @@ pub use evidence::{
     MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof, MissionVerification,
 };
 pub use execution::{
-    MissionAttempt, MissionCandidate, MissionContinuation, MissionExecutor, MissionOutcome,
-    MissionReport, MissionWorkerReport,
+    MissionAttempt, MissionCandidate, MissionContinuation, MissionDecisionAnswer,
+    MissionDecisionReceipt, MissionDecisionResult, MissionDecisionTopic, MissionDecisionTurn,
+    MissionExecutor, MissionOutcome, MissionQuestionContext, MissionReport, MissionWorkerReport,
 };
 
 use super::plan::{self, PlanNode};
@@ -705,6 +706,21 @@ impl Harness {
         ))
     }
 
+    fn check_mission_answer(&self, task_id: &str, text: &str) -> Result<(), HarnessError> {
+        if text.trim().is_empty()
+            || text.len() > 2048
+            || orcharness_kernel_store::redact::redact(text) != text
+            || self
+                .secret_values(task_id)
+                .is_some_and(|values| !values.find(text).is_empty())
+        {
+            return Err(HarnessError::Plan(
+                "invalid mission question or answer".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The local operator route can record decisions. Model tools cannot call it.
     pub fn decide_mission(
         &self,
@@ -728,13 +744,7 @@ impl Harness {
             call.answer.as_deref(),
         ) {
             (Action::Answer, Some(id), Some(text))
-                if valid_label(id, 64)
-                    && !text.trim().is_empty()
-                    && text.len() <= 2048
-                    && orcharness_kernel_store::redact::redact(text) == text
-                    && self
-                        .secret_values(task_id)
-                        .is_none_or(|values| values.find(text).is_empty()) =>
+                if valid_label(id, 64) && self.check_mission_answer(task_id, text).is_ok() =>
             {
                 Some((id, text))
             }
@@ -1234,6 +1244,14 @@ impl Harness {
 
     /// Reconcile approved work from SQLite, whether the coordinator is open or closed.
     pub fn reconcile_mission(&self, task_id: &str) -> Result<Value, HarnessError> {
+        self.reconcile_mission_at(task_id, now_ms())
+    }
+
+    fn reconcile_mission_at(
+        &self,
+        task_id: &str,
+        decision_at_ms: i64,
+    ) -> Result<Value, HarnessError> {
         if !self.missions_enabled() || self.config.mission_executor.is_none() {
             return self.mission_state(task_id);
         }
@@ -1285,6 +1303,17 @@ impl Harness {
                     backend.as_ref(),
                 )?;
             }
+            let authority_current = self
+                .mission_authority_current(task_id, &events, &view["plan"])?
+                .is_ok();
+            self.reconcile_mission_decisions(
+                task_id,
+                &view["plan"],
+                &mut run,
+                backend.as_ref(),
+                authority_current,
+                decision_at_ms,
+            )?;
         }
         self.mission_state(task_id)
     }

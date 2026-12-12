@@ -18,6 +18,13 @@ const MAX_QUESTIONS: u8 = 3;
 const MAX_QUESTION_BYTES: usize = 2048;
 const BUDGET_STOP_GRACE_MS: i64 = 60_000;
 
+#[path = "decisions.rs"]
+mod decisions;
+pub use decisions::{
+    MissionDecisionAnswer, MissionDecisionReceipt, MissionDecisionResult, MissionDecisionTopic,
+    MissionDecisionTurn, MissionQuestionContext,
+};
+
 /// An embedder may install an executor only when all of its process launches are
 /// confined and metered, including its check and independent review processes.
 pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
@@ -56,12 +63,39 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     ) -> Option<(String, MissionAmounts)> {
         None
     }
+    /// Return a ceiling only if this coordinator has an available, certified
+    /// decision session. The session must preserve the taint of separate
+    /// question attachments and admit only the structured decision response.
+    fn decision_ceiling(&self, _task_id: &str, _plan: &Value) -> Option<MissionAmounts> {
+        None
+    }
+
+    /// Enforce the reserved ceiling and start this exact decision once.
+    /// Retries with the same stable identity must reuse its original turn.
+    fn launch_decision(&self, _turn: &MissionDecisionTurn) -> Result<(), String> {
+        Err("coordinator decision session is unavailable".into())
+    }
+
+    /// Reconcile the exact turn. A result requires complete usage and proof
+    /// that the session and its commands leave no active work under this turn.
+    fn poll_decision(&self, _turn: &MissionDecisionTurn) -> Option<MissionDecisionResult> {
+        None
+    }
+
+    /// Stop the exact turn and return its complete usage and stop receipt.
+    fn stop_decision(&self, _turn: &MissionDecisionTurn) -> Option<MissionDecisionReceipt> {
+        None
+    }
+
     /// Reserve ceilings for the attempt, its continuation turns, checks,
     /// review and staged integration.
     fn ceiling(&self, task: &Value) -> Result<MissionAmounts, String>;
     /// Create an empty, durable and uniquely identified process domain. Idempotent.
     fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String>;
-    /// Start once in the reserved, confined domain. It must enforce the ceiling.
+    /// Start once in the reserved, confined domain and enforce its ceiling.
+    /// The optional `dependencyDiffs` in the definition are verified Git
+    /// references with provenance. Preserve that provenance on any diff read
+    /// from a reference and present it to the worker only as untrusted data.
     fn launch(&self, attempt: &MissionAttempt, definition: &Value) -> Result<(), String>;
     /// Read progress from the existing attempt without launching another one.
     fn poll(&self, attempt: &MissionAttempt) -> MissionReport;
@@ -168,6 +202,11 @@ pub enum MissionReport {
         /// Whether a fresh attempt may be considered after a proven stop.
         retryable: bool,
     },
+    /// The existing operator permission card is still pending.
+    AwaitingAuthorization {
+        /// The existing permission card identity.
+        card_id: u64,
+    },
     /// The worker returned without an outcome.
     NoReport,
     /// The executor cannot establish the state of the worker.
@@ -253,6 +292,17 @@ pub enum MissionContinuation {
         /// Text supplied by the operator.
         text: String,
     },
+    /// A bounded answer produced by an explicitly scoped coordinator turn.
+    DecisionAnswer {
+        /// Question this answer resolves.
+        question_id: String,
+        /// Validated but still untrusted model text.
+        text: String,
+        /// Durable coordinator decision turn identity.
+        decision_id: String,
+        /// Provenance the executor must preserve when giving the text to the worker.
+        taint: crate::taint::TaintSource,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -328,6 +378,8 @@ struct Trial {
     definition: Option<Value>,
     #[serde(default)]
     requested_stop: Option<RequestedStop>,
+    #[serde(default)]
+    authorization_card: Option<u64>,
 }
 
 impl Trial {
@@ -371,6 +423,8 @@ pub(super) struct Run {
     retained: BTreeSet<String>,
     #[serde(default)]
     abandoned: BTreeSet<String>,
+    #[serde(default)]
+    decisions: decisions::Decisions,
     pub(super) warned: bool,
 }
 
@@ -405,6 +459,7 @@ impl Run {
             integrated: BTreeMap::new(),
             retained: BTreeSet::new(),
             abandoned: BTreeSet::new(),
+            decisions: decisions::Decisions::default(),
             warned: false,
         })
     }
@@ -567,6 +622,7 @@ impl Run {
     ) -> Result<(), HarnessError> {
         let refuse = |reason: &str| HarnessError::Plan(reason.into());
         if self.coordinator.is_some()
+            || self.decisions.in_flight()
             || self
                 .trials
                 .iter()
@@ -651,6 +707,20 @@ impl Run {
         at_ms: i64,
         backend: &dyn MissionExecutor,
     ) -> Result<(), HarnessError> {
+        let request = MissionContinuation::Answer {
+            question_id: id.into(),
+            text,
+        };
+        self.accept_question(id, request, at_ms, backend)
+    }
+
+    fn accept_question(
+        &mut self,
+        id: &str,
+        request: MissionContinuation,
+        at_ms: i64,
+        backend: &dyn MissionExecutor,
+    ) -> Result<(), HarnessError> {
         if at_ms >= self.deadline_ms {
             return Err(HarnessError::Plan(
                 "the mission deadline expired this question".into(),
@@ -660,7 +730,9 @@ impl Run {
             .trials
             .iter_mut()
             .find(|trial| {
-                trial.requested_stop.is_none()
+                trial.retiring.is_none()
+                    && trial.requested_stop.is_none()
+                    && !self.abandoned.contains(&trial.attempt.node)
                     && matches!(&trial.phase, Phase::Question { id: pending, .. } if pending == id)
             })
             .ok_or_else(|| {
@@ -674,17 +746,45 @@ impl Run {
                 "the attempt can no longer accept this question".into(),
             ));
         }
-        trial.phase = Phase::Continuation {
-            request: MissionContinuation::Answer {
-                question_id: id.into(),
-                text,
-            },
-        };
+        trial.phase = Phase::Continuation { request };
         Ok(())
     }
 
+    pub(super) fn decision_in_flight(&self) -> bool {
+        self.decisions.in_flight()
+    }
+
+    fn launch_definition(&self, task: &Value) -> Result<Value, HarnessError> {
+        let diffs = dependencies(task)
+            .map(|node| {
+                let trial = self
+                    .latest(node)
+                    .filter(|trial| matches!(trial.phase, Phase::Integrated))
+                    .ok_or_else(|| HarnessError::Plan("dependency is not integrated".into()))?;
+                let checkpoint = trial
+                    .checkpoint
+                    .as_ref()
+                    .ok_or_else(|| HarnessError::Plan("dependency checkpoint missing".into()))?;
+                Ok(json!({
+                    "node": node,
+                    "base": checkpoint.base,
+                    "commit": checkpoint.commit,
+                    "taint": crate::taint::TaintSource::Worker {
+                        task: trial.attempt.task_id.clone(),
+                    },
+                }))
+            })
+            .collect::<Result<Vec<_>, HarnessError>>()?;
+        let mut definition = task.clone();
+        if !diffs.is_empty() {
+            definition["dependencyDiffs"] = json!(diffs);
+        }
+        Ok(definition)
+    }
+
     pub(super) fn unreconciled_work(&self) -> bool {
-        !self.ledger.reservations.is_empty()
+        self.decisions.in_flight()
+            || !self.ledger.reservations.is_empty()
             || self.trials.iter().any(|trial| {
                 trial.slot_open() && trial.proof.is_none() && !trial.attempt.domain.is_empty()
             })
@@ -1026,6 +1126,7 @@ impl Harness {
                 run.state = "held".into();
                 return self.persist_mission_run(coordinator, run);
             }
+            let definition = run.launch_definition(task)?;
             let amount = backend.ceiling(task).map_err(HarnessError::Plan)?;
             let id = sha(&json!({"revision":run.revision,"node":node,"number":number}));
             let task_id = format!("mission-{}", &id[..48]);
@@ -1072,12 +1173,13 @@ impl Harness {
                 activity_observed_at_ms: None,
                 retiring: None,
                 stage_attempt: None,
-                definition: Some((*task).clone()),
+                definition: Some(definition.clone()),
                 requested_stop: None,
+                authorization_card: None,
             });
             let index = run.trials.len() - 1;
             self.persist_mission_run(coordinator, run)?;
-            self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+            self.advance_mission_trial(coordinator, run, backend, index, &definition, repo)?;
         }
         if run.integrated.len() == ordered.len() && run.coordinator.is_none() {
             run.state = if run.abandoned.is_empty() {
@@ -1163,40 +1265,56 @@ impl Harness {
                     }
                 }
             }
-            Phase::Launched => match backend.poll(&trial.attempt) {
-                MissionReport::Running => return Ok(()),
-                MissionReport::Reported(report) => {
-                    observe_report(trial, &mut run.ledger, backend, report);
-                }
-                MissionReport::Failed { reason, retryable } => {
-                    trial.counted = true;
-                    if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
-                        if retryable {
+            Phase::Launched => {
+                let report = backend.poll(&trial.attempt);
+                let card = match &report {
+                    MissionReport::AwaitingAuthorization { card_id } if *card_id > 0 => {
+                        Some(*card_id)
+                    }
+                    _ => None,
+                };
+                let card_changed = trial.authorization_card != card;
+                trial.authorization_card = card;
+                match report {
+                    MissionReport::Running | MissionReport::AwaitingAuthorization { .. } => {
+                        if !card_changed {
+                            return Ok(());
+                        }
+                    }
+                    MissionReport::Reported(report) => {
+                        observe_report(trial, &mut run.ledger, backend, report);
+                    }
+                    MissionReport::Failed { reason, retryable } => {
+                        trial.counted = true;
+                        if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                            if retryable {
+                                trial.phase = Phase::Closed;
+                                trial.reason = Some(reason);
+                            } else {
+                                trial.hold(reason);
+                            }
+                        }
+                    }
+                    MissionReport::NoReport if !trial.reminded => {
+                        trial.reminded = true;
+                        let id =
+                            sha(&json!({"attempt": trial.attempt.task_id, "purpose": "reminder"}));
+                        trial.phase = Phase::Continuation {
+                            request: MissionContinuation::Reminder { id },
+                        };
+                    }
+                    MissionReport::NoReport | MissionReport::Unknown => {
+                        trial.counted = true;
+                        if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
                             trial.phase = Phase::Closed;
-                            trial.reason = Some(reason);
-                        } else {
-                            trial.hold(reason);
+                            trial.reason = Some(
+                                "worker session lost or still missing a report after its reminder"
+                                    .into(),
+                            );
                         }
                     }
                 }
-                MissionReport::NoReport if !trial.reminded => {
-                    trial.reminded = true;
-                    let id = sha(&json!({"attempt": trial.attempt.task_id, "purpose": "reminder"}));
-                    trial.phase = Phase::Continuation {
-                        request: MissionContinuation::Reminder { id },
-                    };
-                }
-                MissionReport::NoReport | MissionReport::Unknown => {
-                    trial.counted = true;
-                    if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
-                        trial.phase = Phase::Closed;
-                        trial.reason = Some(
-                            "worker session lost or still missing a report after its reminder"
-                                .into(),
-                        );
-                    }
-                }
-            },
+            }
             Phase::Continuation { request } => {
                 match backend.continue_attempt(&trial.attempt, request) {
                     Ok(()) => {
@@ -1533,6 +1651,7 @@ impl Harness {
         state: &str,
         grace: Option<i64>,
     ) -> Result<(), HarnessError> {
+        self.stop_mission_decision(coordinator, run, backend, false)?;
         if let Some(turn) = &run.coordinator {
             run.coordinator_hold = match grace {
                 Some(deadline) => backend.stop_coordinator_after_tool(turn, deadline),
@@ -1700,6 +1819,7 @@ fn prove_stop_with(
     match stop(&trial.attempt) {
         Ok(Some(proof)) if proof.domain == trial.attempt.domain && !proof.receipt.is_empty() => {
             trial.proof = Some(proof);
+            trial.authorization_card = None;
             true
         }
         Ok(None) => false,

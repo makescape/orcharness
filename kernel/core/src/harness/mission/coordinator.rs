@@ -69,6 +69,11 @@ impl Harness {
                 if self.settle_mission_coordinator(&mut run, backend) {
                     self.persist_mission_run(task_id, &run)?;
                 }
+                if run.decision_in_flight() {
+                    return Err(HarnessError::Budget(
+                        "an earlier coordinator decision turn still owns admission".into(),
+                    ));
+                }
                 if run.coordinator.is_some() {
                     return Err(HarnessError::Budget(
                         "usage or stop proof for the previous coordinator turn is unknown".into(),
