@@ -19,6 +19,7 @@ struct Refusing {
     continuable: bool,
     progress_after_refusal: bool,
     progress_due: bool,
+    first_refusal: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Refusing {
@@ -30,6 +31,7 @@ impl Refusing {
             continuable: false,
             progress_after_refusal: false,
             progress_due: false,
+            first_refusal: None,
         }
     }
 }
@@ -53,6 +55,9 @@ impl Engine for Refusing {
             if let Some(refusal) = self.refusals.pop_front() {
                 let text = format!("refusé : {}", refusal.kind());
                 self.current = Some(refusal);
+                if let Some(sent) = self.first_refusal.take() {
+                    sent.send(()).unwrap();
+                }
                 return Err(EngineError(text));
             }
         }
@@ -244,18 +249,32 @@ fn a_stop_during_the_wait_ends_it_without_another_request() {
     let mut engine = Refusing::new(vec![Refusal::RateLimited {
         retry_after_ms: Some(60_000),
     }]);
+    // Under load, preparing the first checkpoint can take longer than a fixed delay.
+    let (sent, refused) = std::sync::mpsc::channel();
+    engine.first_refusal = Some(sent);
     let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
+        refused
+            .recv()
+            .expect("the engine refused the first request");
+        let started = Instant::now();
         control.stop("stopped by the user");
+        started
     });
-    let started = Instant::now();
-    let _ = h.run_turn(&mut task, "Travaille", &mut engine);
-    stopper.join().unwrap();
+    let ran = h.run_turn(&mut task, "Travaille", &mut engine);
+    drop(engine.first_refusal.take());
+    let started = stopper.join().unwrap();
+    assert!(
+        matches!(&ran, Err(orcharness_kernel::HarnessError::Stopped(reason)) if reason == "stopped by the user"),
+        "{ran:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the wait ended at the stop"
     );
     assert_eq!(engine.prompts.len(), 1, "no request after the stop");
+    assert!(!events(&h, "rate-3")
+        .iter()
+        .any(|event| event.kind == "runtime.turn_continued"));
 }
 
 /// Refused by the model and then by its fallback, `refusals` times in a row: such a refusal
