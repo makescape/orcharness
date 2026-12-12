@@ -820,6 +820,21 @@ impl Run {
             })
     }
 
+    pub(super) fn has_local_step(&self) -> bool {
+        self.state == "running"
+            && self.trials.iter().any(|trial| {
+                trial.requested_stop.is_none()
+                    && !self.abandoned.contains(&trial.attempt.node)
+                    && match trial.phase {
+                        Phase::Reported { .. } | Phase::Stopped { .. } | Phase::Frozen { .. } => {
+                            true
+                        }
+                        Phase::Continuation { .. } => trial.reason.is_none(),
+                        _ => false,
+                    }
+            })
+    }
+
     fn active(&self) -> usize {
         self.trials
             .iter()

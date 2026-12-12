@@ -1455,6 +1455,12 @@ fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {
     assert_eq!(after["execution"]["ledger"]["policy"]["mode"], "strict");
     assert_eq!(after["execution"]["coordinator"], Value::Null);
     assert_eq!(executor.coordinator_bindings.lock().unwrap().len(), 1);
+    let wakes = harness
+        .journal
+        .task_kinds(&[&task.id], &["mission.coordinator_turn_finished"])
+        .unwrap();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].turn, Some(task.turn));
 }
 
 #[test]

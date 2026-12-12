@@ -435,6 +435,26 @@ impl EventSink for DropWorkerReport {
 }
 
 #[test]
+fn a_host_wake_finishes_local_transitions_and_waits_at_the_next_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = RecoveryExecutor::new(repository(directory.path(), false), Cut::Report);
+    let harness = executor.open(directory.path(), Arc::new(NullSink));
+    seed(&harness, &executor.scripted);
+    harness.sweep_ready_missions().unwrap();
+    assert_eq!(executor.scripted.calls("launch"), ["a"]);
+    assert!(executor.scripted.calls("poll").is_empty());
+
+    harness.sweep_ready_missions().unwrap();
+    assert_eq!(executor.scripted.calls("poll"), ["a"]);
+    assert_eq!(executor.scripted.calls("stage"), ["a"]);
+    assert_eq!(executor.scripted.calls("launch"), ["a", "b"]);
+    harness.sweep_ready_missions().unwrap();
+    let state = harness.mission_state("mission-test").unwrap();
+    assert_eq!(state["state"], "verified");
+    assert_eq!(executor.scripted.calls("poll"), ["a", "b"]);
+}
+
+#[test]
 fn a_sweep_recovers_the_lost_report_notification_without_reopening() {
     let directory = tempfile::tempdir().unwrap();
     let executor = RecoveryExecutor::new(repository(directory.path(), false), Cut::Report);

@@ -289,9 +289,9 @@ impl Harness {
                 .turn
                 .checked_add(1)
                 .ok_or_else(|| HarnessError::Plan("turn counter exhausted".into()))?;
-            if let Some(_turn) = self.begin_mission_coordinator(&task.id, turn, engine)? {
+            if let Some(turn_lock) = self.begin_mission_coordinator(&task.id, turn, engine)? {
                 let result = self.run_turn_inner(task, consigne, engine, editor_prompt, origin);
-                let closed = self.finish_mission_coordinator(&task.id, turn);
+                let closed = self.finish_mission_coordinator(&task.id, turn, turn_lock);
                 return result.and_then(|summary| closed.map(|()| summary));
             }
         }

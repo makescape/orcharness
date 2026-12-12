@@ -1278,9 +1278,19 @@ impl Harness {
         self.missions_enabled() && self.config.mission_executor.is_some()
     }
 
-    /// The host calls this at startup and periodically. Re-reading durable facts
-    /// makes a lost wake or a daemon restart safe.
+    /// Reconcile one step per approved mission from durable facts.
     pub fn sweep_missions(&self) -> Result<(), HarnessError> {
+        self.sweep_mission_steps(1)
+    }
+
+    /// Process one host wake, including the local work after a report. A
+    /// report, stop, freeze and verification each take their own journal step.
+    /// Release the coordinator lock between them so operator controls can win.
+    pub fn sweep_ready_missions(&self) -> Result<(), HarnessError> {
+        self.sweep_mission_steps(4)
+    }
+
+    fn sweep_mission_steps(&self, steps: usize) -> Result<(), HarnessError> {
         if !self.mission_execution_enabled() {
             return Ok(());
         }
@@ -1293,8 +1303,15 @@ impl Harness {
             .collect();
         let mut failure = None;
         for task in tasks {
-            if let Err(error) = self.reconcile_mission(&task) {
-                failure.get_or_insert(error);
+            for _ in 0..steps {
+                match self.reconcile_mission_step(&task, now_ms()) {
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        break;
+                    }
+                }
             }
         }
         failure.map_or(Ok(()), Err)
@@ -1310,8 +1327,17 @@ impl Harness {
         task_id: &str,
         decision_at_ms: i64,
     ) -> Result<Value, HarnessError> {
+        self.reconcile_mission_step(task_id, decision_at_ms)?;
+        self.mission_state(task_id)
+    }
+
+    fn reconcile_mission_step(
+        &self,
+        task_id: &str,
+        decision_at_ms: i64,
+    ) -> Result<bool, HarnessError> {
         if !self.missions_enabled() || self.config.mission_executor.is_none() {
-            return self.mission_state(task_id);
+            return Ok(false);
         }
         let lock = plan::run::coordinator_lock(task_id);
         let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1320,7 +1346,7 @@ impl Harness {
         let events = self.mission_events(task_id)?;
         let view = project(&events);
         if self.apply_restriction_policy(task_id, &events, &view)? {
-            return self.mission_state(task_id);
+            return Ok(false);
         }
         if let (Some(backend), Some(run)) = (&self.config.mission_executor, view.get("execution")) {
             let mut run: execution::Run = serde_json::from_value(run.clone())
@@ -1372,8 +1398,9 @@ impl Harness {
                 authority_current,
                 decision_at_ms,
             )?;
+            return Ok(run.has_local_step());
         }
-        self.mission_state(task_id)
+        Ok(false)
     }
 
     pub(super) fn mission_open(&self, task_id: &str) -> Result<bool, HarnessError> {

@@ -127,6 +127,7 @@ impl Harness {
         &self,
         task_id: &str,
         turn: u32,
+        turn_lock: std::fs::File,
     ) -> Result<(), HarnessError> {
         let lock = plan::run::coordinator_lock(task_id);
         let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -146,6 +147,15 @@ impl Harness {
             {
                 self.settle_mission_coordinator(&mut run, backend);
                 self.persist_mission_run(task_id, &run)?;
+                // turn.finished is published while the coordinator is still busy.
+                // Let the next decision see both the receipt and an idle turn.
+                drop(turn_lock);
+                self.record(
+                    task_id,
+                    Some(turn),
+                    "mission.coordinator_turn_finished",
+                    json!({}),
+                )?;
             }
         }
         Ok(())
