@@ -4,6 +4,9 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +14,8 @@ from unittest.mock import patch
 from mission_campaign import ARMS, MANUAL_REVISION, grade_checkpoint, main, preparation, report_measurements
 from orchestration_campaign import HARBOR_PROTOCOL, PROTOCOL_PATH, git, make_repo
 from orchestration_corpus import Case
+
+CLI = [sys.executable, "-IB", str(Path(__file__).with_name("mission_campaign.py"))]
 
 
 class MissionCampaignTests(unittest.TestCase):
@@ -51,6 +56,11 @@ class MissionCampaignTests(unittest.TestCase):
                  "payload": {"checkpoint": commit}},
             ]
             self.assertTrue(grade_checkpoint(repo, rows, "coordinator", 3, case)["success"])
+            for kind in ("turn.interrupted", "turn.failed", "turn.finished", "turn.started"):
+                with self.subTest(kind=kind):
+                    ambiguous = rows + [{"seq": 13, "kind": kind, "task": "coordinator", "turn": 3,
+                                        "payload": {"checkpoint": commit}}]
+                    self.assertFalse(grade_checkpoint(repo, ambiguous, "coordinator", 3, case)["success"])
             self.assertFalse(grade_checkpoint(repo, rows, "coordinator", 4, case)["success"])
             self.assertFalse(grade_checkpoint(repo, rows[:1], "coordinator", 3, case)["success"])
             rows.append({"seq": 13, "kind": "turn.started", "task": "coordinator", "turn": 4, "payload": {}})
@@ -60,8 +70,55 @@ class MissionCampaignTests(unittest.TestCase):
                          "payload": {"checkpoint": base}})
             wrong_tree = grade_checkpoint(repo, rows, "coordinator", 4, case)
             self.assertFalse(wrong_tree["success"])
-            self.assertEqual(wrong_tree["diff"]["missing"], ["alpha.txt", "beta.txt", "compat.txt"])
+            self.assertEqual(wrong_tree["diff"], {
+                "missing": ["alpha.txt", "beta.txt", "compat.txt"],
+                "unexpected": [], "different": [],
+            })
             self.assertEqual(git(repo, "status", "--porcelain"), before)
+            self.assertEqual(git(repo, "rev-parse", "HEAD").decode().strip(), base)
+
+    def test_grade_cli_reads_the_durable_turn_and_ignores_a_standalone_checkpoint(self):
+        case = Case("simple", 31)
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            repo, base = make_repo(data / "repo", case)
+            for name, content in case.parts().items():
+                (repo / name).write_text(content)
+            git(repo, "add", ".")
+            git(repo, "-c", "user.name=Campaign", "-c", "user.email=campaign@example.invalid",
+                "commit", "-qm", "Correct checkpoint", "--no-gpg-sign")
+            commit = git(repo, "rev-parse", "HEAD").decode().strip()
+            git(repo, "checkout", "--detach", base)
+            command = CLI + [
+                "--grade", str(data), "--repo", str(repo), "--coordinator", "coordinator",
+                "--final-turn", "1", "--family", case.family, "--seed", str(case.seed),
+            ]
+            journal = data / "journal.sqlite3"
+            with contextlib.closing(sqlite3.connect(journal)) as db:
+                # The durable journal's events table and checkpoint field names.
+                db.execute("""
+                    CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL,
+                                         task_id TEXT NOT NULL, turn INTEGER, kind TEXT NOT NULL, payload TEXT NOT NULL)
+                """)
+                db.executemany("INSERT INTO events VALUES (NULL, 0, 'coordinator', 1, ?, ?)", [
+                    ("turn.started", "{}"),
+                    ("checkpoint.created", json.dumps({"commit": commit})),
+                ])
+                db.commit()
+                before = journal.read_bytes()
+                failed = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(failed.returncode, 1, failed.stderr)
+                self.assertFalse(json.loads(failed.stdout)["success"])
+                self.assertEqual(journal.read_bytes(), before)
+                db.execute("INSERT INTO events VALUES (NULL, 0, 'coordinator', 1, ?, ?)", (
+                    "turn.finished", json.dumps({"checkpoint": commit}),
+                ))
+                db.commit()
+                before = journal.read_bytes()
+                passed = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(passed.returncode, 0, passed.stderr)
+                self.assertEqual(json.loads(passed.stdout)["checkpoint"], commit)
+            self.assertEqual(journal.read_bytes(), before)
             self.assertEqual(git(repo, "rev-parse", "HEAD").decode().strip(), base)
 
     def test_h3_uses_the_solo_contrast_and_leaves_incomplete_providers_unclassified(self):
@@ -72,7 +129,8 @@ class MissionCampaignTests(unittest.TestCase):
             for row in plan["assignments"]
         ]
         verdict = report_measurements(measurements)["providers"]
-        self.assertEqual(verdict["codex"]["verdict"], "RE_ENABLE")
+        self.assertEqual(verdict["codex"]["h3"]["conditionalOutcome"], "RE_ENABLE")
+        self.assertEqual(verdict["codex"]["verdict"], "NO_VERDICT")
         self.assertEqual(verdict["codex"]["effect"]["delta"], 1.0)
         self.assertEqual(verdict["codex"]["manualComparison"]["delta"], 0.0)
         self.assertEqual(verdict["claude"]["verdict"], "NO_VERDICT")
@@ -97,3 +155,25 @@ class MissionCampaignTests(unittest.TestCase):
                     self.assertEqual(main(), 0)
                 providers = json.loads(output.getvalue())["providers"]
                 self.assertEqual({row["verdict"] for row in providers.values()}, {"NO_VERDICT"})
+
+    def test_registered_claims_alone_cannot_produce_a_mission_verdict(self):
+        plan = preparation()
+        receipts = [
+            {"provider": "codex", **row, "valid": True, "usd": 1.0,
+             "grade": {"case": row["case"], "success": row["arm"] != "solo", "checkpoint": "1" * 40}}
+            for row in plan["assignments"]
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "measurements.json"
+            path.write_text(json.dumps({
+                "registrationDigest": plan["registrationDigest"], "measurements": receipts,
+                "liveReady": True, "certified": True,
+            }))
+            output = subprocess.run(CLI + ["--report", str(path)], capture_output=True, text=True)
+            self.assertEqual(output.returncode, 0, output.stderr)
+        report = json.loads(output.stdout)
+        self.assertEqual(report["registrationDigest"], plan["registrationDigest"])
+        providers = report["providers"]
+        self.assertEqual(providers["codex"]["verdict"], "NO_VERDICT")
+        self.assertIn("certif", providers["codex"]["reason"])
+        self.assertEqual(providers["codex"]["h3"]["conditionalOutcome"], "RE_ENABLE")

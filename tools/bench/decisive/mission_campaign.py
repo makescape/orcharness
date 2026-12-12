@@ -4,23 +4,31 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from decisive import cost_summary, finite_number, h3_verdict, paired, success_effect
-from orchestration_campaign import HARBOR_PROTOCOL, PROTOCOL_PATH, digest, git
+from decisive import cost_summary, finite_number, h3_verdict, json_safe, paired, success_effect
+from orchestration_campaign import HARBOR_PROTOCOL, PROTOCOL_PATH, git
 from orchestration_corpus import Case, OID, compare_tree, expected_entries, schedule, tree_entries
 from orchestration_host import RunError, events, select
 
 ARMS = ("solo", "manual-0.2.24", "missions")
 MANUAL_REVISION = "30d3fed2c8ecfcb7e8e151bbaf7fab0b2e6d4562"
+TURN_ENDS = ("turn.finished", "turn.failed", "turn.interrupted")
 
 
 def preparation():
-    corpus = json.loads(PROTOCOL_PATH.read_text())
-    protocol = json.loads(HARBOR_PROTOCOL.read_text())
+    return _registration_and_protocol()[0]
+
+
+def _registration_and_protocol():
+    corpus_bytes = PROTOCOL_PATH.read_bytes()
+    protocol_bytes = HARBOR_PROTOCOL.read_bytes()
+    corpus = json.loads(corpus_bytes)
+    protocol = json.loads(protocol_bytes)
     providers = sorted({contrast["provider"] for contrast in protocol["contrasts"]["H3"]
                         if contrast["component"] == "workers"})
     assignments = []
@@ -31,8 +39,8 @@ def preparation():
         "format": "orcharness-mission-campaign/1",
         "modelRequested": False,
         "manualRevision": MANUAL_REVISION,
-        "decisiveProtocolDigest": digest(HARBOR_PROTOCOL),
-        "corpusProtocolDigest": digest(PROTOCOL_PATH),
+        "decisiveProtocolDigest": hashlib.sha256(protocol_bytes).hexdigest(),
+        "corpusProtocolDigest": hashlib.sha256(corpus_bytes).hexdigest(),
         "liveReady": False,
         "blockers": [
             "The scripted host probes and native process-scope stop proofs must pass first.",
@@ -46,21 +54,26 @@ def preparation():
     registration["registrationDigest"] = hashlib.sha256(
         json.dumps(registration, sort_keys=True).encode()
     ).hexdigest()
-    return registration
+    return registration, protocol
 
 
-def grade_checkpoint(repo, rows, coordinator, final_turn, case):
+def grade_checkpoint(repo, rows, coordinator, final_turn, case) -> dict[str, object]:
     """Grade the controller's designated final turn, from the Git object database."""
-    identity = {"case": case.id, "coordinator": coordinator, "turn": final_turn}
+    identity: dict[str, object] = {"case": case.id, "coordinator": coordinator, "turn": final_turn}
     failure = identity | {"success": False}
     starts = select(rows, "turn.started", coordinator)
     if not starts or starts[-1]["turn"] != final_turn:
         return failure | {"reason": "missing designated final coordinator turn"}
-    finished = [event for event in select(rows, "turn.finished", coordinator)
-                if event["turn"] == final_turn and event["seq"] > starts[-1]["seq"]]
-    if len(finished) != 1:
-        return failure | {"reason": "missing or ambiguous final coordinator turn completion"}
-    commit = finished[0]["payload"].get("checkpoint")
+    if sum(event["turn"] == final_turn for event in starts) != 1:
+        return failure | {"reason": "ambiguous final coordinator turn start"}
+    ends = [event for event in rows if event["task"] == coordinator
+            and event["turn"] == final_turn and event["kind"] in TURN_ENDS]
+    if len(ends) != 1 or ends[0]["seq"] <= starts[-1]["seq"]:
+        return failure | {"reason": "missing or ambiguous final coordinator turn termination"}
+    if ends[0]["kind"] != "turn.finished":
+        return failure | {"reason": "final coordinator turn did not finish"}
+    payload = ends[0]["payload"]
+    commit = payload.get("checkpoint") if isinstance(payload, dict) else None
     if not isinstance(commit, str) or OID.fullmatch(commit) is None:
         return failure | {"reason": "missing exact final checkpoint"}
     try:
@@ -75,10 +88,12 @@ def grade_checkpoint(repo, rows, coordinator, final_turn, case):
     return identity | {"success": not any(diff.values()), "checkpoint": commit, "diff": diff}
 
 
-def report_measurements(measurements):
-    """Apply H3 to retained measurements, separately for each provider."""
-    registration = preparation()
-    protocol = json.loads(HARBOR_PROTOCOL.read_text()) | {"arms": [{"id": arm} for arm in ARMS]}
+def report_measurements(measurements, *, registration_digest=None):
+    """Evaluate the H3 rule conditionally on the supplied data, per provider."""
+    registration, protocol = _registration_and_protocol()
+    if registration_digest is not None and registration_digest != registration["registrationDigest"]:
+        raise ValueError("the measurement receipts must name the exact matched registration")
+    protocol["arms"] = [{"id": arm} for arm in ARMS]
     assignments = {(row["case"], row["arm"], row["repeat"]) for row in registration["assignments"]}
     cases = sorted({case for case, _, _ in assignments})
     cells = {provider: {("missions", arm): {case: {} for case in cases} for arm in ARMS}
@@ -114,7 +129,8 @@ def report_measurements(measurements):
     for provider, provider_cells in cells.items():
         main = paired(protocol, provider_cells, "missions", "solo", ["missions"])
         manual = paired(protocol, provider_cells, "missions", "manual-0.2.24", ["missions"])
-        result = providers[provider] = {"verdict": "NO_VERDICT"}
+        result: dict[str, object] = {"verdict": "NO_VERDICT"}
+        providers[provider] = result
         result["manualComparison"] = (
             success_effect(protocol, manual, 1) if manual["status"] == "OK" else {"reason": manual["reason"]}
         )
@@ -127,8 +143,19 @@ def report_measurements(measurements):
             result["reason"] = "cost was unmeasured"
             continue
         result["cost"] = cost = cost_summary(protocol, main, 0)
-        result["verdict"], result["reason"] = h3_verdict(protocol, effect, cost)
-    return {"format": "orcharness-mission-analysis/1", "providers": providers}
+        outcome, reason = h3_verdict(protocol, effect, cost)
+        if outcome == "NO_VERDICT":
+            result["reason"] = reason
+            continue
+        result["h3"] = {"conditionalOutcome": outcome, "reason": reason}
+        # A certified executor and isolated runner must bind their evidence
+        # to this registration before H3 can support a campaign verdict.
+        result["reason"] = "campaign certification requires scripted host probe evidence and isolated run receipts"
+    return {
+        "format": "orcharness-mission-analysis/1",
+        "registrationDigest": registration["registrationDigest"],
+        "providers": providers,
+    }
 
 
 def main():
@@ -136,7 +163,7 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--plan", action="store_true", help="print the matched assignments without starting a daemon")
     modes.add_argument("--grade", type=Path, help="read a retained run's data directory")
-    modes.add_argument("--report", type=Path, help="apply H3 to retained measurements without inference")
+    modes.add_argument("--report", type=Path, help="evaluate H3 without certifying the reported measurements")
     parser.add_argument("--repo", type=Path, help="repository with the coordinator's checkpoint")
     parser.add_argument("--coordinator")
     parser.add_argument("--final-turn", type=int)
@@ -147,10 +174,9 @@ def main():
         result = preparation()
     elif args.report:
         receipt = json.loads(args.report.read_text())
-        if (not isinstance(receipt, dict)
-                or receipt.get("registrationDigest") != preparation()["registrationDigest"]):
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("registrationDigest"), str):
             raise ValueError("the measurement receipts must name the exact matched registration")
-        result = report_measurements(receipt.get("measurements"))
+        result = report_measurements(receipt.get("measurements"), registration_digest=receipt["registrationDigest"])
     else:
         if (not args.repo or not args.coordinator or not args.final_turn or args.final_turn < 1
                 or args.family is None or args.seed is None):
@@ -158,13 +184,13 @@ def main():
         result = grade_checkpoint(
             args.repo, events(args.grade.resolve()), args.coordinator, args.final_turn, Case(args.family, args.seed)
         )
-    print(json.dumps(result, indent=2))
+    print(json.dumps(json_safe(result), indent=2, allow_nan=False))
     return 0 if args.plan or args.report or result["success"] else 1
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, sqlite3.Error) as error:
         print(error, file=sys.stderr)
         raise SystemExit(2)
