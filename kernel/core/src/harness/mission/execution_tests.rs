@@ -92,6 +92,8 @@ struct Scripted {
     grace_deadlines: Mutex<Vec<i64>>,
     grace_pending: bool,
     capability_lost: AtomicBool,
+    restage_git_tree: bool,
+    preparation_interrupted: AtomicBool,
 }
 
 impl Scripted {
@@ -198,6 +200,10 @@ impl MissionExecutor for Scripted {
 
     fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String> {
         self.record("prepare", attempt);
+        assert!(
+            !self.preparation_interrupted.swap(false, Ordering::AcqRel),
+            "scripted crash before launch intent"
+        );
         Ok(format!("domain-{}", attempt.task_id))
     }
 
@@ -360,12 +366,26 @@ impl MissionExecutor for Scripted {
         last: bool,
     ) -> Result<MissionCandidate, String> {
         self.record("stage", attempt);
-        let commit = checkpoint.commit.clone();
+        let mut commit = checkpoint.commit.clone();
         let tree = git(
             &self.repo,
             &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
         );
-        assert_eq!(tree, expected_tree);
+        if self.restage_git_tree && attempt.task_id.starts_with("mission-stage-") {
+            commit = git(
+                &self.repo,
+                &[
+                    "commit-tree",
+                    expected_tree,
+                    "-p",
+                    parent,
+                    "-m",
+                    "Checked retained result",
+                ],
+            );
+        } else {
+            assert_eq!(tree, expected_tree);
+        }
         Ok(MissionCandidate {
             parent: parent.into(),
             checks: vec![check(attempt, &commit, "project")],
@@ -1635,4 +1655,376 @@ fn losing_a_previously_certified_combination_seals_admission_before_launch() {
     assert_eq!(held["state"], "executor_unavailable");
     assert_eq!(held["executionAvailable"], false);
     assert!(executor.calls("launch").is_empty());
+}
+
+fn revisions_fixture(executor: &Scripted, dependent: bool) -> Value {
+    let a = json!({
+        "id":"a","title":"A","prompt":"Change the first file","done_when":"first change verified",
+        "checks":["syntax"],"touches":["a.txt"],
+    });
+    let mut b = json!({
+        "id":"b","title":"B","prompt":"Change the second file","done_when":"second change verified",
+        "checks":["syntax"],"touches":["b.txt"],
+    });
+    if dependent {
+        b["after"] = json!(["a"]);
+    }
+    json!({
+        "deadline_secs":600,"budget":amounts(executor.budget_limit.unwrap_or(100)),
+        "final_checks":["project"],"tasks":[a,b],
+    })
+}
+
+fn propose_fixture(harness: &Harness, task: &Task, proposal: &Value) -> Value {
+    harness
+        .propose_mission(task, 1, "plan", proposal)
+        .unwrap_or_else(|_| panic!("proposal refused"));
+    let view = harness.mission_state(&task.id).unwrap();
+    view.get("pendingRevision").cloned().unwrap_or(view)
+}
+
+fn revision_decision(
+    harness: &Harness,
+    revision: &Value,
+    action: &str,
+    key: &str,
+) -> Result<Value, HarnessError> {
+    let call = serde_json::from_value(json!({
+        "operator":"fixture","revision":revision,"idempotencyKey":key,"action":action,
+    }))
+    .unwrap();
+    harness.decide_mission("mission-test", call)
+}
+
+#[test]
+fn structural_revision_stops_invalidated_work_before_restarting_and_rejects_the_old_question() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ask: true,
+        bad_stop: true,
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    let initial = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    assert_eq!(
+        revision_decision(&harness, &initial, "approve", "initial").unwrap()["approved"],
+        true
+    );
+    harness.sweep_missions().unwrap();
+    harness.sweep_missions().unwrap();
+    let view = harness.mission_state("mission-test").unwrap();
+    let question = view["execution"]["trials"][0]["phase"]["question"]["id"].clone();
+    assert!(question.is_string());
+
+    proposal["tasks"][0]["prompt"] = json!("Use a revised specification for the first file.");
+    let pending = propose_fixture(&harness, &task, &proposal);
+    assert_eq!(
+        pending["changes"]["tasks"]["a"]["before"]["prompt"],
+        "Change the first file"
+    );
+    assert_eq!(pending["invalidatedNodes"], json!(["a", "b"]));
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["revision"],
+        initial
+    );
+    assert!(revision_decision(&harness, &initial, "approve", "stale").is_err());
+    let revision = &pending["revision"];
+    let receipt = revision_decision(&harness, revision, "approve", "replan").unwrap();
+    assert_eq!(receipt["state"], "replanning");
+    for _ in 0..2 {
+        harness.sweep_missions().unwrap();
+    }
+    assert_eq!(executor.calls("launch"), ["a"]);
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["state"],
+        "replanning"
+    );
+    assert!(revision_decision(&harness, revision, "resume", "early").is_err());
+    drop(task);
+    drop(harness);
+
+    let recovered_backend = Arc::new(Scripted {
+        repo: executor.repo.clone(),
+        ask: true,
+        ..Default::default()
+    });
+    let restarted = open(&data, &recovered_backend);
+    assert_eq!(
+        revision_decision(&restarted, revision, "approve", "replan").unwrap(),
+        receipt
+    );
+    restarted.sweep_missions().unwrap();
+    let stopped = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(stopped["state"], "paused");
+    assert_eq!(stopped["execution"]["trials"][0]["reason"], "revised");
+    assert_eq!(recovered_backend.calls("stop"), ["a"]);
+    assert!(recovered_backend.calls("launch").is_empty());
+    let answer = serde_json::from_value(json!({
+        "operator":"fixture","revision":revision,"idempotencyKey":"expired","action":"answer",
+        "questionId":question,"answer":"Use a neutral label",
+    }))
+    .unwrap();
+    assert!(restarted.decide_mission("mission-test", answer).is_err());
+    revision_decision(&restarted, revision, "resume", "resume-current").unwrap();
+    restarted.sweep_missions().unwrap();
+    restarted.sweep_missions().unwrap();
+    let resumed = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(recovered_backend.calls("launch"), ["a"]);
+    assert_eq!(
+        resumed["execution"]["trials"][1]["attempt"]["revision"],
+        *revision
+    );
+    assert_ne!(
+        resumed["execution"]["trials"][1]["phase"]["question"]["id"],
+        question
+    );
+}
+
+#[test]
+fn withdrawing_one_independent_node_rechecks_the_retained_delta_without_relaunch_or_its_removed_files(
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        budget_limit: Some(75),
+        restage_git_tree: true,
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, false);
+    let initial = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &initial, "approve", "initial").unwrap();
+    for _ in 0..15 {
+        harness.sweep_missions().unwrap();
+    }
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["state"],
+        "verified"
+    );
+    proposal["tasks"].as_array_mut().unwrap().remove(0);
+    let revision = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &revision, "approve", "remove-a").unwrap();
+    harness.sweep_missions().unwrap();
+    let paused = harness.mission_state("mission-test").unwrap();
+    assert_eq!(paused["execution"]["retained"], json!(["b"]));
+    assert_eq!(paused["execution"]["trials"][0]["reason"], "cancelled");
+    revision_decision(&harness, &revision, "resume", "resume-current").unwrap();
+    for _ in 0..3 {
+        harness.sweep_missions().unwrap();
+    }
+    let completed = harness.mission_state("mission-test").unwrap();
+    assert_eq!(completed["state"], "verified");
+    let candidate = completed["execution"]["candidate"].as_str().unwrap();
+    assert_eq!(
+        git(&executor.repo, &["show", &format!("{candidate}:a.txt")]),
+        "base"
+    );
+    assert_eq!(
+        git(&executor.repo, &["show", &format!("{candidate}:b.txt")]),
+        "two"
+    );
+    assert_eq!(
+        completed["execution"]["integrated"]["b"]["finalReview"]["revision"],
+        revision
+    );
+    assert_eq!(
+        completed["execution"]["ledger"]["spent"],
+        json!(amounts(45))
+    );
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
+    assert_eq!(executor.calls("stage"), ["a", "b", "b"]);
+}
+
+#[test]
+fn rejecting_a_structural_draft_does_not_consume_its_successor_or_change_active_authority() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    let initial = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &initial, "approve", "initial").unwrap();
+    proposal["note"] = json!("Requested changes require separate operator authority.");
+    let rejected = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    let receipt = revision_decision(&harness, &rejected, "reject", "reject").unwrap();
+    let pending = propose_fixture(&harness, &task, &proposal);
+    assert_eq!(pending["number"], 3);
+    assert_ne!(pending["revision"], rejected);
+    assert!(revision_decision(&harness, &rejected, "approve", "stale").is_err());
+    assert_eq!(
+        revision_decision(&harness, &rejected, "reject", "reject").unwrap(),
+        receipt
+    );
+    let current = harness.mission_state("mission-test").unwrap();
+    assert_eq!(current["revision"], initial);
+    assert_eq!(current["pendingRevision"]["revision"], pending["revision"]);
+    assert_eq!(current["plan"]["note"], "");
+}
+
+#[test]
+fn an_unchanged_question_keeps_its_identity_across_an_approved_revision_without_advancing_during_pause(
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ask: true,
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    let initial = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &initial, "approve", "initial").unwrap();
+    for _ in 0..2 {
+        harness.sweep_missions().unwrap();
+    }
+    let before = harness.mission_state("mission-test").unwrap();
+    let question = &before["execution"]["trials"][0]["phase"]["question"]["id"];
+    proposal["note"] = json!("Keep the same work with an updated approved note.");
+    let revision = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &revision, "approve", "note").unwrap();
+    harness.sweep_missions().unwrap();
+    let paused = harness.mission_state("mission-test").unwrap();
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(
+        paused["execution"]["trials"][0]["phase"]["question"]["id"],
+        *question
+    );
+    let answer = |revision: &Value| {
+        let call = serde_json::from_value(json!({
+            "operator":"fixture","revision":revision,"idempotencyKey":"answer","action":"answer",
+            "questionId":question,"answer":"Use a neutral label",
+        }))
+        .unwrap();
+        harness.decide_mission("mission-test", call)
+    };
+    assert!(answer(&initial).is_err());
+    let receipt = answer(&revision).unwrap();
+    assert_eq!(answer(&revision).unwrap(), receipt);
+    harness.sweep_missions().unwrap();
+    assert!(executor.calls("answer").is_empty());
+    assert!(executor.calls("stop").is_empty());
+    revision_decision(&harness, &revision, "resume", "resume-current").unwrap();
+    for _ in 0..15 {
+        harness.sweep_missions().unwrap();
+    }
+    let finished = harness.mission_state("mission-test").unwrap();
+    assert_eq!(finished["state"], "verified");
+    assert_eq!(
+        finished["execution"]["trials"][0]["attempt"]["revision"],
+        initial
+    );
+    assert_eq!(
+        finished["execution"]["integrated"]["a"]["checks"][0]["revision"],
+        revision
+    );
+    assert_eq!(executor.calls("answer"), ["a"]);
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
+}
+
+#[test]
+fn an_unapproved_draft_cannot_refresh_the_active_revision_authority() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    let initial = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &initial, "approve", "initial").unwrap();
+    revision_decision(&harness, &initial, "pause", "pause").unwrap();
+    harness
+        .record("mission-test", None, "task.rules_changed", json!({}))
+        .unwrap();
+    proposal["note"] = json!("Unauthorised text in an unapproved proposal.");
+    let pending = propose_fixture(&harness, &task, &proposal);
+    assert_ne!(pending["revision"], initial);
+    let resume = revision_decision(&harness, &initial, "resume", "resume-current");
+    assert!(resume
+        .unwrap_err()
+        .to_string()
+        .contains("authority changed"));
+    harness.sweep_missions().unwrap();
+    assert!(executor.calls("launch").is_empty());
+}
+
+#[test]
+fn approval_discards_a_prelaunch_intent_from_the_previous_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        preparation_interrupted: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    let initial = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &initial, "approve", "initial").unwrap();
+
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        harness.sweep_missions().unwrap();
+    }));
+    assert!(crash.is_err());
+    let recorded = harness.mission_state("mission-test").unwrap();
+    assert_eq!(recorded["execution"]["trials"][0]["phase"], "intent");
+    assert!(executor.calls("launch").is_empty());
+
+    proposal["note"] = json!("An approved note changes the revision, not the node.");
+    let pending = propose_fixture(&harness, &task, &proposal);
+    assert_eq!(pending["invalidatedNodes"], json!([]));
+    let revision = &pending["revision"];
+    revision_decision(&harness, revision, "approve", "change").unwrap();
+    harness.sweep_missions().unwrap();
+    revision_decision(&harness, revision, "resume", "resume-current").unwrap();
+    for _ in 0..15 {
+        harness.sweep_missions().unwrap();
+    }
+    let final_state = harness.mission_state("mission-test").unwrap();
+    assert_eq!(final_state["state"], "verified");
+    assert_eq!(
+        final_state["execution"]["trials"][0]["reason"],
+        "superseded admission"
+    );
+    assert_eq!(
+        final_state["execution"]["trials"][1]["attempt"]["revision"],
+        *revision
+    );
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
+}
+
+#[test]
+fn scope_narrowing_and_base_changes_invalidate_transitive_dependents() {
+    let previous = [
+        json!({"id":"a","touches":["src/tools"]}),
+        json!({"id":"b","after":["a"]}),
+        json!({"id":"c","after":["b"]}),
+        json!({"id":"independent"}),
+    ];
+    let mut revised = previous.clone();
+    revised[0]["touches"] = json!(["src"]);
+    assert!(execution::invalidated_nodes(&previous, &revised, false).is_empty());
+    revised[0]["touches"] = json!(["src/tools/narrow"]);
+    let narrowed = execution::invalidated_nodes(&previous, &revised, false);
+    assert_eq!(narrowed.into_iter().collect::<Vec<_>>(), ["a", "b", "c"]);
+    let based = execution::invalidated_nodes(&previous, &revised, true);
+    assert_eq!(
+        based.into_iter().collect::<Vec<_>>(),
+        ["a", "b", "c", "independent"]
+    );
 }

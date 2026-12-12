@@ -236,6 +236,27 @@ fn revision_changes(previous: &Value, current: &Value) -> Value {
     json!({"tasks":tasks,"fields":fields})
 }
 
+fn next_revision_number(events: &[Event]) -> Option<u64> {
+    events
+        .iter()
+        .filter_map(|event| match event.kind.as_str() {
+            "mission.revision_proposed" => event.payload["number"].as_u64(),
+            "mission.operator_decided" => event.payload["updatedRevision"]["number"].as_u64(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+}
+
+fn can_replan(view: &Value) -> bool {
+    view["execution"].is_object()
+        && matches!(
+            view["state"].as_str(),
+            Some("running" | "paused" | "stopped" | "budget_held" | "held" | "verified")
+        )
+}
+
 /// Reads the latest draft and its decisions from the journal only.
 fn project(events: &[Event]) -> Value {
     let mut view = Value::Null;
@@ -245,12 +266,43 @@ fn project(events: &[Event]) -> Value {
                 let changes = (view["revision"].is_string()
                     && view["revision"] == event.payload["previous"])
                     .then(|| revision_changes(&view["plan"], &event.payload["plan"]));
-                view = event.payload.clone();
+                let mut draft = event.payload.clone();
                 if let Some(changes) = changes {
-                    view["changes"] = changes;
+                    draft["changes"] = changes;
                 }
+                if can_replan(&view) && draft["previous"] == view["revision"] {
+                    if let (Some(prior), Some(proposed)) = (
+                        view["plan"]["tasks"].as_array(),
+                        draft["plan"]["tasks"].as_array(),
+                    ) {
+                        draft["invalidatedNodes"] = json!(execution::invalidated_nodes(
+                            prior,
+                            proposed,
+                            view["plan"]["base"] != draft["plan"]["base"],
+                        ));
+                    }
+                    view["pendingRevision"] = draft;
+                    continue;
+                }
+                view = draft;
                 view["state"] = json!("awaiting_approval");
                 view["executionAvailable"] = json!(false);
+            }
+            "mission.operator_decided"
+                if view["pendingRevision"]["revision"].is_string()
+                    && view["pendingRevision"]["revision"] == event.payload["revision"] =>
+            {
+                if let Some(revision) = event.payload.get("updatedRevision") {
+                    view = revision.clone();
+                    view["execution"] = event.payload["execution"].clone();
+                    view["executionAvailable"] = json!(true);
+                    view["state"] = event.payload["state"].clone();
+                } else if event.payload["action"] == "reject" {
+                    view.as_object_mut()
+                        .expect("projected mission")
+                        .remove("pendingRevision");
+                }
+                view["lastRevisionDecision"] = event.payload.clone();
             }
             "mission.operator_decided" if view["revision"] == event.payload["revision"] => {
                 if let Some(revision) = event.payload.get("updatedRevision") {
@@ -259,6 +311,11 @@ fn project(events: &[Event]) -> Value {
                     view["changes"] = changes;
                 }
                 view["state"] = event.payload["state"].clone();
+                if event.payload["action"] == "cancel" {
+                    view.as_object_mut()
+                        .expect("projected mission")
+                        .remove("pendingRevision");
+                }
                 view["lastDecision"] = event.payload.clone();
                 if let Some(run) = event.payload.get("execution") {
                     view["execution"] = run.clone();
@@ -279,6 +336,9 @@ fn project(events: &[Event]) -> Value {
                     && view["revision"] == event.payload["missionRevision"] =>
             {
                 view["state"] = json!("applied");
+                view.as_object_mut()
+                    .expect("projected mission")
+                    .remove("pendingRevision");
             }
             application::UNCERTAIN
                 if view["revision"].is_string()
@@ -290,6 +350,14 @@ fn project(events: &[Event]) -> Value {
             execution::STATE_EVENT if view["revision"] == event.payload["revision"] => {
                 view["execution"] = event.payload.clone();
                 view["state"] = event.payload["state"].clone();
+                if matches!(
+                    view["state"].as_str(),
+                    Some("cancelled" | "deadline" | "unattended_failed")
+                ) {
+                    view.as_object_mut()
+                        .expect("projected mission")
+                        .remove("pendingRevision");
+                }
                 if let Some(reason) = event.payload["certificationReason"].as_str() {
                     view["reason"] = json!(reason);
                 }
@@ -304,6 +372,9 @@ fn project(events: &[Event]) -> Value {
 }
 
 fn opened(view: &Value) -> bool {
+    if view["pendingRevision"].is_object() {
+        return true;
+    }
     matches!(
         view["state"].as_str(),
         Some(
@@ -318,6 +389,7 @@ fn opened(view: &Value) -> bool {
                 | "applying"
                 | "application_uncertain"
                 | "executor_unavailable"
+                | "replanning"
         )
     ) || view["execution"].as_object().is_some_and(|_| {
         serde_json::from_value::<execution::Run>(view["execution"].clone())
@@ -528,10 +600,11 @@ impl Harness {
                 return Err(reject("close manual workers before proposing a mission"));
             }
         }
-        let current = self.mission_state(&task.id)?;
-        if opened(&current) && current["execution"].is_object() {
+        let events = self.mission_events(&task.id)?;
+        let current = project(&events);
+        if opened(&current) && current["execution"].is_object() && !can_replan(&current) {
             return Err(reject(
-                "cancel this approved mission before proposing another revision",
+                "resolve the current mission state before proposing a revision",
             ));
         }
         let common = task.worktree.common_dir().map_err(HarnessError::from)?;
@@ -555,20 +628,25 @@ impl Harness {
                 "mission revision contains data that must be redacted",
             ));
         }
-        if opened(&current) && current["planDigest"] == hash {
+        if current["pendingRevision"]["planDigest"] == hash {
             return Ok((
                 format!(
-                    "Mission revision {} awaits an operator decision. No worker was admitted.",
+                    "Mission revision {} still awaits operator approval.",
+                    current["pendingRevision"]["revision"]
+                ),
+                Vec::new(),
+            ));
+        }
+        if (opened(&current) || can_replan(&current)) && current["planDigest"] == hash {
+            return Ok((
+                format!(
+                    "Mission revision {} already describes this plan.",
                     current["revision"]
                 ),
                 Vec::new(),
             ));
         }
-        let number = current["number"]
-            .as_u64()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| reject("too many revisions"))?;
+        let number = next_revision_number(&events).ok_or_else(|| reject("too many revisions"))?;
         let prior = current["revision"].as_str();
         let revision = sha(&json!({"task": task.id, "number": number, "planDigest": hash}));
         self.record(
@@ -674,8 +752,13 @@ impl Harness {
             ));
         }
         let current = project(&events);
+        let pending = &current["pendingRevision"];
+        let pending_decision = pending["revision"] == call.revision
+            && matches!(call.action, Action::Approve | Action::Reject);
         let application = matches!(call.action, Action::PrepareApply | Action::Apply);
-        if current["revision"] != call.revision || (!application && !opened(&current)) {
+        if !pending_decision
+            && (current["revision"] != call.revision || (!application && !opened(&current)))
+        {
             return Err(invalid("mission revision is missing, closed or stale"));
         }
         let _application_turn = application
@@ -715,6 +798,38 @@ impl Harness {
                 .map_err(|error| HarnessError::Plan(error.to_string()))
         };
         let (state, reason) = match (call.action, backend) {
+            (Action::Approve, Some(_)) if pending_decision && can_replan(&current) => {
+                let _turn = plan::run::coordinator_turn_file_lock(&self.config.data_dir, task_id)
+                    .map_err(|reason| {
+                    invalid(&format!(
+                        "coordinator turn must be idle before approving: {reason}"
+                    ))
+                })?;
+                let plan = &pending["plan"];
+                if pending["planDigest"] != sha(plan)
+                    || plan["repo"] != current["plan"]["repo"]
+                    || plan["repoIdentity"] != current["plan"]["repoIdentity"]
+                    || plan["permissionMode"] != current["plan"]["permissionMode"]
+                    || plan["finalChecks"].as_array().is_none_or(Vec::is_empty)
+                {
+                    return Err(invalid("the pending revision no longer proves the approved project and permission boundary"));
+                }
+                self.mission_authority_current(task_id, &events, plan)?
+                    .map_err(HarnessError::Plan)?;
+                let mut run = existing_run()?;
+                self.ensure_mission_executor(plan, run.ledger.policy)
+                    .map_err(HarnessError::Plan)?;
+                run.revise(&call.revision, &current["plan"], plan)?;
+                next = Some(run);
+                updated_revision = Some(pending.clone());
+                ("replanning", None)
+            }
+            (Action::Reject, _) if pending_decision => (
+                current["state"]
+                    .as_str()
+                    .ok_or_else(|| invalid("mission state missing"))?,
+                None,
+            ),
             (Action::Approve, Some(backend)) if current["execution"].is_null() => {
                 let _turn = plan::run::coordinator_turn_file_lock(&self.config.data_dir, task_id)
                     .map_err(|reason| {
@@ -762,6 +877,9 @@ impl Harness {
                 }
                 self.ensure_mission_executor(&current["plan"], run.ledger.policy)
                     .map_err(HarnessError::Plan)?;
+                self.mission_authority_current(task_id, &events, &current["plan"])?
+                    .map_err(HarnessError::Plan)?;
+                run.check_deadline(now_ms())?;
                 run.certification_reason = None;
                 run.change_state("running")?;
                 next = Some(run);
@@ -773,6 +891,11 @@ impl Harness {
                     Some("paused" | "stopped" | "budget_held")
                 ) =>
             {
+                if pending.is_object() {
+                    return Err(invalid(
+                        "decide the pending structural revision before revising the budget",
+                    ));
+                }
                 let mut run = existing_run()?;
                 if run.unreconciled_work() || run.ledger.violated {
                     return Err(invalid(
@@ -795,10 +918,8 @@ impl Harness {
                         "the revised budget must retain the approved guarantee",
                     ));
                 }
-                let number = current["number"]
-                    .as_u64()
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or_else(|| invalid("too many revisions"))?;
+                let number =
+                    next_revision_number(&events).ok_or_else(|| invalid("too many revisions"))?;
                 let plan_digest = sha(&plan);
                 let revision =
                     sha(&json!({"task":task_id,"number":number,"planDigest":plan_digest}));
@@ -932,7 +1053,12 @@ impl Harness {
         let since = events
             .iter()
             .rev()
-            .find(|e| e.kind == "mission.revision_proposed")
+            .find(|event| {
+                (event.kind == "mission.revision_proposed"
+                    && event.payload.get("plan") == Some(plan))
+                    || (event.kind == "mission.operator_decided"
+                        && event.payload["updatedRevision"].get("plan") == Some(plan))
+            })
             .map_or(0, |event| event.seq);
         if plan["permissionMode"] != "auto" || changes.iter().any(|e| e.seq > since) {
             return Ok(Err(
@@ -996,6 +1122,12 @@ impl Harness {
                 || (view["state"] == "stopped" && run.unreconciled_work())
             {
                 self.stop_mission_run(task_id, &mut run, backend.as_ref(), "stopped")?;
+            } else if view["state"] == "replanning" {
+                if run.check_deadline(now_ms()).is_err() {
+                    self.stop_mission_run(task_id, &mut run, backend.as_ref(), "deadline")?;
+                } else {
+                    self.reconcile_mission_revision(task_id, &mut run, backend.as_ref())?;
+                }
             } else if view["state"] == "executor_unavailable" && run.unreconciled_work() {
                 self.stop_mission_run(task_id, &mut run, backend.as_ref(), "executor_unavailable")?;
             } else if (run.state == "running" || run.unreconciled_work())

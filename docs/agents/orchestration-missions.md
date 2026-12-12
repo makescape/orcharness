@@ -29,6 +29,22 @@ answer may be recorded during a pause. Its worker turn waits for resume and
 reuses the same continuation identity after a lost acknowledgement. A closed
 attempt or expired mission cannot accept its question.
 
+After approval, another `plan_tasks` proposal appears as `pendingRevision`
+with its own revision identifier and a diff against the approved plan. The
+approved revision remains effective while the draft is pending. Approve or
+reject the draft by its own identifier. Approval pins the same repository and
+permission boundary and checks the executor's current guarantee again.
+
+Changing a node's instructions, dependencies or scope restrictions invalidates
+its result and the results that depend on it. A base change invalidates every
+node. Removing a node closes it as cancelled. The harness stops affected
+attempts and holds admission until it has proof for each one. An explicit
+`resume` then names the newly approved revision. Independent accepted
+checkpoints are retained, and their deltas are checked again against the new
+candidate under a separate reservation before application. An unchanged
+attempt keeps its question identifier. The operator answers it against the
+newly approved revision.
+
 An operator can call `revise_budget` on a stopped, paused or budget-held mission
 with reconciled work. Include `budget` with `tokens`, `microDollars` and
 `activeSeconds`. The revision preserves spend and accepted results, and it

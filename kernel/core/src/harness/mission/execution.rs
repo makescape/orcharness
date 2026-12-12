@@ -118,6 +118,8 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     /// Stage the delta in an isolated candidate and test that exact tree. Do not
     /// alter the previous candidate or apply anything to the project. Replaying a
     /// staged candidate must also reuse its bounded checks and review receipts.
+    /// A retained checkpoint can use a separate reserved identity with no worker
+    /// process domain. Its candidate checks must be isolated under that identity.
     fn stage_candidate(
         &self,
         attempt: &MissionAttempt,
@@ -127,6 +129,7 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
         final_node: bool,
     ) -> Result<MissionCandidate, String>;
     /// Complete usage across the attempt and its verification/integration.
+    /// A check-only staging identity returns a receipt only after its scope is closed.
     fn usage(&self, attempt: &MissionAttempt) -> Option<(String, MissionAmounts)>;
 }
 
@@ -303,6 +306,12 @@ struct Trial {
     active_ms: Option<u64>,
     #[serde(default)]
     activity_observed_at_ms: Option<i64>,
+    #[serde(default)]
+    retiring: Option<String>,
+    #[serde(default)]
+    stage_attempt: Option<MissionAttempt>,
+    #[serde(default)]
+    definition: Option<Value>,
 }
 
 impl Trial {
@@ -335,6 +344,8 @@ pub(super) struct Run {
     #[serde(default)]
     pub(super) certification_reason: Option<String>,
     integrated: BTreeMap<String, MissionCandidate>,
+    #[serde(default)]
+    retained: BTreeSet<String>,
     pub(super) warned: bool,
 }
 
@@ -367,6 +378,7 @@ impl Run {
             coordinator_hold: None,
             certification_reason: None,
             integrated: BTreeMap::new(),
+            retained: BTreeSet::new(),
             warned: false,
         })
     }
@@ -378,6 +390,100 @@ impl Run {
             .ok_or_else(|| HarnessError::Plan("mission generation exhausted".into()))?;
         self.state = state.into();
         Ok(())
+    }
+
+    pub(super) fn check_deadline(&self, at_ms: i64) -> Result<(), HarnessError> {
+        if at_ms >= self.deadline_ms {
+            return Err(HarnessError::Plan(
+                "the mission deadline has elapsed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn revise(
+        &mut self,
+        revision: &str,
+        previous: &Value,
+        revised: &Value,
+    ) -> Result<(), HarnessError> {
+        let refuse = |reason: &str| HarnessError::Plan(reason.into());
+        if self.coordinator.is_some()
+            || self
+                .trials
+                .iter()
+                .any(|trial| trial.stage_attempt.is_some())
+        {
+            return Err(refuse(
+                "reconcile the current coordinator or candidate check before revising",
+            ));
+        }
+        let old = previous["tasks"]
+            .as_array()
+            .ok_or_else(|| refuse("missing current tasks"))?;
+        let new = revised["tasks"]
+            .as_array()
+            .ok_or_else(|| refuse("missing revised tasks"))?;
+        let base = revised["base"]
+            .as_str()
+            .filter(|base| commit_id(base))
+            .ok_or_else(|| refuse("invalid revised base"))?;
+        let elapsed_ms = |plan: &Value| {
+            plan["deadlineSecs"]
+                .as_u64()
+                .and_then(|seconds| i64::try_from(seconds).ok())
+                .and_then(|seconds| seconds.checked_mul(1000))
+        };
+        self.deadline_ms = elapsed_ms(previous)
+            .zip(elapsed_ms(revised))
+            .and_then(|(old, new)| self.deadline_ms.checked_sub(old)?.checked_add(new))
+            .ok_or_else(|| refuse("invalid revised deadline"))?;
+
+        let obsolete = invalidated_nodes(old, new, revised["base"] != previous["base"]);
+        self.retained.extend(self.integrated.keys().cloned());
+        self.retained
+            .retain(|node| !obsolete.contains(node.as_str()));
+        self.integrated.clear();
+        self.candidate = base.into();
+        self.revision = revision.into();
+        self.budget_stop_deadline_ms = None;
+        self.certification_reason = None;
+        let limit: MissionAmounts = serde_json::from_value(revised["budget"].clone())
+            .map_err(|error| refuse(&error.to_string()))?;
+        let over_limit = !self
+            .ledger
+            .committed()
+            .is_some_and(|usage| usage.fits(limit));
+        self.warned = self
+            .ledger
+            .committed()
+            .is_some_and(|usage| usage.nearing(limit));
+        for trial in &mut self.trials {
+            if !obsolete.contains(trial.attempt.node.as_str()) {
+                if over_limit && trial.slot_open() {
+                    trial.retiring = Some("revised budget".into());
+                }
+                if trial.definition.is_none() {
+                    trial.definition = old
+                        .iter()
+                        .find(|task| task["id"] == trial.attempt.node)
+                        .cloned();
+                }
+                continue;
+            }
+            let reason = if new.iter().any(|task| task["id"] == trial.attempt.node) {
+                "revised"
+            } else {
+                "cancelled"
+            };
+            if trial.slot_open() {
+                trial.retiring = Some(reason.into());
+            } else if matches!(trial.phase, Phase::Integrated) {
+                trial.phase = Phase::Closed;
+                trial.reason = Some(reason.into());
+            }
+        }
+        self.change_state("replanning")
     }
 
     pub(super) fn answer_question(
@@ -459,6 +565,80 @@ fn touches(task: &Value) -> Option<Vec<String>> {
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
+fn scope_retained(previous: &Value, revised: &Value) -> bool {
+    match (touches(previous), touches(revised)) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(old), Some(new)) => old.iter().all(|path| {
+            new.iter().any(|prefix| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        }),
+    }
+}
+
+pub(super) fn invalidated_nodes<'a>(
+    old: &'a [Value],
+    new: &'a [Value],
+    base_changed: bool,
+) -> BTreeSet<&'a str> {
+    let ids = |tasks: &'a [Value]| {
+        tasks
+            .iter()
+            .filter_map(|task| task["id"].as_str())
+            .collect::<BTreeSet<_>>()
+    };
+    if base_changed {
+        return ids(old).union(&ids(new)).copied().collect();
+    }
+    let previous: BTreeMap<_, _> = old
+        .iter()
+        .filter_map(|task| Some((task["id"].as_str()?, task)))
+        .collect();
+    let current: BTreeMap<_, _> = new
+        .iter()
+        .filter_map(|task| Some((task["id"].as_str()?, task)))
+        .collect();
+    let mut invalid: BTreeSet<_> = previous
+        .iter()
+        .filter_map(|(id, prior)| {
+            let changed = current.get(id).is_none_or(|next| {
+                [
+                    "title",
+                    "prompt",
+                    "done_when",
+                    "engine",
+                    "model",
+                    "agent",
+                    "checks",
+                ]
+                .iter()
+                .any(|field| prior[*field] != next[*field])
+                    || dependencies(prior).collect::<BTreeSet<_>>()
+                        != dependencies(next).collect::<BTreeSet<_>>()
+                    || !scope_retained(prior, next)
+            });
+            changed.then_some(*id)
+        })
+        .collect();
+    loop {
+        let added: BTreeSet<_> = old
+            .iter()
+            .chain(new)
+            .filter(|task| dependencies(task).any(|dep| invalid.contains(dep)))
+            .filter_map(|task| task["id"].as_str())
+            .collect();
+        if added.is_subset(&invalid) {
+            break;
+        }
+        invalid.extend(added);
+    }
+    invalid
+}
+
 fn overlaps(first: &Value, second: &Value) -> bool {
     let limit = |prefix: &str, path: &str| {
         path == prefix
@@ -475,6 +655,31 @@ fn overlaps(first: &Value, second: &Value) -> bool {
 impl Harness {
     pub(super) fn persist_mission_run(&self, task: &str, run: &Run) -> Result<(), HarnessError> {
         self.record(task, None, STATE_EVENT, json!(run)).map(drop)
+    }
+
+    pub(super) fn reconcile_mission_revision(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+    ) -> Result<(), HarnessError> {
+        for trial in &mut run.trials {
+            let Some(reason) = trial.retiring.clone() else {
+                continue;
+            };
+            if matches!(trial.phase, Phase::Intent) {
+                close_unlaunched(trial, &mut run.ledger, &reason)?;
+            } else if !prove_stop(trial, backend) || !settle(&mut run.ledger, trial, backend) {
+                continue;
+            }
+            trial.retiring = None;
+            trial.phase = Phase::Closed;
+            trial.reason = Some(reason);
+        }
+        if run.trials.iter().all(|trial| trial.retiring.is_none()) {
+            run.state = "paused".into();
+        }
+        self.persist_mission_run(coordinator, run)
     }
 
     // The local coordinator lock and the file lock are held across each decision
@@ -524,13 +729,17 @@ impl Harness {
         }
         for index in 0..run.trials.len() {
             let trial = &run.trials[index];
+            if !trial.slot_open() {
+                continue;
+            }
             let Some(task) = ordered.iter().find(|task| task["id"] == trial.attempt.node) else {
                 return Err(fail("attempt references an absent node"));
             };
+            let definition = trial.definition.clone().unwrap_or_else(|| (*task).clone());
             let stopped =
                 self.observe_mission_activity(coordinator, run, backend, index, now_ms())?;
             if !stopped && run.state == "running" {
-                self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+                self.advance_mission_trial(coordinator, run, backend, index, &definition, repo)?;
             }
         }
         if run.ledger.violated || run.ledger.spent.exhausted(limit) {
@@ -562,10 +771,11 @@ impl Harness {
                 coordinator,
                 run,
                 backend,
-                node,
-                ordered.len(),
+                task,
                 &candidate_checks,
                 repo,
+                ordered.len(),
+                limit,
             )? {
                 break;
             }
@@ -573,10 +783,14 @@ impl Harness {
                 return self.stop_budget_mission(coordinator, run, backend, now_ms());
             }
         }
+        if run.state != "running" {
+            return Ok(());
+        }
         for task in &ordered {
             let node = task["id"].as_str().ok_or_else(|| fail("missing node id"))?;
             if run.latest(node).is_some_and(Trial::slot_open)
                 || run.integrated.contains_key(node)
+                || run.retained.contains(node)
                 || !dependencies(task).all(|dep| run.integrated.contains_key(dep))
                 || run.active() >= MAX_ACTIVE
                 || ordered.iter().any(|other| {
@@ -644,6 +858,9 @@ impl Harness {
                 reason: None,
                 active_ms: None,
                 activity_observed_at_ms: None,
+                retiring: None,
+                stage_attempt: None,
+                definition: Some((*task).clone()),
             });
             let index = run.trials.len() - 1;
             self.persist_mission_run(coordinator, run)?;
@@ -706,6 +923,10 @@ impl Harness {
         let trial = &mut run.trials[index];
         match &trial.phase {
             Phase::Intent => {
+                if trial.attempt.generation != run.generation {
+                    close_unlaunched(trial, &mut run.ledger, "superseded admission")?;
+                    return self.persist_mission_run(coordinator, run);
+                }
                 self.register_mission_worker(coordinator, &trial.attempt, repo)?;
                 match backend.prepare(&trial.attempt) {
                     Ok(domain) if !domain.is_empty() && !occupied_domains.contains(&domain) => {
@@ -806,7 +1027,7 @@ impl Harness {
                     Ok(verification) => match check_receipts(
                         &verification.checks,
                         &expected,
-                        &run.revision,
+                        &trial.attempt.revision,
                         &checkpoint.commit,
                     )
                     .and_then(|()| {
@@ -816,7 +1037,7 @@ impl Harness {
                         {
                             return Err("review reused a session or crossed a provider boundary");
                         }
-                        review.validate(&run.revision, &checkpoint.commit, worker_session)
+                        review.validate(&trial.attempt.revision, &checkpoint.commit, worker_session)
                     }) {
                         Ok(()) => {
                             trial.verification = Some(verification);
@@ -838,22 +1059,27 @@ impl Harness {
         coordinator: &str,
         run: &mut Run,
         backend: &dyn MissionExecutor,
-        node: &str,
-        node_count: usize,
+        task: &Value,
         candidate_checks: &[&str],
         repo: &Path,
+        node_count: usize,
+        limit: MissionAmounts,
     ) -> Result<bool, HarnessError> {
-        let Some(trial) = run
-            .trials
-            .iter_mut()
-            .rev()
-            .find(|trial| trial.attempt.node == node && matches!(trial.phase, Phase::Verified))
-        else {
+        let node = task["id"]
+            .as_str()
+            .ok_or_else(|| HarnessError::Plan("candidate node has no id".into()))?;
+        let retained = run.retained.contains(node);
+        let Some(index) = run.trials.iter().rposition(|trial| {
+            trial.attempt.node == node
+                && (matches!(trial.phase, Phase::Verified)
+                    || retained && matches!(trial.phase, Phase::Integrated))
+        }) else {
             return Ok(false);
         };
-        let Some(checkpoint) = &trial.checkpoint else {
-            return Err(HarnessError::Plan("verified checkpoint missing".into()));
-        };
+        let checkpoint = run.trials[index]
+            .checkpoint
+            .clone()
+            .ok_or_else(|| HarnessError::Plan("verified checkpoint missing".into()))?;
         let final_node = run.integrated.len() + 1 == node_count;
         let merged = match orcharness_kernel_git::merge_trees(
             repo,
@@ -862,37 +1088,67 @@ impl Harness {
             &checkpoint.commit,
         ) {
             Ok(merged) if merged.conflicts.is_empty() => merged,
-            Ok(merged) => {
-                trial.hold(format!(
-                    "candidate conflict: {}",
-                    merged.conflicts.join(", ")
-                ));
-                self.persist_mission_run(coordinator, run)?;
-                return Ok(false);
-            }
-            Err(error) => {
-                trial.hold(error.to_string());
-                self.persist_mission_run(coordinator, run)?;
-                return Ok(false);
+            outcome => {
+                let reason = match outcome {
+                    Ok(merged) => format!("candidate conflict: {}", merged.conflicts.join(", ")),
+                    Err(error) => error.to_string(),
+                };
+                return self.hold_mission_candidate(coordinator, run, index, retained, reason);
             }
         };
+        if retained && run.trials[index].stage_attempt.is_none() {
+            let ceiling = backend.ceiling(task).map_err(HarnessError::Plan)?;
+            let id = sha(&json!({"revision":run.revision,"node":node,"purpose":"restage"}));
+            let id = format!("mission-stage-{}", &id[..48]);
+            if run.ledger.reserve(limit, &id, ceiling).is_err() {
+                run.trials[index].reason =
+                    Some("insufficient budget to check the retained checkpoint".into());
+                if run.active() == 0 && run.coordinator.is_none() {
+                    run.state = "budget_held".into();
+                }
+                self.persist_mission_run(coordinator, run)?;
+                return Ok(false);
+            }
+            run.trials[index].stage_attempt = Some(MissionAttempt {
+                task_id: id,
+                revision: run.revision.clone(),
+                generation: run.generation,
+                ceiling,
+                domain: String::new(),
+                ..run.trials[index].attempt.clone()
+            });
+            self.persist_mission_run(coordinator, run)?;
+        }
+        if run.trials[index].stage_attempt.is_none() {
+            let mut staging = run.trials[index].attempt.clone();
+            // The immutable worker result uses its original authority. The
+            // merged candidate is checked against the current revision.
+            staging.revision = run.revision.clone();
+            run.trials[index].stage_attempt = Some(staging);
+            self.persist_mission_run(coordinator, run)?;
+        }
+        let staging = run.trials[index]
+            .stage_attempt
+            .clone()
+            .ok_or_else(|| HarnessError::Plan("candidate check intent disappeared".into()))?;
         let candidate = match backend.stage_candidate(
-            &trial.attempt,
+            &staging,
             &run.candidate,
-            checkpoint,
+            &checkpoint,
             &merged.tree,
             final_node,
         ) {
             Ok(candidate) => candidate,
             Err(error) => {
-                trial.hold(error);
-                self.persist_mission_run(coordinator, run)?;
-                return Ok(false);
+                return self.hold_mission_candidate(coordinator, run, index, retained, error)
             }
         };
         let final_review = candidate.final_review.as_ref().is_some_and(|review| {
             run.trials.iter().all(|trial| {
-                trial.worker_provider.as_deref() == Some(review.provider.as_str())
+                trial
+                    .worker_provider
+                    .as_deref()
+                    .is_none_or(|provider| provider == review.provider)
                     && trial
                         .verification
                         .as_ref()
@@ -922,31 +1178,55 @@ impl Harness {
             .is_err()
             || final_node && !final_review
         {
-            let trial = run
-                .trials
-                .iter_mut()
-                .rev()
-                .find(|trial| trial.attempt.node == node)
-                .ok_or_else(|| HarnessError::Plan("candidate's trial disappeared".into()))?;
-            trial.hold("candidate conflict or missing evidence on the staged tree");
+            return self.hold_mission_candidate(
+                coordinator,
+                run,
+                index,
+                retained,
+                "candidate conflict or missing evidence on the staged tree".into(),
+            );
+        }
+        let trial = &mut run.trials[index];
+        if retained {
+            let Some((receipt, actual)) = backend.usage(&staging) else {
+                trial.reason =
+                    Some("candidate check usage is unknown; reservation retained".into());
+                self.persist_mission_run(coordinator, run)?;
+                return Ok(false);
+            };
+            run.ledger
+                .settle(&staging.task_id, &receipt, actual)
+                .map_err(|error| HarnessError::Plan(error.into()))?;
+            run.retained.remove(node);
+        } else if !settle(&mut run.ledger, trial, backend) {
             self.persist_mission_run(coordinator, run)?;
             return Ok(false);
         }
-        let trial = run
-            .trials
-            .iter_mut()
-            .rev()
-            .find(|trial| trial.attempt.node == node)
-            .ok_or_else(|| HarnessError::Plan("candidate's trial disappeared".into()))?;
-        if !settle(&mut run.ledger, trial, backend) {
-            self.persist_mission_run(coordinator, run)?;
-            return Ok(false);
-        }
+        trial.stage_attempt = None;
         run.candidate = candidate.commit.clone();
         run.integrated.insert(node.to_owned(), candidate);
         trial.phase = Phase::Integrated;
+        trial.reason = None;
         self.persist_mission_run(coordinator, run)?;
         Ok(true)
+    }
+
+    fn hold_mission_candidate(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        index: usize,
+        retained: bool,
+        reason: String,
+    ) -> Result<bool, HarnessError> {
+        if retained {
+            run.trials[index].reason = Some(reason);
+            run.state = "held".into();
+        } else {
+            run.trials[index].hold(reason);
+        }
+        self.persist_mission_run(coordinator, run)?;
+        Ok(false)
     }
 
     fn observe_mission_activity(
@@ -1044,14 +1324,22 @@ impl Harness {
             self.settle_mission_coordinator(run, backend);
         }
         for trial in &mut run.trials {
+            if let Some(staging) = &trial.stage_attempt {
+                if let Some((receipt, actual)) = backend.usage(staging) {
+                    if run
+                        .ledger
+                        .settle(&staging.task_id, &receipt, actual)
+                        .is_ok()
+                    {
+                        trial.stage_attempt = None;
+                    }
+                }
+            }
             if !trial.slot_open() {
                 continue;
             }
             if matches!(trial.phase, Phase::Intent) {
-                let receipt = format!("unlaunched-{}", trial.attempt.task_id);
-                run.ledger
-                    .settle(&trial.attempt.task_id, &receipt, MissionAmounts::default())
-                    .map_err(|error| HarnessError::Plan(error.into()))?;
+                close_unlaunched(trial, &mut run.ledger, state)?;
             } else {
                 let proved = match grace {
                     Some(deadline) => prove_stop_after_tool(trial, backend, deadline),
@@ -1061,6 +1349,7 @@ impl Harness {
                     continue;
                 }
             }
+            trial.retiring = None;
             trial.phase = Phase::Closed;
             trial.reason = Some(state.into());
         }
@@ -1153,6 +1442,20 @@ pub(super) fn complete_paths(
         return Err("checkpoint contains a path that cannot be read safely".into());
     }
     checkpoint.changed_paths = raw.split_terminator('\0').map(str::to_owned).collect();
+    Ok(())
+}
+
+fn close_unlaunched(
+    trial: &mut Trial,
+    ledger: &mut Ledger,
+    reason: &str,
+) -> Result<(), HarnessError> {
+    let receipt = format!("unlaunched-{}", trial.attempt.task_id);
+    ledger
+        .settle(&trial.attempt.task_id, &receipt, MissionAmounts::default())
+        .map_err(|error| HarnessError::Plan(error.into()))?;
+    trial.phase = Phase::Closed;
+    trial.reason = Some(reason.into());
     Ok(())
 }
 
