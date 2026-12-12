@@ -226,6 +226,10 @@ fn the_installed_codex_starts_under_the_engine_sandbox() {
     assert!(account.kind.is_none());
 }
 
+fn read_schema(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
 /// Every schema of the bundle by name: one file per type, plus the
 /// definitions of the bundled files.
 fn schemas(dir: &Path) -> BTreeMap<String, Value> {
@@ -235,7 +239,7 @@ fn schemas(dir: &Path) -> BTreeMap<String, Value> {
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let schema: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let schema = read_schema(&path);
         if let Some(definitions) = schema.get("definitions").and_then(Value::as_object) {
             for (name, definition) in definitions {
                 all.entry(name.clone())
@@ -259,16 +263,103 @@ fn methods(schemas: &BTreeMap<String, Value>, union: &str) -> Vec<String> {
         .collect()
 }
 
-fn properties(schemas: &BTreeMap<String, Value>, name: &str) -> Vec<String> {
-    let schema = schemas
-        .get(name)
-        .unwrap_or_else(|| panic!("type {name} missing from the protocol"));
-    schema["properties"]
+#[track_caller]
+fn assert_fields(name: &str, schema: &Value, used: &[&str]) {
+    let available = schema["properties"]
         .as_object()
-        .unwrap_or_else(|| panic!("type {name} without properties"))
-        .keys()
-        .cloned()
-        .collect()
+        .unwrap_or_else(|| panic!("type {name} without properties"));
+    let missing: Vec<_> = used
+        .iter()
+        .filter(|field| !available.contains_key(**field))
+        .collect();
+    assert!(missing.is_empty(), "{name}: {missing:?} missing");
+}
+
+fn schema_node<'a>(document: &'a Value, node: &'a Value) -> &'a Value {
+    let Some(reference) = node["$ref"].as_str() else {
+        return node;
+    };
+    reference
+        .strip_prefix('#')
+        .and_then(|pointer| document.pointer(pointer))
+        .unwrap_or_else(|| panic!("unresolved local schema reference {reference}"))
+}
+
+fn tagged_variant<'a>(schema: &'a Value, kind: &str) -> &'a Value {
+    schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|variant| {
+            variant.pointer("/properties/type/enum") == Some(&serde_json::json!([kind]))
+        })
+        .unwrap_or_else(|| panic!("{}: {kind} variant missing", schema["title"]))
+}
+
+fn assert_login_contract(out: &Path) {
+    let params = read_schema(&out.join("v2/LoginAccountParams.json"));
+    let reply = read_schema(&out.join("v2/LoginAccountResponse.json"));
+    let flows: [(&str, &[&str], &[&str]); 3] = [
+        ("chatgpt", &["type"], &["authUrl", "loginId"]),
+        (
+            "chatgptDeviceCode",
+            &["type"],
+            &["verificationUrl", "userCode", "loginId"],
+        ),
+        (
+            "chatgptAuthTokens",
+            &["type", "accessToken", "chatgptAccountId", "chatgptPlanType"],
+            &["type"],
+        ),
+    ];
+    for (flow, sent, received) in flows {
+        let request = tagged_variant(&params, flow);
+        assert_fields(flow, request, sent);
+        assert!(
+            request["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|field| field.as_str().is_some_and(|field| sent.contains(&field))),
+            "{flow}: request needs fields orcharness does not send"
+        );
+        assert_fields(flow, tagged_variant(&reply, flow), received);
+    }
+}
+
+fn assert_dynamic_tool_result(out: &Path) {
+    let document = read_schema(&out.join("DynamicToolCallResponse.json"));
+    // Codex 0.164 has one object. 0.177 keeps it as an alternative to structured
+    // content and error messages. Follow the actual alternative, not a detached definition.
+    let content = match document["anyOf"].as_array() {
+        None => &document,
+        Some(variants) => variants
+            .iter()
+            .map(|node| schema_node(&document, node))
+            .find(|node| node.pointer("/properties/contentItems").is_some())
+            .expect("DynamicToolCallResponse has no contentItems alternative"),
+    };
+    assert_fields(
+        "DynamicToolCallResponse",
+        content,
+        &["success", "contentItems"],
+    );
+    assert_eq!(content["type"], "object");
+    let success = &content["properties"]["success"];
+    assert_eq!(success["type"], "boolean");
+    assert!(success.get("const").is_none() && success.get("enum").is_none());
+    let items = &content["properties"]["contentItems"];
+    assert_eq!(items["type"], "array");
+    let item = schema_node(&document, &items["items"]);
+    for (kind, field) in [("inputText", "text"), ("inputImage", "imageUrl")] {
+        let variant = tagged_variant(item, kind);
+        assert_eq!(variant["properties"][field]["type"], "string");
+        let required = variant["required"].as_array().unwrap();
+        assert!(
+            required.contains(&serde_json::json!(field)),
+            "DynamicToolCallOutputContentItem: {kind}.{field} is not required"
+        );
+    }
 }
 
 #[test]
@@ -309,8 +400,10 @@ fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
             "account/logout",
             "account/rateLimits/read",
             "thread/start",
+            "thread/read",
             "turn/start",
             "turn/interrupt",
+            "turn/steer",
         ],
     );
     expect("ClientNotification", &["initialized"]);
@@ -324,13 +417,16 @@ fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
             "applyPatchApproval",
             "mcpServer/elicitation/request",
             "item/tool/requestUserInput",
+            "account/chatgptAuthTokens/refresh",
         ],
     );
     expect(
         "ServerNotification",
         &[
             "item/completed",
+            "turn/started",
             "turn/completed",
+            "turn/plan/updated",
             "thread/tokenUsage/updated",
             "error",
             "account/login/completed",
@@ -338,13 +434,23 @@ fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
         ],
     );
     let expect_fields = |name: &str, used: &[&str]| {
-        let available = properties(&schemas, name);
-        let missing: Vec<&&str> = used
-            .iter()
-            .filter(|f| !available.iter().any(|a| a == *f))
-            .collect();
-        assert!(missing.is_empty(), "{name}: {missing:?} missing");
+        let schema = schemas
+            .get(name)
+            .unwrap_or_else(|| panic!("type {name} missing from the protocol"));
+        assert_fields(name, schema, used);
     };
+    assert_login_contract(&out);
+    expect_fields("GetAccountParams", &["refreshToken"]);
+    expect_fields("GetAccountResponse", &["account", "requiresOpenaiAuth"]);
+    expect_fields(
+        "AccountLoginCompletedNotification",
+        &["loginId", "success", "error"],
+    );
+    expect_fields("CancelLoginAccountParams", &["loginId"]);
+    expect_fields(
+        "ChatgptAuthTokensRefreshResponse",
+        &["accessToken", "chatgptAccountId", "chatgptPlanType"],
+    );
     expect_fields(
         "ThreadStartParams",
         &[
@@ -360,31 +466,33 @@ fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
             "model",
         ],
     );
-    expect_fields("TurnStartParams", &["threadId", "input", "outputSchema"]);
+    expect_fields("ThreadStartResponse", &["thread", "model"]);
+    expect_fields("ThreadReadParams", &["threadId", "includeTurns"]);
+    // The confirmation used when journaling a restored choice lives on the thread
+    // returned by thread/read. turn/start only returns the new turn.
+    let read = read_schema(&out.join("v2/ThreadReadResponse.json"));
+    let thread = schema_node(&read, &read["properties"]["thread"]);
+    assert_fields(
+        "ThreadReadResponse.thread",
+        thread,
+        &["id", "model", "reasoningEffort"],
+    );
+    expect_fields("TurnStartedNotification", &["threadId", "turn"]);
+    expect_fields(
+        "TurnStartParams",
+        &[
+            "threadId",
+            "input",
+            "outputSchema",
+            "model",
+            "effort",
+            "serviceTier",
+            "collaborationMode",
+        ],
+    );
     expect_fields("TurnInterruptParams", &["threadId", "turnId"]);
     expect_fields("DynamicToolCallParams", &["tool", "callId", "arguments"]);
-    expect_fields("DynamicToolCallResponse", &["success", "contentItems"]);
-    // The items of a `run_code` result: its text, then the images it showed
-    // (DEV-ESC-34), each with its required fields.
-    let items: Vec<(String, Vec<String>)> = schemas["DynamicToolCallOutputContentItem"]["oneOf"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|variant| {
-            let kind = variant.pointer("/properties/type/enum/0")?.as_str()?;
-            let required = variant["required"].as_array()?;
-            let fields = required.iter().filter_map(Value::as_str).map(str::to_owned);
-            Some((kind.to_owned(), fields.collect()))
-        })
-        .collect();
-    for (kind, field) in [("inputText", "text"), ("inputImage", "imageUrl")] {
-        assert!(
-            items
-                .iter()
-                .any(|(k, fields)| k == kind && fields.contains(&field.to_owned())),
-            "DynamicToolCallOutputContentItem: {kind}.{field} missing from {items:?}"
-        );
-    }
+    assert_dynamic_tool_result(&out);
     // The tool list arrives as this notification (`rawResponseItem/completed`).
     expect_fields("RawResponseItemCompletedNotification", &["item"]);
     let versions = &schemas["MultiAgentVersion"]["enum"];
