@@ -226,17 +226,18 @@ fn test_authority() -> (orcharness_kernel::mcp::Tls, Arc<rustls::ServerConfig>) 
         .unwrap()
         .signed_by(&key, &issuer)
         .unwrap();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf.der().clone()],
-        rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-    )
-    .unwrap();
+    // Match the MCP client's TLS provider without requiring AWS-LC for the fixture.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
     let client = orcharness_kernel::mcp::Tls::trusting(vec![root]).unwrap();
     (client, Arc::new(server))
 }

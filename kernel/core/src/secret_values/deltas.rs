@@ -523,6 +523,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_url_password_split_anywhere_is_redacted() {
+        let text = "remote https://u:long%21password@host/x (push)";
+        assert_eq!(
+            whole(None, text),
+            format!("remote https://u:{REDACTED}@host/x (push)")
+        );
+        assert_as_whole(None, text);
+    }
+
     /// Up to the bound, counted from the start of the run that holds the token.
     #[test]
     fn a_token_glued_to_a_run_is_redacted_up_to_the_bound() {

@@ -31,7 +31,7 @@ pub use oauth::{
     check_redirect, credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState,
     Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
 };
-use oauth::{Auth, Seen};
+use oauth::{Auth, AuthState};
 use protocol::{envelope, modern_headers, Era, HeaderParam};
 pub use protocol::{LEGACY_VERSION, LEGACY_VERSIONS, MODERN_VERSION, PROBE_TIMEOUT};
 pub use rustls::pki_types::CertificateDer;
@@ -980,7 +980,7 @@ enum Negotiated {
 /// (`seen`, filled before a token is first sent), sorted again when one is added.
 struct ServerMasks {
     secrets: Vec<String>,
-    seen: Seen,
+    oauth: AuthState,
     masks: redact::Masks,
 }
 
@@ -989,13 +989,18 @@ impl ServerMasks {
         Self {
             masks: redact::Masks::new(&secrets),
             secrets,
-            seen: Seen::default(),
+            oauth: AuthState::default(),
         }
     }
 
     /// The masks, with the tokens seen since the last look.
     fn current(&mut self) -> &redact::Masks {
-        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let seen = self
+            .oauth
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let before = self.secrets.len();
         for token in seen {
             if !self.secrets.contains(&token) {
@@ -1249,11 +1254,12 @@ impl Hub {
     fn attempt(&self, spec: &ServerSpec, wait: Wait) -> Result<Client, Failure> {
         let start = |hub: &Self| -> Result<Client, Failure> {
             let changed = Changed::default();
-            let seen = hub
+            let state = hub
                 .masks
                 .get(&spec.name)
-                .map_or_else(Seen::default, |m| m.seen.clone());
-            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, seen);
+                .map(|m| m.oauth.clone())
+                .unwrap_or_default();
+            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, state);
             let transport = hub.open(spec, wait, &mut auth, &changed)?;
             Ok(Client::new(transport, auth, changed))
         };

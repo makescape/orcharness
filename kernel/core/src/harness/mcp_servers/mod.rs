@@ -524,49 +524,61 @@ impl Harness {
     pub fn add_mcp_server(&self, name: &str, config: &Value) -> Result<(), HarnessError> {
         let server =
             format::added(name, config, &self.config.data_dir).map_err(HarnessError::Mcp)?;
-        self.change_user_file("added", name, |servers| {
+        self.change_user_file("added", |servers| {
             if servers.contains_key(name) {
-                return Err(format!("a server {name} already exists"));
+                return Err(format!("a server {} already exists", shown::text(name)));
             }
             servers.insert(name.to_owned(), server);
-            Ok(())
+            Ok(name.to_owned())
         })
     }
 
     pub fn remove_mcp_server(&self, name: &str) -> Result<(), HarnessError> {
-        self.change_user_file("removed", name, |servers| {
-            servers
-                .remove(name)
-                .map(drop)
-                .ok_or_else(|| self.not_in_own_file(name))
+        self.change_user_file("removed", |servers| {
+            let actual = self.editable_server(servers, name)?;
+            servers.remove(&actual);
+            Ok(actual)
         })
     }
 
     /// Turns a user's server on or off (`disabled` in the file) for the next sessions.
     pub fn enable_mcp_server(&self, name: &str, enabled: bool) -> Result<(), HarnessError> {
         let kind = if enabled { "enabled" } else { "disabled" };
-        self.change_user_file(kind, name, |servers| {
+        self.change_user_file(kind, |servers| {
+            let actual = self.editable_server(servers, name)?;
             let server = servers
-                .get_mut(name)
+                .get_mut(&actual)
                 .and_then(Value::as_object_mut)
                 .ok_or_else(|| self.not_in_own_file(name))?;
             match enabled {
                 true => server.remove("disabled"),
                 false => server.insert("disabled".into(), Value::Bool(true)),
             };
-            Ok(())
+            Ok(actual)
         })
+    }
+
+    fn editable_server(
+        &self,
+        servers: &serde_json::Map<String, Value>,
+        reference: &str,
+    ) -> Result<String, String> {
+        servers
+            .keys()
+            .find(|name| matches_server(name, reference))
+            .cloned()
+            .ok_or_else(|| self.not_in_own_file(reference))
     }
 
     fn change_user_file(
         &self,
         what: &str,
-        name: &str,
-        change: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), String>,
+        change: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<String, String>,
     ) -> Result<(), HarnessError> {
         let _one = USER_FILE.lock().unwrap_or_else(|p| p.into_inner());
-        user::update(&self.config.data_dir, change).map_err(HarnessError::Mcp)?;
-        let payload = json!({ "server": name, "change": what });
+        let name = user::update(&self.config.data_dir, change).map_err(HarnessError::Mcp)?;
+        let payload =
+            json!({ "server": shown::text(&name), "serverId": server_id(&name), "change": what });
         self.journal.append("", None, "mcp.user_file", payload)?;
         Ok(())
     }
@@ -607,7 +619,7 @@ impl Harness {
     /// never writes.
     fn not_in_own_file(&self, name: &str) -> String {
         let rows = self.user_rows(self.user_level().servers);
-        match rows.iter().find(|row| row.name == name) {
+        match rows.iter().find(|row| matches_server(&row.name, name)) {
             Some(row) => format!(
                 "{name} is declared by {} ({}): orcharness does not edit that file, change it there",
                 row.source,
@@ -640,7 +652,11 @@ impl Harness {
             return Err(HarnessError::Mcp(error.clone()));
         }
         let rows = self.user_rows(std::mem::take(&mut level.servers));
-        let named: Vec<&Declared> = rows.iter().filter(|d| d.name == name).collect();
+        let named: Vec<&Declared> = rows
+            .iter()
+            .filter(|d| matches_server(&d.name, name))
+            .collect();
+        let name = shown::text(name);
         let declared = match (source, named.as_slice()) {
             (Some(source), _) => named.iter().find(|d| d.source == source).ok_or_else(|| {
                 HarnessError::Mcp(format!("no server {name} from source {source}"))
@@ -695,6 +711,7 @@ impl Harness {
         source: Option<&str>,
     ) -> Result<McpProbe, HarnessError> {
         let (source, file, entry) = self.user_entry(name, source, false)?;
+        let name = entry.name.clone();
         // A server's error may quote its stderr or a body: shown on one line.
         let probe = |tools: Vec<McpTool>, status: Status| {
             let error = match &status {
@@ -703,7 +720,8 @@ impl Harness {
                 _ => None,
             };
             McpProbe {
-                name: name.to_owned(),
+                id: server_id(&name),
+                name: shown::text(&name),
                 source: source.clone(),
                 file: file.as_deref().map(shown::text),
                 tools,
@@ -723,11 +741,11 @@ impl Harness {
             Err(error) => return Ok(probe(Vec::new(), Status::Failed { error })),
         };
         let mut hub = self.hub(vec![spec], orcharness_kernel_platform::home_dir(), None);
-        let listed = hub.tools(Some(name), &|| false);
-        let status = hub.controls().status(name).unwrap_or(Status::Pending);
+        let listed = hub.tools(Some(&name), &|| false);
+        let status = hub.controls().status(&name).unwrap_or(Status::Pending);
         Ok(match listed {
             Ok(listing) => probe(
-                listing[name]
+                listing[&name]
                     .as_array()
                     .map(|tools| tools.iter().map(tool).collect())
                     .unwrap_or_default(),
@@ -1037,6 +1055,7 @@ impl Harness {
             .filter(|spec| added.contains(&spec.name))
             .map(|spec| {
                 let mut view = spec.journal();
+                view["id"] = json!(server_id(&spec.name));
                 view["source"] = json!("driver");
                 with_status(&mut view, Some(&statuses), &spec.name);
                 view
@@ -1044,14 +1063,8 @@ impl Harness {
             .collect();
         task.mcp = Some(hub);
         let mut payload = json!({ "servers": shown, "skipped": [] });
-        // A server's name is an identifier, kept as it is ([`shown::identifier`]).
         let values = self.secret_values(&task.id);
-        shown::value_with_names(
-            &mut payload,
-            values.as_deref(),
-            &["servers", "skipped"],
-            "name",
-        );
+        shown::value(&mut payload, values.as_deref());
         self.record(&task.id, None, "mcp.servers", payload)?;
         Ok(())
     }
@@ -1188,7 +1201,8 @@ impl Harness {
                     .and_then(|p| p.remove("server"));
                 shown::value(&mut event.payload, values.as_deref());
                 if let Some(Value::String(server)) = server {
-                    event.payload["server"] = Value::String(shown::identifier(&server));
+                    event.payload["server"] = json!(shown::line(&server, values.as_deref()));
+                    event.payload["serverId"] = json!(server_id(&server));
                 }
                 (event.kind, event.payload)
             })
@@ -1266,6 +1280,9 @@ impl Harness {
                 }
                 off = old.controls().turned_off();
             }
+            if servers.is_empty() {
+                task.mcp_prompt_collisions.clear();
+            }
             task.mcp = (!servers.is_empty())
                 .then(|| self.hub_keeping_off(servers, folder, Some(&task.id), &off));
             if started && !had && task.mcp.is_some() {
@@ -1281,6 +1298,7 @@ impl Harness {
             .iter()
             .map(|f| {
                 let mut view = f.spec.journal();
+                view["id"] = json!(server_id(&f.spec.name));
                 view["source"] = json!(f.source);
                 if let Some(file) = &f.file {
                     view["file"] = json!(file);
@@ -1290,15 +1308,9 @@ impl Harness {
             })
             .collect();
         let mut payload = json!({ "servers": shown, "skipped": skipped });
-        // What files wrote: masked, then on one line, nothing hidden; projected once.
-        // A server's name is an identifier, kept as it is ([`shown::identifier`]).
+        // What files wrote is masked on one line before it is shown.
         let values = self.secret_values(&task.id);
-        shown::value_with_names(
-            &mut payload,
-            values.as_deref(),
-            &["servers", "skipped"],
-            "name",
-        );
+        shown::value(&mut payload, values.as_deref());
         let empty = shown.is_empty() && skipped.is_empty() && task.mcp_journaled.is_none();
         if !empty && task.mcp_journaled.as_ref() != Some(&payload) {
             self.record(&task.id, None, "mcp.servers", payload.clone())?;
@@ -1306,6 +1318,16 @@ impl Harness {
         }
         Ok(task.mcp.is_some())
     }
+}
+
+/// A stable reference for management and journal correlation. The colon keeps
+/// the ID namespace separate from configured names.
+pub(super) fn server_id(name: &str) -> String {
+    format!("mcp:{}", &sha256(name.as_bytes())[..40])
+}
+
+fn matches_server(name: &str, reference: &str) -> bool {
+    name == reference || (reference.starts_with("mcp:") && server_id(name) == reference)
 }
 
 /// The OAuth credential scope of every server of the user's own files (agents', OpenCode's,

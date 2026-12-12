@@ -459,9 +459,8 @@ fn first_key(rest: &str) -> Option<String> {
 }
 
 /// `command args…` of a local server (`command` and `args`, or OpenCode's `command`
-/// array), the URL of a remote one: never its environment or headers, where tokens
-/// live, an argument that reads as a token masked, and a URL's credentials
-/// (`user:password@`) masked by [`orcharness_kernel_mcp::redact::url`] before it is cut.
+/// array), or the host and explicit port of a remote one. Command arguments that
+/// read as a token are masked. The card omits URL credentials, paths and queries.
 fn server_detail(server: &Value) -> String {
     let text = |key: &str| server.get(key).and_then(Value::as_str);
     let strings = |key: &str| {
@@ -483,9 +482,17 @@ fn server_detail(server: &Value) -> String {
         return cut(&orcharness_kernel_mcp::redact::command(&argv, &[]).join(" "));
     }
     text("url")
-        .map(|url| {
-            let address = url.split(['?', '#']).next().unwrap_or(url);
-            cut(&orcharness_kernel_mcp::redact::url(address, &[]))
+        .map(|address| {
+            let Ok(url) = url::Url::parse(address) else {
+                return "[unresolved URL]".to_owned();
+            };
+            let Some(host) = url.host_str() else {
+                return "[unresolved URL]".to_owned();
+            };
+            match url.port() {
+                Some(port) => cut(&format!("{host}:{port}")),
+                None => cut(host),
+            }
         })
         .unwrap_or_default()
 }
@@ -613,6 +620,12 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_server_detail_contains_only_its_host_and_port() {
+        let server = serde_json::json!({ "url": "https://u:p@h:8443/path?key=synthetic" });
+        assert_eq!(server_detail(&server), "h:8443");
+    }
+
+    #[test]
     fn mcp_servers_and_skills_are_read_with_a_digest_each() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -660,7 +673,7 @@ mod tests {
             item.detail.clone()
         };
         assert_eq!(detail("github"), "npx -y gh-mcp");
-        assert_eq!(detail("docs"), "https://docs.example/mcp");
+        assert_eq!(detail("docs"), "docs.example");
         assert_eq!(detail("search"), "search-mcp");
         assert_eq!(detail("review"), "Reviews a diff");
         assert!(!serde_json::to_string(&found).unwrap().contains("secret"));

@@ -380,7 +380,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let mcp_disabled = call
                 .mcp_disabled
                 .iter()
-                .map(|name| crate::mcp::server_name(name))
+                .map(|name| crate::mcp::server_reference(name))
                 .collect::<Result<Vec<_>, _>>()?;
             let turn = TurnFields {
                 permission_mode: None,
@@ -973,7 +973,12 @@ fn trust(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
 }
 
 /// « Réglages → MCP »: the user's servers of this machine and its projects', read-only.
-fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn mcp(
+    host: &HarnessHost,
+    method: &str,
+    params: Value,
+    disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Name {
         name: String,
@@ -1002,7 +1007,7 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
         }
         "harness_mcp_remove" => {
             let call: Name = args(params)?;
-            json(host.remove_mcp_server(&crate::mcp::server_name(&call.name)?)?)
+            json(host.remove_mcp_server(&crate::mcp::server_reference(&call.name)?)?)
         }
         "harness_mcp_enable" => {
             #[derive(Deserialize)]
@@ -1011,7 +1016,7 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
                 enabled: bool,
             }
             let call: Call = args(params)?;
-            let name = crate::mcp::server_name(&call.name)?;
+            let name = crate::mcp::server_reference(&call.name)?;
             json(host.enable_mcp_server(&name, call.enabled)?)
         }
         "harness_mcp_probe" => {
@@ -1031,30 +1036,35 @@ fn mcp(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String>
                     "harness_mcp_probe takes no taskId: the probe runs outside any task".into(),
                 );
             }
-            let name = crate::mcp::server_name(&call.name)?;
+            let name = crate::mcp::server_reference(&call.name)?;
             let source = crate::mcp::server_source(call.source)?;
             json(host.probe_mcp_server(&name, source.as_deref())?)
         }
-        _ => mcp_task(host, method, params),
+        _ => mcp_task(host, method, params, disconnected),
     }
 }
 
 /// A task's MCP servers and the OAuth login of a remote one (issue #136).
-fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn mcp_task(
+    host: &HarnessHost,
+    method: &str,
+    params: Value,
+    disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Value, String> {
     use orcharness_rpc::mcp::{
         McpLoginPaste, McpLoginRef, McpServerRef, McpTaskServer, McpTaskServers,
     };
     let server = |call: McpTaskServer| -> Result<(String, String), String> {
         Ok((
             task_id(&call.task_id)?,
-            crate::mcp::server_name(&call.name)?,
+            crate::mcp::server_reference(&call.name)?,
         ))
     };
     type Named = (String, Option<String>, Option<String>);
     let named = |call: McpServerRef| -> Result<Named, String> {
         let task = call.task_id.as_deref().map(task_id).transpose()?;
         let source = crate::mcp::server_source(call.source)?;
-        Ok((crate::mcp::server_name(&call.name)?, task, source))
+        Ok((crate::mcp::server_reference(&call.name)?, task, source))
     };
     match method {
         "harness_mcp_statuses" => {
@@ -1071,7 +1081,12 @@ fn mcp_task(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
         }
         "harness_mcp_login" => {
             let (name, task, source) = named(args(params)?)?;
-            json(host.mcp_login(&name, task.as_deref(), source.as_deref())?)
+            json(host.mcp_login_for_connection(
+                &name,
+                task.as_deref(),
+                source.as_deref(),
+                disconnected,
+            )?)
         }
         "harness_mcp_logout" => {
             let (name, task, source) = named(args(params)?)?;
@@ -1350,6 +1365,15 @@ fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Str
 }
 
 pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+    dispatch_on_connection(host, method, params, None)
+}
+
+pub(crate) fn dispatch_on_connection(
+    host: &HarnessHost,
+    method: &str,
+    params: Value,
+    disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Value, String> {
     // Reads may own SQLite statements or start account helpers too: drain them
     // before closing the journal. Reset alone reserves admission exclusively.
     let _work = if method != "harness_factory_reset" {
@@ -1481,7 +1505,7 @@ pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value
         | "harness_mcp_login_cancel"
         | "harness_mcp_logout"
         | "harness_mcp_prompts"
-        | "harness_mcp_prompt" => mcp(host, method, params),
+        | "harness_mcp_prompt" => mcp(host, method, params, disconnected),
         // Updates an engine's program with the tool that installed it (DEV-ESC-82): on an
         // SSH machine and in `orcharness-kerneld` too, so that a window or a phone triggers it remotely.
         "harness_engine_update" => crate::maintenance::rpc(host, method, params),
@@ -2413,7 +2437,9 @@ mod tests {
         let Some(host) = mcp_task(dir.path(), &url, task) else {
             return;
         };
-        let one = json!({ "taskId": task, "name": "docs" });
+        let listing = dispatch(&host, "harness_mcp_servers", json!({})).unwrap();
+        let id = listing["servers"][0]["id"].as_str().unwrap();
+        let one = json!({ "taskId": task, "name": id });
         let first = dispatch(&host, "harness_mcp_connect", one.clone()).unwrap();
         assert_eq!(first, json!({ "status": "connected" }));
         let before = mcp_statuses_journaled(&host, task, "connected");
@@ -2424,7 +2450,7 @@ mod tests {
         let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task })).unwrap();
         assert_eq!(
             statuses,
-            json!([{ "name": "docs", "status": { "status": "connected" } }])
+            json!([{ "id": id, "name": "docs", "status": { "status": "connected" } }])
         );
         assert_eq!(mcp_statuses_journaled(&host, task, "connected"), before + 1);
     }

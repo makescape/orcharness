@@ -469,6 +469,8 @@ impl TestCa {
             .unwrap()
             .signed_by(&key, &issuer)
             .unwrap();
+        // Match the broker client's TLS provider without AWS-LC in core-only builds.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let server = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

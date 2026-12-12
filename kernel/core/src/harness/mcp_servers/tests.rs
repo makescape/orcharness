@@ -2043,16 +2043,17 @@ fn the_trust_card_names_what_a_server_reads_and_never_a_credential() {
     let (repo, data) = (repo(dir.path()), dir.path().join("data"));
     put(
         &repo.join(".mcp.json"),
-        r#"{"mcpServers":{"web":{"type":"sse","url":"https://account:plain-password@project.example/sse"}}}"#,
+        r#"{"mcpServers":{"web":{"type":"sse","url":"https://synthetic-user:plain-password@project.example/sse?api_key=synthetic-query"}}}"#,
     );
     put(
         &repo.join("opencode.json"),
         &json!({ "mcp": { "servers": {
             "gh": { "type": "local",
                 "command": ["gh-mcp", "--key-file", "{file:~/.orcharness-test-no-such-file}"],
-                "environment": { "GH": "{env:TOKEN}" } },
+                "environment": { "GH": "{env:TOKEN}", "OTHER": "synthetic-env-value" } },
             "api": { "type": "remote", "url": "https://user:other-password@api.example/mcp",
-                "headers": { "Authorization": "Bearer {env:TOKEN}" } },
+                "headers": { "Authorization": "Bearer {env:TOKEN}", "X-Key": "synthetic-header-value" },
+                "oauth": { "clientSecret": "synthetic-client-secret" } },
         }}})
         .to_string(),
     );
@@ -2061,16 +2062,26 @@ fn the_trust_card_names_what_a_server_reads_and_never_a_credential() {
     let harness = harness(&data);
     let mut task = harness.create_task(&repo, "mcp-card", "HEAD").unwrap();
     assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.attach_mcp(&mut task).unwrap());
     let text = journal_text(&harness, "mcp-card");
     for shown in [
         "{file:~/.orcharness-test-no-such-file} (argument)",
         "{env:TOKEN} (environment GH)",
         "{env:TOKEN} (header Authorization)",
-        "https://***@project.example/sse",
+        "project.example",
     ] {
         assert!(text.contains(shown), "{shown} not in {text}");
     }
-    for hidden in [SECRET, "plain-password", "other-password", "account:"] {
+    for hidden in [
+        SECRET,
+        "plain-password",
+        "other-password",
+        "synthetic-user",
+        "synthetic-query",
+        "synthetic-env-value",
+        "synthetic-header-value",
+        "synthetic-client-secret",
+    ] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
     harness.close_task(task).unwrap();
@@ -2360,32 +2371,76 @@ fn a_private_key_or_a_secret_with_a_tab_is_masked_before_it_is_escaped() {
     assert!(!error.contains("MIIEvQIBADANBgkq"), "{error}");
 }
 
-/// A server's name is an identifier: one that reads like a secret (`sk-` and 32 more
-/// characters) is listed under its exact name, then probed, turned off and removed by
-/// that name. (The journal's own redaction, applied to every event as it is written,
-/// still masks it there, as before.)
 #[test]
-fn a_name_like_a_secret_is_listed_as_it_is_and_managed_by_it() {
+fn a_token_shaped_server_name_is_displayed_masked_and_managed_by_id() {
     let name = "sk-configuration-development-server";
-    assert_eq!(
-        orcharness_kernel_store::redact::redact(name),
-        orcharness_kernel_store::redact::REDACTED,
-        "a name the journal's redaction would take for a token"
-    );
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(&dir.path().join("data"));
     harness
         .add_mcp_server(name, &remote("http://127.0.0.1:9/mcp"))
         .unwrap();
-    let listed = harness.mcp_settings(&[]).unwrap().servers[0].name.clone();
-    assert_eq!(listed, name);
-    let probe = harness.probe_mcp_server(&listed, None).unwrap();
-    assert_eq!(probe.name, name);
+    let settings = harness.mcp_settings(&[]).unwrap();
+    let listed = &settings.servers[0];
+    assert_eq!(listed.name, orcharness_kernel_store::redact::REDACTED);
+    assert!(!serde_json::to_string(&settings).unwrap().contains(name));
+    let probe = harness.probe_mcp_server(&listed.id, Some("user")).unwrap();
+    assert_eq!(probe.id, listed.id);
+    assert_eq!(probe.name, listed.name);
     assert!(probe.error.is_some(), "nothing answers on that port");
-    harness.enable_mcp_server(&listed, false).unwrap();
+    harness.enable_mcp_server(&listed.id, false).unwrap();
     assert!(harness.mcp_settings(&[]).unwrap().servers[0].disabled);
-    harness.remove_mcp_server(&listed).unwrap();
+    harness.remove_mcp_server(&listed.id).unwrap();
     assert!(harness.mcp_settings(&[]).unwrap().servers.is_empty());
+    let events = harness.journal().task_events("").unwrap();
+    let edits = events
+        .iter()
+        .filter(|event| event.kind == "mcp.user_file")
+        .collect::<Vec<_>>();
+    assert_eq!(edits.len(), 3);
+    for event in edits {
+        assert_eq!(event.payload["server"], listed.name);
+        assert_eq!(event.payload["serverId"], listed.id);
+    }
+}
+
+#[test]
+fn the_catalog_status_and_journal_share_a_masked_servers_id() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let harness = harness(&dir.path().join("data"));
+    let name = "sk-configuration-development-server";
+    let config = remote(&format!("http://127.0.0.1:{}/mcp", echo_server()));
+    harness.add_mcp_server(name, &config).unwrap();
+    let listed = harness.mcp_settings(&[]).unwrap().servers.remove(0);
+    let mut task = harness
+        .create_task(&repo, "mcp-masked-name", "HEAD")
+        .unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    assert_eq!(harness.mcp_statuses(&task.id).unwrap()[0].id, listed.id);
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&["print(tools)"]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let list = events
+        .iter()
+        .find(|event| event.kind == "mcp.servers")
+        .unwrap();
+    assert_eq!(list.payload["servers"][0]["id"], listed.id);
+    assert_eq!(list.payload["servers"][0]["name"], listed.name);
+    let status = events
+        .iter()
+        .find(|event| event.kind == "mcp.status")
+        .unwrap();
+    assert_eq!(status.payload["serverId"], listed.id);
+    let catalog = events
+        .iter()
+        .find(|event| event.kind == "host.result" && event.payload["method"] == "mcp.tools")
+        .unwrap();
+    assert!(catalog.payload["result"][&listed.id].is_array());
+    assert!(!journal_text(&harness, &task.id).contains(name));
+    harness.close_task(task).unwrap();
 }
 
 /// A task's hub is reachable by its id while it lives: its statuses, a server turned
@@ -3373,6 +3428,40 @@ fn an_unchanged_prompt_collision_is_journaled_once() {
         .filter(|e| e.kind == "mcp.collision")
         .count();
     assert_eq!(collisions, 2);
+    harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_prompt_collision_is_journaled_again_after_all_servers_are_removed() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let prompts = json!([
+        { "name": format!("ghp_{}", "a".repeat(36)) },
+        { "name": format!("ghp_{}", "b".repeat(36)) },
+    ]);
+    let (harness, mut task) = prompts_task(dir.path(), prompts.clone());
+    let collisions = || {
+        harness
+            .journal()
+            .task_events("mcp-prompts")
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "mcp.collision")
+            .count()
+    };
+    assert!(harness.mcp_prompts(&mut task, None).unwrap().is_empty());
+    assert_eq!(collisions(), 2);
+
+    harness.remove_mcp_server("docs").unwrap();
+    assert!(!harness.refresh_mcp(&mut task).unwrap());
+    assert!(harness.mcp_prompts(&mut task, None).unwrap().is_empty());
+    let url = format!("http://127.0.0.1:{}/mcp", prompts_server(prompts));
+    harness.add_mcp_server("docs", &remote(&url)).unwrap();
+    assert!(harness.refresh_mcp(&mut task).unwrap());
+    assert!(harness.mcp_prompts(&mut task, None).unwrap().is_empty());
+    assert_eq!(collisions(), 4);
     harness.close_task(task).unwrap();
 }
 

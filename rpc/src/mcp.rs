@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpServerRef {
-    /// The server's name.
+    /// The configured name or the management ID returned by the listing.
     pub name: String,
     /// The task whose server it is; without it, one of the user's servers.
     #[serde(default)]
@@ -31,7 +31,7 @@ pub struct McpServerRef {
 pub struct McpTaskServer {
     /// The open task.
     pub task_id: String,
-    /// The server's name in that task.
+    /// The configured name or the management ID returned for that task.
     pub name: String,
 }
 
@@ -93,7 +93,9 @@ pub enum McpStatus {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerStatus {
-    /// The server's name.
+    /// The stable management ID, shared with the settings row and journal.
+    pub id: String,
+    /// The server's display name, masked when necessary.
     pub name: String,
     /// Where it stands.
     pub status: McpStatus,

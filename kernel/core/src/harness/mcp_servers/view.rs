@@ -55,6 +55,7 @@ impl McpVariables {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerView {
+    pub id: String,
     pub name: String,
     /// `user` (the user's `mcp.json`), `opencode` (OpenCode's own file), `claude` or
     /// `codex` (that agent's own file, for a task of that engine only), or the project's
@@ -165,6 +166,7 @@ pub struct McpTool {
 /// A user's server reached from the window, outside any task.
 #[derive(Debug, Clone, Serialize)]
 pub struct McpProbe {
+    pub id: String,
     pub name: String,
     /// `user`, `opencode`, `claude` or `codex`, and its file.
     pub source: String,
@@ -186,6 +188,7 @@ pub(super) fn view(
     global: Timeout,
 ) -> McpServerView {
     let mut view = McpServerView {
+        id: super::server_id(name),
         name: name.to_owned(),
         source: source.to_owned(),
         file: file.map(str::to_owned),
@@ -242,8 +245,7 @@ impl McpServerView {
     /// each, nothing hidden.
     fn shown(mut self) -> Self {
         let all = |texts: &mut Vec<String>| texts.iter_mut().for_each(|t| *t = shown::text(t));
-        // Its name is the identifier a client sends back: kept as it is when valid.
-        self.name = shown::identifier(&self.name);
+        self.name = shown::text(&self.name);
         for text in [&mut self.source, &mut self.target] {
             *text = shown::text(text);
         }

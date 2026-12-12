@@ -25,6 +25,8 @@ pub const DIR: &str = "secrets";
 const MAX_REFERENCE: usize = 128;
 /// An API key is a few hundred bytes at most.
 const MAX_VALUE: usize = 8 * 1024;
+/// An MCP credential includes access and refresh tokens and discovery metadata.
+const MAX_MCP_CREDENTIAL: usize = 64 * 1024;
 
 /// Where the vault keeps its secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -73,15 +75,17 @@ pub fn check_reference(reference: &str) -> Result<(), String> {
     }
 }
 
-/// A value the vault accepts: not empty, 8 KiB at most, no control character (an
-/// environment variable's value, typed or pasted on one line).
-fn check_value(reference: &str, value: &SecretValue) -> Result<(), String> {
+/// A vault value is nonempty, size bounded and holds no control character.
+fn check_value(reference: &str, value: &SecretValue, limit: usize) -> Result<(), String> {
     let text = value.expose();
     if text.is_empty() {
         return Err(format!("secret {reference}: empty value"));
     }
-    if text.len() > MAX_VALUE {
-        return Err(format!("secret {reference}: value over 8 KiB"));
+    if text.len() > limit {
+        return Err(format!(
+            "secret {reference}: value over {} KiB",
+            limit / 1024
+        ));
     }
     if text.chars().any(char::is_control) {
         return Err(format!(
@@ -139,8 +143,25 @@ impl Vault {
 
     /// Keeps `value` under `reference`, replacing what was there.
     pub fn put(&self, reference: &str, value: &SecretValue) -> Result<(), String> {
+        self.put_with_limit(reference, value, MAX_VALUE)
+    }
+
+    pub(crate) fn put_mcp_credential(
+        &self,
+        reference: &str,
+        value: &SecretValue,
+    ) -> Result<(), String> {
+        self.put_with_limit(reference, value, MAX_MCP_CREDENTIAL)
+    }
+
+    fn put_with_limit(
+        &self,
+        reference: &str,
+        value: &SecretValue,
+        limit: usize,
+    ) -> Result<(), String> {
         check_reference(reference)?;
-        check_value(reference, value)?;
+        check_value(reference, value, limit)?;
         match self.backend {
             Backend::File => file::put(&self.dir(), reference, value),
             Backend::Keychain => keychain::put(&self.account(reference), reference, value),
@@ -150,13 +171,24 @@ impl Vault {
     /// The value under `reference`; `None` when there is none. A value the vault holds
     /// but cannot give (unreadable, empty, too open a file) is an error, never `None`.
     pub fn get(&self, reference: &str) -> Result<Option<SecretValue>, String> {
+        self.get_with_limit(reference, MAX_VALUE)
+    }
+
+    pub(crate) fn get_mcp_credential(
+        &self,
+        reference: &str,
+    ) -> Result<Option<SecretValue>, String> {
+        self.get_with_limit(reference, MAX_MCP_CREDENTIAL)
+    }
+
+    fn get_with_limit(&self, reference: &str, limit: usize) -> Result<Option<SecretValue>, String> {
         check_reference(reference)?;
         let value = match self.backend {
-            Backend::File => file::get(&self.dir(), reference)?,
+            Backend::File => file::get(&self.dir(), reference, limit)?,
             Backend::Keychain => keychain::get(&self.account(reference), reference)?,
         };
         match value {
-            Some(value) => check_value(reference, &value).map(|()| Some(value)),
+            Some(value) => check_value(reference, &value, limit).map(|()| Some(value)),
             None => Ok(None),
         }
     }
@@ -178,6 +210,32 @@ impl Vault {
             Backend::File => file::remove(&self.dir(), reference),
             Backend::Keychain => keychain::remove(&self.account(reference), reference),
         }
+    }
+
+    /// One stable sidecar per MCP credential. The file stays in place after use so
+    /// that every process waiting on this credential locks the same file.
+    pub(crate) fn mcp_lock_file(&self, reference: &str) -> Result<std::fs::File, String> {
+        check_reference(reference)?;
+        let dir = self.dir();
+        let failed = |e| format!("cannot lock MCP credential {reference}: {e}");
+        orcharness_kernel_platform::private_dir(&dir).map_err(failed)?;
+        let path = dir.join(format!(".{reference}.lock"));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = orcharness_kernel_platform::private_file(&mut options)
+            .open(path)
+            .map_err(failed)?;
+        if !file.metadata().map_err(failed)?.is_file() {
+            return Err(format!(
+                "cannot lock MCP credential {reference}: lock is not a file"
+            ));
+        }
+        Ok(file)
     }
 
     fn dir(&self) -> PathBuf {
@@ -228,7 +286,7 @@ mod file {
         Ok(())
     }
 
-    pub fn get(dir: &Path, reference: &str) -> Result<Option<SecretValue>, String> {
+    pub fn get(dir: &Path, reference: &str, limit: usize) -> Result<Option<SecretValue>, String> {
         let path = path(dir, reference);
         let unreadable = |why: String| format!("secret {reference} unreadable: {why}");
         let meta = match std::fs::symlink_metadata(&path) {
@@ -250,7 +308,7 @@ mod file {
         }
         let mut bytes = Vec::new();
         std::fs::File::open(&path)
-            .and_then(|f| f.take(MAX_VALUE as u64 + 1).read_to_end(&mut bytes))
+            .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| unreadable(e.to_string()))?;
         match String::from_utf8(bytes) {
             Ok(text) => Ok(Some(SecretValue::new(text))),

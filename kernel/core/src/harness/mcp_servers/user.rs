@@ -55,10 +55,10 @@ pub fn document(file: &Map<String, Value>) -> Document {
 }
 
 /// Changes `mcp.servers` with `change` and writes the file back, private to the user.
-pub fn update(
+pub fn update<T>(
     data_dir: &Path,
-    change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
-) -> Result<(), String> {
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<T, String>,
+) -> Result<T, String> {
     let mut file = read(data_dir)?;
     let mcp = file
         .entry("mcp")
@@ -71,8 +71,10 @@ pub fn update(
     let Value::Object(servers) = servers else {
         return Err("mcp.servers is not an object".into());
     };
-    change(servers)?;
-    write(data_dir, &Value::Object(file)).map_err(|e| format!("{}: {e}", path(data_dir).display()))
+    let changed = change(servers)?;
+    write(data_dir, &Value::Object(file))
+        .map_err(|e| format!("{}: {e}", path(data_dir).display()))?;
+    Ok(changed)
 }
 
 fn write(data_dir: &Path, value: &Value) -> std::io::Result<()> {

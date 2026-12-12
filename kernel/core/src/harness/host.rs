@@ -1108,7 +1108,7 @@ impl TurnHandler<'_> {
                 }
             }
         }
-        let payload = match &result {
+        let mut payload = match &result {
             Ok(Reply {
                 journal: Some(summary),
                 ..
@@ -1129,6 +1129,20 @@ impl TurnHandler<'_> {
                 payload
             }
         };
+        if method == "mcp.tools" {
+            if let Some(servers) = payload.get_mut("result").and_then(Value::as_object_mut) {
+                let mut projected = serde_json::Map::new();
+                for (name, tools) in std::mem::take(servers) {
+                    let key = if super::shown::line(&name, Some(self.secrets.values())) != name {
+                        super::mcp_servers::server_id(&name)
+                    } else {
+                        name
+                    };
+                    projected.insert(key, tools);
+                }
+                *servers = projected;
+            }
+        }
         // A budget stop from an auxiliary search is already queued for the
         // turn. Its HostCall still needs its terminal result in the journal.
         let recorded = if super::is_web_method(method) && self.failure.is_some() {

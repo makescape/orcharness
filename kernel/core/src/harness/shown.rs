@@ -27,31 +27,6 @@ pub(crate) fn identifier(name: &str) -> String {
     }
 }
 
-/// [`value`] on `payload`, the string at `key` of each object of `lists` (top-level
-/// arrays of `payload`) kept as an [`identifier`].
-pub(crate) fn value_with_names(
-    payload: &mut Value,
-    values: Option<&SecretValues>,
-    lists: &[&str],
-    key: &str,
-) {
-    let mut names = Vec::new();
-    for list in lists {
-        for item in payload[*list].as_array_mut().into_iter().flatten() {
-            names.push(item.as_object_mut().and_then(|object| object.remove(key)));
-        }
-    }
-    value(payload, values);
-    let mut names = names.into_iter();
-    for list in lists {
-        for item in payload[*list].as_array_mut().into_iter().flatten() {
-            if let Some(Value::String(name)) = names.next().flatten() {
-                item[key] = Value::String(identifier(&name));
-            }
-        }
-    }
-}
-
 /// `text` masked with `values` (a task's known secrets, the journal's redaction
 /// included) or, without them, by the journal's redaction alone.
 fn masked(text: &str, values: Option<&SecretValues>) -> String {

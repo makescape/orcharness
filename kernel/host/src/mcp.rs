@@ -26,6 +26,19 @@ pub fn server_name(value: &str) -> Result<String, String> {
     }
 }
 
+/// A configured name or the ID returned by a listing.
+pub(crate) fn server_reference(value: &str) -> Result<String, String> {
+    if value.strip_prefix("mcp:").is_some_and(|digest| {
+        digest.len() == 40
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }) {
+        return Ok(value.to_owned());
+    }
+    server_name(value)
+}
+
 /// Where a user's server outside a task is declared, when a client picks it: one of the
 /// sources `harness_mcp_servers` lists for the user's own files.
 pub fn server_source(value: Option<String>) -> Result<Option<String>, String> {
@@ -102,16 +115,21 @@ impl CredentialStore for McpVault {
     fn get(&self, reference: &str) -> Result<Option<String>, String> {
         Ok(self
             .0
-            .get(reference)?
+            .get_mcp_credential(reference)?
             .map(|value| value.expose().to_owned()))
     }
 
     fn put(&self, reference: &str, value: &str) -> Result<(), String> {
-        self.0.put(reference, &SecretValue::new(value.to_owned()))
+        self.0
+            .put_mcp_credential(reference, &SecretValue::new(value.to_owned()))
     }
 
     fn remove(&self, reference: &str) -> Result<bool, String> {
         self.0.remove(reference)
+    }
+
+    fn lock_file(&self, reference: &str) -> Result<Option<std::fs::File>, String> {
+        self.0.mcp_lock_file(reference).map(Some)
     }
 }
 
@@ -153,6 +171,7 @@ impl HarnessHost {
         Ok(statuses
             .into_iter()
             .map(|s| McpServerStatus {
+                id: s.id,
                 name: s.name,
                 status: status(s.status),
             })
@@ -184,9 +203,19 @@ impl HarnessHost {
         task: Option<&str>,
         source: Option<&str>,
     ) -> Result<McpLogin, String> {
+        self.mcp_login_for_connection(name, task, source, None)
+    }
+
+    pub(crate) fn mcp_login_for_connection(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+        disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
-            .mcp_login(name, task, source)
+            .mcp_login_for_connection(name, task, source, disconnected)
             .map(login)
             .map_err(|e| e.to_string())
     }
@@ -229,5 +258,43 @@ impl HarnessHost {
             .mcp_logout(name, task, source)
             .map(|removed| McpLogout { removed })
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_vaults_share_the_same_mcp_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = McpVault(Vault::file(dir.path()));
+        let b = McpVault(Vault::file(dir.path()));
+        let first = a.lock_file("mcp-oauth-test-lock").unwrap().unwrap();
+        let second = b.lock_file("mcp-oauth-test-lock").unwrap().unwrap();
+        first.try_lock().unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        first.unlock().unwrap();
+        second.try_lock().unwrap();
+    }
+
+    #[test]
+    fn large_mcp_credentials_round_trip_with_environment_limit_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::file(dir.path());
+        let credentials = McpVault(vault.clone());
+        let reference = "mcp-oauth-large-test";
+        let value = "x".repeat(20 * 1024);
+        credentials.put(reference, &value).unwrap();
+        assert!(credentials
+            .get(reference)
+            .unwrap()
+            .is_some_and(|got| got == value));
+        let oversized = SecretValue::new(value);
+        let error = vault.put("provider-env-example", &oversized).unwrap_err();
+        assert!(error.contains("8 KiB"));
     }
 }

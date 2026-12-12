@@ -40,6 +40,11 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
     fn put(&self, reference: &str, value: &str) -> Result<(), String>;
     /// Whether there was one.
     fn remove(&self, reference: &str) -> Result<bool, String>;
+    /// An unlocked handle to the stable lock file for a credential shared across
+    /// processes. An in-memory store can use the default process-local lock.
+    fn lock_file(&self, _reference: &str) -> Result<Option<std::fs::File>, String> {
+        Ok(None)
+    }
 }
 
 /// The vault reference of a remote server's credential: `mcp-oauth-` and the first 16
@@ -85,23 +90,33 @@ fn shown(text: &str, known: &[String]) -> String {
     })
 }
 
-/// Credentials being changed, by vault reference: a refresh, a login's completion and a
-/// logout of one credential take turns in this process, so a rotated refresh token is
-/// never spent twice and a refresh never undoes a logout or a login made meanwhile.
+/// Serializes changes made through a store with no cross-process lock.
 static CHANGING: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
 /// The right to change one credential, held until dropped.
-struct Turn(String);
+enum Turn {
+    File(std::fs::File),
+    InProcess(String),
+}
 
 impl Turn {
     /// Waits its turn within `wait`: a stop or the phase's deadline ends the wait.
-    fn take(reference: &str, wait: Wait) -> Result<Self, Failure> {
+    fn take(store: &dyn CredentialStore, reference: &str, wait: Wait) -> Result<Self, Failure> {
+        wait.left()?;
+        let file = store.lock_file(reference).map_err(transport)?;
         loop {
-            {
+            wait.left()?;
+            if let Some(lock) = &file {
+                match lock.try_lock() {
+                    Ok(()) => return Ok(Self::File(file.expect("file lock exists"))),
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(error) => return Err(transport(error)),
+                }
+            } else {
                 let mut busy = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
                 if busy.insert(reference.to_owned()) {
-                    return Ok(Self(reference.to_owned()));
+                    return Ok(Self::InProcess(reference.to_owned()));
                 }
             }
             #[cfg(test)]
@@ -150,10 +165,17 @@ pub(crate) fn waits(reference: &str) -> bool {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        CHANGING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+        match self {
+            Self::File(file) => {
+                let _ = file.unlock();
+            }
+            Self::InProcess(reference) => {
+                CHANGING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(reference);
+            }
+        }
     }
 }
 
@@ -164,6 +186,8 @@ pub const REFRESH_AHEAD: Duration = Duration::from_secs(30);
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Each step of a login or a refresh (discovery, registration, token exchange).
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// An independent bound for a refresh (discovery and token exchange together).
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a login waits for the browser or a pasted return URL.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The callback's path, unless `redirect_uri` names another.
@@ -800,7 +824,15 @@ fn refresh(
     if let Some(scope) = &scope {
         form.push(("scope", scope.clone()));
     }
-    let tokens = token_request(&metadata, &client, form, tls, wait)?;
+    // Discovery can still stop. After committing to the POST, the provider may
+    // rotate the token, so read its answer within the independent deadline.
+    wait.left()?;
+    let never = || false;
+    let exchange = Wait {
+        stop: &never,
+        ..wait
+    };
+    let tokens = token_request(&metadata, &client, form, tls, exchange)?;
     note(
         seen,
         &[
@@ -822,16 +854,23 @@ fn refresh(
     })
 }
 
+/// OAuth state shared by reconnects to a server in the same hub.
+#[derive(Clone, Default)]
+pub(crate) struct AuthState {
+    pub(crate) seen: Seen,
+    pending: Arc<Mutex<Option<(Stored, Stored)>>>,
+}
+
 /// The bearer token of one remote server's connection: read from the store at each
 /// request, refreshed ahead of its expiry or after a 401, never by a new login.
+#[derive(Clone)]
 pub(crate) struct Auth {
     store: Arc<dyn CredentialStore>,
     reference: String,
     server_url: String,
     config: OAuthClient,
     tls: Tls,
-    /// Every token read or received, for the hub's masks, before it is sent.
-    seen: Seen,
+    state: AuthState,
     /// The token last sent: a 401 refreshes only while the store still holds it.
     presented: Option<String>,
     /// A refresh token rejected ahead of expiry, not tried again until a 401 decides.
@@ -844,7 +883,7 @@ impl Auth {
         spec: &ServerSpec,
         store: Option<&Arc<dyn CredentialStore>>,
         tls: &Tls,
-        seen: Seen,
+        state: AuthState,
     ) -> Option<Self> {
         if spec.transport == TransportKind::Stdio || spec.oauth == Some(crate::OAuth::Off) {
             return None;
@@ -855,7 +894,7 @@ impl Auth {
             _ => OAuthClient::default(),
         };
         note(
-            &seen,
+            &state.seen,
             &[config.client_secret.as_deref().unwrap_or_default()],
         );
         Some(Self {
@@ -864,7 +903,7 @@ impl Auth {
             server_url: url,
             config,
             tls: tls.clone(),
-            seen,
+            state,
             presented: None,
             spent: None,
         })
@@ -880,25 +919,104 @@ impl Auth {
                 .as_ref()
                 .and_then(|c| c.client_secret.as_deref());
             note(
-                &self.seen,
+                &self.state.seen,
                 &[&stored.access, &stored.refresh, secret.unwrap_or_default()],
             );
         }
         Ok(stored)
     }
 
-    /// Stores `fresh` in place of `read`, the whole credential the refresh started from,
-    /// under the caller's [`Turn`]. Another value stored since (another process's refresh
-    /// or login) is used as it is; a credential removed since (a logout) stays removed.
-    fn replace(&self, read: &Stored, fresh: Stored) -> Result<Stored, Failure> {
-        match self.stored()? {
-            Some(latest) if latest == *read => {
-                save(&*self.store, &self.reference, &fresh).map_err(transport)?;
-                Ok(fresh)
+    /// Rechecks the vault under a turn, retrying any save that failed earlier.
+    fn latest(&self) -> Result<Option<Stored>, Failure> {
+        let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = self.stored();
+        let Some((previous, fresh)) = &*pending else {
+            return stored;
+        };
+        match stored {
+            Ok(Some(ref value)) if value == previous => {
+                let fresh = fresh.clone();
+                if save(&*self.store, &self.reference, &fresh).is_ok() {
+                    *pending = None;
+                }
+                Ok(Some(fresh))
             }
-            Some(latest) => Ok(latest),
-            None => Err(Failure::NeedsAuth(REMOVED.into())),
+            Err(_) => Ok(Some(fresh.clone())),
+            other => {
+                // A logout or a new credential supersedes the pending one.
+                *pending = None;
+                other
+            }
         }
+    }
+
+    /// The caller can stop waiting, but the worker holds the turn until it has read
+    /// and stored a rotation. The hub retains a fresh credential if the vault balks.
+    fn exchange(
+        &self,
+        current: &Stored,
+        challenge: Option<String>,
+        turn: Turn,
+        wait: Wait,
+    ) -> Result<Result<Stored, Fail>, Failure> {
+        wait.left()?;
+        let auth = self.clone();
+        let current = current.clone();
+        let (done, reply) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = cancelled.clone();
+        std::thread::spawn(move || {
+            let _turn = turn;
+            let stopped = || cancellation.load(Ordering::SeqCst);
+            let refreshed = refresh(
+                &auth.config,
+                &current,
+                challenge.as_deref(),
+                &auth.tls,
+                Wait::new(REFRESH_TIMEOUT, &stopped),
+                &auth.state.seen,
+            );
+            let result = match refreshed {
+                Ok(fresh) => auth.store_refresh(current, fresh).map(Ok),
+                Err(error) => Ok(Err(error)),
+            };
+            let _ = done.send(result);
+        });
+        match wait.next(&reply) {
+            Ok(Some(result)) => result,
+            Ok(None) => Err(transport("OAuth refresh worker lost")),
+            Err(error) => {
+                cancelled.store(true, Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+
+    fn store_refresh(&self, previous: Stored, fresh: Stored) -> Result<Stored, Failure> {
+        let mut pending = self.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let before = match &*pending {
+            Some((durable, local)) if *local == previous => durable,
+            _ => &previous,
+        };
+        match self.stored() {
+            Ok(Some(ref latest)) if latest == before => {
+                if save(&*self.store, &self.reference, &fresh).is_ok() {
+                    *pending = None;
+                    return Ok(fresh);
+                }
+            }
+            Ok(Some(latest)) => {
+                *pending = None;
+                return Ok(latest);
+            }
+            Ok(None) => {
+                *pending = None;
+                return Err(Failure::NeedsAuth(REMOVED.into()));
+            }
+            Err(_) => {}
+        }
+        *pending = Some((before.clone(), fresh.clone()));
+        Ok(fresh)
     }
 
     /// `stored` is sent only while its authority is still the configured one: the
@@ -915,7 +1033,12 @@ impl Auth {
     /// A failure of this credential as it leaves ([`shown`]): every token read or received
     /// and the client's secret masked.
     fn leaving(&self, failure: Failure) -> Failure {
-        let known = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let known = self
+            .state
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         match failure {
             Failure::NeedsAuth(m) => Failure::NeedsAuth(shown(&m, &known)),
             Failure::Transport(m) => Failure::Transport(shown(&m, &known)),
@@ -946,7 +1069,19 @@ impl Auth {
     /// one, valid for up to 30 s, and a 401 then decides; another authority is
     /// `needs_auth` and its token is never sent.
     fn current(&mut self, wait: Wait) -> Result<Option<String>, Failure> {
-        let Some(current) = self.stored()? else {
+        let pending = self
+            .state
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let current = if pending {
+            let _turn = Turn::take(&*self.store, &self.reference, wait)?;
+            self.latest()?
+        } else {
+            self.stored()?
+        };
+        let Some(current) = current else {
             self.presented = None;
             return Ok(None);
         };
@@ -960,29 +1095,27 @@ impl Auth {
         let value = match due(&current) {
             false => current,
             true => {
-                let _turn = Turn::take(&self.reference, wait)?;
+                let turn = Turn::take(&*self.store, &self.reference, wait)?;
                 // Another connection may have refreshed it while this one waited.
-                match self.stored()? {
+                match self.latest()? {
                     None => {
                         self.presented = None;
                         return Ok(None);
                     }
-                    Some(latest) if !due(&latest) || latest.access != current.access => latest,
-                    Some(latest) => {
-                        match refresh(&self.config, &latest, None, &self.tls, wait, &self.seen) {
-                            Ok(fresh) => self.replace(&latest, fresh)?,
-                            Err(Fail::Interrupted) => return Err(Failure::Interrupted),
-                            Err(Fail::IssuerChanged(why)) => {
-                                self.presented = None;
-                                return Err(Failure::NeedsAuth(why));
-                            }
-                            Err(Fail::Rejected(_)) => {
-                                self.spent = Some(latest.refresh.clone());
-                                latest
-                            }
-                            Err(Fail::Failed(_)) => latest,
+                    Some(latest) if !due(&latest) || latest != current => latest,
+                    Some(latest) => match self.exchange(&latest, None, turn, wait)? {
+                        Ok(fresh) => fresh,
+                        Err(Fail::Interrupted) => return Err(Failure::Interrupted),
+                        Err(Fail::IssuerChanged(why)) => {
+                            self.presented = None;
+                            return Err(Failure::NeedsAuth(why));
                         }
-                    }
+                        Err(Fail::Rejected(_)) => {
+                            self.spent = Some(latest.refresh.clone());
+                            latest
+                        }
+                        Err(Fail::Failed(_)) => latest,
+                    },
                 }
             }
         };
@@ -1000,8 +1133,8 @@ impl Auth {
     fn refreshed(&mut self, challenge: Option<&str>, wait: Wait) -> Result<(), Failure> {
         let refused = |why: &str| Failure::NeedsAuth(why.to_owned());
         const ASK: &str = "the server asks for an OAuth sign-in (HTTP 401): start it from the application (harness_mcp_login)";
-        let _turn = Turn::take(&self.reference, wait)?;
-        let Some(current) = self.stored()? else {
+        let turn = Turn::take(&*self.store, &self.reference, wait)?;
+        let Some(current) = self.latest()? else {
             return Err(refused(ASK));
         };
         if self.presented.as_deref() != Some(current.access.as_str()) {
@@ -1011,19 +1144,16 @@ impl Auth {
             return Err(refused(ASK));
         }
         let metadata_url = challenge.and_then(|c| challenge_params(c).0);
-        match refresh(
-            &self.config,
-            &current,
-            metadata_url.as_deref(),
-            &self.tls,
-            wait,
-            &self.seen,
-        ) {
-            Ok(fresh) => self.replace(&current, fresh).map(drop),
+        match self.exchange(&current, metadata_url, turn, wait)? {
+            Ok(_) => Ok(()),
             Err(Fail::Rejected(_)) => {
-                // Only the credential refused goes: a newer one stays.
-                if self.stored()?.is_some_and(|latest| latest == current) {
-                    let _ = self.store.remove(&self.reference);
+                let _turn = Turn::take(&*self.store, &self.reference, wait)?;
+                match self.latest()? {
+                    Some(latest) if latest != current => return Ok(()),
+                    Some(_) => {
+                        let _ = self.store.remove(&self.reference);
+                    }
+                    None => {}
                 }
                 Err(refused(ASK))
             }
@@ -1050,7 +1180,7 @@ pub fn logout(store: &dyn CredentialStore, spec: &ServerSpec) -> Result<bool, St
     }
     let reference = credential_reference(spec);
     let never = || false;
-    let _turn = Turn::take(&reference, Wait::new(LOGOUT_WAIT, &never)).map_err(|_| {
+    let _turn = Turn::take(store, &reference, Wait::new(LOGOUT_WAIT, &never)).map_err(|_| {
         "a refresh of these credentials is running: try again in a moment".to_owned()
     })?;
     store.remove(&reference)
@@ -1058,7 +1188,7 @@ pub fn logout(store: &dyn CredentialStore, spec: &ServerSpec) -> Result<bool, St
 
 fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    rustls::crypto::ring::default_provider()
+    crate::tls::provider()
         .secure_random
         .fill(&mut bytes)
         .map_err(|_| "system randomness unavailable".to_owned())?;
@@ -1210,6 +1340,17 @@ impl Login {
         tls: Tls,
         options: LoginOptions,
     ) -> Result<(Self, Registration), String> {
+        Self::start_for_connection(spec, store, tls, options, None)
+    }
+
+    /// Starts a login that ends when its client reports disconnection.
+    pub fn start_for_connection(
+        spec: &ServerSpec,
+        store: Arc<dyn CredentialStore>,
+        tls: Tls,
+        options: LoginOptions,
+        disconnected: Option<Arc<AtomicBool>>,
+    ) -> Result<(Self, Registration), String> {
         // The secrets this login starts with: the configured one, the earlier credential's.
         let mut known = Vec::new();
         if let Some(crate::OAuth::Client(client)) = &spec.oauth {
@@ -1223,7 +1364,8 @@ impl Login {
             known.extend([earlier.access, earlier.refresh]);
             known.extend(earlier.client.and_then(|c| c.client_secret));
         }
-        Self::begin(spec, store, tls, options, known.clone()).map_err(|e| shown(&e, &known))
+        Self::begin(spec, store, tls, options, disconnected, known.clone())
+            .map_err(|e| shown(&e, &known))
     }
 
     /// [`Login::start`] before its error leaves.
@@ -1232,6 +1374,7 @@ impl Login {
         store: Arc<dyn CredentialStore>,
         tls: Tls,
         options: LoginOptions,
+        disconnected: Option<Arc<AtomicBool>>,
         mut known: Vec<String>,
     ) -> Result<(Self, Registration), String> {
         let name = &spec.name;
@@ -1255,8 +1398,13 @@ impl Login {
             .ok()
             .flatten()
             .and_then(|stored| stored.client);
-        let never = || false;
-        let step = |limit: Duration| Wait::new(limit, &never);
+        let client_closed = || {
+            disconnected
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        };
+        let step = |limit: Duration| Wait::new(limit, &client_closed);
+        step(STEP_TIMEOUT).left().map_err(Failure::message)?;
 
         // The callback: callback_port, else redirect_uri's port, else the port the
         // earlier client was registered with, else any; on 127.0.0.1 only.
@@ -1442,8 +1590,15 @@ impl Login {
         let (paste, pasted) = mpsc::channel();
         let (thread_state, thread_cancel) = (shared.clone(), cancel.clone());
         let deadline = Instant::now() + options.timeout;
+        step(STEP_TIMEOUT).left().map_err(Failure::message)?;
         std::thread::spawn(move || {
-            let outcome = wait_for_return(&listener, &pending, &pasted, &thread_cancel, deadline);
+            let cancelled = || {
+                thread_cancel.load(Ordering::SeqCst)
+                    || disconnected
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            };
+            let outcome = wait_for_return(&listener, &pending, &pasted, &cancelled, deadline);
             drop(listener);
             *thread_state.lock().unwrap_or_else(|e| e.into_inner()) = match outcome {
                 Ok(()) => LoginState::Done,
@@ -1615,14 +1770,14 @@ fn wait_for_return(
     listener: &TcpListener,
     pending: &Pending,
     pasted: &mpsc::Receiver<Pasted>,
-    cancel: &AtomicBool,
+    cancel: crate::Stop,
     deadline: Instant,
 ) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("OAuth callback: {e}"))?;
     loop {
-        if cancel.load(Ordering::SeqCst) {
+        if cancel() {
             return Err("sign-in cancelled".into());
         }
         if Instant::now() >= deadline {
@@ -1739,13 +1894,13 @@ const CALLBACK_HEAD_WAIT: Duration = Duration::from_secs(5);
 /// The head of one request on the callback port (request line and headers), read until
 /// the empty line, at most [`CALLBACK_HEAD_LIMIT`] bytes, before `until`; `None` when the
 /// login is cancelled, the time is up or the head is too long or broken.
-fn read_head(socket: &mut TcpStream, until: Instant, cancel: &AtomicBool) -> Option<String> {
+fn read_head(socket: &mut TcpStream, until: Instant, cancel: crate::Stop) -> Option<String> {
     socket.set_nonblocking(false).ok()?;
     let mut head = Vec::new();
     let mut buffer = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         let left = until.saturating_duration_since(Instant::now());
-        if cancel.load(Ordering::SeqCst) || left.is_zero() || head.len() > CALLBACK_HEAD_LIMIT {
+        if cancel() || left.is_zero() || head.len() > CALLBACK_HEAD_LIMIT {
             return None;
         }
         socket
@@ -1770,7 +1925,7 @@ fn read_head(socket: &mut TcpStream, until: Instant, cancel: &AtomicBool) -> Opt
 fn callback(
     mut socket: TcpStream,
     pending: &Pending,
-    cancel: &AtomicBool,
+    cancel: crate::Stop,
     deadline: Instant,
 ) -> Option<Result<(), String>> {
     let until = deadline.min(Instant::now() + CALLBACK_HEAD_WAIT);
@@ -1876,7 +2031,7 @@ fn finish(
     code: &str,
     iss: Option<&str>,
     host: Option<&str>,
-    cancel: &AtomicBool,
+    cancel: crate::Stop,
 ) -> Result<(), String> {
     // RFC 9207: the issuer named in the return, when there is one, is the server's.
     match iss {
@@ -1899,8 +2054,7 @@ fn finish(
         }
         _ => pending.registered[0].clone(),
     };
-    let stop = || cancel.load(Ordering::SeqCst);
-    let wait = Wait::new(STEP_TIMEOUT, &stop);
+    let wait = Wait::new(STEP_TIMEOUT, cancel);
     let form = vec![
         ("grant_type", "authorization_code".to_owned()),
         ("code", code.to_owned()),
@@ -1914,7 +2068,7 @@ fn finish(
     pending.note(tokens.refresh_token.as_deref().unwrap_or_default());
     // Stored in its turn: a refresh of the earlier credential under way ends first, and
     // never overwrites this one.
-    let _turn = Turn::take(&pending.reference, wait).map_err(Failure::message)?;
+    let _turn = Turn::take(&*pending.store, &pending.reference, wait).map_err(Failure::message)?;
     let stored = Stored {
         server_url: pending.server_url.clone(),
         access: tokens.access_token,

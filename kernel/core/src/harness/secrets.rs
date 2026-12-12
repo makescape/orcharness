@@ -54,6 +54,9 @@ pub(super) const SKIPPED: &[&str] = &[
     "vendor",
 ];
 
+/// The local config of an in-place clone, without following a worktree's gitdir.
+const GIT_CONFIG: &str = ".git/config";
+
 /// What a task knows of its secret files.
 #[derive(Default)]
 pub(super) struct SecretFiles {
@@ -176,8 +179,13 @@ impl Harness {
                 }
             }
         }
-        let read: Vec<(String, [u8; 32], Vec<String>)> =
-            paths.iter().filter_map(|path| read(&root, path)).collect();
+        let read: Vec<(String, [u8; 32], Vec<String>)> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| *path != GIT_CONFIG)
+            .chain(std::iter::once(GIT_CONFIG))
+            .filter_map(|path| read(&root, path))
+            .collect();
         let files: Vec<(String, [u8; 32])> = read
             .iter()
             .map(|(path, digest, _)| (path.clone(), *digest))
@@ -380,9 +388,17 @@ pub(super) fn read(root: &Path, path: &str) -> Option<(String, [u8; 32], Vec<Str
     let (bytes, _cut) = read_beneath(root, path, MAX_FILE_BYTES).ok()?;
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
     let values = match std::str::from_utf8(&bytes) {
+        Ok(text) if path == GIT_CONFIG => {
+            orcharness_kernel_store::redact::url_password_ranges(text)
+                .map(|range| text[range].to_owned())
+                .collect()
+        }
         Ok(text) => parse::values_of(path, text),
         Err(_) => Vec::new(),
     };
+    if path == GIT_CONFIG && values.is_empty() {
+        return None;
+    }
     Some((path.to_owned(), digest, values))
 }
 
@@ -443,6 +459,19 @@ mod tests {
         }
         let (path, _, values) = read(root, ".env").unwrap();
         assert_eq!((path.as_str(), values.len()), (".env", 1));
+    }
+
+    #[test]
+    fn in_place_git_config_supplies_only_remote_url_passwords() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(GIT_CONFIG),
+            "[remote \"origin\"]\n  url = https://u:test-remote-password@host/repo\n  pushurl = user@host:r/path.git\n",
+        )
+        .unwrap();
+        let (_, _, values) = read(dir.path(), GIT_CONFIG).unwrap();
+        assert_eq!(values, ["test-remote-password"]);
     }
 
     /// DEV-ESC-84 for a value no file holds: an instance's API key, given by the host.

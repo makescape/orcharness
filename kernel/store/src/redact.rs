@@ -1,5 +1,5 @@
 //! Secret redaction applied to every journaled payload, before writing.
-//! Heuristic: known token prefixes and PEM private keys.
+//! Heuristics for token prefixes, PEM private keys and URL passwords.
 use serde_json::Value;
 use std::ops::Range;
 
@@ -51,6 +51,7 @@ pub fn redact(text: &str) -> String {
 /// other would have found.
 pub fn ranges(text: &str) -> Vec<Range<usize>> {
     let mut found = pem_ranges(text);
+    found.extend(url_password_ranges(text));
     for (prefix, min) in PREFIXES {
         // The run of token characters last measured: a body that starts in it ends
         // where it ends, so each run is read once however many prefixes it holds.
@@ -77,14 +78,43 @@ pub fn ranges(text: &str) -> Vec<Range<usize>> {
     merge(found)
 }
 
+/// The authority ends at the path, query or fragment, or where a URL in prose ends.
+fn authority_end(text: &str) -> usize {
+    text.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\' | '"' | '<' | '>'))
+        .unwrap_or(text.len())
+}
+
+/// Password byte ranges in explicit URLs. Git's scp-style paths have no scheme
+/// separator, and an authority without a password contributes no range.
+pub fn url_password_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.match_indices("://").filter_map(|(separator, _)| {
+        let start = separator + 3;
+        let rest = &text[start..];
+        let (userinfo, host) = rest[..authority_end(rest)].rsplit_once('@')?;
+        let (user, password) = userinfo.split_once(':')?;
+        let end = start + userinfo.len();
+        (!password.is_empty() && !host.is_empty()).then_some(start + user.len() + 1..end)
+    })
+}
+
+/// The password in a URL authority may still be growing until a delimiter arrives.
+fn url_password_start(text: &str) -> Option<usize> {
+    let (before, authority) = text.rsplit_once("://")?;
+    let colon = authority.find(':')?;
+    (authority_end(authority) == authority.len() && !authority[..colon].contains('@'))
+        .then_some(before.len() + 3 + colon + 1)
+}
+
 /// The earliest place a token of a known format that reaches `at` in `text` may start:
 /// the start of the run of token characters that ends at `at`, moved back over each
-/// prefix that holds a character outside a token (`Bearer `) and the run before it.
+/// prefix that holds a character outside a token (`Bearer `) and the run before it,
+/// or an unfinished URL password.
 /// Text cut there and redacted piece by piece, as a stream does, hides every token
 /// [`ranges`] would find in the whole text up to `at`, wherever the next pieces cut it.
 /// `at` must be a char boundary of `text`.
 pub fn token_start(text: &str, at: usize) -> usize {
     let bytes = text.as_bytes();
+    let url = url_password_start(&text[..at]).unwrap_or(at);
     let mut start = at;
     loop {
         while start > 0 && is_token_char(char::from(bytes[start - 1])) {
@@ -99,7 +129,7 @@ pub fn token_start(text: &str, at: usize) -> usize {
             .find(|prefix| text[..start].ends_with(prefix));
         match bridged {
             Some(prefix) => start -= prefix.len(),
-            None => return start,
+            None => return start.min(url),
         }
     }
 }
@@ -251,6 +281,19 @@ pub fn redact_value(value: &mut Value) {
         Value::Object(map) => map.values_mut().for_each(redact_value),
         _ => {}
     }
+}
+
+#[cfg(test)]
+#[test]
+fn url_redaction_keeps_usernames_and_scp_paths() {
+    let source =
+        "https://u:longpassword@host/x user@example.test:o/r.git user@host http://user@host/x";
+    assert_eq!(
+        redact(source),
+        format!(
+            "https://u:{REDACTED}@host/x user@example.test:o/r.git user@host http://user@host/x"
+        )
+    );
 }
 
 #[cfg(test)]

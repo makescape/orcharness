@@ -1787,7 +1787,7 @@ withConflicts: boolean, };
  */
 export type McpServerRef = {
 /**
- * The server's name.
+ * The configured name or the management ID returned by the listing.
  */
 name: string,
 /**
@@ -1810,7 +1810,7 @@ export type McpTaskServer = {
  */
 taskId: string,
 /**
- * The server's name in that task.
+ * The configured name or the management ID returned for that task.
  */
 name: string, };
 
@@ -1864,7 +1864,11 @@ error: string, };
  */
 export type McpServerStatus = {
 /**
- * The server's name.
+ * The stable management ID, shared with the settings row and journal.
+ */
+id: string,
+/**
+ * The server's display name, masked when necessary.
  */
 name: string,
 /**

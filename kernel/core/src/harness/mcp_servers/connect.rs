@@ -58,6 +58,7 @@ impl McpRuntime {
 /// A server of a task and its status, projected for a display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpServerStatus {
+    pub id: String,
     pub name: String,
     pub status: Status,
 }
@@ -99,12 +100,27 @@ fn view(id: u64, started: &Started) -> McpLoginView {
     };
     McpLoginView {
         login: id,
-        server: started.server.clone(),
+        server: shown::text(&started.server),
         url: started.login.url().to_owned(),
         redirect_uri: started.login.redirect_uri().to_owned(),
         registration: started.registration,
         state,
     }
+}
+
+fn server_name<'a>(
+    controls: &Controls,
+    reference: &'a str,
+) -> Result<std::borrow::Cow<'a, str>, HarnessError> {
+    if !reference.starts_with("mcp:") {
+        return Ok(reference.into());
+    }
+    controls
+        .statuses()
+        .into_iter()
+        .find(|(name, _)| super::matches_server(name, reference))
+        .map(|(name, _)| name.into())
+        .ok_or_else(|| HarnessError::Mcp(format!("no server {reference} in this task")))
 }
 
 impl Harness {
@@ -116,7 +132,8 @@ impl Harness {
             .statuses()
             .into_iter()
             .map(|(name, status)| McpServerStatus {
-                name: shown::identifier(&name),
+                id: super::server_id(&name),
+                name: shown::text(&name),
                 status: projected(status),
             })
             .collect())
@@ -126,11 +143,9 @@ impl Harness {
     /// it at once. Works during a turn: it only turns the hub's switch. Between turns,
     /// the host then connects it on the task's thread ([`Harness::mcp_connect_now`]).
     pub fn mcp_connect(&self, task: &str, server: &str) -> Result<Status, HarnessError> {
-        let status = self
-            .mcp
-            .controls(task)?
-            .connect(server)
-            .map_err(HarnessError::Mcp)?;
+        let controls = self.mcp.controls(task)?;
+        let name = server_name(&controls, server)?;
+        let status = controls.connect(&name).map_err(HarnessError::Mcp)?;
         Ok(projected(status))
     }
 
@@ -152,14 +167,15 @@ impl Harness {
             .mcp
             .as_mut()
             .ok_or_else(|| HarnessError::Mcp(format!("task {} has no MCP server", task.id)))?;
+        let name = server_name(&hub.controls(), server)?;
         // Its error is its status: told below, journaled with the events.
-        let _ = hub.tools(Some(server), &stopped);
+        let _ = hub.tools(Some(&name), &stopped);
         for (kind, payload) in self.shown_mcp_events(&task.id, hub) {
             self.record(&task.id, None, kind, payload)?;
         }
         let status = hub
             .controls()
-            .status(server)
+            .status(&name)
             .ok_or_else(|| HarnessError::Mcp(format!("no server {server} in this task")))?;
         Ok(projected(status))
     }
@@ -167,11 +183,9 @@ impl Harness {
     /// Turns `server` of `task` off for the task: its connection is dropped on the hub's
     /// next use, and no call reaches it until `mcp_connect`.
     pub fn mcp_disconnect(&self, task: &str, server: &str) -> Result<Status, HarnessError> {
-        let status = self
-            .mcp
-            .controls(task)?
-            .disconnect(server)
-            .map_err(HarnessError::Mcp)?;
+        let controls = self.mcp.controls(task)?;
+        let name = server_name(&controls, server)?;
+        let status = controls.disconnect(&name).map_err(HarnessError::Mcp)?;
         Ok(projected(status))
     }
 
@@ -185,8 +199,10 @@ impl Harness {
             return Ok(false);
         };
         let controls = hub.controls();
-        let native: Vec<&String> = servers
+        let native: Vec<String> = servers
             .iter()
+            .filter_map(|reference| server_name(&controls, reference).ok())
+            .map(std::borrow::Cow::into_owned)
             .filter(|server| controls.disconnect(server).is_ok())
             .filter(|server| {
                 controls
@@ -202,7 +218,7 @@ impl Harness {
                 || task
                     .native_mcp
                     .values()
-                    .any(|(server, _)| native.contains(&server))))
+                    .any(|(server, _)| native.contains(server))))
     }
 
     /// The remote server `name`: of `task` when given, else one of the user's (as the
@@ -223,7 +239,9 @@ impl Harness {
                         .into(),
                 )),
                 (Some(task), None) => {
-                    self.mcp.controls(task)?.server(name).ok_or_else(|| {
+                    let controls = self.mcp.controls(task)?;
+                    let actual = server_name(&controls, name)?;
+                    controls.server(&actual).ok_or_else(|| {
                         HarnessError::Mcp(format!("no server {name} in this task"))
                     })?
                 }
@@ -253,15 +271,31 @@ impl Harness {
         task: Option<&str>,
         source: Option<&str>,
     ) -> Result<McpLoginView, HarnessError> {
+        self.mcp_login_for_connection(name, task, source, None)
+    }
+
+    /// Starts a login that ends when its client connection closes.
+    pub fn mcp_login_for_connection(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+        disconnected: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<McpLoginView, HarnessError> {
         let spec = self.remote_server(name, task, source, false)?;
         let store = self.credentials()?.clone();
         let options = LoginOptions {
             client_metadata_url: self.config.mcp_client_metadata_url.clone(),
             ..LoginOptions::default()
         };
-        let (login, registration) =
-            Login::start(&spec, store, self.config.mcp_tls.clone(), options)
-                .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
+        let (login, registration) = Login::start_for_connection(
+            &spec,
+            store,
+            self.config.mcp_tls.clone(),
+            options,
+            disconnected,
+        )
+        .map_err(|e| HarnessError::Mcp(shown::text(&e)))?;
         let id = self.mcp.next_login.fetch_add(1, Ordering::SeqCst) + 1;
         let started = Started {
             server: spec.name.clone(),
@@ -280,7 +314,7 @@ impl Harness {
             "",
             None,
             "mcp.login",
-            serde_json::json!({ "server": shown.server }),
+            serde_json::json!({ "server": shown.server, "serverId": super::server_id(&spec.name) }),
         )?;
         Ok(shown)
     }
@@ -338,7 +372,7 @@ impl Harness {
             "",
             None,
             "mcp.logout",
-            serde_json::json!({ "server": spec.name, "removed": removed }),
+            serde_json::json!({ "server": shown::text(&spec.name), "serverId": super::server_id(&spec.name), "removed": removed }),
         )?;
         Ok(removed)
     }
