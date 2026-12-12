@@ -572,7 +572,11 @@ fn fresh_sessions_use_separately_trusted_system_revisions_from_one_catalog() {
             start_params("desk-missing", &project_a, &absent),
         )
         .unwrap_err();
-    assert!(error.contains(absent.as_str().unwrap()), "{error}");
+    assert!(
+        error.contains("Cannot open the selected system revision"),
+        "{error}"
+    );
+    assert!(!error.contains(absent.as_str().unwrap()), "{error}");
     assert!(daemon.events_for("desk-missing").is_empty());
 
     let installed = setup

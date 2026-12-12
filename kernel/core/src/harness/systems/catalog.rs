@@ -272,10 +272,11 @@ fn read_snapshot(
     {
         return Err(HarnessError::System("Invalid system binding".into()));
     }
-    let snapshot = Snapshot::capture(&root.join(id).join(digest)).map_err(|error| {
-        HarnessError::System(format!(
-            "Cannot open system \"{id}\" at digest {digest}: {error}"
-        ))
+    // A lower-level I/O diagnostic can also contain the full caller-supplied path.
+    let snapshot = Snapshot::capture(&root.join(id).join(digest)).map_err(|_| {
+        HarnessError::System(
+            "Cannot open the selected system revision. Check the installed digests.".into(),
+        )
     })?;
     if snapshot.digest() != digest {
         return Err(HarnessError::System(
