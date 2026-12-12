@@ -285,6 +285,20 @@ enum Phase {
     Held,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum NodeControl {
+    Retry,
+    Abandon,
+    ForceStop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RequestedStop {
+    Abandoned,
+    Forced,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct Trial {
     attempt: MissionAttempt,
@@ -312,11 +326,20 @@ struct Trial {
     stage_attempt: Option<MissionAttempt>,
     #[serde(default)]
     definition: Option<Value>,
+    #[serde(default)]
+    requested_stop: Option<RequestedStop>,
 }
 
 impl Trial {
     fn slot_open(&self) -> bool {
         !matches!(self.phase, Phase::Integrated | Phase::Closed)
+    }
+
+    fn occupies_slot(&self, ledger: &Ledger) -> bool {
+        self.slot_open()
+            && !(matches!(self.phase, Phase::Held)
+                && self.proof.is_some()
+                && ledger.settled(&self.attempt.task_id))
     }
 
     fn hold(&mut self, reason: impl Into<String>) {
@@ -346,6 +369,8 @@ pub(super) struct Run {
     integrated: BTreeMap<String, MissionCandidate>,
     #[serde(default)]
     retained: BTreeSet<String>,
+    #[serde(default)]
+    abandoned: BTreeSet<String>,
     pub(super) warned: bool,
 }
 
@@ -379,6 +404,7 @@ impl Run {
             certification_reason: None,
             integrated: BTreeMap::new(),
             retained: BTreeSet::new(),
+            abandoned: BTreeSet::new(),
             warned: false,
         })
     }
@@ -390,6 +416,138 @@ impl Run {
             .ok_or_else(|| HarnessError::Plan("mission generation exhausted".into()))?;
         self.state = state.into();
         Ok(())
+    }
+
+    pub(super) fn control_node(
+        &mut self,
+        action: NodeControl,
+        attempt_id: &str,
+        plan: &Value,
+    ) -> Result<(), HarnessError> {
+        let invalid = |reason: &str| HarnessError::Plan(reason.into());
+        let index = self
+            .trials
+            .iter()
+            .position(|trial| trial.attempt.task_id == attempt_id)
+            .ok_or_else(|| invalid("unknown mission attempt"))?;
+        let trial = &self.trials[index];
+        let node = trial.attempt.node.clone();
+        if self
+            .latest(&node)
+            .is_none_or(|latest| latest.attempt.task_id != attempt_id)
+        {
+            return Err(invalid("stale mission attempt"));
+        }
+        let tasks = plan["tasks"]
+            .as_array()
+            .ok_or_else(|| invalid("approved mission tasks missing"))?;
+        let task = tasks
+            .iter()
+            .find(|task| task["id"] == node)
+            .ok_or_else(|| invalid("the attempt is no longer in the approved plan"))?;
+        match action {
+            NodeControl::Retry => {
+                if !matches!(self.state.as_str(), "running" | "paused" | "held")
+                    || !matches!(trial.phase, Phase::Held | Phase::Closed)
+                    || trial.proof.is_none()
+                    || trial.stage_attempt.is_some()
+                    || trial.requested_stop.is_some()
+                    || self.abandoned.contains(&node)
+                    || trial
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| matches!(reason, "revised" | "cancelled"))
+                    || !self.ledger.settled(attempt_id)
+                {
+                    return Err(invalid(
+                        "retry requires the current held attempt, stop proof and settled usage",
+                    ));
+                }
+                let spent_attempts = self
+                    .trials
+                    .iter()
+                    .filter(|earlier| {
+                        earlier.attempt.node == node
+                            && (earlier.counted || earlier.attempt.task_id == attempt_id)
+                    })
+                    .count() as u64;
+                let limit: MissionAmounts = serde_json::from_value(plan["budget"].clone())
+                    .map_err(|error| invalid(&error.to_string()))?;
+                if spent_attempts >= task["max_attempts"].as_u64().unwrap_or(0)
+                    || self.trials.len() >= MAX_SESSIONS
+                    || self.ledger.violated
+                    || self.ledger.spent.exhausted(limit)
+                {
+                    return Err(invalid("retry exceeds the approved mission limits"));
+                }
+                let trial = &mut self.trials[index];
+                trial.phase = Phase::Closed;
+                trial.counted = true;
+                trial.reason = Some("operator retry".into());
+            }
+            NodeControl::Abandon => {
+                if !matches!(
+                    self.state.as_str(),
+                    "running" | "paused" | "held" | "stopped" | "budget_held"
+                ) || self.abandoned.contains(&node)
+                    || trial.retiring.is_some()
+                {
+                    return Err(invalid("the current mission cannot abandon that node"));
+                }
+                let mut affected = BTreeSet::from([node]);
+                loop {
+                    let before = affected.len();
+                    let descendants: Vec<_> = tasks
+                        .iter()
+                        .filter(|task| dependencies(task).any(|dep| affected.contains(dep)))
+                        .filter_map(|task| task["id"].as_str().map(str::to_owned))
+                        .collect();
+                    affected.extend(descendants);
+                    if before == affected.len() {
+                        break;
+                    }
+                }
+                if affected
+                    .iter()
+                    .any(|id| self.integrated.contains_key(id) || self.retained.contains(id))
+                {
+                    return Err(invalid(
+                        "remove an accepted node through an approved structural revision",
+                    ));
+                }
+                if self.trials.iter().any(|trial| {
+                    affected.contains(&trial.attempt.node) && trial.stage_attempt.is_some()
+                }) {
+                    return Err(invalid(
+                        "reconcile the candidate check before abandoning this branch",
+                    ));
+                }
+                self.abandoned.extend(affected.iter().cloned());
+                for trial in &mut self.trials {
+                    if trial.slot_open() && affected.contains(&trial.attempt.node) {
+                        trial.requested_stop = Some(RequestedStop::Abandoned);
+                    }
+                }
+            }
+            NodeControl::ForceStop => {
+                if trial.attempt.domain.is_empty()
+                    || trial.proof.is_some()
+                    || (!matches!(trial.phase, Phase::Held) && trial.requested_stop.is_none())
+                {
+                    return Err(invalid(
+                        "force_stop requires the exact unproved process domain",
+                    ));
+                }
+                let trial = &mut self.trials[index];
+                trial.requested_stop.get_or_insert(RequestedStop::Forced);
+            }
+        }
+        let state = match (self.state.as_str(), action) {
+            ("held", NodeControl::Retry | NodeControl::Abandon) => "running",
+            (state, _) => state,
+        }
+        .to_owned();
+        self.change_state(&state)
     }
 
     pub(super) fn check_deadline(&self, at_ms: i64) -> Result<(), HarnessError> {
@@ -412,7 +570,7 @@ impl Run {
             || self
                 .trials
                 .iter()
-                .any(|trial| trial.stage_attempt.is_some())
+                .any(|trial| trial.stage_attempt.is_some() || trial.requested_stop.is_some())
         {
             return Err(refuse(
                 "reconcile the current coordinator or candidate check before revising",
@@ -498,9 +656,16 @@ impl Run {
                 "the mission deadline expired this question".into(),
             ));
         }
-        let trial = self.trials.iter_mut().find(|trial| {
-            matches!(&trial.phase, Phase::Question { id: pending, .. } if pending == id)
-        }).ok_or_else(|| HarnessError::Plan("unknown or already answered mission question".into()))?;
+        let trial = self
+            .trials
+            .iter_mut()
+            .find(|trial| {
+                trial.requested_stop.is_none()
+                    && matches!(&trial.phase, Phase::Question { id: pending, .. } if pending == id)
+            })
+            .ok_or_else(|| {
+                HarnessError::Plan("unknown or already answered mission question".into())
+            })?;
         if backend.active_ms(&trial.attempt).is_some_and(|active| {
             trial.active_ms.is_some_and(|previous| active < previous)
                 || active >= trial.attempt.ceiling.active_seconds.saturating_mul(1000)
@@ -526,7 +691,10 @@ impl Run {
     }
 
     fn active(&self) -> usize {
-        self.trials.iter().filter(|trial| trial.slot_open()).count()
+        self.trials
+            .iter()
+            .filter(|trial| trial.occupies_slot(&self.ledger))
+            .count()
     }
 
     fn latest(&self, node: &str) -> Option<&Trial> {
@@ -682,6 +850,38 @@ impl Harness {
         self.persist_mission_run(coordinator, run)
     }
 
+    pub(super) fn reconcile_node_stops(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+    ) -> Result<(), HarnessError> {
+        let mut changed = false;
+        for trial in &mut run.trials {
+            let Some(request) = trial.requested_stop else {
+                continue;
+            };
+            changed = true;
+            if matches!(trial.phase, Phase::Intent) {
+                close_unlaunched(trial, &mut run.ledger, "abandoned")?;
+            } else if !prove_stop(trial, backend) || !settle(&mut run.ledger, trial, backend) {
+                continue;
+            }
+            trial.requested_stop = None;
+            match request {
+                RequestedStop::Abandoned => {
+                    trial.phase = Phase::Closed;
+                    trial.reason = Some("abandoned".into());
+                }
+                RequestedStop::Forced => trial.hold("force stopped; operator retry required"),
+            }
+        }
+        if changed {
+            self.persist_mission_run(coordinator, run)?;
+        }
+        Ok(())
+    }
+
     // The local coordinator lock and the file lock are held across each decision
     // and launch. An intent is durable before preparation; the launch marker
     // precedes the external start. Recovery only observes that marker.
@@ -696,15 +896,24 @@ impl Harness {
         let tasks = plan["tasks"]
             .as_array()
             .ok_or_else(|| fail("missing approved task graph"))?;
-        let ordered = order(tasks);
+        let complete_order = order(tasks);
         let repo = Path::new(
             plan["repo"]
                 .as_str()
                 .ok_or_else(|| fail("approved repository missing"))?,
         );
-        if ordered.len() != tasks.len() {
+        if complete_order.len() != tasks.len() {
             return Err(fail("invalid approved task graph"));
         }
+        let ordered: Vec<_> = complete_order
+            .iter()
+            .copied()
+            .filter(|task| {
+                !task["id"]
+                    .as_str()
+                    .is_some_and(|id| run.abandoned.contains(id))
+            })
+            .collect();
         let limit: MissionAmounts = serde_json::from_value(plan["budget"].clone())
             .map_err(|error| HarnessError::Plan(error.to_string()))?;
         if now_ms() >= run.deadline_ms
@@ -729,7 +938,10 @@ impl Harness {
         }
         for index in 0..run.trials.len() {
             let trial = &run.trials[index];
-            if !trial.slot_open() {
+            if !trial.slot_open()
+                || trial.requested_stop.is_some()
+                || run.abandoned.contains(&trial.attempt.node)
+            {
                 continue;
             }
             let Some(task) = ordered.iter().find(|task| task["id"] == trial.attempt.node) else {
@@ -749,10 +961,10 @@ impl Harness {
             return Ok(());
         }
         if plan["unattended"] == true
-            && run
-                .trials
-                .iter()
-                .any(|trial| matches!(trial.phase, Phase::Question { .. } | Phase::Held))
+            && run.trials.iter().any(|trial| {
+                !run.abandoned.contains(&trial.attempt.node)
+                    && matches!(trial.phase, Phase::Question { .. } | Phase::Held)
+            })
         {
             return self.stop_mission_run(coordinator, run, backend, "unattended_failed");
         }
@@ -793,11 +1005,11 @@ impl Harness {
                 || run.retained.contains(node)
                 || !dependencies(task).all(|dep| run.integrated.contains_key(dep))
                 || run.active() >= MAX_ACTIVE
-                || ordered.iter().any(|other| {
+                || complete_order.iter().any(|other| {
                     other["id"]
                         .as_str()
                         .and_then(|id| run.latest(id))
-                        .is_some_and(Trial::slot_open)
+                        .is_some_and(|trial| trial.occupies_slot(&run.ledger))
                         && overlaps(task, other)
                 })
             {
@@ -861,13 +1073,19 @@ impl Harness {
                 retiring: None,
                 stage_attempt: None,
                 definition: Some((*task).clone()),
+                requested_stop: None,
             });
             let index = run.trials.len() - 1;
             self.persist_mission_run(coordinator, run)?;
             self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
         }
         if run.integrated.len() == ordered.len() && run.coordinator.is_none() {
-            run.state = "verified".into();
+            run.state = if run.abandoned.is_empty() {
+                "verified"
+            } else {
+                "abandoned"
+            }
+            .into();
             self.persist_mission_run(coordinator, run)?;
         } else if run
             .trials
@@ -1349,6 +1567,7 @@ impl Harness {
                     continue;
                 }
             }
+            trial.requested_stop = None;
             trial.retiring = None;
             trial.phase = Phase::Closed;
             trial.reason = Some(state.into());

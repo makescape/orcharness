@@ -45,6 +45,27 @@ candidate under a separate reservation before application. An unchanged
 attempt keeps its question identifier. The operator answers it against the
 newly approved revision.
 
+The approving operator may use `set_restriction_policy` with
+`restrictionPolicy: true` for future drafts of this mission. It starts off.
+Initial approval and drafts already open at the time of opt-in require a
+manual decision. A policy decision can approve only the removal of nodes or
+a lower numeric attempt limit, budget or deadline. Adding nodes, changing
+text, widening paths or permissions, changing engines or models, and any
+taint keep the draft pending. The journal binds every policy approval to
+the operator who enabled it and the exact draft. Set `restrictionPolicy:
+false` to revoke the policy.
+
+`retry`, `abandon` and `force_stop` also require the exact current
+`attemptId` from the execution state. Retry requires a stop proof and a
+settled usage receipt. It goes through ordinary admission in a new
+worktree, with the original budget and attempt limits. Abandon cancels
+the selected branch and its descendants. Their pending questions and
+admissions close while independent work can continue. Worktree, paths
+and reservations remain held until the applicable stop and usage
+evidence arrives. Force stop records a request for the admitted process
+domain. Its receipt does not admit a replacement. A force-stopped node
+requires a separate retry or abandon decision.
+
 An operator can call `revise_budget` on a stopped, paused or budget-held mission
 with reconciled work. Include `budget` with `tokens`, `microDollars` and
 `activeSeconds`. The revision preserves spend and accepted results, and it

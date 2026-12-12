@@ -5,6 +5,7 @@ mod budget;
 mod coordinator;
 mod evidence;
 mod execution;
+mod restriction;
 pub use budget::{MissionAmounts, MissionBudgetPolicy};
 pub use coordinator::MissionCoordinatorTurn;
 pub use evidence::{
@@ -29,6 +30,7 @@ use sha2::{Digest, Sha256};
 const EVENT_KINDS: &[&str] = &[
     "mission.revision_proposed",
     "mission.operator_decided",
+    restriction::APPLIED_EVENT,
     execution::STATE_EVENT,
     application::UNCERTAIN,
     "task.apply_intent",
@@ -68,6 +70,10 @@ enum Action {
     Pause,
     Resume,
     ReviseBudget,
+    SetRestrictionPolicy,
+    Retry,
+    Abandon,
+    ForceStop,
     Answer,
     Stop,
     Cancel,
@@ -87,6 +93,8 @@ pub struct OperatorDecision {
     answer: Option<String>,
     confirmation: Option<String>,
     budget: Option<MissionAmounts>,
+    restriction_policy: Option<bool>,
+    attempt_id: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -249,6 +257,17 @@ fn next_revision_number(events: &[Event]) -> Option<u64> {
         .checked_add(1)
 }
 
+fn keep_revision_owner(view: &mut Value, previous: &Value, operator: &Value) {
+    if operator.is_string() {
+        view["approvedBy"] = operator.clone();
+    }
+    if previous["restrictionApproval"]["operator"].is_string()
+        && previous["restrictionApproval"]["operator"] == *operator
+    {
+        view["restrictionApproval"] = previous["restrictionApproval"].clone();
+    }
+}
+
 fn can_replan(view: &Value) -> bool {
     view["execution"].is_object()
         && matches!(
@@ -267,6 +286,7 @@ fn project(events: &[Event]) -> Value {
                     && view["revision"] == event.payload["previous"])
                     .then(|| revision_changes(&view["plan"], &event.payload["plan"]));
                 let mut draft = event.payload.clone();
+                draft["proposalSeq"] = json!(event.seq);
                 if let Some(changes) = changes {
                     draft["changes"] = changes;
                 }
@@ -288,12 +308,13 @@ fn project(events: &[Event]) -> Value {
                 view["state"] = json!("awaiting_approval");
                 view["executionAvailable"] = json!(false);
             }
-            "mission.operator_decided"
+            "mission.operator_decided" | restriction::APPLIED_EVENT
                 if view["pendingRevision"]["revision"].is_string()
                     && view["pendingRevision"]["revision"] == event.payload["revision"] =>
             {
                 if let Some(revision) = event.payload.get("updatedRevision") {
-                    view = revision.clone();
+                    let prior = std::mem::replace(&mut view, revision.clone());
+                    keep_revision_owner(&mut view, &prior, &event.payload["operator"]);
                     view["execution"] = event.payload["execution"].clone();
                     view["executionAvailable"] = json!(true);
                     view["state"] = event.payload["state"].clone();
@@ -307,7 +328,8 @@ fn project(events: &[Event]) -> Value {
             "mission.operator_decided" if view["revision"] == event.payload["revision"] => {
                 if let Some(revision) = event.payload.get("updatedRevision") {
                     let changes = revision_changes(&view["plan"], &revision["plan"]);
-                    view = revision.clone();
+                    let prior = std::mem::replace(&mut view, revision.clone());
+                    keep_revision_owner(&mut view, &prior, &prior["approvedBy"]);
                     view["changes"] = changes;
                 }
                 view["state"] = event.payload["state"].clone();
@@ -315,6 +337,22 @@ fn project(events: &[Event]) -> Value {
                     view.as_object_mut()
                         .expect("projected mission")
                         .remove("pendingRevision");
+                }
+                if event.payload["approved"] == true {
+                    view["approvedBy"] = event.payload["operator"].clone();
+                }
+                if event.payload["action"] == "set_restriction_policy" {
+                    if event.payload["restrictionPolicy"] == true {
+                        view["restrictionApproval"] = json!({
+                            "operator":event.payload["operator"],
+                            "idempotencyKey":event.payload["idempotencyKey"],
+                            "activatedSeq":event.seq,
+                        });
+                    } else {
+                        view.as_object_mut()
+                            .expect("projected mission")
+                            .remove("restrictionApproval");
+                    }
                 }
                 view["lastDecision"] = event.payload.clone();
                 if let Some(run) = event.payload.get("execution") {
@@ -503,6 +541,7 @@ impl Harness {
                     | "deadline"
                     | "authority_changed"
                     | "unattended_failed"
+                    | "abandoned"
             )
         ) {
             return Err(denied());
@@ -711,6 +750,30 @@ impl Harness {
             (_, None) => None,
             _ => return Err(invalid("budget data requires a revise_budget decision")),
         };
+        let restriction_policy = match (call.action, call.restriction_policy) {
+            (Action::SetRestrictionPolicy, Some(value)) => Some(value),
+            (Action::SetRestrictionPolicy, None) => {
+                return Err(invalid("choose whether to enable the restriction policy"))
+            }
+            (_, None) => None,
+            _ => {
+                return Err(invalid(
+                    "restrictionPolicy requires a set_restriction_policy decision",
+                ))
+            }
+        };
+        let attempt_id = match (call.action, call.attempt_id.as_deref()) {
+            (Action::Retry | Action::Abandon | Action::ForceStop, Some(id))
+                if reserved_worker_id(id) =>
+            {
+                Some(id)
+            }
+            (Action::Retry | Action::Abandon | Action::ForceStop, _) => {
+                return Err(invalid("this mission control requires an exact attemptId"))
+            }
+            (_, None) => None,
+            _ => return Err(invalid("attemptId requires a node control")),
+        };
         let answer_digest = answer.map(|(_, text)| sha(&json!(text)));
         match (call.action, call.confirmation.as_deref()) {
             (Action::Apply, Some(value))
@@ -744,6 +807,8 @@ impl Harness {
                 && previous.payload["answerDigest"] == json!(answer_digest)
                 && previous.payload["confirmation"] == json!(call.confirmation)
                 && previous.payload["budget"] == json!(budget)
+                && previous.payload["attemptId"] == json!(attempt_id)
+                && previous.payload["restrictionPolicy"] == json!(restriction_policy)
             {
                 return Ok(previous.payload.clone());
             }
@@ -756,8 +821,14 @@ impl Harness {
         let pending_decision = pending["revision"] == call.revision
             && matches!(call.action, Action::Approve | Action::Reject);
         let application = matches!(call.action, Action::PrepareApply | Action::Apply);
+        let policy_decision = match restriction_policy {
+            Some(true) => can_replan(&current),
+            Some(false) => current["execution"].is_object(),
+            None => false,
+        };
         if !pending_decision
-            && (current["revision"] != call.revision || (!application && !opened(&current)))
+            && (current["revision"] != call.revision
+                || (!application && !policy_decision && !opened(&current)))
         {
             return Err(invalid("mission revision is missing, closed or stale"));
         }
@@ -805,24 +876,29 @@ impl Harness {
                         "coordinator turn must be idle before approving: {reason}"
                     ))
                 })?;
-                let plan = &pending["plan"];
-                if pending["planDigest"] != sha(plan)
-                    || plan["repo"] != current["plan"]["repo"]
-                    || plan["repoIdentity"] != current["plan"]["repoIdentity"]
-                    || plan["permissionMode"] != current["plan"]["permissionMode"]
-                    || plan["finalChecks"].as_array().is_none_or(Vec::is_empty)
-                {
-                    return Err(invalid("the pending revision no longer proves the approved project and permission boundary"));
-                }
-                self.mission_authority_current(task_id, &events, plan)?
-                    .map_err(HarnessError::Plan)?;
-                let mut run = existing_run()?;
-                self.ensure_mission_executor(plan, run.ledger.policy)
-                    .map_err(HarnessError::Plan)?;
-                run.revise(&call.revision, &current["plan"], plan)?;
+                let run = self.prepare_mission_revision(
+                    task_id,
+                    &events,
+                    &current,
+                    pending,
+                    existing_run()?,
+                )?;
                 next = Some(run);
                 updated_revision = Some(pending.clone());
                 ("replanning", None)
+            }
+            (Action::SetRestrictionPolicy, _) if policy_decision => {
+                if current["approvedBy"] != call.operator {
+                    return Err(invalid(
+                        "only the approving operator may configure this restriction policy",
+                    ));
+                }
+                (
+                    current["state"]
+                        .as_str()
+                        .ok_or_else(|| invalid("mission state missing"))?,
+                    None,
+                )
             }
             (Action::Reject, _) if pending_decision => (
                 current["state"]
@@ -950,6 +1026,35 @@ impl Harness {
                 next = Some(run);
                 (state, None)
             }
+            (Action::Retry | Action::Abandon | Action::ForceStop, Some(_)) => {
+                let mut run = existing_run()?;
+                let control = match call.action {
+                    Action::Retry => execution::NodeControl::Retry,
+                    Action::Abandon => execution::NodeControl::Abandon,
+                    _ => execution::NodeControl::ForceStop,
+                };
+                if call.action == Action::Retry
+                    || call.action == Action::Abandon && run.state == "held"
+                {
+                    run.check_deadline(now_ms())?;
+                    self.mission_authority_current(task_id, &events, &current["plan"])?
+                        .map_err(HarnessError::Plan)?;
+                    self.ensure_mission_executor(&current["plan"], run.ledger.policy)
+                        .map_err(HarnessError::Plan)?;
+                }
+                let id = attempt_id
+                    .ok_or_else(|| invalid("this mission control requires an exact attemptId"))?;
+                run.control_node(control, id, &current["plan"])?;
+                let state = if run.state == "running" {
+                    "running"
+                } else {
+                    current["state"]
+                        .as_str()
+                        .ok_or_else(|| invalid("mission state missing"))?
+                };
+                next = Some(run);
+                (state, None)
+            }
             (Action::Stop | Action::Cancel, Some(backend)) if current["execution"].is_object() => {
                 let mut run = existing_run()?;
                 let state = if call.action == Action::Cancel {
@@ -1020,6 +1125,7 @@ impl Harness {
             "action":call.action,"state":state,"approved":approved,"reason":reason,
             "questionId":call.question_id, "answerDigest":answer_digest,
             "confirmation":call.confirmation, "application":action_receipt, "budget":budget,
+            "restrictionPolicy":restriction_policy, "attemptId":attempt_id,
         });
         if let Some(run) = &next {
             payload["execution"] = json!(run);
@@ -1032,6 +1138,37 @@ impl Harness {
             self.stop_mission_run(task_id, &mut run, backend, state)?;
         }
         Ok(decided.payload)
+    }
+
+    fn prepare_mission_revision(
+        &self,
+        task_id: &str,
+        events: &[Event],
+        current: &Value,
+        draft: &Value,
+        mut run: execution::Run,
+    ) -> Result<execution::Run, HarnessError> {
+        let plan = &draft["plan"];
+        if draft["planDigest"] != sha(plan)
+            || draft["previous"] != current["revision"]
+            || plan["repo"] != current["plan"]["repo"]
+            || plan["repoIdentity"] != current["plan"]["repoIdentity"]
+            || plan["permissionMode"] != current["plan"]["permissionMode"]
+            || plan["finalChecks"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Err(HarnessError::Plan(
+                "the pending revision no longer proves the approved project and permission boundary".into(),
+            ));
+        }
+        let revision = draft["revision"]
+            .as_str()
+            .ok_or_else(|| HarnessError::Plan("pending revision identifier is missing".into()))?;
+        self.mission_authority_current(task_id, events, plan)?
+            .map_err(HarnessError::Plan)?;
+        self.ensure_mission_executor(plan, run.ledger.policy)
+            .map_err(HarnessError::Plan)?;
+        run.revise(revision, &current["plan"], plan)?;
+        Ok(run)
     }
 
     fn mission_authority_current(
@@ -1106,9 +1243,13 @@ impl Harness {
             .map_err(HarnessError::Plan)?;
         let events = self.mission_events(task_id)?;
         let view = project(&events);
+        if self.apply_restriction_policy(task_id, &events, &view)? {
+            return self.mission_state(task_id);
+        }
         if let (Some(backend), Some(run)) = (&self.config.mission_executor, view.get("execution")) {
             let mut run: execution::Run = serde_json::from_value(run.clone())
                 .map_err(|error| HarnessError::Plan(error.to_string()))?;
+            self.reconcile_node_stops(task_id, &mut run, backend.as_ref())?;
             if self.settle_mission_coordinator(&mut run, backend.as_ref()) {
                 self.persist_mission_run(task_id, &run)?;
             }

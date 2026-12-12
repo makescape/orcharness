@@ -94,6 +94,9 @@ struct Scripted {
     capability_lost: AtomicBool,
     restage_git_tree: bool,
     preparation_interrupted: AtomicBool,
+    first_attempt_failed: bool,
+    recoverable_stop_failure: AtomicBool,
+    wrong_stop_domain: AtomicBool,
 }
 
 impl Scripted {
@@ -231,6 +234,12 @@ impl MissionExecutor for Scripted {
     }
 
     fn poll(&self, attempt: &MissionAttempt) -> MissionReport {
+        if self.first_attempt_failed && attempt.node == "a" && attempt.number == 1 {
+            return MissionReport::Failed {
+                reason: "scripted worker failure".into(),
+                retryable: false,
+            };
+        }
         if self.omit_report && attempt.node == "a" {
             return MissionReport::NoReport;
         }
@@ -289,11 +298,17 @@ impl MissionExecutor for Scripted {
 
     fn stop(&self, attempt: &MissionAttempt) -> Result<MissionStopProof, String> {
         self.record("stop", attempt);
-        if self.bad_stop {
+        if self.bad_stop
+            || attempt.node == "a" && self.recoverable_stop_failure.load(Ordering::Acquire)
+        {
             return Err("unconfirmed stop".into());
         }
         Ok(MissionStopProof {
-            domain: attempt.domain.clone(),
+            domain: if self.wrong_stop_domain.load(Ordering::Acquire) && attempt.node == "a" {
+                "other-process-domain".into()
+            } else {
+                attempt.domain.clone()
+            },
             receipt: format!("stop-{}", attempt.node),
         })
     }
@@ -2027,4 +2042,345 @@ fn scope_narrowing_and_base_changes_invalidate_transitive_dependents() {
         based.into_iter().collect::<Vec<_>>(),
         ["a", "b", "c", "independent"]
     );
+}
+
+fn local_mission_control(
+    harness: &Harness,
+    operator: &str,
+    revision: &Value,
+    action: &str,
+    key: &str,
+    input: Value,
+) -> Result<Value, HarnessError> {
+    let mut request = json!({
+        "operator":operator,"revision":revision,"idempotencyKey":key,"action":action
+    });
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(input.as_object().unwrap().clone());
+    harness.decide_mission("mission-test", serde_json::from_value(request).unwrap())
+}
+
+#[test]
+fn an_operator_policy_is_opt_in_prospective_and_applies_only_restrictions() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    let active = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    let configure = |operator| {
+        local_mission_control(
+            &harness,
+            operator,
+            &active,
+            "set_restriction_policy",
+            "opt-in",
+            json!({"restrictionPolicy":true}),
+        )
+    };
+    assert!(configure("fixture").is_err());
+    harness.sweep_missions().unwrap();
+    assert!(executor.calls("launch").is_empty());
+
+    revision_decision(&harness, &active, "approve", "initial").unwrap();
+    revision_decision(&harness, &active, "pause", "pause").unwrap();
+    proposal["deadline_secs"] = json!(550);
+    let before_opt_in = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    harness.sweep_missions().unwrap();
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["revision"],
+        active
+    );
+    assert!(configure("other").is_err());
+    let policy = configure("fixture").unwrap();
+    assert_eq!(configure("fixture").unwrap(), policy);
+    harness.sweep_missions().unwrap();
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["revision"],
+        active
+    );
+    revision_decision(&harness, &before_opt_in, "reject", "reject-old-draft").unwrap();
+
+    proposal["note"] = json!("Untrusted free text changes the plan.");
+    let with_text = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    harness.sweep_missions().unwrap();
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["revision"],
+        active
+    );
+    revision_decision(&harness, &with_text, "reject", "reject-text").unwrap();
+    proposal.as_object_mut().unwrap().remove("note");
+    proposal["budget"] = json!(amounts(90));
+    let restricted = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    drop(harness);
+
+    let restarted = open(&data, &executor);
+    restarted.sweep_missions().unwrap();
+    restarted.sweep_missions().unwrap();
+    let state = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(state["revision"], restricted);
+    assert_eq!(state["state"], "paused");
+    assert_eq!(state["plan"]["budget"], json!(amounts(90)));
+    assert_eq!(state["lastRevisionDecision"]["operator"], "fixture");
+    assert_eq!(state["lastRevisionDecision"]["policyDecision"], "opt-in");
+    let applied = restarted
+        .journal
+        .task_kinds(&["mission-test"], &[restriction::APPLIED_EVENT])
+        .unwrap();
+    assert_eq!(applied.len(), 1);
+    local_mission_control(
+        &restarted,
+        "fixture",
+        &restricted,
+        "set_restriction_policy",
+        "opt-out",
+        json!({"restrictionPolicy":false}),
+    )
+    .unwrap();
+    proposal["deadline_secs"] = json!(500);
+    let revoked = propose_fixture(&restarted, &task, &proposal)["revision"].clone();
+    restarted.sweep_missions().unwrap();
+    let state = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(state["revision"], restricted);
+    assert_eq!(state["pendingRevision"]["revision"], revoked);
+    assert!(state["restrictionApproval"].is_null());
+    assert!(executor.calls("launch").is_empty());
+}
+
+#[test]
+fn retry_has_one_successor_and_needs_exact_stop_and_measured_usage() {
+    for (usage_known, limit) in [(false, 2), (true, 1), (true, 2)] {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("harness-data");
+        let executor = Arc::new(Scripted {
+            repo: repository(directory.path(), false),
+            first_attempt_failed: true,
+            no_usage: !usage_known,
+            ..Default::default()
+        });
+        let harness = open(&data, &executor);
+        let task = start_scripted_task(&harness, &executor, "mission-test");
+        let mut proposal = revisions_fixture(&executor, true);
+        proposal["tasks"][0]["max_attempts"] = json!(limit);
+        let revision = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+        revision_decision(&harness, &revision, "approve", "initial").unwrap();
+        harness.sweep_missions().unwrap();
+        harness.sweep_missions().unwrap();
+        let failed = harness.mission_state("mission-test").unwrap();
+        let attempt = &failed["execution"]["trials"][0]["attempt"]["taskId"];
+        let retry = |key| {
+            local_mission_control(
+                &harness,
+                "fixture",
+                &revision,
+                "retry",
+                key,
+                json!({"attemptId":attempt}),
+            )
+        };
+        if !usage_known {
+            assert!(retry("unmeasured")
+                .unwrap_err()
+                .to_string()
+                .contains("settled usage"));
+            assert_eq!(executor.calls("launch"), ["a"]);
+            continue;
+        }
+        if limit == 1 {
+            assert!(retry("exhausted")
+                .unwrap_err()
+                .to_string()
+                .contains("approved mission limits"));
+            assert_eq!(executor.calls("launch"), ["a"]);
+            continue;
+        }
+        let receipt = retry("retry").unwrap();
+        assert_eq!(retry("retry").unwrap(), receipt);
+        harness.sweep_missions().unwrap();
+        assert!(retry("old-attempt")
+            .unwrap_err()
+            .to_string()
+            .contains("stale mission attempt"));
+        for _ in 0..15 {
+            harness.sweep_missions().unwrap();
+        }
+        assert_eq!(executor.calls("launch"), ["a", "a", "b"]);
+        let next = harness.mission_state("mission-test").unwrap();
+        assert_eq!(next["state"], "verified");
+        assert_ne!(
+            next["execution"]["trials"][1]["attempt"]["taskId"],
+            *attempt
+        );
+        assert_eq!(next["execution"]["trials"][1]["attempt"]["number"], 2);
+        assert!(retry("old-attempt").is_err());
+    }
+}
+
+#[test]
+fn abandoned_branches_hold_their_scope_until_force_stop_proves_the_exact_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let repo = repository(directory.path(), false);
+    git(&repo, &["switch", "-qc", "node-c", "base"]);
+    std::fs::write(repo.join("c.txt"), "independent\n").unwrap();
+    git(&repo, &["add", "c.txt"]);
+    git(&repo, &["commit", "-qm", "Independent node"]);
+    git(&repo, &["switch", "-q", "base"]);
+    let executor = Arc::new(Scripted {
+        repo,
+        first_attempt_failed: true,
+        recoverable_stop_failure: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    proposal["tasks"].as_array_mut().unwrap().push(json!({
+        "id":"c","title":"C","prompt":"Write independent file",
+        "done_when":"Independent file exists","checks":["syntax"],"touches":["c.txt"],
+    }));
+    let revision = propose_fixture(&harness, &task, &proposal)["revision"].clone();
+    revision_decision(&harness, &revision, "approve", "initial").unwrap();
+    harness.sweep_missions().unwrap();
+    harness.sweep_missions().unwrap();
+    let failed = harness.mission_state("mission-test").unwrap();
+    let attempt = failed["execution"]["trials"][0]["attempt"]["taskId"].clone();
+    let abandon = local_mission_control(
+        &harness,
+        "fixture",
+        &revision,
+        "abandon",
+        "abandon-a",
+        json!({"attemptId":attempt}),
+    )
+    .unwrap();
+    assert_eq!(abandon["attemptId"], attempt);
+    for _ in 0..12 {
+        harness.sweep_missions().unwrap();
+    }
+    let holding = harness.mission_state("mission-test").unwrap();
+    assert_eq!(holding["state"], "abandoned");
+    assert_eq!(holding["execution"]["abandoned"], json!(["a", "b"]));
+    assert_eq!(
+        holding["execution"]["trials"][0]["requested_stop"],
+        "abandoned"
+    );
+    assert!(holding["execution"]["trials"][0]["proof"].is_null());
+    assert!(holding["execution"]["ledger"]["reservations"]
+        .get(attempt.as_str().unwrap())
+        .is_some());
+    assert!(harness
+        .guard_mission_worker_mutation(attempt.as_str().unwrap(), false)
+        .is_err());
+    assert_eq!(executor.calls("launch"), ["a", "c"]);
+    assert_eq!(executor.calls("stage"), ["c"]);
+
+    let force = local_mission_control(
+        &harness,
+        "fixture",
+        &revision,
+        "force_stop",
+        "force-a",
+        json!({"attemptId":attempt}),
+    )
+    .unwrap();
+    assert_eq!(force["attemptId"], attempt);
+    drop(task);
+    drop(harness);
+    executor
+        .recoverable_stop_failure
+        .store(false, Ordering::Release);
+    let restarted = open(&data, &executor);
+    restarted.sweep_missions().unwrap();
+    let settled = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(settled["state"], "abandoned");
+    assert_eq!(settled["execution"]["trials"][0]["reason"], "abandoned");
+    assert_eq!(
+        settled["execution"]["trials"][0]["proof"]["receipt"],
+        "stop-a"
+    );
+    assert!(settled["execution"]["ledger"]["reservations"]
+        .get(attempt.as_str().unwrap())
+        .is_none());
+    assert!(restarted
+        .guard_mission_worker_mutation(attempt.as_str().unwrap(), false)
+        .is_ok());
+    assert_eq!(executor.calls("launch"), ["a", "c"]);
+}
+
+#[test]
+fn force_stop_rejects_proof_from_a_different_domain_and_never_implicitly_retries() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        first_attempt_failed: true,
+        wrong_stop_domain: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let harness = open(&data, &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let revision =
+        propose_fixture(&harness, &task, &revisions_fixture(&executor, true))["revision"].clone();
+    revision_decision(&harness, &revision, "approve", "initial").unwrap();
+    harness.sweep_missions().unwrap();
+    harness.sweep_missions().unwrap();
+
+    let held = harness.mission_state("mission-test").unwrap();
+    let attempt = &held["execution"]["trials"][0]["attempt"]["taskId"];
+    let force = |key| {
+        local_mission_control(
+            &harness,
+            "fixture",
+            &revision,
+            "force_stop",
+            key,
+            json!({"attemptId":attempt}),
+        )
+    };
+    let receipt = force("force-a").unwrap();
+    assert_eq!(force("force-a").unwrap(), receipt);
+    harness.sweep_missions().unwrap();
+    let invalid = harness.mission_state("mission-test").unwrap();
+    assert!(invalid["execution"]["trials"][0]["proof"].is_null());
+    assert_eq!(
+        invalid["execution"]["trials"][0]["reason"],
+        "stop proof does not match the admitted domain"
+    );
+    assert_eq!(
+        invalid["execution"]["trials"][0]["requested_stop"],
+        "forced"
+    );
+    assert_eq!(
+        invalid["execution"]["ledger"]["reservations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    executor.wrong_stop_domain.store(false, Ordering::Release);
+    harness.sweep_missions().unwrap();
+    let stopped = harness.mission_state("mission-test").unwrap();
+    assert_eq!(
+        stopped["execution"]["trials"][0]["proof"]["receipt"],
+        "stop-a"
+    );
+    assert_eq!(
+        stopped["execution"]["trials"][0]["reason"],
+        "force stopped; operator retry required"
+    );
+    assert!(stopped["execution"]["ledger"]["reservations"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    assert!(force("force-again").is_err());
+    harness.sweep_missions().unwrap();
+    assert_eq!(executor.calls("launch"), ["a"]);
 }

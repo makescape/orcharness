@@ -117,6 +117,10 @@ impl Ledger {
         Ok(())
     }
 
+    pub(super) fn settled(&self, id: &str) -> bool {
+        self.receipts.contains_key(id) && !self.reservations.contains_key(id)
+    }
+
     pub(super) fn settle(
         &mut self,
         id: &str,
