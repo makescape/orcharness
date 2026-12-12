@@ -157,8 +157,22 @@ impl EngineSandbox {
     /// the folder of its release), writing `writable`. What a package manager
     /// installed beside it is readable too ([`program_support`]).
     pub fn profile(&self, install: &Path, writable: &[PathBuf]) -> SandboxProfile {
+        self.profile_with_support(install, writable, program_support(install))
+    }
+
+    /// Keep a standalone installation separate from grants the task made itself.
+    pub fn native_profile(&self, install: &Path, writable: &[PathBuf]) -> SandboxProfile {
+        self.profile_with_support(install, writable, Vec::new())
+    }
+
+    fn profile_with_support(
+        &self,
+        install: &Path,
+        writable: &[PathBuf],
+        support: Vec<PathBuf>,
+    ) -> SandboxProfile {
         let mut readable = vec![install.to_path_buf()];
-        readable.extend(program_support(install));
+        readable.extend(support);
         readable.extend(engine_home_paths());
         readable.extend(self.readable.iter().cloned());
         SandboxProfile {
@@ -309,7 +323,7 @@ fn dependencies_outside(package: &Path, found: &mut Vec<PathBuf>) {
             let Some(dependency) = resolved else {
                 continue;
             };
-            if found.iter().any(|f| dependency.starts_with(f)) {
+            if found.iter().any(|f| dependency.starts_with(f)) || !safe_manifest(&dependency) {
                 continue;
             }
             let root = outermost_node_modules(&dependency).unwrap_or_else(|| dependency.clone());
@@ -319,9 +333,26 @@ fn dependencies_outside(package: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+const MANIFEST_LIMIT: u64 = 1 << 20;
+
+/// As in the pilot, a dependency without a manifest may still be a package.
+/// A pipe, an oversized file or a path we cannot check grants nothing.
+fn safe_manifest(package: &Path) -> bool {
+    match std::fs::metadata(package.join("package.json")) {
+        Ok(info) => info.is_file() && info.len() <= MANIFEST_LIMIT,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
 /// The names under `dependencies` and `optionalDependencies` of a `package.json`.
 fn dependency_names(package: &Path) -> Vec<String> {
-    let Some(manifest) = read_head(&package.join("package.json"), 1 << 20) else {
+    if !safe_manifest(package) {
+        return Vec::new();
+    }
+    let Some(manifest) = read_head(&package.join("package.json"), MANIFEST_LIMIT) else {
         return Vec::new();
     };
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest) else {
@@ -857,6 +888,35 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_linked_dependency_needs_a_safe_manifest_before_granting_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let cli = root.join("node_modules/cli");
+        write(&cli.join("package.json"), r#"{"dependencies":{"dep":"1"}}"#);
+        let program = cli.join("tool");
+        write(&program, "binary");
+        let dependency = root.join("external");
+        std::fs::create_dir(&dependency).unwrap();
+        std::os::unix::fs::symlink(&dependency, root.join("node_modules/dep")).unwrap();
+        assert!(program_support(&program).contains(&dependency));
+        let manifest = dependency.join("package.json");
+        std::os::unix::fs::symlink("package.json", &manifest).unwrap();
+        assert!(!program_support(&program).contains(&dependency));
+        std::fs::remove_file(&manifest).unwrap();
+        let file = std::fs::File::create(&manifest).unwrap();
+        file.set_len((1 << 20) + 1).unwrap();
+        assert!(!program_support(&program).contains(&dependency));
+        drop(file);
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&manifest)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!program_support(&program).contains(&dependency));
     }
 
     #[test]

@@ -858,7 +858,7 @@ function readHead(path: string, limit: number): Buffer | null {
  * manager reads beside its own file under an engine profile. Its outermost `node_modules`, the packages it depends on
  * outside it, its interpreter along `path` (the engines' PATH), and for a pnpm shim the same for the program it runs,
  * that program and the folders of the links on the way. `denied`: `deniedRoots`, never granted nor a folder above.
- * One difference: a dependency whose package.json is not a regular file of at most 1 MiB counts for nothing here. */
+ * Both implementations skip a dependency whose manifest exists but is not a regular file of at most 1 MiB. */
 export function programSupport(program: string, path: string, denied: string[]): string[] {
   const found: string[] = []
   const add = (p: string) => { if (!found.some((f) => within(p, f)) && !denied.some((r) => within(r, p))) found.push(p) }
