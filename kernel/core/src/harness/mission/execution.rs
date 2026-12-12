@@ -1,4 +1,5 @@
-use super::budget::{Ledger, MissionAmounts};
+use super::budget::{Ledger, MissionAmounts, MissionBudgetPolicy};
+use super::coordinator::MissionCoordinatorTurn;
 use super::evidence::{
     check_receipts, commit_id, MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof,
     MissionVerification,
@@ -19,8 +20,40 @@ const MAX_QUESTION_BYTES: usize = 2048;
 /// An embedder may install an executor only when all of its process launches are
 /// confined and metered, including its check and independent review processes.
 pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
-    /// Confirm the exact approved plan can use a sealed stop domain and strict budgets.
-    fn certify(&self, plan: &Value) -> Result<(), String>;
+    /// Confirm the exact approved plan can use a sealed stop domain and report its budget guarantee.
+    fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String>;
+
+    /// Quote the entire coordinator turn, including auxiliary inference and tools.
+    fn coordinator_ceiling(
+        &self,
+        _plan: &Value,
+        _engine: &dyn crate::engine::Engine,
+    ) -> Result<MissionAmounts, String> {
+        Err("this executor cannot bound coordinator turns".into())
+    }
+
+    /// Bind one coordinator turn to its reserved ceiling and an independently stoppable
+    /// scope before any work starts. This method itself must not start work.
+    fn bind_coordinator(
+        &self,
+        _turn: &MissionCoordinatorTurn,
+        _engine: &mut dyn crate::engine::Engine,
+    ) -> Result<(), String> {
+        Err("this executor cannot confine coordinator turns".into())
+    }
+
+    /// Stop the coordinator by durable turn identity. Idempotent.
+    fn stop_coordinator(&self, _turn: &MissionCoordinatorTurn) -> Result<(), String> {
+        Err("coordinator stop is unconfirmed".into())
+    }
+
+    /// A stable receipt that proves both complete usage and that no work remains.
+    fn coordinator_usage(
+        &self,
+        _turn: &MissionCoordinatorTurn,
+    ) -> Option<(String, MissionAmounts)> {
+        None
+    }
     /// Reserve ceilings for the attempt, its continuation turns, checks,
     /// review and staged integration.
     fn ceiling(&self, task: &Value) -> Result<MissionAmounts, String>;
@@ -30,8 +63,9 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     fn launch(&self, attempt: &MissionAttempt, definition: &Value) -> Result<(), String>;
     /// Read progress from the existing attempt without launching another one.
     fn poll(&self, attempt: &MissionAttempt) -> MissionReport;
-    /// Open a bounded turn in the existing attempt. The continuation identity
-    /// stays attached to the request so that its receipt is recoverable.
+    /// Open a bounded turn in the existing attempt. The same continuation can be
+    /// requested again after an interrupted dispatch. Return success only when
+    /// its durable identity prevents that retry from sending a second turn.
     fn continue_attempt(
         &self,
         attempt: &MissionAttempt,
@@ -233,7 +267,6 @@ struct Trial {
     questions: u8,
     #[serde(default)]
     reminded: bool,
-    continuation: Option<MissionContinuation>,
     untrusted_report: Option<MissionWorkerReport>,
     reason: Option<String>,
 }
@@ -252,19 +285,28 @@ impl Trial {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Run {
-    revision: String,
+    pub(super) revision: String,
     candidate: String,
     deadline_ms: i64,
     generation: u64,
     pub(super) state: String,
     trials: Vec<Trial>,
-    ledger: Ledger,
+    pub(super) ledger: Ledger,
+    #[serde(default)]
+    pub(super) coordinator: Option<MissionCoordinatorTurn>,
+    #[serde(default)]
+    pub(super) coordinator_hold: Option<String>,
     integrated: BTreeMap<String, MissionCandidate>,
-    warned: bool,
+    pub(super) warned: bool,
 }
 
 impl Run {
-    pub(super) fn approved(revision: &str, plan: &Value, now_ms: i64) -> Result<Self, String> {
+    pub(super) fn approved(
+        revision: &str,
+        plan: &Value,
+        now_ms: i64,
+        policy: MissionBudgetPolicy,
+    ) -> Result<Self, String> {
         let base = plan["base"]
             .as_str()
             .filter(|base| commit_id(base))
@@ -281,7 +323,9 @@ impl Run {
             generation: 1,
             state: "running".into(),
             trials: Vec::new(),
-            ledger: Ledger::default(),
+            ledger: Ledger::new(policy),
+            coordinator: None,
+            coordinator_hold: None,
             integrated: BTreeMap::new(),
             warned: false,
         })
@@ -309,10 +353,11 @@ impl Run {
         Ok(())
     }
 
-    pub(super) fn unconfirmed_stop(&self) -> bool {
-        self.trials.iter().any(|trial| {
-            trial.slot_open() && trial.proof.is_none() && !trial.attempt.domain.is_empty()
-        })
+    pub(super) fn unreconciled_work(&self) -> bool {
+        !self.ledger.reservations.is_empty()
+            || self.trials.iter().any(|trial| {
+                trial.slot_open() && trial.proof.is_none() && !trial.attempt.domain.is_empty()
+            })
     }
 
     fn active(&self) -> usize {
@@ -369,7 +414,7 @@ fn overlaps(first: &Value, second: &Value) -> bool {
 }
 
 impl Harness {
-    fn persist_mission_run(&self, task: &str, run: &Run) -> Result<(), HarnessError> {
+    pub(super) fn persist_mission_run(&self, task: &str, run: &Run) -> Result<(), HarnessError> {
         self.record(task, None, STATE_EVENT, json!(run)).map(drop)
     }
 
@@ -402,12 +447,17 @@ impl Harness {
             && (matches!(
                 run.state.as_str(),
                 "running" | "paused" | "stopped" | "budget_held"
-            ) || run.unconfirmed_stop())
+            ) || run.unreconciled_work())
         {
             return self.stop_mission_run(coordinator, run, backend, "deadline");
         }
         if run.state != "running" {
             return Ok(());
+        }
+        if run.ledger.violated || run.ledger.spent.exhausted(limit) {
+            run.change_state("budget_held")?;
+            self.persist_mission_run(coordinator, run)?;
+            return self.stop_mission_run(coordinator, run, backend, "budget_held");
         }
         for index in 0..run.trials.len() {
             let trial = &run.trials[index];
@@ -415,6 +465,11 @@ impl Harness {
                 return Err(fail("attempt references an absent node"));
             };
             self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+        }
+        if run.ledger.violated || run.ledger.spent.exhausted(limit) {
+            run.change_state("budget_held")?;
+            self.persist_mission_run(coordinator, run)?;
+            return self.stop_mission_run(coordinator, run, backend, "budget_held");
         }
         if plan["unattended"] == true
             && run
@@ -445,6 +500,11 @@ impl Harness {
                 repo,
             )? {
                 break;
+            }
+            if run.ledger.violated || run.ledger.spent.exhausted(limit) {
+                run.change_state("budget_held")?;
+                self.persist_mission_run(coordinator, run)?;
+                return self.stop_mission_run(coordinator, run, backend, "budget_held");
             }
         }
         for task in &ordered {
@@ -480,7 +540,7 @@ impl Harness {
             if amount.active_seconds > MAX_NODE_SECONDS
                 || run.ledger.reserve(limit, &task_id, amount).is_err()
             {
-                if run.active() == 0 {
+                if run.active() == 0 && run.coordinator.is_none() {
                     run.state = "budget_held".into();
                     self.persist_mission_run(coordinator, run)?;
                 }
@@ -514,7 +574,6 @@ impl Harness {
                 counted: false,
                 questions: 0,
                 reminded: false,
-                continuation: None,
                 untrusted_report: None,
                 reason: None,
             });
@@ -522,7 +581,7 @@ impl Harness {
             self.persist_mission_run(coordinator, run)?;
             self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
         }
-        if run.integrated.len() == ordered.len() {
+        if run.integrated.len() == ordered.len() && run.coordinator.is_none() {
             run.state = "verified".into();
             self.persist_mission_run(coordinator, run)?;
         } else if run
@@ -631,13 +690,12 @@ impl Harness {
                 }
             },
             Phase::Continuation { request } => {
-                let request = request.clone();
-                trial.continuation = Some(request.clone());
-                trial.phase = Phase::Launched;
-                self.persist_mission_run(coordinator, run)?;
-                let trial = &mut run.trials[index];
-                if let Err(error) = backend.continue_attempt(&trial.attempt, &request) {
-                    trial.reason = Some(error);
+                match backend.continue_attempt(&trial.attempt, request) {
+                    Ok(()) => {
+                        trial.phase = Phase::Launched;
+                        trial.reason = None;
+                    }
+                    Err(reason) => trial.reason = Some(reason),
                 }
             }
             Phase::Reported { worker_session } => {
@@ -829,6 +887,10 @@ impl Harness {
         backend: &dyn MissionExecutor,
         state: &str,
     ) -> Result<(), HarnessError> {
+        if let Some(turn) = &run.coordinator {
+            run.coordinator_hold = backend.stop_coordinator(turn).err();
+            self.settle_mission_coordinator(run, backend);
+        }
         for trial in &mut run.trials {
             if !trial.slot_open() {
                 continue;

@@ -2,9 +2,11 @@
 //! kernel and commands all stopped, including after a supervisor crash.
 mod application;
 mod budget;
+mod coordinator;
 mod evidence;
 mod execution;
-pub use budget::MissionAmounts;
+pub use budget::{MissionAmounts, MissionBudgetPolicy};
+pub use coordinator::MissionCoordinatorTurn;
 pub use evidence::{
     MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof, MissionVerification,
 };
@@ -65,6 +67,7 @@ enum Action {
     Reject,
     Pause,
     Resume,
+    ReviseBudget,
     Answer,
     Stop,
     Cancel,
@@ -83,6 +86,7 @@ pub struct OperatorDecision {
     question_id: Option<String>,
     answer: Option<String>,
     confirmation: Option<String>,
+    budget: Option<MissionAmounts>,
 }
 
 fn now_ms() -> i64 {
@@ -243,6 +247,11 @@ fn project(events: &[Event]) -> Value {
                 view["executionAvailable"] = json!(false);
             }
             "mission.operator_decided" if view["revision"] == event.payload["revision"] => {
+                if let Some(revision) = event.payload.get("updatedRevision") {
+                    let changes = revision_changes(&view["plan"], &revision["plan"]);
+                    view = revision.clone();
+                    view["changes"] = changes;
+                }
                 view["state"] = event.payload["state"].clone();
                 view["lastDecision"] = event.payload.clone();
                 if let Some(run) = event.payload.get("execution") {
@@ -299,7 +308,7 @@ fn opened(view: &Value) -> bool {
         )
     ) || view["execution"].as_object().is_some_and(|_| {
         serde_json::from_value::<execution::Run>(view["execution"].clone())
-            .map_or(true, |run| run.unconfirmed_stop())
+            .map_or(true, |run| run.unreconciled_work())
     })
 }
 
@@ -461,6 +470,14 @@ impl Harness {
             (_, None, None) => None,
             _ => return Err(invalid("question data requires an answer decision")),
         };
+        let budget = match (call.action, call.budget) {
+            (Action::ReviseBudget, Some(amount)) if amount.all_positive() => Some(amount),
+            (Action::ReviseBudget, _) => {
+                return Err(invalid("a budget revision needs three positive limits"))
+            }
+            (_, None) => None,
+            _ => return Err(invalid("budget data requires a revise_budget decision")),
+        };
         let answer_digest = answer.map(|(_, text)| sha(&json!(text)));
         match (call.action, call.confirmation.as_deref()) {
             (Action::Apply, Some(value))
@@ -493,6 +510,7 @@ impl Harness {
                 && previous.payload["questionId"] == json!(call.question_id)
                 && previous.payload["answerDigest"] == json!(answer_digest)
                 && previous.payload["confirmation"] == json!(call.confirmation)
+                && previous.payload["budget"] == json!(budget)
             {
                 return Ok(previous.payload.clone());
             }
@@ -505,9 +523,25 @@ impl Harness {
         if current["revision"] != call.revision || (!application && !opened(&current)) {
             return Err(invalid("mission revision is missing, closed or stale"));
         }
+        let _application_turn = application
+            .then(|| plan::run::coordinator_turn_file_lock(&self.config.data_dir, task_id))
+            .transpose()
+            .map_err(|reason| {
+                invalid(&format!(
+                    "coordinator turn must be idle before application: {reason}"
+                ))
+            })?;
         if application {
             self.mission_authority_current(task_id, &events, &current["plan"])?
                 .map_err(HarnessError::Plan)?;
+            if current.get("execution").is_some_and(|run| {
+                serde_json::from_value::<execution::Run>(run.clone())
+                    .map_or(true, |run| run.unreconciled_work())
+            }) {
+                return Err(invalid(
+                    "coordinator or worker work is not fully reconciled",
+                ));
+            }
         } else if matches!(
             current["state"].as_str(),
             Some("applying" | "application_uncertain")
@@ -519,6 +553,7 @@ impl Harness {
         let mut next = None;
         let mut stop = None;
         let mut action_receipt = Value::Null;
+        let mut updated_revision = None;
         let backend = self.config.mission_executor.as_deref();
         let existing_run = || {
             serde_json::from_value::<execution::Run>(current["execution"].clone())
@@ -526,6 +561,12 @@ impl Harness {
         };
         let (state, reason) = match (call.action, backend) {
             (Action::Approve, Some(backend)) if current["execution"].is_null() => {
+                let _turn = plan::run::coordinator_turn_file_lock(&self.config.data_dir, task_id)
+                    .map_err(|reason| {
+                    invalid(&format!(
+                        "coordinator turn must be idle before approving: {reason}"
+                    ))
+                })?;
                 let plan = &current["plan"];
                 match self
                     .mission_authority_current(task_id, &events, plan)?
@@ -535,9 +576,9 @@ impl Harness {
                         }
                         backend.certify(plan)
                     }) {
-                    Ok(()) => {
+                    Ok(policy) => {
                         next = Some(
-                            execution::Run::approved(&call.revision, plan, now_ms())
+                            execution::Run::approved(&call.revision, plan, now_ms(), policy)
                                 .map_err(HarnessError::Plan)?,
                         );
                         ("running", None)
@@ -559,12 +600,59 @@ impl Harness {
                 if matches!(current["state"].as_str(), Some("paused" | "stopped")) =>
             {
                 let mut run = existing_run()?;
-                if current["state"] == "stopped" && run.unconfirmed_stop() {
-                    return Err(invalid("the stopped attempt has no stop proof yet"));
+                if current["state"] == "stopped" && run.unreconciled_work() {
+                    return Err(invalid(
+                        "the stopped attempt awaits proof or a usage receipt",
+                    ));
                 }
                 run.change_state("running")?;
                 next = Some(run);
                 ("running", None)
+            }
+            (Action::ReviseBudget, Some(backend))
+                if matches!(
+                    current["state"].as_str(),
+                    Some("paused" | "stopped" | "budget_held")
+                ) =>
+            {
+                let mut run = existing_run()?;
+                if run.unreconciled_work() || run.ledger.violated {
+                    return Err(invalid(
+                        "resolve all work and enforced budget violations before revising the limit",
+                    ));
+                }
+                self.mission_authority_current(task_id, &events, &current["plan"])?
+                    .map_err(HarnessError::Plan)?;
+                let raised = budget.ok_or_else(|| invalid("mission budget is missing"))?;
+                let previous: MissionAmounts =
+                    serde_json::from_value(current["plan"]["budget"].clone())
+                        .map_err(|error| invalid(&error.to_string()))?;
+                if raised == previous || !previous.fits(raised) {
+                    return Err(invalid("a mission budget revision may only raise limits"));
+                }
+                let mut plan = current["plan"].clone();
+                plan["budget"] = json!(raised);
+                if backend.certify(&plan).map_err(HarnessError::Plan)? != run.ledger.policy {
+                    return Err(invalid(
+                        "the revised budget must retain the approved guarantee",
+                    ));
+                }
+                let number = current["number"]
+                    .as_u64()
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| invalid("too many revisions"))?;
+                let plan_digest = sha(&plan);
+                let revision =
+                    sha(&json!({"task":task_id,"number":number,"planDigest":plan_digest}));
+                run.revision = revision.clone();
+                run.warned = run.ledger.spent.nearing(raised);
+                run.change_state("paused")?;
+                updated_revision = Some(json!({
+                    "number":number,"previous":call.revision,"revision":revision,
+                    "plan":plan,"planDigest":plan_digest,
+                }));
+                next = Some(run);
+                ("paused", None)
             }
             (Action::Answer, Some(_))
                 if matches!(current["state"].as_str(), Some("running" | "paused")) =>
@@ -649,10 +737,13 @@ impl Harness {
             "revision":call.revision,"operator":call.operator,"idempotencyKey":call.idempotency_key,
             "action":call.action,"state":state,"approved":approved,"reason":reason,
             "questionId":call.question_id, "answerDigest":answer_digest,
-            "confirmation":call.confirmation, "application":action_receipt,
+            "confirmation":call.confirmation, "application":action_receipt, "budget":budget,
         });
         if let Some(run) = &next {
             payload["execution"] = json!(run);
+        }
+        if let Some(revision) = updated_revision {
+            payload["updatedRevision"] = revision;
         }
         let decided = self.record(task_id, None, "mission.operator_decided", payload)?;
         if let (Some((backend, state)), Some(mut run)) = (stop, next) {
@@ -731,15 +822,20 @@ impl Harness {
         if let (Some(backend), Some(run)) = (&self.config.mission_executor, view.get("execution")) {
             let mut run: execution::Run = serde_json::from_value(run.clone())
                 .map_err(|error| HarnessError::Plan(error.to_string()))?;
+            if self.settle_mission_coordinator(&mut run, backend.as_ref()) {
+                self.persist_mission_run(task_id, &run)?;
+            }
             if view["state"] == "cancelling"
-                || (view["state"] == "cancelled" && run.unconfirmed_stop())
+                || (view["state"] == "cancelled" && run.unreconciled_work())
             {
                 self.stop_mission_run(task_id, &mut run, backend.as_ref(), "cancelled")?;
+            } else if view["state"] == "budget_held" && run.unreconciled_work() {
+                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "budget_held")?;
             } else if view["state"] == "stopping"
-                || (view["state"] == "stopped" && run.unconfirmed_stop())
+                || (view["state"] == "stopped" && run.unreconciled_work())
             {
                 self.stop_mission_run(task_id, &mut run, backend.as_ref(), "stopped")?;
-            } else if (run.state == "running" || run.unconfirmed_stop())
+            } else if (run.state == "running" || run.unreconciled_work())
                 && self
                     .mission_authority_current(task_id, &events, &view["plan"])?
                     .is_err()

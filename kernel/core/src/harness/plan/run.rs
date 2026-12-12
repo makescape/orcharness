@@ -35,6 +35,25 @@ pub(in crate::harness) fn coordinator_file_lock(
     data: &std::path::Path,
     id: &str,
 ) -> Result<std::fs::File, String> {
+    plan_file_lock(data, id, std::time::Duration::from_secs(5))
+}
+
+pub(in crate::harness) fn coordinator_turn_file_lock(
+    data: &std::path::Path,
+    id: &str,
+) -> Result<std::fs::File, String> {
+    plan_file_lock(
+        data,
+        &format!("mission-turn:{id}"),
+        std::time::Duration::ZERO,
+    )
+}
+
+fn plan_file_lock(
+    data: &std::path::Path,
+    id: &str,
+    wait: std::time::Duration,
+) -> Result<std::fs::File, String> {
     let directory = data.join("plan-locks");
     if std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err("plan lock folder replaced by a link".into());
@@ -75,7 +94,7 @@ pub(in crate::harness) fn coordinator_file_lock(
     // Another host, or a child between fork and exec, can briefly retain the
     // lock even after this process released its local mutex. Retry only a
     // bounded interval; a stuck host remains an explicit, recoverable hold.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => break,

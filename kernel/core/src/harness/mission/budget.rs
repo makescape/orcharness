@@ -26,10 +26,16 @@ impl MissionAmounts {
         })
     }
 
-    fn fits(self, limit: Self) -> bool {
+    pub(super) fn fits(self, limit: Self) -> bool {
         self.tokens <= limit.tokens
             && self.micro_dollars <= limit.micro_dollars
             && self.active_seconds <= limit.active_seconds
+    }
+
+    pub(super) fn exhausted(self, limit: Self) -> bool {
+        self.tokens >= limit.tokens
+            || self.micro_dollars >= limit.micro_dollars
+            || self.active_seconds >= limit.active_seconds
     }
 
     pub(super) fn nearing(self, limit: Self) -> bool {
@@ -40,16 +46,45 @@ impl MissionAmounts {
     }
 }
 
+/// The guarantee an executor can make for the entire approved mission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum MissionBudgetPolicy {
+    /// Every billable call is priced, measured and bounded before it starts.
+    #[default]
+    Strict,
+    /// Tokens and active time are bounded. The dollar estimate can be exceeded.
+    Estimated {
+        /// Total additional cost above the mission limit the executor can prove.
+        maximum_overrun_micro_dollars: Option<u64>,
+    },
+}
+
 /// A stopped or interrupted attempt with unknown usage keeps its reservation.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Ledger {
+    #[serde(default)]
+    pub(super) policy: MissionBudgetPolicy,
+    #[serde(default)]
+    pub(super) violated: bool,
     pub(super) spent: MissionAmounts,
     pub(super) reservations: BTreeMap<String, MissionAmounts>,
     receipts: BTreeMap<String, (String, MissionAmounts)>,
 }
 
 impl Ledger {
+    pub(super) fn new(policy: MissionBudgetPolicy) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn committed(&self) -> Option<MissionAmounts> {
         self.reservations
             .values()
@@ -62,11 +97,14 @@ impl Ledger {
         id: &str,
         amount: MissionAmounts,
     ) -> Result<(), &'static str> {
+        if self.violated {
+            return Err("the executor exceeded an enforced reservation");
+        }
         if self.reservations.contains_key(id) || self.receipts.contains_key(id) {
             return Err("attempt already reserved or settled");
         }
         if !amount.all_positive() {
-            return Err("a strict reservation must bound every dimension");
+            return Err("a reservation must cover each dimension");
         }
         if !self
             .committed()
@@ -99,7 +137,15 @@ impl Ledger {
             .reservations
             .get(id)
             .ok_or("usage receipt has no reservation")?;
-        if !actual.fits(*limit) {
+        let dollar_bound = match self.policy {
+            MissionBudgetPolicy::Strict => limit.micro_dollars,
+            MissionBudgetPolicy::Estimated { .. } => u64::MAX,
+        };
+        if !actual.fits(MissionAmounts {
+            micro_dollars: dollar_bound,
+            ..*limit
+        }) {
+            self.violated = true;
             return Err("actual usage exceeded the enforced reservation");
         }
         if self.receipts.values().any(|(known, _)| known == receipt_id) {
@@ -127,13 +173,36 @@ mod tests {
     }
 
     #[test]
+    fn estimated_cost_is_debited_but_a_breached_token_cap_stops_admission() {
+        let mut ledger = Ledger::new(MissionBudgetPolicy::Estimated {
+            maximum_overrun_micro_dollars: None,
+        });
+        ledger.reserve(amounts(100), "a:1", amounts(40)).unwrap();
+        ledger
+            .settle(
+                "a:1",
+                "first",
+                MissionAmounts {
+                    micro_dollars: 60,
+                    ..amounts(20)
+                },
+            )
+            .unwrap();
+        assert_eq!(ledger.spent.micro_dollars, 60);
+        ledger.reserve(amounts(100), "b:1", amounts(40)).unwrap();
+        assert!(ledger.settle("b:1", "second", amounts(41)).is_err());
+        assert!(ledger.violated);
+        assert!(ledger.reserve(amounts(100), "c:1", amounts(5)).is_err());
+        assert_eq!(ledger.committed().unwrap().tokens, 60);
+    }
+
+    #[test]
     fn reservations_include_unknown_usage_and_receipts_settle_exactly_once() {
         let mut ledger = Ledger::default();
         ledger.reserve(amounts(100), "a:1", amounts(40)).unwrap();
         ledger.reserve(amounts(100), "b:1", amounts(40)).unwrap();
         assert!(ledger.committed().unwrap().nearing(amounts(100)));
         assert!(ledger.reserve(amounts(100), "c:1", amounts(30)).is_err());
-        assert!(ledger.settle("a:1", "receipt-a", amounts(41)).is_err());
         assert_eq!(ledger.committed(), Some(amounts(80)));
         ledger.settle("a:1", "receipt-a", amounts(15)).unwrap();
         ledger.settle("a:1", "receipt-a", amounts(15)).unwrap();

@@ -283,6 +283,29 @@ impl Harness {
         editor_prompt: Option<&str>,
         origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
+        #[cfg(feature = "orchestration")]
+        {
+            let turn = task
+                .turn
+                .checked_add(1)
+                .ok_or_else(|| HarnessError::Plan("turn counter exhausted".into()))?;
+            if let Some(_turn) = self.begin_mission_coordinator(&task.id, turn, engine)? {
+                let result = self.run_turn_inner(task, consigne, engine, editor_prompt, origin);
+                let closed = self.finish_mission_coordinator(&task.id, turn);
+                return result.and_then(|summary| closed.map(|()| summary));
+            }
+        }
+        self.run_turn_inner(task, consigne, engine, editor_prompt, origin)
+    }
+
+    fn run_turn_inner(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+        editor_prompt: Option<&str>,
+        origin: TurnOrigin<'_>,
+    ) -> Result<TurnSummary, HarnessError> {
         super::assembly_recovery::ensure_resolved(
             &self
                 .journal

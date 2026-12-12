@@ -65,10 +65,10 @@ mod messages;
 mod mission;
 #[cfg(feature = "orchestration")]
 pub use mission::{
-    MissionAmounts, MissionAttempt, MissionCandidate, MissionCheck, MissionCheckpoint,
-    MissionContinuation, MissionExecutor, MissionOutcome, MissionReport, MissionReview,
-    MissionStopProof, MissionVerification, MissionWorkerReport,
-    OperatorDecision as MissionOperatorDecision,
+    MissionAmounts, MissionAttempt, MissionBudgetPolicy, MissionCandidate, MissionCheck,
+    MissionCheckpoint, MissionContinuation, MissionCoordinatorTurn, MissionExecutor,
+    MissionOutcome, MissionReport, MissionReview, MissionStopProof, MissionVerification,
+    MissionWorkerReport, OperatorDecision as MissionOperatorDecision,
 };
 mod outputs;
 pub mod placement;

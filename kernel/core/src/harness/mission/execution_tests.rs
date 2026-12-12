@@ -1,6 +1,8 @@
 use super::*;
+use crate::engine::{Engine, EngineStep, ScriptedEngine};
 use crate::harness::{HarnessConfig, NullSink};
 use crate::permissions::{Decision, StaticApprover};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn git(repo: &std::path::Path, args: &[&str]) -> String {
@@ -57,6 +59,12 @@ fn amounts(value: u64) -> MissionAmounts {
     }
 }
 
+#[derive(Debug)]
+struct LaunchGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
 #[derive(Debug, Default)]
 struct Scripted {
     calls: Mutex<Vec<(String, String)>>,
@@ -70,6 +78,15 @@ struct Scripted {
     unattended: bool,
     bad_report: bool,
     wrong_scope: bool,
+    launch_reply_lost: bool,
+    launch_gate: Option<LaunchGate>,
+    freeze_interruption: AtomicBool,
+    frozen_receipts: Mutex<std::collections::BTreeSet<String>>,
+    answer_interruption: Mutex<Option<bool>>,
+    answer_requests: Mutex<Vec<String>>,
+    budget_limit: Option<u64>,
+    coordinator_bindings: Mutex<Vec<MissionCoordinatorTurn>>,
+    coordinator_usage_ready: AtomicBool,
 }
 
 impl Scripted {
@@ -115,9 +132,42 @@ fn check(attempt: &MissionAttempt, checkpoint: &str, id: &str) -> MissionCheck {
 }
 
 impl MissionExecutor for Scripted {
-    fn certify(&self, plan: &Value) -> Result<(), String> {
+    fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String> {
         assert_eq!(plan["permissionMode"], "auto");
+        Ok(MissionBudgetPolicy::Strict)
+    }
+
+    fn coordinator_ceiling(
+        &self,
+        _: &Value,
+        engine: &dyn Engine,
+    ) -> Result<MissionAmounts, String> {
+        assert_eq!(engine.name(), "scripted");
+        Ok(amounts(30))
+    }
+
+    fn bind_coordinator(
+        &self,
+        turn: &MissionCoordinatorTurn,
+        engine: &mut dyn Engine,
+    ) -> Result<(), String> {
+        assert_eq!(engine.name(), "scripted");
+        self.coordinator_bindings.lock().unwrap().push(turn.clone());
         Ok(())
+    }
+
+    fn stop_coordinator(&self, _: &MissionCoordinatorTurn) -> Result<(), String> {
+        if self.coordinator_usage_ready.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("scripted coordinator stop has no receipt yet".into())
+        }
+    }
+
+    fn coordinator_usage(&self, turn: &MissionCoordinatorTurn) -> Option<(String, MissionAmounts)> {
+        self.coordinator_usage_ready
+            .load(Ordering::Acquire)
+            .then(|| (format!("usage-{}", turn.id), amounts(5)))
     }
 
     fn ceiling(&self, _: &Value) -> Result<MissionAmounts, String> {
@@ -131,6 +181,14 @@ impl MissionExecutor for Scripted {
 
     fn launch(&self, attempt: &MissionAttempt, _: &Value) -> Result<(), String> {
         self.record("launch", attempt);
+        if let Some(gate) = &self.launch_gate {
+            gate.entered.send(()).map_err(|error| error.to_string())?;
+            gate.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|error| error.to_string())?;
+        }
         let expected = self.commit(if attempt.node == "b" && !self.conflict {
             "node-a"
         } else {
@@ -138,6 +196,9 @@ impl MissionExecutor for Scripted {
         });
         assert_eq!(attempt.base, expected);
         assert!(attempt.ceiling.all_positive());
+        if self.launch_reply_lost {
+            return Err("scripted process launched; acknowledgement lost".into());
+        }
         Ok(())
     }
 
@@ -180,7 +241,19 @@ impl MissionExecutor for Scripted {
             MissionContinuation::Answer { question_id, text } => {
                 assert_eq!(question_id.len(), 64);
                 assert_eq!(text, "Use a neutral label");
-                self.record("answer", attempt);
+                let interruption = self.answer_interruption.lock().unwrap().take();
+                let mut requests = self.answer_requests.lock().unwrap();
+                let already_delivered = requests.contains(question_id);
+                if interruption == Some(false) {
+                    return Err("interrupted before dispatch".into());
+                }
+                if !already_delivered {
+                    requests.push(question_id.clone());
+                    self.record("answer", attempt);
+                }
+                if interruption == Some(true) {
+                    return Err("interrupted after dispatch, before acknowledgement".into());
+                }
             }
         }
         Ok(())
@@ -199,11 +272,24 @@ impl MissionExecutor for Scripted {
 
     fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String> {
         self.record("freeze", attempt);
-        Ok(MissionCheckpoint {
+        let checkpoint = MissionCheckpoint {
             commit: self.commit(&format!("node-{}", attempt.node)),
             base: attempt.base.clone(),
             changed_paths: Vec::new(),
-        })
+        };
+        if self
+            .frozen_receipts
+            .lock()
+            .unwrap()
+            .insert(attempt.task_id.clone())
+        {
+            self.record("freeze_effect", attempt);
+        }
+        assert!(
+            !self.freeze_interruption.swap(false, Ordering::AcqRel),
+            "scripted crash after freeze"
+        );
+        Ok(checkpoint)
     }
 
     fn verify(
@@ -266,6 +352,17 @@ fn open(path: &std::path::Path, executor: &Arc<Scripted>) -> Harness {
 }
 
 fn seed(harness: &Harness, executor: &Scripted) {
+    harness
+        .record("mission-test", None, "task.created", json!({}))
+        .unwrap();
+    draft(harness, executor);
+    assert_eq!(
+        decide(harness, "approve", "fixture").unwrap()["approved"],
+        true
+    );
+}
+
+fn draft(harness: &Harness, executor: &Scripted) {
     // Declared order puts the dependent first. The pinned graph requires a to precede b.
     let mut a = json!({"id":"a","done_when":"first change verified","checks":["syntax"],
         "touches":["a.txt"], "max_attempts":2});
@@ -288,11 +385,10 @@ fn seed(harness: &Harness, executor: &Scripted) {
         "repo":executor.repo,"repoIdentity":orcharness_kernel_platform::directory_identity(
             &orcharness_kernel_git::common_dir(&executor.repo).unwrap()
         ).unwrap(), "deadlineSecs":600, "tasks":tasks, "unattended":executor.unattended,
-        "budget":amounts(if executor.conflict || executor.omit_report {100} else {60}),
+        "budget":amounts(executor.budget_limit.unwrap_or(
+            if executor.conflict || executor.omit_report {100} else {60}
+        )),
         "finalChecks":["project"]});
-    harness
-        .record("mission-test", None, "task.created", json!({}))
-        .unwrap();
     harness
         .record(
             "mission-test",
@@ -303,13 +399,6 @@ fn seed(harness: &Harness, executor: &Scripted) {
             }),
         )
         .unwrap();
-    let approval: OperatorDecision = serde_json::from_value(json!({
-        "operator":"fixture","revision":"fixture-revision","idempotencyKey":"fixture","action":"approve"
-    })).unwrap();
-    assert_eq!(
-        harness.decide_mission("mission-test", approval).unwrap()["approved"],
-        true
-    );
 }
 
 #[test]
@@ -688,6 +777,13 @@ fn application_requires_the_exact_candidate_and_unchanged_project_paths() {
         harness.mission_state("mission-test").unwrap()["state"],
         "verified"
     );
+    let turn =
+        plan::run::coordinator_turn_file_lock(&harness.config.data_dir, "mission-test").unwrap();
+    assert!(decide(&harness, "prepare_apply", "preview")
+        .unwrap_err()
+        .to_string()
+        .contains("idle"));
+    drop(turn);
     let preview = decide(&harness, "prepare_apply", "preview").unwrap();
     assert_eq!(
         preview["application"]["preview"]["candidate"],
@@ -857,4 +953,357 @@ fn the_operator_can_compare_both_texts_before_deciding_on_a_new_revision() {
         .to_string()
         .contains("stale"));
     assert!(executor.calls("launch").is_empty());
+}
+
+#[test]
+fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        coordinator_usage_ready: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let harness = open(&directory.path().join("harness-data"), &executor);
+    // This engine exercises the normal turn path without any Python or provider launch.
+    let id = "mission-test";
+    let (path, scratch) = harness.worktree_slot(&executor.repo, id).unwrap();
+    let worktree = orcharness_kernel_git::Worktree::create_at(
+        &executor.repo,
+        &path,
+        id,
+        &executor.commit("base"),
+        None,
+    )
+    .unwrap();
+    let python = crate::harness::KernelPython {
+        path: directory.path().join("unused-fixture-python"),
+        source: crate::harness::PythonSource::Configured,
+        version: None,
+        env: None,
+    };
+    let start = crate::harness::task::Start::new(PermissionMode::Auto, Default::default());
+    let mut task = harness
+        .start_task(worktree, scratch, id, python, None, start, ("", Vec::new()))
+        .unwrap();
+    draft(&harness, &executor);
+    // Approval shares the owner turn lock even before there is an execution record.
+    let mut engine = ScriptedEngine::new(vec![EngineStep::Say {
+        text: "done".into(),
+    }]);
+    let guard = harness
+        .begin_mission_coordinator(&task.id, 1, &mut engine)
+        .unwrap();
+    assert!(decide(&harness, "approve", "fixture")
+        .unwrap_err()
+        .to_string()
+        .contains("idle"));
+    drop(guard);
+    assert_eq!(
+        decide(&harness, "approve", "fixture").unwrap()["approved"],
+        true
+    );
+
+    harness.sweep_missions().unwrap();
+    let refusal = harness
+        .run_turn(&mut task, "review", &mut engine)
+        .unwrap_err();
+    assert!(refusal.to_string().contains("insufficient mission budget"));
+    assert!(executor.coordinator_bindings.lock().unwrap().is_empty());
+    assert!(harness
+        .journal
+        .task_kinds(&[&task.id], &["turn.started"])
+        .unwrap()
+        .is_empty());
+
+    for _ in 0..12 {
+        harness.sweep_missions().unwrap();
+    }
+    let before = harness.mission_state(&task.id).unwrap();
+    assert_eq!(before["state"], "verified");
+    harness.run_turn(&mut task, "review", &mut engine).unwrap();
+    let after = harness.mission_state(&task.id).unwrap();
+    assert_eq!(after["execution"]["ledger"]["spent"], json!(amounts(35)));
+    assert_eq!(after["execution"]["ledger"]["policy"]["mode"], "strict");
+    assert_eq!(after["execution"]["coordinator"], Value::Null);
+    assert_eq!(executor.coordinator_bindings.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_restarted_coordinator_keeps_unknown_usage_until_the_same_receipt_can_be_reconciled() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    let mut engine = ScriptedEngine::new(vec![]);
+    let guard = harness
+        .begin_mission_coordinator("mission-test", 2, &mut engine)
+        .unwrap();
+    // Simulate process loss after binding without an opportunity to finalize.
+    drop(guard);
+    drop(harness);
+
+    let restarted = open(directory.path(), &executor);
+    for _ in 0..2 {
+        restarted.sweep_missions().unwrap();
+    }
+    let pending = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(pending["state"], "running");
+    assert!(pending["execution"]["coordinatorHold"]
+        .as_str()
+        .unwrap()
+        .contains("unknown"));
+    assert!(executor.calls("launch").is_empty());
+    assert_eq!(
+        pending["execution"]["ledger"]["reservations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    executor
+        .coordinator_usage_ready
+        .store(true, Ordering::Release);
+    restarted.sweep_missions().unwrap();
+    restarted.sweep_missions().unwrap();
+    let after = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(after["execution"]["ledger"]["spent"], json!(amounts(5)));
+    assert_eq!(after["execution"]["coordinator"], Value::Null);
+    assert_eq!(executor.calls("launch"), ["a"]);
+    assert_eq!(executor.coordinator_bindings.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn losing_the_worker_launch_acknowledgement_replays_observation_without_relaunching() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        launch_reply_lost: true,
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    assert_eq!(executor.calls("launch"), ["a"]);
+    drop(harness);
+
+    let restarted = open(directory.path(), &executor);
+    for _ in 0..12 {
+        restarted.sweep_missions().unwrap();
+    }
+    let final_state = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(final_state["state"], "verified");
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
+    assert_eq!(executor.calls("stage"), ["a", "b"]);
+}
+
+#[test]
+fn the_operator_raises_a_budget_in_a_new_revision_and_resumes_explicitly() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        budget_limit: Some(50),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    for _ in 0..8 {
+        harness.sweep_missions().unwrap();
+    }
+    let before = harness.mission_state("mission-test").unwrap();
+    assert_eq!(before["state"], "budget_held");
+    assert_eq!(before["execution"]["ledger"]["spent"], json!(amounts(15)));
+    assert_eq!(executor.calls("launch"), ["a"]);
+
+    let revise = |harness: &Harness, limit: u64| {
+        let call = serde_json::from_value(json!({
+            "operator":"fixture","revision":"fixture-revision","idempotencyKey":"raise",
+            "action":"revise_budget","budget":amounts(limit)
+        }))
+        .unwrap();
+        harness.decide_mission("mission-test", call)
+    };
+    assert!(revise(&harness, 40)
+        .unwrap_err()
+        .to_string()
+        .contains("only raise"));
+    let raised = revise(&harness, 100).unwrap();
+    let revision = raised["updatedRevision"]["revision"].clone();
+    assert_ne!(revision, "fixture-revision");
+    drop(harness);
+
+    let restarted = open(directory.path(), &executor);
+    assert_eq!(revise(&restarted, 100).unwrap(), raised);
+    assert!(revise(&restarted, 120).is_err());
+    restarted.sweep_missions().unwrap();
+    let paused = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(paused["revision"], revision);
+    assert_eq!(paused["plan"]["budget"], json!(amounts(100)));
+    assert_eq!(
+        paused["changes"]["fields"]["budget"]["before"],
+        json!(amounts(50))
+    );
+    assert_eq!(paused["execution"]["ledger"]["spent"], json!(amounts(15)));
+    assert_eq!(
+        paused["execution"]["candidate"],
+        before["execution"]["candidate"]
+    );
+    assert_eq!(
+        paused["execution"]["integrated"],
+        before["execution"]["integrated"]
+    );
+    assert_eq!(executor.calls("launch"), ["a"]);
+
+    assert!(decide(&restarted, "resume", "old").is_err());
+    let resume = serde_json::from_value(json!({
+        "operator":"fixture","revision":revision,"idempotencyKey":"resume-new","action":"resume",
+    }))
+    .unwrap();
+    restarted.decide_mission("mission-test", resume).unwrap();
+    restarted.sweep_missions().unwrap();
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
+    let next = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(
+        next["execution"]["trials"][1]["attempt"]["revision"],
+        revision
+    );
+}
+
+#[test]
+fn an_answer_is_reconciled_once_on_either_side_of_a_dispatch_interruption() {
+    for delivered in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Arc::new(Scripted {
+            repo: repository(directory.path(), false),
+            ask: true,
+            answer_interruption: Mutex::new(Some(delivered)),
+            ..Default::default()
+        });
+        let harness = open(directory.path(), &executor);
+        seed(&harness, &executor);
+        harness.sweep_missions().unwrap();
+        harness.sweep_missions().unwrap();
+        let state = harness.mission_state("mission-test").unwrap();
+        let id = &state["execution"]["trials"][0]["phase"]["question"]["id"];
+        let call = serde_json::from_value(json!({
+            "operator":"fixture","revision":"fixture-revision","idempotencyKey":"answer","action":"answer",
+            "questionId":id,"answer":"Use a neutral label",
+        })).unwrap();
+        harness.decide_mission("mission-test", call).unwrap();
+        harness.sweep_missions().unwrap();
+        assert_eq!(executor.calls("answer").len(), usize::from(delivered));
+        drop(harness);
+
+        let restarted = open(directory.path(), &executor);
+        restarted.sweep_missions().unwrap();
+        assert_eq!(executor.calls("answer"), ["a"]);
+        for _ in 0..15 {
+            restarted.sweep_missions().unwrap();
+        }
+        let state = restarted.mission_state("mission-test").unwrap();
+        assert_eq!(state["state"], "verified");
+        assert_eq!(state["execution"]["trials"][0]["questions"], 1);
+        assert_eq!(executor.calls("launch"), ["a", "b"]);
+    }
+}
+
+#[test]
+fn a_concurrent_operator_control_waits_for_the_journaled_launch() {
+    for (action, terminal) in [
+        ("pause", "paused"),
+        ("stop", "stopped"),
+        ("cancel", "cancelled"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (entered_sender, entered) = std::sync::mpsc::sync_channel(0);
+        let (release, release_receiver) = std::sync::mpsc::sync_channel(0);
+        let executor = Arc::new(Scripted {
+            repo: repository(directory.path(), false),
+            launch_gate: Some(LaunchGate {
+                entered: entered_sender,
+                release: Mutex::new(release_receiver),
+            }),
+            ..Default::default()
+        });
+        let harness = open(directory.path(), &executor);
+        seed(&harness, &executor);
+        std::thread::scope(|scope| {
+            let launch = scope.spawn(|| harness.sweep_missions());
+            entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let state = harness.mission_state("mission-test").unwrap();
+            assert_eq!(state["execution"]["trials"][0]["phase"], "launched");
+            let (attempting_sender, attempting) = std::sync::mpsc::sync_channel(0);
+            let harness_ref = &harness;
+            let decision = scope.spawn(move || {
+                attempting_sender.send(()).unwrap();
+                decide(harness_ref, action, "racing-control")
+            });
+            attempting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            release.send(()).unwrap();
+            launch.join().unwrap().unwrap();
+            assert_eq!(
+                decision.join().unwrap().unwrap()["execution"]["generation"],
+                2
+            );
+        });
+        harness.sweep_missions().unwrap();
+        assert_eq!(
+            harness.mission_state("mission-test").unwrap()["state"],
+            terminal
+        );
+        assert_eq!(executor.calls("launch"), ["a"]);
+        if action != "pause" {
+            assert_eq!(executor.calls("stop"), ["a"]);
+        }
+    }
+}
+
+#[test]
+fn a_crash_after_freezing_keeps_the_stop_receipt_and_reconciles_the_same_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        freeze_interruption: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    for _ in 0..3 {
+        harness.sweep_missions().unwrap();
+    }
+    let stopped = harness.mission_state("mission-test").unwrap();
+    assert_eq!(
+        stopped["execution"]["trials"][0]["proof"]["receipt"],
+        "stop-a"
+    );
+    assert!(stopped["execution"]["trials"][0]["checkpoint"].is_null());
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        harness.sweep_missions().unwrap();
+    }));
+    assert!(crash.is_err());
+    assert_eq!(executor.calls("freeze_effect"), ["a"]);
+    drop(harness);
+
+    let restarted = open(directory.path(), &executor);
+    for _ in 0..12 {
+        restarted.sweep_missions().unwrap();
+    }
+    let state = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(state["state"], "verified");
+    assert_eq!(
+        state["execution"]["trials"][0]["checkpoint"]["commit"],
+        executor.commit("node-a")
+    );
+    assert_eq!(executor.calls("stop"), ["a", "b"]);
+    assert_eq!(executor.calls("freeze"), ["a", "a", "b"]);
+    assert_eq!(executor.calls("freeze_effect"), ["a", "b"]);
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
 }
