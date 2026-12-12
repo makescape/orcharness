@@ -60,7 +60,11 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(data: &Path, opencode: &Path) -> Self {
-        let mut child = Command::new(ORCHARNESS_KERNELD)
+        Self::spawn(Command::new(ORCHARNESS_KERNELD), data, opencode)
+    }
+
+    fn spawn(mut command: Command, data: &Path, opencode: &Path) -> Self {
+        let mut child = command
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(data)
@@ -88,11 +92,15 @@ impl Daemon {
             .unwrap_or_else(|error| panic!("{method} : {error}"))
     }
 
-    fn events(&self) -> Vec<Value> {
-        let mut events = self.call("harness_journal", json!({ "limit": 500, "taskId": TASK }));
+    fn events_for(&self, task: &str) -> Vec<Value> {
+        let mut events = self.call("harness_journal", json!({ "limit": 500, "taskId": task }));
         let mut events = std::mem::take(events.as_array_mut().unwrap());
         events.sort_by_key(|e| e["seq"].as_i64());
         events
+    }
+
+    fn events(&self) -> Vec<Value> {
+        self.events_for(TASK)
     }
 
     fn kinds(&self, kind: &str) -> Vec<Value> {
@@ -105,9 +113,13 @@ impl Daemon {
 
     /// Until `count` turns of the task finished; a failed one fails the test.
     fn finished(&self, count: usize) {
+        self.finished_task(TASK, count);
+    }
+
+    fn finished_task(&self, task: &str, count: usize) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let events = self.events();
+            let events = self.events_for(task);
             if let Some(failed) = events.iter().find(|e| e["kind"] == "turn.failed") {
                 panic!("turn failed: {failed}");
             }
@@ -125,18 +137,22 @@ impl Daemon {
     }
 
     fn idle(&self) {
+        self.wait_for_state(TASK, "idle");
+    }
+
+    fn wait_for_state(&self, task_id: &str, state: &str) -> Value {
         let deadline = Instant::now() + WAIT;
         loop {
             let snapshot = self.call("subscribe", Value::Null);
-            if snapshot["tasks"]
+            if let Some(task) = snapshot["tasks"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|task| task["taskId"] == TASK && task["state"] == "idle")
+                .find(|task| task["taskId"] == task_id && task["state"] == state)
             {
-                return;
+                return task.clone();
             }
-            assert!(Instant::now() < deadline, "the task never became idle");
+            assert!(Instant::now() < deadline, "the task never became {state}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -912,6 +928,25 @@ fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Value>>) {
     );
 }
 
+fn configure_local_provider(data: &Path) -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let (port, requests) = provider();
+    let folder = data.join("acp/opencode/xdg/config/opencode");
+    std::fs::create_dir_all(&folder).unwrap();
+    let configuration = json!({
+        "model": "t/m",
+        "providers": { "t": {
+            "name": "Test", "package": "aisdk:@ai-sdk/openai-compatible",
+            "settings": { "apiKey": "test", "baseURL": format!("http://127.0.0.1:{port}/v1") },
+            "models": { "m": {
+                "name": "M", "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+                "cost": { "input": 0, "output": 0 }, "limit": { "context": 100000, "output": 10000 },
+            } },
+        } },
+    });
+    std::fs::write(folder.join("opencode.json"), configuration.to_string()).unwrap();
+    (port, requests)
+}
+
 /// The real OpenCode, under the engine sandbox (on by default), its provider the fake one
 /// declared in its own configuration: the second daemon loads its session, and the model
 /// gets the first turn with the new message.
@@ -946,21 +981,7 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
-    let (port, requests) = provider();
-    let folder = data.join("acp/opencode/xdg/config/opencode");
-    std::fs::create_dir_all(&folder).unwrap();
-    let configuration = json!({
-        "model": "t/m",
-        "providers": { "t": {
-            "name": "Test", "package": "aisdk:@ai-sdk/openai-compatible",
-            "settings": { "apiKey": "test", "baseURL": format!("http://127.0.0.1:{port}/v1") },
-            "models": { "m": {
-                "name": "M", "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
-                "cost": { "input": 0, "output": 0 }, "limit": { "context": 100000, "output": 10000 },
-            } },
-        } },
-    });
-    std::fs::write(folder.join("opencode.json"), configuration.to_string()).unwrap();
+    let (_, requests) = configure_local_provider(&data);
     let flow = Flow {
         prepared: false,
         restored: false,
@@ -1010,4 +1031,249 @@ fn a_closed_task_resumes_in_its_opencode_session_through_the_daemon() {
     let last = resumed.last().unwrap().to_string();
     assert!(last.contains("Write hello.txt"), "{last}");
     assert!(!last.contains("Turn 1 request"), "{last}");
+}
+
+/// Run the real CLI against its own SQLite schema and the same loopback provider as the
+/// resume test. Deletion commands are standalone even on hosts without engine loopback.
+#[test]
+fn closing_a_secret_bearing_session_erases_it_from_real_opencode() {
+    use orcharness_kernel_engine_acp::opencode::{self, OPENCODE_VERSION};
+    use orcharness_kernel_platform::{shell_path::NO_LOGIN_SHELL, terminal::shell_quote};
+    use std::os::unix::process::ExitStatusExt;
+
+    if backend_or_skip().is_none() {
+        return;
+    }
+    let Some(program) = std::env::var_os("ORCHARNESS_KERNEL_OPENCODE").map(PathBuf::from) else {
+        skip(format_args!(
+            "OpenCode {OPENCODE_VERSION} not given: ORCHARNESS_KERNEL_OPENCODE"
+        ));
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let profile = data.join("acp/opencode");
+    let project = root.join("project");
+    let home = root.join("daemon-home");
+    for folder in [&profile, &project, &home] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let catalog = profile.join("fixture-models.json");
+    std::fs::write(&catalog, "{}").unwrap();
+    let wrapper = root.join("opencode");
+    let pause_delete = root.join("pause-delete");
+    let delete_entered = root.join("delete-entered");
+    let paused = shell_quote(pause_delete.to_str().unwrap());
+    let entered = shell_quote(delete_entered.to_str().unwrap());
+    executable_fixture::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_MODELS_PATH={}
+if [ "$1" = session ] && [ "$2" = delete ] && [ -f {paused} ]; then
+    : > {entered}
+    while [ -f {paused} ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.02; done
+    exit 1
+fi
+exec {} "$@"
+"#,
+            shell_quote(catalog.to_str().unwrap()),
+            shell_quote(program.to_str().unwrap())
+        ),
+        0o700,
+    );
+    let (port, requests) = configure_local_provider(&data);
+    let proxy = format!("http://127.0.0.1:{port}");
+    let isolated = |binary: &Path| {
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env(NO_LOGIN_SHELL, "1")
+            // The fake listener also rejects any proxy request for an external host.
+            .env("HTTPS_PROXY", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .current_dir(&project);
+        command
+    };
+    let side = |args: &[&str]| {
+        isolated(&wrapper)
+            .envs(opencode::env(&profile).unwrap())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let version = side(&["--version"]);
+    assert!(
+        version.status.success(),
+        "OpenCode --version: {}",
+        version.status
+    );
+    let printed = String::from_utf8_lossy(&version.stdout);
+    if printed
+        .split_whitespace()
+        .last()
+        .map(|v| v.trim_start_matches('v'))
+        != Some(OPENCODE_VERSION)
+    {
+        skip(format_args!(
+            "OpenCode {printed:?} found, contract asked for {OPENCODE_VERSION}"
+        ));
+        return;
+    }
+    // This test checks the database contract. The other native test checks the
+    // engine profile, which cannot supply loopback on every test host.
+    write_file(&data, Flag::EngineSandbox, Some(false)).unwrap();
+    write_file(&data, Flag::PythonEnv, Some(false)).unwrap();
+    let daemon = || Daemon::spawn(isolated(Path::new(ORCHARNESS_KERNELD)), &data, &wrapper);
+    let start = |daemon: &Daemon, task: &str, prompt: &str| {
+        let mut request = turn(prompt);
+        request["taskId"] = json!(task);
+        request["repo"] = json!(&project);
+        request["placement"] = json!("folder");
+        request["permissionMode"] = json!("full");
+        daemon.call("harness_start", request);
+        daemon.finished_task(task, 1);
+        daemon
+            .events_for(task)
+            .into_iter()
+            .find(|event| event["kind"] == "engine.opencode.session")
+            .unwrap()["payload"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let close = |daemon: Daemon, task: &str| {
+        daemon.call("harness_close", json!({"taskId": task}));
+        // The reply only acknowledges the close request. EOF would kill the
+        // daemon before its task thread finishes deleting the session.
+        let view = daemon.wait_for_state(task, "closed");
+        assert!(
+            view["error"].is_null(),
+            "task close failed: {}",
+            view["error"]
+        );
+        daemon.end();
+    };
+    let list = || {
+        let output = side(&["session", "list", "--format", "json", "--standalone"]);
+        assert!(
+            output.status.success(),
+            "OpenCode could not list its sessions"
+        );
+        serde_json::from_slice::<Vec<Value>>(&output.stdout)
+            .unwrap()
+            .into_iter()
+            .map(|session| session["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let database = profile.join("xdg/data/opencode/opencode.db");
+    const MARKER: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let contains_secret = || {
+        ["db", "db-wal", "db-shm", "db-journal"]
+            .into_iter()
+            .any(|ext| match std::fs::read(database.with_extension(ext)) {
+                Ok(bytes) => bytes
+                    .windows(MARKER.len())
+                    .any(|window| window == MARKER.as_bytes()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("read OpenCode database file {ext}: {error}"),
+            })
+    };
+
+    const KEEP: &str = "desk-opencode-keep";
+    let keep_daemon = daemon();
+    let keep = start(&keep_daemon, KEEP, "MARKER-KEEP");
+    close(keep_daemon, KEEP);
+
+    let secret_daemon = daemon();
+    let remove = start(&secret_daemon, TASK, &format!("Synthetic marker: {MARKER}"));
+    assert_eq!(
+        secret_daemon.kinds("turn.started")[0]["secretInMessage"],
+        true
+    );
+    assert_ne!(keep, remove);
+    let before = list();
+    assert!(before.contains(&keep) && before.contains(&remove));
+    assert!(
+        contains_secret(),
+        "the test value never reached OpenCode's database"
+    );
+
+    close(secret_daemon, TASK);
+    assert!(database.is_file());
+    assert!(
+        !contains_secret(),
+        "the closed session's value still exists on disk"
+    );
+    assert_eq!(list().as_slice(), std::slice::from_ref(&keep));
+
+    let kept_daemon = daemon();
+    let mut resume = turn("MARKER-RESUMED");
+    resume["taskId"] = json!(KEEP);
+    kept_daemon.call("harness_resume", resume);
+    kept_daemon.finished_task(KEEP, 2);
+    let restored = kept_daemon.events_for(KEEP);
+    assert!(restored.iter().any(|event| {
+        event["kind"] == "engine.opencode.resume" && event["payload"]["sessionId"] == keep
+    }));
+    assert!(restored.iter().any(|event| {
+        event["kind"] == "engine.opencode.init"
+            && event["payload"]["sessionId"] == keep
+            && event["payload"]["loaded"] == true
+    }));
+    let saw_old_message = requests.lock().unwrap().iter().any(|request| {
+        let messages = request["messages"].to_string();
+        messages.contains("MARKER-KEEP") && messages.contains("MARKER-RESUMED")
+    });
+    assert!(saw_old_message, "the kept transcript was not read back");
+    close(kept_daemon, KEEP);
+
+    // Interrupt a later close after acknowledgement and before the delete
+    // command starts. The original task must retry deletion when reopened.
+    const INTERRUPTED: &str = "desk-opencode-interrupted-close";
+    let mut interrupted = daemon();
+    let remaining = start(
+        &interrupted,
+        INTERRUPTED,
+        &format!("Interrupted marker: {MARKER}"),
+    );
+    std::fs::write(&pause_delete, "").unwrap();
+    interrupted.call("harness_close", json!({"taskId": INTERRUPTED}));
+    let deadline = Instant::now() + WAIT;
+    while !delete_entered.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the close never reached OpenCode deletion"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    interrupted.child.kill().unwrap();
+    assert_eq!(
+        interrupted.child.wait().unwrap().signal(),
+        Some(libc::SIGKILL)
+    );
+    std::fs::remove_file(pause_delete).unwrap();
+    assert!(list().contains(&remaining));
+    assert!(contains_secret());
+
+    let recovered = daemon();
+    let mut resume = turn("MARKER-RECOVERED");
+    resume["taskId"] = json!(INTERRUPTED);
+    recovered.call("harness_resume", resume);
+    recovered.finished_task(INTERRUPTED, 2);
+    assert!(
+        !contains_secret(),
+        "reopening left the interrupted deletion pending"
+    );
+    let listed = list();
+    assert!(!listed.contains(&remaining) && listed.contains(&keep));
+    assert!(!recovered.events_for(INTERRUPTED).iter().any(|event| {
+        event["kind"] == "engine.opencode.resume" && event["payload"]["sessionId"] == remaining
+    }));
+    close(recovered, INTERRUPTED);
+    assert_eq!(list(), [keep]);
 }

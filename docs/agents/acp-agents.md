@@ -20,6 +20,13 @@ For SSH logins, the service passes its allowlisted environment over a user-priva
 The OpenCode settings contract verifies that a host-level `CLOUDFLARE_API_TOKEN` reaches neither its settings commands
 nor its catalog process.
 
+The opt-in test `closing_a_secret_bearing_session_erases_it_from_real_opencode` runs the pinned
+CLI with a temporary profile and a simulated loopback provider. It checks the CLI's session list
+and raw SQLite files after a close, then resumes an unrelated session and reads its previous message.
+When the daemon dies between the close acknowledgement and deletion, reopening the affected task
+retries cleanup before starting its new session. This persistence test turns off the engine sandbox
+to run on hosts without sandboxed loopback. The Python kernel keeps its usual confinement.
+
 In task sessions, the managed plugin replaces OpenCode's `read` executor. The replacement accepts
 regular text files inside the task and forwards the path and optional line range to
 `kernel_read_text`. Orcharness runs the ACP read cell in the kernel. It rejects symlinks,
