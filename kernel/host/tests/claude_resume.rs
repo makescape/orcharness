@@ -843,10 +843,10 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
         assert_ne!(flag(argv, "--session-id"), Some(plan.clone()));
     }
     assert!(
-        flag(&reopened[0], "--append-system-prompt")
+        !flag(&reopened[0], "--append-system-prompt")
             .unwrap()
             .contains(FULL_NOTE),
-        "{launches:?}"
+        "the recovered Plan turn cannot read Full instructions"
     );
     // Full before the engine, Plan for the recovered message, Full again for the request.
     let events = second.events();
@@ -894,12 +894,16 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
     let launches = setup.launches();
     let reopened = &launches[before..];
     assert!(!reopened.is_empty(), "{launches:?}");
-    // Only the session the recovered message ran in may go on, never the first one, which
-    // the change to Full ended. (That session was journaled once Claude Code started for the
-    // recovered message, after its change to Plan, with the notes of Full the reopen built:
-    // its notes may still name Full, the kernel runs in Plan.)
+    // Only the session with the recovered Plan message may go on. The first Plan session
+    // had ended on the change to Full, and the recovered turn must already have Plan notes.
     for argv in reopened {
         assert_ne!(flag(argv, "--resume").as_ref(), Some(&plan), "{launches:?}");
+        assert!(
+            !flag(argv, "--append-system-prompt")
+                .unwrap()
+                .contains(FULL_NOTE),
+            "a Plan resume cannot load Full instructions"
+        );
         if let Some(resumed) = flag(argv, "--resume") {
             assert_eq!(resumed, session, "{launches:?}");
         }

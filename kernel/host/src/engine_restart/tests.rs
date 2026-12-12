@@ -915,6 +915,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
         })),
         ended: None,
         renew: false,
+        prepared_resume_mode: None,
         budget: Default::default(),
         models: super::Models {
             id: "scripted",

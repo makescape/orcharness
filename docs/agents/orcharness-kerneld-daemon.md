@@ -156,6 +156,19 @@ Subscribers receive the existing `entries` update, with an `assistant` `tool_use
 and a matching successful `tool` `tool_result`, both using `codex-todo-<event seq>` as their ID.
 An explicit empty plan emits an empty list. This checklist is separate from finalized plans.
 
+## Model reported by the provider
+
+`harness_status.modelRanProtocol` is `1`. Claude results with an identified model carry an
+`engine.claude.model_ran` event on the turn:
+`{engine:"claude",model:string,requested:string|null,advertised:string|null,source:"message"|"usage",notice:boolean}`.
+A foreground provider message supplies the model when available. Otherwise, a result with new output
+identifies it only when its usage names a single model. The catalog's `resolvedModel` supplies
+`advertised`. A changed mismatch projects the notice `engine.model_mismatch` into the conversation.
+Codex currently reports rerouting separately as `engine.codex.model.rerouted`. Its turn contract
+does not attest the model that generated every reply, so there is no `engine.codex.model_ran` event.
+
+## Sub-agent interruption
+
 `harness_status.agentInterruptProtocol` is `1`. Call `harness_interrupt_agent` with
 `{taskId:string,expectedTurn:number,agentId:string}`, using the `agentId` of the `started` agent block.
 The result is `{status:"interrupted"|"not_running"|"unsupported",reason:string|null}`.

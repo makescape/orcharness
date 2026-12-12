@@ -325,6 +325,11 @@ def handle(message):
             result["configOptions"] = [{"id": "model", "name": "Model", "category": "model",
                                         "type": "select", "currentValue": "m1", "options": [
                 {"value": "m1", "name": "Model one"}, {"value": "m2", "name": "Model two"}]}]
+        if os.environ.get("FAKE_ZEN_MODELS") == "1":
+            result["models"] = {"currentModelId": "opencode/savant-free", "availableModels": [
+                {"modelId": "opencode/savant-free", "name": "Savant free"},
+                {"modelId": "openrouter/other/model", "name": "Other"},
+            ]}
         send({"jsonrpc": "2.0", "id": rid, "result": result})
     elif method == "session/load" and (params.get("sessionId") == "gone" or (
             os.environ.get("FAKE_LOAD_FAIL_ONCE") == "1" and not state.get("load_failed"))):

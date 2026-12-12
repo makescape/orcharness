@@ -84,20 +84,15 @@ enum Input {
     Bounded(mpsc::Sender<WriteRequest>),
 }
 
-fn classify(line: &str) -> Incoming {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return Incoming::Closed(format!(
-            "invalid JSON line: {}",
-            line.chars().take(200).collect::<String>()
-        ));
-    };
+fn classify(line: &[u8]) -> Option<Incoming> {
+    let value = serde_json::from_slice::<Value>(line).ok()?;
     let id = value.get("id").cloned();
     let method = value
         .get("method")
         .and_then(Value::as_str)
         .map(str::to_owned);
     let params = value.get("params").cloned().unwrap_or(Value::Null);
-    match (id, method) {
+    Some(match (id, method) {
         (Some(id), Some(method)) => Incoming::Message(Message::Request { id, method, params }),
         (None, Some(method)) => Incoming::Message(Message::Notification { method, params }),
         (Some(id), None) => {
@@ -115,6 +110,19 @@ fn classify(line: &str) -> Incoming {
             Incoming::Response { id, outcome }
         }
         (None, None) => Incoming::Closed("message without an id or a method".into()),
+    })
+}
+
+fn keep_diagnostic(tail: &Mutex<String>, text: &str) {
+    if let Ok(mut tail) = tail.lock() {
+        tail.push_str(text);
+        if tail.len() > STDERR_TAIL {
+            let cut = tail.len() - STDERR_TAIL;
+            let cut = (cut..tail.len())
+                .find(|i| tail.is_char_boundary(*i))
+                .unwrap_or(0);
+            tail.drain(..cut);
+        }
     }
 }
 
@@ -140,38 +148,43 @@ impl AppServer {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut tail) = tail.lock() {
-                    tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
-                    if tail.len() > STDERR_TAIL {
-                        let cut = tail.len() - STDERR_TAIL;
-                        let cut = (cut..tail.len())
-                            .find(|i| tail.is_char_boundary(*i))
-                            .unwrap_or(0);
-                        tail.drain(..cut);
-                    }
-                }
+                keep_diagnostic(&tail, &String::from_utf8_lossy(&buffer[..n]));
             }
             done.store(true, Ordering::Release);
         });
 
         let (sender, incoming) = mpsc::channel();
+        let tail = Arc::clone(&stderr);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut line = Vec::new();
             loop {
                 line.clear();
-                match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+                match reader
+                    .by_ref()
+                    .take(MAX_LINE as u64)
+                    .read_until(b'\n', &mut line)
+                {
                     Ok(0) => {
                         let _ = sender.send(Incoming::Closed("end of stream".into()));
                         return;
                     }
-                    Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
+                    Ok(_) if !line.ends_with(b"\n") && line.len() >= MAX_LINE => {
                         let _ = sender.send(Incoming::Closed("line longer than 64 MiB".into()));
                         return;
                     }
-                    Ok(_) if line.trim().is_empty() => {}
+                    Ok(_) if line.iter().all(u8::is_ascii_whitespace) => {}
                     Ok(_) => {
-                        let message = classify(line.trim_end());
+                        let Some(message) = classify(&line) else {
+                            let text = masked_tail(&String::from_utf8_lossy(&line), &[]);
+                            let notice = format!(
+                                "[orcharness] Codex skipped a non-JSON stdout line: {}",
+                                text.chars().take(200).collect::<String>()
+                            );
+                            eprintln!("{notice}");
+                            keep_diagnostic(&tail, &format!("{notice}\n"));
+                            continue;
+                        };
                         let fatal = matches!(message, Incoming::Closed(_));
                         if sender.send(message).is_err() || fatal {
                             return;
@@ -503,24 +516,43 @@ mod tests {
     #[test]
     fn lines_are_classified_by_id_and_method() {
         assert!(matches!(
-            classify(r#"{"id":3,"result":{"ok":true}}"#),
-            Incoming::Response { outcome: Ok(_), .. }
+            classify(br#"{"id":3,"result":{"ok":true}}"#),
+            Some(Incoming::Response { outcome: Ok(_), .. })
         ));
         assert!(matches!(
-            classify(r#"{"id":3,"error":{"code":-32600,"message":"non"}}"#),
-            Incoming::Response {
+            classify(br#"{"id":3,"error":{"code":-32600,"message":"non"}}"#),
+            Some(Incoming::Response {
                 outcome: Err((-32600, _)),
                 ..
-            }
+            })
         ));
         assert!(matches!(
-            classify(r#"{"id":"s1","method":"item/tool/call","params":{}}"#),
-            Incoming::Message(Message::Request { .. })
+            classify(br#"{"id":"s1","method":"item/tool/call","params":{}}"#),
+            Some(Incoming::Message(Message::Request { .. }))
         ));
         assert!(matches!(
-            classify(r#"{"method":"turn/completed","params":{}}"#),
-            Incoming::Message(Message::Notification { .. })
+            classify(br#"{"method":"turn/completed","params":{}}"#),
+            Some(Incoming::Message(Message::Notification { .. }))
         ));
-        assert!(matches!(classify("not json"), Incoming::Closed(_)));
+        assert!(classify(b"not json").is_none());
     }
+}
+#[cfg(unix)]
+#[test]
+fn a_skipped_stdout_line_is_logged_with_at_most_200_characters() {
+    let banner = format!("Update available {}", "x".repeat(240));
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"printf '%s\n' "$BANNER"; read request; printf '%s\n' '{"id":1,"result":{}}'"#,
+        ])
+        .env("BANNER", &banner);
+    let mut server = AppServer::spawn(command).unwrap();
+    server
+        .request("initialize", json!({}), Duration::from_secs(5))
+        .unwrap();
+    let tail = server.stderr_tail();
+    let logged = tail.split_once("stdout line: ").unwrap().1;
+    assert_eq!(logged, &banner[..200]);
 }

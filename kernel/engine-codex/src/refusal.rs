@@ -6,7 +6,15 @@ use serde_json::Value;
 
 /// `error` is the failed turn's `TurnError`; `limits` the last `RateLimitSnapshot` seen.
 pub(crate) fn classify(error: &Value, limits: Option<&Value>) -> Option<Refusal> {
-    let info = &error["codexErrorInfo"];
+    classify_info(&error["codexErrorInfo"], limits)
+        .or_else(|| orcharness_kernel_core::refusal::classify_text(error["message"].as_str()?))
+}
+
+pub(crate) fn context_overflow(error: &Value) -> bool {
+    error["codexErrorInfo"] == "contextWindowExceeded"
+}
+
+fn classify_info(info: &Value, limits: Option<&Value>) -> Option<Refusal> {
     let name = match info {
         Value::String(name) => name.as_str(),
         Value::Object(map) => map.keys().next().map(String::as_str)?,

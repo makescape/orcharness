@@ -13,7 +13,7 @@ use orcharness_kernel_engine_claude::engine::ClaudeEngine;
 use orcharness_kernel_engine_claude::{ClaudeConfig, EngineSandbox, Mode};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -428,14 +428,20 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     )
     .unwrap();
     std::fs::write(home().join("renew-mode"), "none\n").unwrap();
-    assert_eq!(engine.exited(), None);
-    assert_eq!(engine.exited(), None);
+    let checked_at = Instant::now();
+    assert_eq!(engine.exited_with_clock(|| checked_at), None);
+    assert_eq!(
+        engine.exited_with_clock(|| checked_at + Duration::from_secs(4)),
+        None
+    );
     assert_eq!(renewals(), 2);
     // The next message, past `RENEWAL_RETRY` (5 s), tries again; the CLI renews now, back
     // to the token the process holds.
     std::fs::remove_file(home().join("renew-mode")).unwrap();
-    std::thread::sleep(Duration::from_millis(5200));
-    assert_eq!(engine.exited(), None);
+    assert_eq!(
+        engine.exited_with_clock(|| checked_at + Duration::from_secs(5)),
+        None
+    );
     assert_eq!(renewals(), 3);
     // Renewed by the CLI meanwhile: stopped before the next turn, without a renewal.
     std::fs::write(

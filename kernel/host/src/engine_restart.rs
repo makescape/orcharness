@@ -20,6 +20,7 @@ use orcharness_kernel_core::engine_exit::{
 };
 use orcharness_kernel_core::flags::Flags;
 use orcharness_kernel_core::harness::native_session;
+use orcharness_kernel_core::permissions::PermissionMode;
 use orcharness_kernel_core::{Harness, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -346,6 +347,8 @@ pub(crate) struct LiveEngine {
     /// The folder went back or moved under an open task ([`Self::end_conversation`]): the
     /// next turn starts a new engine from the recap, which is no restart.
     renew: bool,
+    /// The mode a reopened Claude process was prepared in, until it sends its first turn.
+    prepared_resume_mode: Option<PermissionMode>,
 }
 
 impl LiveEngine {
@@ -379,11 +382,14 @@ impl LiveEngine {
         if reopened && engine.loads_sessions() {
             resume_natively(harness, task, id, engine.as_mut());
         }
+        let prepared_resume_mode =
+            (reopened && id == "claude" && engine.loads_sessions()).then(|| task.mode());
         Ok(Self {
             launch,
             engine: Some(engine),
             ended: None,
             renew: false,
+            prepared_resume_mode,
             budget: RestartBudget::default(),
             models: Models {
                 id,
@@ -414,6 +420,14 @@ impl LiveEngine {
     /// The engine for the next turn: a new one, from a recap, when the process of the
     /// last one ended, within the budget. Refused: a message that says what to do.
     pub fn ready(&mut self, harness: &Harness, task: &mut Task) -> Result<&mut dyn Engine, String> {
+        if self
+            .prepared_resume_mode
+            .is_some_and(|mode| mode != task.mode())
+        {
+            // A recovered admission can run in a tighter mode than the resume request.
+            // Discard the process prepared with the other mode's static system notes.
+            self.end_conversation();
+        }
         if let Some(exit) = self.engine.as_mut().and_then(|engine| engine.exited()) {
             self.ended(harness, task, None, exit);
         }
@@ -434,6 +448,7 @@ impl LiveEngine {
     /// session, which the journal never offers again (`native_session`); the next turn
     /// starts a new one from the recap.
     pub fn end_conversation(&mut self) {
+        self.prepared_resume_mode = None;
         self.engine = None;
         self.ended = None;
         self.renew = true;
@@ -520,6 +535,7 @@ impl LiveEngine {
         // The old engine's process ends here, with its conversation.
         self.engine = Some(next);
         self.launch = launch;
+        self.prepared_resume_mode = None;
         self.ended = None;
         self.renew = false;
         self.budget = RestartBudget::default();
@@ -606,9 +622,10 @@ impl LiveEngine {
         automatic: bool,
     ) -> Result<(), String> {
         let engine = self.ready(harness, task)?;
-        let Err(error) =
-            crate::session::run_with_images(harness, task, engine, turn, admission, automatic)
-        else {
+        let ran =
+            crate::session::run_with_images(harness, task, engine, turn, admission, automatic);
+        self.prepared_resume_mode = None;
+        let Err(error) = ran else {
             return Ok(());
         };
         let Some(engine) = self.engine.as_deref_mut().filter(|e| e.model_refused()) else {

@@ -115,6 +115,7 @@ impl HarnessHost {
                     },
                     agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
+                        model_ran_protocol: 1,
                         agent_interrupt_protocol: 1,
                     },
                     workers: orcharness_rpc::session::WorkerCapabilities {
@@ -169,6 +170,7 @@ impl HarnessHost {
                 },
                 agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,
+                    model_ran_protocol: 1,
                     agent_interrupt_protocol: 1,
                 },
                 workers: orcharness_rpc::session::WorkerCapabilities {

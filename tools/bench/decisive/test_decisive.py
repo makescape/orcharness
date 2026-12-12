@@ -463,12 +463,12 @@ class SyntheticCampaign(unittest.TestCase):
         e = self.h3("review", "codex")
         self.assertEqual(e["verdict"], "RE_ENABLE")
         self.assertAlmostEqual(e["effect"]["delta"], 0.5)
-        self.assertEqual(self.result["decisions"]["review"], "NO_VERDICT")
+        self.assertEqual(self.result["decisions"]["review"], "RE_ENABLE")
 
     def test_delete_needs_every_provider(self):
         self.assertEqual(self.h3("workers", "codex")["verdict"], "DELETE")
         self.assertEqual(self.h3("workers", "claude")["verdict"], "NO_VERDICT")
-        self.assertEqual(self.result["decisions"]["workers"], "NO_VERDICT")
+        self.assertEqual(self.result["decisions"]["workers"], "EXTRACT")
 
     def test_guard(self):
         g = self.result["guard"]
@@ -536,12 +536,26 @@ class SecurityGuardCoverage(unittest.TestCase):
 class DecisionRules(unittest.TestCase):
     p = test_protocol([])
 
-    def test_missing_cost_or_provider_blocks_final_decision(self):
+    def test_missing_cost_blocks_the_provider_without_blocking_a_measured_provider(self):
         effect = {"delta": 0.5, "lower": 0.3, "upper": 0.7, "controlRate": 0.5}
         cost = {"status": "NO_VERDICT", "reason": "missing prices"}
         self.assertEqual(decisive.h3_verdict(self.p, effect, cost)[0], "NO_VERDICT")
         rows = [{"provider":"codex", "verdict":"RE_ENABLE"}, {"provider":"claude", "verdict":"NO_VERDICT"}]
-        self.assertEqual(decisive.component_decision(rows, ["codex", "claude"]), "NO_VERDICT")
+        self.assertEqual(decisive.component_decision(rows, ["codex", "claude"]), "RE_ENABLE")
+        self.assertEqual(decisive.component_decision(rows[:1], ["codex", "claude"]), "RE_ENABLE")
+        self.assertEqual(decisive.component_decision(rows[1:], ["codex", "claude"]), "NO_VERDICT")
+        delete = [{"provider": provider, "verdict": "DELETE"} for provider in ["codex", "claude"]]
+        self.assertEqual(decisive.component_decision(delete[:1], ["codex", "claude"]), "EXTRACT")
+        self.assertEqual(decisive.component_decision(delete, ["codex", "claude"]), "DELETE")
+
+    def test_zero_control_successes_use_mean_cost_per_attempt(self):
+        effect = {"delta": 0.5, "lower": 0.3, "upper": 0.7, "controlRate": 0}
+        # Task-weighted costs deliberately differ: the zero-success rule compares attempts.
+        cost = {"status": "OK", "meanTaskCost": {"t": 1.0, "c": 1.0},
+                "meanAttemptCost": {"t": 2.01, "c": 1.0}}
+        self.assertEqual(decisive.h3_verdict(self.p, effect, cost)[0], "EXTRACT")
+        cost["meanAttemptCost"]["t"] = 2.0
+        self.assertEqual(decisive.h3_verdict(self.p, effect, cost)[0], "RE_ENABLE")
 
     def test_h1_three_outcomes(self):
         self.assertEqual(decisive.h1_verdict(self.p, {"lower": -0.09, "upper": 0.02}), "NON_INFERIOR")

@@ -666,6 +666,7 @@ def cost_summary(p: dict, data: dict, seed_offset: int) -> dict:
     from_tokens = sum(1 for x in trials if x["costSource"] == "tokens")
     logs, skipped = [], 0
     cost = {"t": 0.0, "c": 0.0}
+    priced = {"t": 0, "c": 0}
     wins = {"t": 0, "c": 0}
     task_means = {"t": [], "c": []}
     for r in rows:
@@ -674,6 +675,7 @@ def cost_summary(p: dict, data: dict, seed_offset: int) -> dict:
             usd = [x["usd"] for x in r.get(side + "Costs", r[side]) if x["usd"] is not None]
             means[side] = sum(usd) / len(usd) if usd else None
             cost[side] += sum(usd)
+            priced[side] += len(usd)
             wins[side] += sum(1 for x in r[side] if x["success"] and x["usd"] is not None)
             if means[side] is not None:
                 task_means[side].append(means[side])
@@ -687,6 +689,7 @@ def cost_summary(p: dict, data: dict, seed_offset: int) -> dict:
         "tasksWithoutRatio": skipped,
         "costPerSuccess": {side: (cost[side] / wins[side] if wins[side] else None) for side in ("t", "c")},
         "meanTaskCost": {side: (sum(v) / len(v) if v else None) for side, v in task_means.items()},
+        "meanAttemptCost": {side: (cost[side] / priced[side] if priced[side] else None) for side in cost},
     }
     if any(not finite_number(value) for value in cost.values()) or any(not finite_number(value) or abs(value) > 700 for value in logs):
         out["status"] = "NO_VERDICT"
@@ -729,14 +732,22 @@ def h3_verdict(p: dict, effect: dict, cost: dict) -> tuple:
         return "NO_VERDICT", cost.get("reason", "cost data incomplete")
     target = a["h3MinEffect"]
     if effect["lower"] > 0 and effect["delta"] >= target:
+        off_rate = effect["controlRate"]
+        if off_rate == 0:
+            on, off = cost["meanAttemptCost"]["t"], cost["meanAttemptCost"]["c"]
+            if on is None or off is None:
+                return "EXTRACT", "success gain shown, cost per attempt unmeasured"
+            ceiling = a["h3MaxIncrementalCostFactor"] * off
+            if on <= ceiling:
+                return "RE_ENABLE", f"no control successes; mean on attempt {on:.3f} $ <= {ceiling:.3f} $"
+            return "EXTRACT", f"no control successes; mean on attempt {on:.3f} $ > {ceiling:.3f} $"
         on, off = cost["meanTaskCost"]["t"], cost["meanTaskCost"]["c"]
-        if cost["status"] != "OK" or on is None or off is None:
+        if on is None or off is None:
             return "EXTRACT", "success gain shown, cost unmeasured"
         if on <= off:
             return "RE_ENABLE", "success gain at no extra cost"
-        off_rate = effect["controlRate"]
         incremental = (on - off) / effect["delta"]
-        ceiling = a["h3MaxIncrementalCostFactor"] * off / off_rate if off_rate > 0 else math.inf
+        ceiling = a["h3MaxIncrementalCostFactor"] * off / off_rate
         if incremental <= ceiling:
             return "RE_ENABLE", f"incremental {incremental:.3f} $ per extra success <= {ceiling:.3f} $"
         return "EXTRACT", f"incremental {incremental:.3f} $ per extra success > {ceiling:.3f} $"
@@ -746,8 +757,8 @@ def h3_verdict(p: dict, effect: dict, cost: dict) -> tuple:
 
 
 def component_decision(results: list, providers: list) -> str:
-    measured = [r for r in results if r["verdict"] != "NO_VERDICT"]
-    if not measured or any(r["verdict"] == "NO_VERDICT" for r in results) or not set(providers).issubset({r["provider"] for r in measured}):
+    measured = [r for r in results if r["provider"] in providers and r["verdict"] != "NO_VERDICT"]
+    if not measured:
         return "NO_VERDICT"
     if any(r["verdict"] == "RE_ENABLE" for r in measured):
         return "RE_ENABLE"

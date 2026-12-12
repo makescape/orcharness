@@ -220,6 +220,7 @@ pub struct CodexEngine {
     quota_warned: std::collections::HashMap<String, (Option<i64>, i64)>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
     refusal: Option<orcharness_kernel_core::refusal::Refusal>,
+    context_overflow: bool,
     /// The turn timeout, counted from `turn/start` or the last tool result sent back.
     deadline: Option<Instant>,
     /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; zero for an engine bounded by a
@@ -376,6 +377,7 @@ impl CodexEngine {
             rate_limits: None,
             quota_warned: Default::default(),
             refusal: None,
+            context_overflow: false,
             deadline: None,
             activity_window,
             last_activity: None,
@@ -572,6 +574,21 @@ impl CodexEngine {
                 Err(self.refuse_tools(format!(
                     "Codex called a tool forbidden during the web search: {tool}"
                 )))
+            }
+            Message::Request { id, method, .. }
+                if self.pending_call.is_some()
+                    && matches!(
+                        method.as_str(),
+                        "item/tool/call" | "item/tool/requestUserInput"
+                    ) =>
+            {
+                let result = if method == "item/tool/call" {
+                    dynamic_response(false, "Another request is still waiting for a response.")
+                } else {
+                    json!({ "answers": {} })
+                };
+                self.server.respond(&id, result).map_err(err)?;
+                Ok(None)
             }
             Message::Request { id, method, params } if method == "item/tool/requestUserInput" => {
                 let questions = params["questions"].as_array().and_then(|items| {
@@ -812,11 +829,13 @@ impl CodexEngine {
                             return Err(EngineError("Codex turn interrupted".into()))
                         }
                         _ => {
+                            let error = &turn["error"];
+                            self.context_overflow = crate::refusal::context_overflow(error);
+                            self.refusal = (!self.context_overflow)
+                                .then(|| crate::refusal::classify(error, self.rate_limits.as_ref()))
+                                .flatten();
                             let detail =
                                 turn.get("error").map(Value::to_string).unwrap_or_default();
-                            self.refusal = turn.get("error").and_then(|error| {
-                                crate::refusal::classify(error, self.rate_limits.as_ref())
-                            });
                             return Err(EngineError(format!("Codex turn failed {detail}")));
                         }
                     }
@@ -1151,7 +1170,14 @@ impl Engine for CodexEngine {
     }
 
     fn exited(&mut self) -> Option<orcharness_kernel_core::engine::EngineExit> {
-        self.server.exit()
+        self.server.exit().or_else(|| {
+            self.context_overflow.then(|| {
+                orcharness_kernel_core::engine::EngineExit::stopped(
+                    "Codex context window exceeded",
+                    true,
+                )
+            })
+        })
     }
 
     fn abandon_turn(&mut self, _reason: &str) {
@@ -1274,6 +1300,10 @@ impl Engine for CodexEngine {
             ));
         }
         self.turn_completed = false;
+        if self.context_overflow {
+            self.reset_context()?;
+            self.context_overflow = false;
+        }
         self.refusal = None;
         self.structured_reply = None;
         let images = std::mem::take(&mut self.images);

@@ -80,6 +80,153 @@ const FAKE_VARS: &[&str] = &[
 // The fake is configured through process env vars: run these tests one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn harness(fake: &Fake) -> Harness {
+    Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+#[test]
+fn overlapping_codex_tool_calls_both_receive_answers() {
+    use orcharness_kernel_core::engine::{Engine, EngineStep, ToolResult};
+    use serde_json::json;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "parallel_tools")]) else {
+        return;
+    };
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Do it").unwrap();
+    let first = loop {
+        match engine.next(None).unwrap() {
+            EngineStep::UseTool { id, .. } => break id,
+            EngineStep::Done => panic!("missing first request"),
+            _ => {}
+        }
+    };
+    assert_eq!(first, "first");
+    // Let the server's second request reach the adapter before answering the first.
+    assert!(matches!(
+        engine.next(None).unwrap(),
+        EngineStep::Delta { .. }
+    ));
+    let mut answer = Some(ToolResult::Completed {
+        id: first,
+        output: json!({"status": "ok", "stdout": "1"}),
+        images: Vec::new(),
+    });
+    while !matches!(engine.next(answer.take()).unwrap(), EngineStep::Done) {}
+    let log = fake.log();
+    assert!(log.iter().any(|e| e["first"] == true));
+    assert!(log.iter().any(|e| e["second"] == false));
+}
+
+#[test]
+fn a_stdout_banner_does_not_close_the_app_server() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stdout_banner")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-banner", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Do it", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+}
+
+#[test]
+fn a_provider_timeout_without_error_info_is_retried() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "timeout_once")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-timeout", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Do it", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+    let events = harness.journal().events("codex-timeout", 0, 1000).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "runtime.turn_continued" && e.payload["cause"] == "connection"));
+}
+
+#[test]
+fn context_overflow_puts_the_next_codex_turn_on_a_new_thread() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "overflow_once")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "codex-overflow", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert!(harness
+        .run_turn(&mut task, "Do it", &mut engine)
+        .unwrap_err()
+        .to_string()
+        .contains("context window full"));
+    let first = engine.thread_id().unwrap().to_owned();
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Try again", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+    assert_ne!(engine.thread_id(), Some(first.as_str()));
+}
+
+#[test]
+fn each_codex_plan_update_from_the_current_turn_is_journaled() {
+    use serde_json::json;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "checklist")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-todo", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Plan the work", &mut engine)
+        .unwrap();
+    let events = harness.journal().events("codex-todo", 0, 1000).unwrap();
+    let todos: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "engine.codex.todo")
+        .map(|e| &e.payload["todos"])
+        .collect();
+    assert_eq!(
+        todos,
+        [
+            &json!([{"activeForm": "Read logs", "content": "Read logs", "status": "pending"}, {"activeForm": "Check retries", "content": "Check retries", "status": "in_progress"}]),
+            &json!([{"activeForm": "Read logs", "content": "Read logs", "status": "completed"}, {"activeForm": "Check retries", "content": "Check retries", "status": "completed"}]),
+        ]
+    );
+}
+
 #[test]
 fn steering_sends_text_to_the_same_codex_thread_and_turn() {
     use orcharness_kernel_core::engine::{Engine, EngineStep, SteeringResult};

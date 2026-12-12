@@ -43,8 +43,12 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         auth_failed: false,
         cli_renewal_failed: None,
         model: None,
+        catalog_models: BTreeMap::new(),
+        foreground_model: None,
+        last_model_mismatch: None,
         requests: HashSet::new(),
         turn_tokens: None,
+        steering_usage: Vec::new(),
         request_usage: BTreeMap::new(),
         streaming_request: None,
         plan_preview: None,
@@ -65,6 +69,138 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         input: Default::default(),
         account,
     })
+}
+
+#[test]
+fn overlapping_claude_tool_calls_both_receive_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "parallel_tools") else {
+        return;
+    };
+    engine.start_turn("Do it").unwrap();
+    let first = loop {
+        match engine.next(None).unwrap() {
+            EngineStep::UseTool { id, .. } => break id,
+            EngineStep::Done => panic!("missing first request"),
+            _ => {}
+        }
+    };
+    assert_eq!(first, "mcp-41");
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Say { text } if text == "Waiting" => break,
+            EngineStep::UseTool { .. } | EngineStep::Done => {
+                panic!("the pending call was replaced")
+            }
+            _ => {}
+        }
+    }
+    let mut answer = Some(ToolResult::Completed {
+        id: first,
+        output: json!({"status": "ok", "stdout": "1"}),
+        images: Vec::new(),
+    });
+    while !matches!(engine.next(answer.take()).unwrap(), EngineStep::Done) {}
+    let log = std::fs::read_to_string(dir.path().join("fake.log")).unwrap();
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(entries.iter().any(|e| e["first"] == false));
+    assert!(entries.iter().any(|e| e["second"] == true));
+}
+
+#[test]
+fn an_overloaded_result_after_steering_keeps_its_refusal_and_reports_the_undelivered_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "steer_overloaded") else {
+        return;
+    };
+    engine.start_turn("Opening prompt").unwrap();
+    // The fake emits the SDK's frames directly, so no SDK process or provider is needed.
+    engine.config.sdk_bridge = Some(dir.path().join("fake-sdk"));
+    assert_eq!(engine.steer("Focus on the tests."), SteeringResult::Steered);
+    let mut undelivered = false;
+    let mut reported = false;
+    let error = loop {
+        match engine.next(None) {
+            Ok(EngineStep::Event { kind, .. }) if kind == "claude.steering_undelivered" => {
+                undelivered = true
+            }
+            Ok(EngineStep::Usage(tokens)) if tokens.iter().any(|u| u.output == 4) => {
+                reported = true
+            }
+            Ok(EngineStep::Done) => panic!("missing overloaded result"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(
+        engine.refusal(),
+        Some(orcharness_kernel_core::refusal::Refusal::Overloaded)
+    );
+    assert!(error.0.contains("Overloaded"), "{error}");
+    assert!(undelivered && reported);
+    assert!(engine.exited().is_none());
+}
+
+#[test]
+fn a_steer_run_in_a_second_provider_turn_reports_both_turns_cumulatively() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "steer_queued") else {
+        return;
+    };
+    engine.start_turn("Opening prompt").unwrap();
+    engine.config.sdk_bridge = Some(dir.path().join("fake-sdk"));
+    assert_eq!(engine.steer("Focus on the tests."), SteeringResult::Steered);
+    let mut reports = Vec::new();
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Usage(tokens) => {
+                reports.push(tokens.iter().fold((0, 0), |(cache, output), u| {
+                    (cache + u.cache_read, output + u.output)
+                }));
+            }
+            EngineStep::Done => break,
+            _ => {}
+        }
+    }
+    assert_eq!(reports, [(2_000_000, 4), (2_060_000, 7)]);
+    let receipt = engine.stop_with_usage("late Stop");
+    assert!(receipt.complete);
+    assert_eq!(
+        receipt.report.iter().map(|u| u.cache_read).sum::<u64>(),
+        2_060_000
+    );
+}
+
+#[test]
+fn a_late_init_cannot_replace_or_clear_the_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.session_id = Some("reserved".into());
+    for session in [json!("reserved"), json!("different"), Value::Null] {
+        engine
+            .handle(
+                json!({
+                    "type": "system", "subtype": "init", "session_id": session, "tools": [TOOL_ID]
+                }),
+                false,
+            )
+            .unwrap();
+        assert_eq!(engine.runtime_session().as_deref(), Some("reserved"));
+    }
+    assert_eq!(
+        engine
+            .steps
+            .iter()
+            .filter(|s| matches!(s,
+        EngineStep::Event { kind, .. } if kind == "claude.init"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -181,6 +317,34 @@ fn a_stopped_turn_reports_the_output_its_requests_announced() {
         .map(|u| u.output)
         .sum();
     assert_eq!(after, 55);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_is_bounded_even_when_the_bridge_wont_read_the_abort_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "read line; exec sleep 2"])
+        .env("ORCHARNESS_KERNEL_SDK_BRIDGE", "1");
+    engine.process = Some(ClaudeProcess::spawn(command).unwrap());
+    engine.config.request_timeout = Duration::from_millis(100);
+    engine.start_turn("Review").unwrap();
+    engine.pending_call = Some(PendingCall::Tool {
+        request_id: json!("x".repeat(1 << 20)),
+        rpc_id: json!(42),
+    });
+    let started = Instant::now();
+    let receipt = engine.stop_with_usage("Stop");
+    assert!(!receipt.complete);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -434,7 +598,7 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
         &Default::default(),
         || Some(shipped.clone()),
     );
-    let error = launched.err().expect("both bridges end at once").0 .0;
+    let error = launched.err().expect("both bridges end at once").error.0;
     assert!(error.starts_with(BRIDGE_ENDED), "{error}");
     assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
     // The refusal of the chosen bridge holds its stderr, the key in it masked already
@@ -448,14 +612,48 @@ fn a_bridge_that_ends_before_initialize_falls_back_once_to_the_shipped_one() {
     )
     .err()
     .unwrap()
-    .0
-     .0;
+    .error
+    .0;
     assert!(refused.contains("unknown option"), "{refused}");
     assert!(!refused.contains(FAKE_KEY), "{refused}");
     let note = fallback_note(config.sdk_bridge.as_ref().unwrap(), &refused, &shipped);
     assert!(!note.contains(FAKE_KEY), "{note}");
     assert!(!note.contains("unknown option"), "{note}");
     assert!(note.contains(BRIDGE_ENDED), "{note}");
+}
+
+#[test]
+fn a_transient_spawn_failure_retries_the_same_native_claude_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    engine.process = None;
+    engine.config.persist_session = true;
+    engine.cwd = Some(dir.path().to_path_buf());
+    engine.native.notes = Some(Some("Original instructions".into()));
+    let mut attempts = Vec::new();
+    engine
+        .restore_with("S1", |config, _, _, _| {
+            attempts.push(config.resume_session.clone());
+            assert_eq!(
+                config.extra_instructions.as_deref(),
+                Some("Original instructions")
+            );
+            let command = if attempts.len() == 1 {
+                Command::new(dir.path().join("unavailable"))
+            } else {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "read line; exec sleep 5"]);
+                command
+            };
+            let process = ClaudeProcess::spawn(command).map_err(LaunchFailure::spawn)?;
+            Ok((process, json!({})))
+        })
+        .unwrap();
+    assert_eq!(attempts, [Some("S1".to_owned()), Some("S1".to_owned())]);
+    assert_eq!(engine.runtime_session().as_deref(), Some("S1"));
+    assert!(engine.native.pending_note && engine.process.is_some());
 }
 
 /// A provider key as a bridge might print it on stderr.
@@ -468,7 +666,6 @@ const FAKE_KEY: &str = "sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE";
 #[cfg(unix)]
 #[test]
 fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
-    let dir = tempfile::tempdir().unwrap();
     let initialize = |process: &mut ClaudeProcess| {
         process
             .control_watched(
@@ -479,18 +676,16 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
             )
             .unwrap_err()
     };
-    let closed_input = dir.path().join("closed");
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(format!(
-        "exec 0<&-; : > '{}'; exec sleep 10",
-        closed_input.display()
-    ));
+    command.args([
+        "-c",
+        r#"exec 0<&-; printf '%s\n' '{"stdinClosed":true}'; exec sleep 60"#,
+    ]);
     let mut process = ClaudeProcess::spawn(command).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !closed_input.exists() {
-        assert!(Instant::now() < deadline, "input never closed");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert_eq!(
+        process.next(Duration::from_secs(10)).unwrap(),
+        Some(json!({"stdinClosed":true}))
+    );
     let error = initialize(&mut process);
     assert!(
         matches!(&error, StreamError::Write(e) if e.kind() == std::io::ErrorKind::BrokenPipe),

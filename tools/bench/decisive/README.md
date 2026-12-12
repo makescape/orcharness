@@ -50,6 +50,8 @@ The three H3 outcomes map to the owner's options for the frozen layer: **RE_ENAB
 default for that provider), **EXTRACT** (move it to a separate crate, frozen, out of the default build), **DELETE**
 (remove it). The 2× incremental-cost ceiling values one extra solved task at twice the average cost of a solved
 task; it is a judgment the owner may change, but only before the first model call.
+When the off arm has zero successes, its cost per success is undefined. For those comparisons,
+the mean cost per valid on attempt must be at most twice the mean cost per valid off attempt.
 
 Primary endpoints, one per family, no multiplicity correction claimed beyond that: H1 and H2 on the **pooled**
 scope (all corpora both arms ran, each task weighted equally) per provider; H3 per component. Per-corpus rows are

@@ -213,6 +213,33 @@ def run_turn(thread_id, turn_id, prompt):
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     mode = os.environ.get("FAKE_TURN", "tool")
+    if mode == "checklist":
+        for update in [
+            {"threadId": thread_id, "turnId": "old-turn", "explanation": None,
+             "plan": [{"step": "Stale", "status": "inProgress"}]},
+            {"threadId": thread_id, "turnId": turn_id, "explanation": "Start",
+             "plan": [{"step": "Read logs", "status": "pending"}, {"step": "Check retries", "status": "inProgress"}]},
+            {"threadId": thread_id, "turnId": turn_id, "explanation": None,
+             "plan": [{"step": "Read logs", "status": "completed"}, {"step": "Check retries", "status": "completed"}]},
+        ]:
+            send({"method": "turn/plan/updated", "params": update})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
+    if mode == "parallel_tools":
+        context = {"threadId": thread_id, "turnId": turn_id}
+        for call in ("first", "second"):
+            waiting[call] = [threading.Event(), None]
+            send({"id": call, "method": "item/tool/call", "params": {
+                **context, "callId": call, "tool": "run_code", "arguments": {"code": "print(1)"}}})
+        send({"method": "item/agentMessage/delta", "params": {**context, "delta": "Waiting"}})
+        for call in ("first", "second"):
+            if not waiting[call][0].wait(10):
+                raise SystemExit(f"no answer to {call}")
+            log({call: waiting.pop(call)[1]["result"]["success"]})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if mode == "structured":
         context = {"threadId": thread_id, "turnId": turn_id}
         send({"method": "item/agentMessage/delta", "params": {
@@ -336,8 +363,12 @@ def run_turn(thread_id, turn_id, prompt):
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
-    if mode == "fail_once" and turns_started == 1:
-        error = {"message": "stream ended before the response completed", "codexErrorInfo": "other"}
+    if mode in ("fail_once", "timeout_once", "overflow_once") and turns_started == 1:
+        error = {
+            "fail_once": {"message": "stream ended before the response completed", "codexErrorInfo": "other"},
+            "timeout_once": {"message": "request timed out"},
+            "overflow_once": {"message": "context window full", "codexErrorInfo": "contextWindowExceeded"},
+        }[mode]
         send({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id,
               "willRetry": False, "error": error}})
         send({"method": "turn/completed", "params": {"threadId": thread_id,
@@ -438,6 +469,8 @@ def main():
     if sys.argv[1:3] == ["debug", "models"]:
         debug_models()
         return
+    if os.environ.get("FAKE_TURN") == "stdout_banner":
+        print("Update available" + "x" * 250 + "TRUNCATED", flush=True)
     log({"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME")})
     if os.environ.get("FAKE_LIFETIME"):
         threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()

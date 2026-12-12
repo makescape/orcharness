@@ -32,6 +32,41 @@ pub(crate) fn historical(text: &str) -> String {
 }
 
 #[test]
+fn live_engine_guidance_keeps_the_revised_matrix_delegate_and_digit_rule() {
+    let capabilities = Capabilities {
+        agents: true,
+        workers: true,
+        agent_engines: &["codex", "claude"],
+        ..Capabilities::from_flags(&Flags::default())
+    };
+    let instructions = capabilities.instructions();
+    for old in [
+        "State the observable signal",
+        "for an audit",
+        "under 60 words",
+    ] {
+        assert!(!instructions.contains(old), "{old}");
+    }
+    assert!(instructions.contains("Choose the smallest justified orchestration"));
+    let digits = instructions
+        .split_once(
+            "When code you write must read, compare or print integers of any size from text",
+        )
+        .unwrap()
+        .1;
+    assert!(digits.contains("by default Python raises `ValueError`"));
+    assert!(digits.contains("a 5000-digit number"));
+    let delegate = capabilities
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name == "delegate")
+        .unwrap();
+    let schema = delegate.input_schema.to_string();
+    assert!(schema.contains("The whole task, kept short"));
+    assert!(!schema.contains("under 60 words"));
+}
+
+#[test]
 fn the_engines_get_the_tools_they_always_got() {
     let off = Capabilities {
         // orcharness.grep is on by default since 09/12/2026; the snapshot predates it.

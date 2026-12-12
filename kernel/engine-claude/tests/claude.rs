@@ -112,6 +112,49 @@ impl Fake {
 // The fake is configured through process env vars: run these tests one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[test]
+fn the_model_that_replied_is_journaled_and_a_catalog_mismatch_is_shown_once() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "reported_model")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-model-ran", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    for prompt in ["First", "Second"] {
+        harness.run_turn(&mut task, prompt, &mut engine).unwrap();
+    }
+    let events = harness
+        .journal()
+        .events("claude-model-ran", 0, 1000)
+        .unwrap();
+    let models: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "engine.claude.model_ran")
+        .collect();
+    assert_eq!(models.len(), 2);
+    for model in &models {
+        assert_eq!(model.payload["engine"], "claude");
+        assert_eq!(model.payload["model"], "claude-sonnet-5-5");
+        assert_eq!(model.payload["advertised"], "claude-opus-5-5");
+        assert_eq!(model.payload["source"], "usage");
+        assert!(model.payload["requested"].is_null());
+    }
+    assert_eq!(models[0].payload["notice"], true);
+    assert_eq!(models[1].payload["notice"], false);
+    let path =
+        orcharness_kernel_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
+    let transcript = std::fs::read_to_string(path).unwrap();
+    assert_eq!(transcript.matches("engine.model_mismatch").count(), 1);
+}
+
 fn repo(dir: &Path) -> PathBuf {
     let repo = dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -886,8 +929,7 @@ fn a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked() {
     assert_eq!(launches(&fake), 1, "the turn runs on that process");
     assert_eq!(prompts(&fake).len(), 1);
 
-    // Named: the first fake left `FAKE_SIGNED_IN=1` in this process's environment.
-    let Some(signed_out) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+    let Some(signed_out) = Fake::new(&[]) else {
         return;
     };
     let plain = ClaudeEngine::connect(signed_out.config.clone(), Duration::from_secs(20))
@@ -2834,6 +2876,44 @@ fn a_stopped_turn_is_drained_until_its_own_result_and_the_next_prompt_follows() 
 #[test]
 fn a_stopped_turn_is_drained_until_its_own_result_through_the_sdk_bridge() {
     a_stopped_turn_is_drained_until_its_own_result(true);
+}
+
+#[test]
+fn a_cancelled_queued_prompt_needs_no_result_before_the_next_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "queue_prompt")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config.request_timeout = Duration::from_secs(5);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-queued", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine.start_turn("Do not run").unwrap();
+    let at = std::time::Instant::now();
+    assert!(!engine.stop_with_usage("Stop").complete);
+    assert!(
+        at.elapsed() < fake.config.request_timeout,
+        "{:?}",
+        at.elapsed()
+    );
+    assert!(fake.entry("queued_interrupt")["cancel"] == true);
+    assert!(engine.exited().is_none());
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Now run", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
 }
 
 /// A stopped turn whose result never comes is not waited for past the request timeout:

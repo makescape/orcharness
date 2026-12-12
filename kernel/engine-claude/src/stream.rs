@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ const STDERR_TAIL: usize = 8 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// How long an end of stream waits for the last stderr lines, read by another thread.
 const STDERR_SETTLE: Duration = Duration::from_millis(200);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -55,10 +56,25 @@ enum Incoming {
     Closed(String),
 }
 
+fn keep_diagnostic(tail: &Mutex<String>, text: &str) {
+    if let Ok(mut tail) = tail.lock() {
+        tail.push_str(text);
+        if tail.len() > STDERR_TAIL {
+            let cut = tail.len() - STDERR_TAIL;
+            let cut = (cut..tail.len())
+                .find(|i| tail.is_char_boundary(*i))
+                .unwrap_or(0);
+            tail.drain(..cut);
+        }
+    }
+}
+
+type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
+
 pub struct ClaudeProcess {
     tree: bool,
     child: Child,
-    stdin: ChildStdin,
+    input: mpsc::SyncSender<WriteRequest>,
     incoming: Receiver<Incoming>,
     queued: VecDeque<Value>,
     stderr: Arc<Mutex<String>>,
@@ -177,7 +193,17 @@ impl ClaudeProcess {
         } else {
             StreamError::Spawn
         })?;
-        let stdin = child.stdin.take().expect("stdin piped");
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        let (input, writes) = mpsc::sync_channel::<WriteRequest>(1);
+        std::thread::spawn(move || {
+            while let Ok((line, acknowledgement)) = writes.recv() {
+                let result = stdin.write_all(&line).and_then(|_| stdin.flush());
+                let failed = result.is_err();
+                if acknowledgement.send(result).is_err() || failed {
+                    return;
+                }
+            }
+        });
         let stdout = child.stdout.take().expect("stdout piped");
         let mut stderr_pipe = child.stderr.take().expect("stderr piped");
 
@@ -187,53 +213,57 @@ impl ClaudeProcess {
         let done = Arc::clone(&stderr_done);
         let mut masker = Masker::new(secrets.clone());
         std::thread::spawn(move || {
-            let push = |bytes: Vec<u8>| {
-                if let Ok(mut tail) = tail.lock() {
-                    tail.push_str(&String::from_utf8_lossy(&bytes));
-                    if tail.len() > STDERR_TAIL {
-                        let cut = tail.len() - STDERR_TAIL;
-                        let cut = (cut..tail.len())
-                            .find(|i| tail.is_char_boundary(*i))
-                            .unwrap_or(0);
-                        tail.drain(..cut);
-                    }
-                }
-            };
             let mut buffer = [0u8; 4096];
             while let Ok(n) = stderr_pipe.read(&mut buffer) {
                 if n == 0 {
                     break;
                 }
                 // Masked before it is kept, and so before the tail is cut.
-                push(masker.feed(&buffer[..n]));
+                keep_diagnostic(&tail, &String::from_utf8_lossy(&masker.feed(&buffer[..n])));
             }
-            push(masker.finish());
+            keep_diagnostic(&tail, &String::from_utf8_lossy(&masker.finish()));
             done.store(true, Ordering::Release);
         });
 
         let (sender, incoming) = mpsc::channel();
+        let tail = Arc::clone(&stderr);
+        let masker = Masker::new(secrets.clone());
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut line = Vec::new();
             loop {
                 line.clear();
-                let closed = match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+                let closed = match reader
+                    .by_ref()
+                    .take(MAX_LINE as u64)
+                    .read_until(b'\n', &mut line)
+                {
                     Ok(0) => Some("end of stream".to_owned()),
-                    Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
+                    Ok(_) if !line.ends_with(b"\n") && line.len() >= MAX_LINE => {
                         Some("line longer than 64 MiB".to_owned())
                     }
-                    Ok(_) if line.trim().is_empty() => None,
-                    Ok(_) => match serde_json::from_str::<Value>(line.trim_end()) {
+                    Ok(_) if line.iter().all(u8::is_ascii_whitespace) => None,
+                    Ok(_) => match serde_json::from_slice::<Value>(&line) {
                         Ok(value) => {
                             if sender.send(Incoming::Line(value)).is_err() {
                                 return;
                             }
                             None
                         }
-                        Err(_) => Some(format!(
-                            "invalid JSON line: {}",
-                            line.chars().take(200).collect::<String>()
-                        )),
+                        Err(_) => {
+                            let masked = masker.mask(std::mem::take(&mut line));
+                            let text = orcharness_kernel_core::engine_exit::masked_tail(
+                                &String::from_utf8_lossy(&masked),
+                                &[],
+                            );
+                            let notice = format!(
+                                "[orcharness] Claude skipped a non-JSON stdout line: {}",
+                                text.chars().take(200).collect::<String>()
+                            );
+                            eprintln!("{notice}");
+                            keep_diagnostic(&tail, &format!("{notice}\n"));
+                            None
+                        }
                     },
                     Err(error) => Some(error.to_string()),
                 };
@@ -246,7 +276,7 @@ impl ClaudeProcess {
         Ok(Self {
             tree,
             child,
-            stdin,
+            input,
             incoming,
             queued: VecDeque::new(),
             stderr,
@@ -262,10 +292,14 @@ impl ClaudeProcess {
     /// The stderr tail once its reader has caught up, waiting at most [`STDERR_SETTLE`]:
     /// stdout and stderr are read by two threads, and the end of stdout can arrive before
     /// the last stderr lines (a bridge's fatal diagnostic).
-    fn settled_stderr_tail(&self) -> String {
-        let deadline = Instant::now() + STDERR_SETTLE;
-        while !self.stderr_done.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+    fn settled_stderr_tail(&self, until: Instant) -> String {
+        let deadline = (Instant::now() + STDERR_SETTLE).min(until);
+        while !self.stderr_done.load(Ordering::Acquire) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(5)));
         }
         self.stderr_tail()
     }
@@ -304,41 +338,42 @@ impl ClaudeProcess {
         &mut self,
         limit: Duration,
     ) -> Option<orcharness_kernel_core::engine::EngineExit> {
-        // Only the Unix branch below may learn more about the process.
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut ended = self.reaped || exited_unreaped(&mut self.child);
+        let until = Instant::now() + limit;
+        let ended = self.reaped || exited_unreaped(&mut self.child);
+        if !ended && self.closed.is_none() {
+            return None;
+        }
+        let ended = ended
+            || wait_unreaped(
+                &mut self.child,
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(SHUTDOWN_GRACE),
+            );
         #[cfg(unix)]
         if self.tree && !self.reaped {
-            if !ended && self.closed.is_none() {
-                // Running, its stream open: nothing to learn yet, and nothing below may collect
-                // it (it could end in between, and be collected before its group is ended).
-                return None;
-            }
-            // About to be collected below (or killed then collected, once its stream closed):
-            // its group goes first, while that id is still its own, so no Claude Code outlives it.
-            if !ended {
-                ended = wait_unreaped(&mut self.child, limit.min(SHUTDOWN_GRACE));
-            }
+            // End the group before collecting its leader, while that id is still its own.
             kill_group(&self.child);
         }
-        let stderr = if ended || self.closed.is_some() {
-            self.settled_stderr_tail()
-        } else {
-            self.stderr_tail()
-        };
-        let exit = orcharness_kernel_core::engine::EngineExit::of_child(
-            &mut self.child,
-            self.closed.as_deref(),
-            &stderr,
-        );
+        if !ended {
+            // The stream has closed and the child used up its grace period.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let stderr = self.settled_stderr_tail(until);
+        let mut exit =
+            orcharness_kernel_core::engine::EngineExit::of_child(&mut self.child, None, &stderr);
+        if let (Some(exit), Some(reason)) = (&mut exit, &self.closed) {
+            exit.reason = orcharness_kernel_core::engine::EngineExit::stopped(reason, false).reason;
+        }
         self.reaped |= exit.is_some();
         exit
     }
 
-    fn closed_error(&self, reason: &str) -> StreamError {
+    fn closed_error(&self, reason: &str, until: Instant) -> StreamError {
         // Short and redacted, as the exit's own tail.
         let tail =
-            orcharness_kernel_core::engine_exit::masked_tail(&self.settled_stderr_tail(), &[]);
+            orcharness_kernel_core::engine_exit::masked_tail(&self.settled_stderr_tail(until), &[]);
         StreamError::Closed(if tail.is_empty() {
             reason.to_owned()
         } else {
@@ -347,87 +382,89 @@ impl ClaudeProcess {
     }
 
     pub fn send(&mut self, message: &Value) -> Result<(), StreamError> {
-        if let Some(reason) = &self.closed {
-            return Err(self.closed_error(&reason.clone()));
-        }
-        let mut line = json_line(message).into_bytes();
-        line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .and_then(|_| self.stdin.flush())
-            .map_err(StreamError::Write)
+        self.send_before(message, Instant::now() + WRITE_TIMEOUT)
     }
 
-    /// [`Self::send`] that never blocks past `deadline`: `false` when the child did not take
-    /// the whole line by then. A line left half written would corrupt the stream, so the
-    /// stream is then closed: every later send fails and the engine stops the process.
+    pub(crate) fn send_before(
+        &mut self,
+        message: &Value,
+        deadline: Instant,
+    ) -> Result<(), StreamError> {
+        if self.send_until(message, deadline)? {
+            Ok(())
+        } else {
+            Err(StreamError::Closed(
+                "writing to Claude Code timed out".into(),
+            ))
+        }
+    }
+
+    /// The caller can give up on the writer at its deadline. After that the input is no
+    /// longer usable: the line may have been partly sent, or still be in the writer's queue.
     pub(crate) fn send_until(
         &mut self,
         message: &Value,
         deadline: Instant,
     ) -> Result<bool, StreamError> {
         if let Some(reason) = &self.closed {
-            return Err(self.closed_error(&reason.clone()));
+            return Err(self.closed_error(reason, deadline));
         }
         let mut line = json_line(message).into_bytes();
         line.push(b'\n');
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let fd = self.stdin.as_raw_fd();
-            // SAFETY: `fd` is this child's stdin, open for the life of `self`.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
-                return self.send(message).map(|()| true);
-            }
-            let mut written = 0;
-            let sent = loop {
-                // SAFETY: the slice is valid for its length.
-                let n = unsafe {
-                    libc::write(fd, line[written..].as_ptr().cast(), line.len() - written)
-                };
-                if n > 0 {
-                    written += n as usize;
-                    if written == line.len() {
-                        break Ok(true);
-                    }
-                    continue;
-                }
-                let error = std::io::Error::last_os_error();
-                if n < 0 && error.kind() != std::io::ErrorKind::WouldBlock {
-                    break Err(StreamError::Write(error));
-                }
-                if Instant::now() >= deadline {
-                    break Ok(false);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            // SAFETY: as above; the flags read before are put back.
-            unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
-            if !matches!(sent, Ok(true)) && written > 0 {
-                self.closed = Some("writing to Claude Code cut off".into());
-            }
-            sent
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
         }
-        #[cfg(not(unix))]
-        {
-            // No non-blocking pipe write on Windows here: the write may block, as before.
-            let _ = deadline;
-            self.send(message).map(|()| true)
+        let (answer, received) = mpsc::channel();
+        self.input
+            .try_send((line, answer))
+            .map_err(|_| StreamError::Write(std::io::ErrorKind::BrokenPipe.into()))?;
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result.map(|()| true).map_err(StreamError::Write),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(StreamError::Write(std::io::ErrorKind::BrokenPipe.into()))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.closed = Some("writing to Claude Code timed out".into());
+                Ok(false)
+            }
         }
     }
 
     pub fn respond(&mut self, request_id: &Value, response: Value) -> Result<(), StreamError> {
-        self.send(&json!({ "type": "control_response", "response": {
+        self.respond_before(request_id, response, Instant::now() + WRITE_TIMEOUT)
+    }
+
+    pub(crate) fn respond_before(
+        &mut self,
+        request_id: &Value,
+        response: Value,
+        deadline: Instant,
+    ) -> Result<(), StreamError> {
+        self.send_before(
+            &json!({ "type": "control_response", "response": {
             "subtype": "success", "request_id": request_id, "response": response,
-        } }))
+        } }),
+            deadline,
+        )
     }
 
     pub fn respond_error(&mut self, request_id: &Value, error: &str) -> Result<(), StreamError> {
-        self.send(&json!({ "type": "control_response", "response": {
+        self.respond_error_before(request_id, error, Instant::now() + WRITE_TIMEOUT)
+    }
+
+    pub(crate) fn respond_error_before(
+        &mut self,
+        request_id: &Value,
+        error: &str,
+        deadline: Instant,
+    ) -> Result<(), StreamError> {
+        self.send_before(
+            &json!({ "type": "control_response", "response": {
             "subtype": "error", "request_id": request_id, "error": error,
-        } }))
+        } }),
+            deadline,
+        )
     }
 
     /// Sends a control request and waits for its response; everything else
@@ -479,11 +516,11 @@ impl ClaudeProcess {
                 Ok(Incoming::Line(message)) => message,
                 Ok(Incoming::Closed(reason)) => {
                     self.closed = Some(reason.clone());
-                    return Err(self.closed_error(&reason));
+                    return Err(self.closed_error(&reason, deadline));
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(self.closed_error("reader stopped"))
+                    return Err(self.closed_error("reader stopped", deadline))
                 }
             };
             if message["type"] == "control_response" && message["response"]["request_id"] == id {
@@ -508,20 +545,23 @@ impl ClaudeProcess {
 
     /// Next message; `Ok(None)` on timeout.
     pub fn next(&mut self, timeout: Duration) -> Result<Option<Value>, StreamError> {
+        let deadline = Instant::now() + timeout;
         if let Some(message) = self.next_queued() {
             return Ok(Some(message));
         }
         if let Some(reason) = &self.closed {
-            return Err(self.closed_error(&reason.clone()));
+            return Err(self.closed_error(reason, deadline));
         }
         match self.incoming.recv_timeout(timeout) {
             Ok(Incoming::Line(message)) => Ok(Some(message)),
             Ok(Incoming::Closed(reason)) => {
                 self.closed = Some(reason.clone());
-                Err(self.closed_error(&reason))
+                Err(self.closed_error(&reason, deadline))
             }
             Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(self.closed_error("reader stopped")),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(self.closed_error("reader stopped", deadline))
+            }
         }
     }
 
@@ -541,11 +581,17 @@ impl Drop for ClaudeProcess {
     fn drop(&mut self) {
         // A collected bridge already had its group ended (`exit`): its ids may be anyone's now.
         if self.tree && !self.reaped {
-            // Never blocks: a bridge that stopped reading gets no grace period at all.
+            let deadline = Instant::now() + self.shutdown_grace;
+            let write_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
             if self.closed.is_none()
-                && send_without_blocking(&mut self.stdin, &json!({"type":"shutdown"}))
+                && self
+                    .send_until(&json!({"type":"shutdown"}), write_deadline)
+                    .unwrap_or(false)
             {
-                wait_unreaped(&mut self.child, self.shutdown_grace);
+                wait_unreaped(
+                    &mut self.child,
+                    deadline.saturating_duration_since(Instant::now()),
+                );
             }
             #[cfg(unix)]
             // Always, even once the bridge is gone: its Claude Code, in the same group, can
@@ -577,7 +623,11 @@ fn wait_unreaped(child: &mut Child, limit: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
     }
 }
 
@@ -587,31 +637,6 @@ fn wait_unreaped(child: &mut Child, limit: Duration) -> bool {
 fn kill_group(child: &Child) {
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-}
-
-/// One frame written at once or not at all: `true` once delivered. On Unix the pipe is made
-/// non-blocking first, so a child that stopped reading cannot hold the caller (a short frame is
-/// written whole or refused, never cut). Elsewhere, a plain write.
-fn send_without_blocking(stdin: &mut ChildStdin, message: &Value) -> bool {
-    let mut line = json_line(message).into_bytes();
-    line.push(b'\n');
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = stdin.as_raw_fd();
-        let written = unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return false;
-            }
-            libc::write(fd, line.as_ptr().cast(), line.len())
-        };
-        written == line.len() as isize
-    }
-    #[cfg(not(unix))]
-    {
-        stdin.write_all(&line).and_then(|_| stdin.flush()).is_ok()
     }
 }
 
@@ -812,18 +837,16 @@ mod shutdown_tests {
     /// A bridge that stopped reading, its stdin full: closing cannot block on `shutdown`.
     #[test]
     fn a_bridge_that_stopped_reading_is_killed_at_once() {
-        use std::os::fd::AsRawFd;
         let (_dir, process, pid) = bridge(&format!("{STUBBORN_CHILD}exec sleep 30\n"));
-        let fd = process.stdin.as_raw_fd();
-        unsafe {
-            libc::fcntl(
-                fd,
-                libc::F_SETFL,
-                libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
-            );
-            let chunk = [b'x'; 4096];
-            while libc::write(fd, chunk.as_ptr().cast(), chunk.len()) > 0 {}
-        }
+        let (answer, received) = mpsc::channel();
+        process
+            .input
+            .try_send((vec![b'x'; 4 << 20], answer))
+            .unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ));
         let started = Instant::now();
         drop(process);
         assert!(

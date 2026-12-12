@@ -261,9 +261,26 @@ pub fn parse_providers(bytes: &[u8]) -> Result<Vec<AuthProvider>, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("OpenCode connection list unreadable: {e}"))
 }
 
+/// OpenCode Zen's small free catalog appears before the account is connected.
+/// Those requests failed with "Free usage limit reached" while OpenCode's built-in
+/// tools were denied (#107, OpenCode 2.4.5). Keep kernel permissions and offer Zen
+/// once the agent reports a connection.
+pub fn usable_models(
+    mut models: Vec<orcharness_kernel_core::engine::ModelInfo>,
+    providers: &[AuthProvider],
+) -> Vec<orcharness_kernel_core::engine::ModelInfo> {
+    if !providers
+        .iter()
+        .any(|provider| provider.id == "opencode" && !provider.connections.is_empty())
+    {
+        models.retain(|model| !model.id.starts_with("opencode/"));
+    }
+    models
+}
+
 /// `models --standalone`: one `provider/model` per line, the providers it reaches. Not
 /// `opencode` (OpenCode Zen): its free models refuse every request without a connection
-/// (« Free usage limit reached », measured on 2.2.6 the 08/11/2026), so only a connection
+/// with the built-in tools denied (#107), so only a connection
 /// makes it usable, and `auth list` shows it then.
 pub fn configured_providers(bytes: &[u8]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();

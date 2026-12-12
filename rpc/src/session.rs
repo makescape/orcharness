@@ -262,6 +262,8 @@ pub struct InterruptAgentResult {
 pub struct AgentCapabilities {
     /// The version of Codex's checklist events this host speaks.
     pub codex_checklist_protocol: u32,
+    /// The version of journal events identifying the model that answered a turn.
+    pub model_ran_protocol: u32,
     /// The version of `harness_interrupt_agent` this host speaks.
     pub agent_interrupt_protocol: u32,
 }

@@ -44,6 +44,20 @@ test('a refused frame ends the bridge with an error the host can read', async ()
 // With a live session: Claude Code is the engine's fake CLI (stream-json and the control protocol), behind a
 // wrapper that records its process id and marks that it started.
 const fake = join(import.meta.dir, '../../engine-claude/tests/fake_claude.py')
+
+test('the fake CLI refuses an empty MCP initialize result', async () => {
+  const probe = `
+import runpy, sys
+initialize = runpy.run_path(sys.argv[1])['mcp_initialize']
+initialize.__globals__['mcp'] = lambda _: {
+    'subtype': 'success', 'response': {'mcp_response': {'result': {}}}}
+initialize()
+`
+  const child = Bun.spawn(['python3', '-I', '-c', probe, fake],
+    { env: { ...process.env, FAKE_LOG: '/dev/null' }, stderr: 'pipe' })
+  expect(await child.exited).toBe(3)
+  expect(await new Response(child.stderr).text()).toContain('MCP initialize refused')
+})
 type Fake = { cli: string; log: string; pidFile: string; started: string }
 function fakeCli(): Fake {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'))
@@ -99,6 +113,19 @@ test('a shutdown ends the bridge as soon as its Claude Code session is closed, a
   expect(code).toBe(0)
   expect(performance.now() - started).toBeLessThan(1500)
   expect(alive(pid)).toBe(false)
+}, 15_000)
+
+test('a set_model read with shutdown reaches Claude Code first', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, done } = await bridge(fake)
+  expect(initialized).toBe('success')
+  send({ type: 'control_request', request_id: 'model', request: { subtype: 'set_model', model: 'sonnet' } },
+    { type: 'shutdown' })
+  expect(await child.exited).toBe(0)
+  done()
+  const frames = readFileSync(fake.log, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(frames.find(frame => frame.received?.request?.subtype === 'set_model')
+    ?.received.request.model).toBe('sonnet')
 }, 15_000)
 
 test('Claude Code ending on its own, even cleanly, ends the bridge with an error the host can read', async () => {
@@ -232,4 +259,33 @@ test('a steering frame reaches Claude Code as the next verbatim user message', a
     type: 'user', priority: 'next', client_composed: true,
     message: { role: 'user', content: 'Focus on the tests.' }
   })
+}, 15_000)
+
+test('Stop cancels a queued prompt before it can run', async () => {
+  const fake = fakeCli()
+  const { child, send, initialized, done } = await bridge(fake, { FAKE_TURN: 'queue_prompt' })
+  expect(initialized).toBe('success')
+  const uuid = crypto.randomUUID()
+  send({ type: 'user', uuid, message: { role: 'user', content: 'Do not run' } },
+    { type: 'control_request', request_id: 'stop', request: { subtype: 'interrupt', cancel_queued: true } })
+  const reader = child.stdout.getReader()
+  let seen = ''
+  while (!seen.includes('"request_id":"stop"')) {
+    const { value, done: ended } = await reader.read()
+    if (ended) break
+    seen += new TextDecoder().decode(value)
+  }
+  send({ type: 'shutdown' })
+  while (true) {
+    const { value, done: ended } = await reader.read()
+    if (ended) break
+    seen += new TextDecoder().decode(value)
+  }
+  reader.releaseLock()
+  expect(await child.exited).toBe(0)
+  done()
+  const frames = seen.split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const reply = frames.find(frame => frame.response?.request_id === 'stop')
+  expect(reply?.response.response).toMatchObject({ still_queued: [], cancelled: [uuid] })
+  expect(frames.some(frame => frame.type === 'result' && frame.user_message_uuid === uuid)).toBe(false)
 }, 15_000)

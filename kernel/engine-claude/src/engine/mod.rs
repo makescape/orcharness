@@ -221,11 +221,16 @@ pub struct ClaudeEngine {
     cli_renewal_failed: Option<(Instant, String)>,
     /// Model of the last assistant message: Claude Code can switch mid-session.
     model: Option<String>,
+    catalog_models: BTreeMap<String, String>,
+    foreground_model: Option<String>,
+    last_model_mismatch: Option<(String, String)>,
     /// API requests already journaled: Claude Code repeats a request's id
     /// and usage on each of its content blocks.
     requests: HashSet<String>,
     /// The settled tokens of the turn, per model, for the task's budget.
     turn_tokens: Option<Vec<TokenUsage>>,
+    /// Tokens settled before a queued steer began a new provider turn.
+    steering_usage: Vec<TokenUsage>,
     /// Cumulative tokens announced by each request until the terminal usage is settled.
     request_usage: BTreeMap<String, TokenUsage>,
     streaming_request: Option<String>,
@@ -328,6 +333,34 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
     })
 }
 
+struct LaunchFailure {
+    error: EngineError,
+    exit: Option<EngineExit>,
+    spawn_failed: bool,
+}
+
+impl LaunchFailure {
+    fn setup(error: impl std::fmt::Display) -> Self {
+        Self {
+            error: err(error),
+            exit: None,
+            spawn_failed: false,
+        }
+    }
+
+    fn spawn(error: StreamError) -> Self {
+        Self {
+            spawn_failed: match &error {
+                StreamError::Spawn(io) | StreamError::SpawnBridge(io) => {
+                    io.kind() != std::io::ErrorKind::PermissionDenied
+                }
+                _ => false,
+            },
+            ..Self::setup(error)
+        }
+    }
+}
+
 /// Claude Code's process in `cwd` and its answer to `initialize`: no message is sent. A
 /// failure of `initialize` comes with how the process ended. A stop of the turn (`stop`) seen
 /// while it waits for that answer gives the start up: the process is dropped, which ends it.
@@ -342,7 +375,7 @@ fn launch(
     web_search: Option<&orcharness_kernel_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
     stop: &orcharness_kernel_core::engine::StopProbe,
-) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+) -> Result<(ClaudeProcess, Value), LaunchFailure> {
     launch_or_shipped(
         config,
         cwd,
@@ -361,12 +394,13 @@ fn launch_or_shipped(
     turn_timeout: Duration,
     stop: &orcharness_kernel_core::engine::StopProbe,
     shipped: impl FnOnce() -> Option<PathBuf>,
-) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+) -> Result<(ClaudeProcess, Value), LaunchFailure> {
     let refused = match launch_with(config, cwd, web_search, turn_timeout, stop) {
-        Err((error, exit))
-            if error.0 == crate::sdk::MISMATCH || error.0.starts_with(BRIDGE_ENDED) =>
+        Err(failure)
+            if failure.error.0 == crate::sdk::MISMATCH
+                || failure.error.0.starts_with(BRIDGE_ENDED) =>
         {
-            (error, exit)
+            failure
         }
         launched => return launched,
     };
@@ -376,7 +410,7 @@ fn launch_or_shipped(
     let Some(shipped) = shipped().filter(|shipped| shipped != chosen) else {
         return Err(refused);
     };
-    eprintln!("{}", fallback_note(chosen, &refused.0 .0, &shipped));
+    eprintln!("{}", fallback_note(chosen, &refused.error.0, &shipped));
     let mut config = config.clone();
     config.sdk_bridge = Some(shipped);
     launch_with(&config, cwd, web_search, turn_timeout, stop)
@@ -416,10 +450,10 @@ fn launch_with(
     web_search: Option<&orcharness_kernel_core::engine::WebSearchSandbox>,
     turn_timeout: Duration,
     stop: &orcharness_kernel_core::engine::StopProbe,
-) -> Result<(ClaudeProcess, Value), (EngineError, Option<EngineExit>)> {
+) -> Result<(ClaudeProcess, Value), LaunchFailure> {
     if let Some(bridge) = &config.sdk_bridge {
         if !crate::sdk::still_speaks(bridge) {
-            return Err((EngineError(crate::sdk::MISMATCH.into()), None));
+            return Err(LaunchFailure::setup(crate::sdk::MISMATCH));
         }
     }
     let command = if let Some(search) = web_search {
@@ -427,8 +461,8 @@ fn launch_with(
     } else {
         config.agent_command(cwd, turn_timeout)
     }
-    .map_err(|error| (err(error), None))?;
-    let mut process = ClaudeProcess::spawn(command).map_err(|error| (err(error), None))?;
+    .map_err(LaunchFailure::setup)?;
+    let mut process = ClaudeProcess::spawn(command).map_err(LaunchFailure::spawn)?;
     let mut request = json!({ "subtype": "initialize" });
     if config.mode == Mode::Orcharness && web_search.is_none() {
         request["sdkMcpServers"] = json!([MCP_SERVER]);
@@ -441,7 +475,7 @@ fn launch_with(
     );
     let initialized = match initialized {
         Ok(initialized) => initialized,
-        Err(StreamError::Stopped(reason)) => return Err((EngineError(reason), None)),
+        Err(StreamError::Stopped(reason)) => return Err(LaunchFailure::setup(reason)),
         Err(error) => {
             let error = match &config.sdk_bridge {
                 Some(_) if ended_before_answer(&error) => format!("{BRIDGE_ENDED}: {error}"),
@@ -450,14 +484,18 @@ fn launch_with(
             let exit = process
                 .exit()
                 .unwrap_or_else(|| EngineExit::stopped(&error, false));
-            return Err((EngineError(error), Some(exit)));
+            return Err(LaunchFailure {
+                error: EngineError(error),
+                exit: Some(exit),
+                spawn_failed: false,
+            });
         }
     };
     if config.sdk_bridge.is_some()
         && (initialized["bridgeVersion"].as_u64() != Some(crate::sdk::PROTOCOL_VERSION)
-            || initialized["sdkVersion"] != crate::sdk::version().map_err(|e| (err(e), None))?)
+            || initialized["sdkVersion"] != crate::sdk::version().map_err(LaunchFailure::setup)?)
     {
-        return Err((EngineError(crate::sdk::MISMATCH.into()), None));
+        return Err(LaunchFailure::setup(crate::sdk::MISMATCH));
     }
     Ok((process, initialized))
 }
@@ -505,6 +543,7 @@ impl ClaudeEngine {
         // is dropped, the first turn starts one on the CLI's.
         let process = (was_cli || !config.account.is_cli()).then_some(process);
         let mut engine = Self::new(config, turn_timeout, account);
+        engine.catalog_models = catalog::model_resolutions(&initialized);
         engine.cwd = Some(cwd);
         engine.process = process;
         Ok(engine)
@@ -539,8 +578,12 @@ impl ClaudeEngine {
             auth_failed: false,
             cli_renewal_failed: None,
             model: None,
+            catalog_models: BTreeMap::new(),
+            foreground_model: None,
+            last_model_mismatch: None,
             requests: HashSet::new(),
             turn_tokens: None,
+            steering_usage: Vec::new(),
             request_usage: BTreeMap::new(),
             streaming_request: None,
             plan_preview: None,
@@ -647,13 +690,16 @@ impl ClaudeEngine {
                 &self.stop_probe,
             );
             match started {
-                Ok((process, _)) => self.process = Some(process),
-                Err((error, exit)) => {
+                Ok((process, initialized)) => {
+                    self.catalog_models = catalog::model_resolutions(&initialized);
+                    self.process = Some(process);
+                }
+                Err(failure) => {
                     // Said like any end of the process: the host starts another one.
-                    if exit.is_some() {
-                        self.exit = exit;
+                    if failure.exit.is_some() {
+                        self.exit = failure.exit;
                     }
-                    return Err(error);
+                    return Err(failure.error);
                 }
             }
         }
@@ -681,10 +727,14 @@ impl ClaudeEngine {
             if self.exit.is_none() {
                 let wait = until.map_or(STOP_INTERRUPT, |until| left(until).min(STOP_INTERRUPT));
                 if !wait.is_zero() {
+                    let interrupt_deadline = Instant::now() + wait;
                     let _ = process.control(
-                        json!({ "subtype": "interrupt" }),
+                        json!({ "subtype": "interrupt", "cancel_queued": true }),
                         wait,
-                        &mut answer_during_interrupt(self.config.capabilities.clone()),
+                        &mut answer_during_interrupt(
+                            self.config.capabilities.clone(),
+                            interrupt_deadline,
+                        ),
                     );
                 }
             }
@@ -788,17 +838,35 @@ impl ClaudeEngine {
     /// A receipt acknowledges the command. Only the active prompt's terminal result settles it.
     /// New frames are read until `until`; past it, only a result already buffered.
     fn interrupt_request(&mut self, reason: &str, until: Instant) -> Result<bool, EngineError> {
-        let mut answer = answer_during_interrupt(self.config.capabilities.clone());
-        let confirmed = self
-            .process
-            .as_mut()
-            .expect("active process")
-            .control(
-                json!({ "subtype": "interrupt" }),
-                until.saturating_duration_since(Instant::now()),
-                &mut answer,
-            )
-            .is_ok();
+        let mut answer = answer_during_interrupt(self.config.capabilities.clone(), until);
+        let receipt = self.process.as_mut().expect("active process").control(
+            json!({ "subtype": "interrupt", "cancel_queued": true }),
+            until.saturating_duration_since(Instant::now()),
+            &mut answer,
+        );
+        if let Ok(receipt) = &receipt {
+            let contains = |field: &str, id: Option<&str>| {
+                id.is_some_and(|id| {
+                    receipt[field]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|value| value == id))
+                })
+            };
+            if contains("still_queued", self.prompt_id.as_deref())
+                || contains("still_queued", self.steer_prompt.as_deref())
+            {
+                // An older bridge may pass a receipt without supporting queue cancellation.
+                // Do not feed another prompt to this process while stopped work can still run.
+                if let Some(process) = self.process.take() {
+                    process.close_within(Duration::ZERO);
+                }
+                return Ok(false);
+            }
+            if contains("cancelled", self.prompt_id.as_deref()) {
+                // No result follows a prompt cancelled before the provider received it.
+                return Ok(true);
+            }
+        }
         loop {
             let process = self.process.as_mut().expect("active process");
             let wait = until.saturating_duration_since(Instant::now());
@@ -824,7 +892,7 @@ impl ClaudeEngine {
             let aborted = ended && events::was_interrupted(&message);
             self.handle(message, true)?;
             if ended {
-                if aborted && confirmed && !self.auth_failed {
+                if aborted && receipt.is_ok() && !self.auth_failed {
                     self.continuable = true;
                     self.failed = Some(reason.to_owned());
                 }
@@ -847,6 +915,7 @@ impl ClaudeEngine {
             self.pending_call = None;
             return;
         }
+        let until = Instant::now() + self.config.request_timeout;
         if let Some(pending) = self.pending_call.take() {
             let process = self.process.as_mut().expect("process checked above");
             let answered = match pending {
@@ -854,7 +923,7 @@ impl ClaudeEngine {
                     let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
                         "isError": true, "content": [{ "type": "text", "text": ABORTED }],
                     } });
-                    process.respond(&request_id, json!({ "mcp_response": reply }))
+                    process.respond_before(&request_id, json!({ "mcp_response": reply }), until)
                 }
                 PendingCall::Permission {
                     request_id,
@@ -865,20 +934,20 @@ impl ClaudeEngine {
                     request_id,
                     tool_use_id,
                     ..
-                } => process.respond(
+                } => process.respond_before(
                     &request_id,
                     json!({ "behavior": "deny", "message": ABORTED, "toolUseID": tool_use_id }),
+                    until,
                 ),
             };
             if let Err(error) = answered {
-                self.stop(&error.to_string(), false);
+                self.stop_until(&error.to_string(), false, Some(until));
                 return;
             }
         }
         if self.deadline.is_none() {
             return;
         }
-        let until = Instant::now() + self.config.request_timeout;
         match self.interrupt_request(reason, until) {
             Ok(true) => {
                 // The turn ends here: what the drained result says (a failure, a 503 or a
@@ -990,7 +1059,71 @@ impl ClaudeEngine {
         })
     }
 
-    fn announced_usage(&self) -> Vec<TokenUsage> {
+    fn restore_with(
+        &mut self,
+        session: &str,
+        mut start: impl FnMut(
+            &ClaudeConfig,
+            &Path,
+            Duration,
+            &orcharness_kernel_core::engine::StopProbe,
+        ) -> Result<(ClaudeProcess, Value), LaunchFailure>,
+    ) -> Result<(), EngineError> {
+        if self.process.is_some() {
+            return Err(EngineError("Claude is already started".into()));
+        }
+        if !self.loads_sessions() {
+            return Err(EngineError("native resume unavailable".into()));
+        }
+        if self.native.tried {
+            return Err(EngineError(
+                "Claude: session resume already tried for this task".into(),
+            ));
+        }
+        let cwd = self
+            .cwd
+            .as_deref()
+            .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
+        let mut config = self.config.clone();
+        config.resume_session = Some(session.to_owned());
+        config.requested_session = None;
+        if let Some(notes) = &self.native.notes {
+            config.extra_instructions.clone_from(notes);
+        }
+        let mut launched = start(&config, cwd, self.turn_timeout, &self.stop_probe);
+        if launched.as_ref().is_err_and(|failure| failure.spawn_failed) {
+            // The executable may be changing during an update. Retry the same native
+            // session once, before the host falls back to a recap.
+            self.stop_probe.check()?;
+            std::thread::sleep(Duration::from_millis(100));
+            self.stop_probe.check()?;
+            launched = start(&config, cwd, self.turn_timeout, &self.stop_probe);
+        }
+        match launched {
+            Ok((process, initialized)) => {
+                self.catalog_models = catalog::model_resolutions(&initialized);
+                self.native.notes = None;
+                self.config = config;
+                self.process = Some(process);
+                self.session_id = Some(session.to_owned());
+                self.native.pending_note = true;
+                Ok(())
+            }
+            Err(failure) => {
+                let error = failure.error;
+                self.native.tried = error.0.contains("No conversation found")
+                    || error.0.contains("resume_target_not_found");
+                self.session_cost_usd = None;
+                self.native.said.push(EngineStep::Event {
+                    kind: "claude.resume".into(),
+                    payload: json!({ "sessionId": session, "loaded": false, "error": error.0 }),
+                });
+                Err(error)
+            }
+        }
+    }
+
+    fn provider_usage(&self) -> Vec<TokenUsage> {
         let mut report = Vec::new();
         for usage in self
             .request_usage
@@ -1000,6 +1133,47 @@ impl ClaudeEngine {
             orcharness_kernel_core::usage::add_to(&mut report, usage);
         }
         report
+    }
+
+    fn cumulative_usage(&self, provider: Vec<TokenUsage>) -> Vec<TokenUsage> {
+        let mut report = self.steering_usage.clone();
+        for usage in provider {
+            orcharness_kernel_core::usage::add_to(&mut report, &usage);
+        }
+        report
+    }
+
+    fn announced_usage(&self) -> Vec<TokenUsage> {
+        self.cumulative_usage(self.provider_usage())
+    }
+
+    #[doc(hidden)]
+    pub fn exited_with_clock(&mut self, now: impl Fn() -> Instant) -> Option<EngineExit> {
+        if self.exit.is_none() {
+            self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
+        }
+        let just_failed = self
+            .cli_renewal_failed
+            .as_ref()
+            .is_some_and(|(at, _)| now().saturating_duration_since(*at) < RENEWAL_RETRY);
+        if self.exit.is_none()
+            && self.deadline.is_none()
+            && self.pending_call.is_none()
+            && !just_failed
+        {
+            match self.cli_token_stale() {
+                Ok(true) => {
+                    self.cli_renewal_failed = None;
+                    // Dropped: Claude Code gets its own graceful stop.
+                    self.process = None;
+                    self.stopped = Some(CLI_TOKEN_STALE.into());
+                    self.exit = Some(EngineExit::stopped(CLI_TOKEN_STALE, true));
+                }
+                Ok(false) => self.cli_renewal_failed = None,
+                Err(error) => self.cli_renewal_failed = Some((now(), error)),
+            }
+        }
+        self.exit.clone()
     }
 }
 
@@ -1070,49 +1244,11 @@ impl Engine for ClaudeEngine {
     fn runtime_session(&self) -> Option<String> {
         self.session_id.clone()
     }
-    /// Claude Code started now on `session` (`--resume`), with the notes that session was
-    /// opened with: a session it no longer has, or a start it refuses, comes back here
-    /// (Claude Code ends at once, `No conversation found`), and this engine goes on with a
-    /// new session and the notes it was connected with (a recap). Once per engine.
+    /// Reopen the conversation, with the notes the original process received.
     fn restore_session(&mut self, session: &str) -> Result<(), EngineError> {
-        if self.process.is_some() {
-            return Err(EngineError("Claude is already started".into()));
-        }
-        if !self.loads_sessions() {
-            return Err(EngineError("native resume unavailable".into()));
-        }
-        if std::mem::replace(&mut self.native.tried, true) {
-            return Err(EngineError(
-                "Claude: session resume already tried for this task".into(),
-            ));
-        }
-        let cwd = self
-            .cwd
-            .clone()
-            .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
-        let mut config = self.config.clone();
-        config.resume_session = Some(session.to_owned());
-        config.requested_session = None;
-        if let Some(notes) = self.native.notes.take() {
-            config.extra_instructions = notes;
-        }
-        match launch(&config, &cwd, None, self.turn_timeout, &self.stop_probe) {
-            Ok((process, _)) => {
-                self.config = config;
-                self.process = Some(process);
-                self.session_id = Some(session.to_owned());
-                self.native.pending_note = true;
-                Ok(())
-            }
-            Err((error, _)) => {
-                self.session_cost_usd = None;
-                self.native.said.push(EngineStep::Event {
-                    kind: "claude.resume".into(),
-                    payload: json!({ "sessionId": session, "loaded": false, "error": error.0 }),
-                });
-                Err(error)
-            }
-        }
+        self.restore_with(session, |config, cwd, timeout, stop| {
+            launch(config, cwd, None, timeout, stop)
+        })
     }
     /// Its sessions are kept ([`ClaudeConfig::keeps_sessions`]) where orcharness keeps the
     /// account's files: never for a web search nor on the CLI account.
@@ -1179,10 +1315,10 @@ impl Engine for ClaudeEngine {
             .turn_tokens
             .as_ref()
             .is_some_and(|usage| !usage.is_empty());
-        let mut report = self.turn_tokens.clone().unwrap_or_default();
-        for announced in self.announced_usage() {
-            orcharness_kernel_core::usage::add_to(&mut report, &announced);
-        }
+        let report = self
+            .turn_tokens
+            .clone()
+            .unwrap_or_else(|| self.announced_usage());
         self.request_usage.clear();
         StoppedUsage { report, complete }
     }
@@ -1196,31 +1332,7 @@ impl Engine for ClaudeEngine {
     /// ago is not tried again, and nothing is restarted on the strength of it: the restart
     /// would try once more. Its error stands until a later check finds a usable token.
     fn exited(&mut self) -> Option<EngineExit> {
-        if self.exit.is_none() {
-            self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
-        }
-        let just_failed = self
-            .cli_renewal_failed
-            .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() < RENEWAL_RETRY);
-        if self.exit.is_none()
-            && self.deadline.is_none()
-            && self.pending_call.is_none()
-            && !just_failed
-        {
-            match self.cli_token_stale() {
-                Ok(true) => {
-                    self.cli_renewal_failed = None;
-                    // Dropped: Claude Code gets its own graceful stop.
-                    self.process = None;
-                    self.stopped = Some(CLI_TOKEN_STALE.into());
-                    self.exit = Some(EngineExit::stopped(CLI_TOKEN_STALE, true));
-                }
-                Ok(false) => self.cli_renewal_failed = None,
-                Err(error) => self.cli_renewal_failed = Some((Instant::now(), error)),
-            }
-        }
-        self.exit.clone()
+        self.exited_with_clock(Instant::now)
     }
 
     /// Before the first turn it only sets the command line. Afterwards the
@@ -1401,6 +1513,8 @@ impl Engine for ClaudeEngine {
         self.prompt_id = Some(prompt_id);
         self.steer_prompt = None;
         self.turn_tokens = None;
+        self.steering_usage.clear();
+        self.foreground_model = None;
         self.request_usage.clear();
         self.streaming_request = None;
         self.plan_preview = None;
@@ -1641,7 +1755,13 @@ impl ClaudeEngine {
                 let mut queued_steer = false;
                 if message["type"] == "result" {
                     if let Some(id) = &self.steer_prompt {
-                        if names_prompt(&message, id) == Some(true) {
+                        if message["is_error"] == true {
+                            let prompt = self.steer_prompt.take();
+                            self.steps.push_back(EngineStep::Event {
+                                kind: "claude.steering_undelivered".into(),
+                                payload: json!({ "promptId": prompt }),
+                            });
+                        } else if names_prompt(&message, id) == Some(true) {
                             self.prompt_id = self.steer_prompt.take();
                         } else if message["is_error"] == false
                             && (message["queued_turn_count"].as_u64().unwrap_or(0) > 0
@@ -1669,6 +1789,8 @@ impl ClaudeEngine {
                     // The SDK may consume the queued send in a second provider turn.
                     // Keep the harness turn active and retain usage from the first result.
                     self.steps.retain(|step| !matches!(step, EngineStep::Done));
+                    self.steering_usage = self.turn_tokens.take().unwrap_or_default();
+                    self.prompt_id.clone_from(&self.steer_prompt);
                     self.last_progress = Instant::now();
                     self.last_activity = None;
                     self.deadline = Some(self.last_progress + self.turn_timeout);

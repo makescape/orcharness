@@ -70,7 +70,11 @@ export class InputQueue<T> implements AsyncIterable<T> {
     this.pushed++
     this.wake?.()
   }
-  close() { this.closed = true; this.wake?.() }
+  close() {
+    this.closed = true
+    this.stopForwarding()
+    this.wake?.()
+  }
   /** Resolves once the consumer took every value pushed so far: it asked for the one after, which the
    * SDK does only once it wrote the previous one to Claude Code. A control sent after it then cannot
    * overtake it. Also resolves when the consumer stops. */
@@ -80,6 +84,10 @@ export class InputQueue<T> implements AsyncIterable<T> {
   }
   private settle() {
     this.waiters = this.waiters.filter(waiter => waiter.until > this.taken || (waiter.resolve(), false))
+  }
+  private stopForwarding() {
+    this.taken = Infinity
+    this.settle()
   }
   async *[Symbol.asyncIterator]() {
     try {
@@ -95,8 +103,7 @@ export class InputQueue<T> implements AsyncIterable<T> {
       }
     } finally {
       // The consumer stopped (or the input ended): nothing pushed will be written any more.
-      this.taken = Infinity
-      this.settle()
+      this.stopForwarding()
     }
   }
 }

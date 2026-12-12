@@ -80,6 +80,40 @@ pub(super) fn was_interrupted(message: &Value) -> bool {
 }
 
 impl ClaudeEngine {
+    fn record_model_ran(&mut self, result: &Value) {
+        let reported = self.foreground_model.take().map(|model| (model, "message"));
+        let Some((model, source)) = reported.or_else(|| {
+            // The result's per-model totals are cumulative. A result with new output
+            // only identifies its model this way if exactly one model is reported.
+            if result["usage"]["output_tokens"].as_u64().unwrap_or(0) == 0 {
+                return None;
+            }
+            let models = result["modelUsage"].as_object()?;
+            if models.len() != 1 {
+                return None;
+            }
+            models.keys().next().cloned().map(|model| (model, "usage"))
+        }) else {
+            return;
+        };
+        let requested = self.config.model.as_deref();
+        let advertised = self
+            .catalog_models
+            .get(requested.unwrap_or(super::catalog::DEFAULT_MODEL));
+        let mismatch = advertised
+            .filter(|advertised| advertised.as_str() != model)
+            .map(|advertised| (advertised.clone(), model.clone()));
+        let notice = mismatch.is_some() && self.last_model_mismatch != mismatch;
+        self.last_model_mismatch = mismatch;
+        self.steps.push_back(EngineStep::Event {
+            kind: "claude.model_ran".into(),
+            payload: json!({
+                "engine": "claude", "model": model, "requested": requested,
+                "advertised": advertised, "source": source, "notice": notice
+            }),
+        });
+    }
+
     fn tracks_cell_refusals(&self) -> bool {
         self.config.mode == Mode::Orcharness
             && self.permission_mode == super::ClaudePermissionMode::Auto
@@ -131,7 +165,22 @@ impl ClaudeEngine {
         match message["type"].as_str() {
             Some("control_request") => self.handle_request(&message)?,
             Some("system") if message["subtype"] == "init" => {
-                self.session_id = message["session_id"].as_str().map(str::to_owned);
+                self.check_init(&message)?;
+                let reported = message["session_id"].as_str().filter(|id| !id.is_empty());
+                if reported.is_none()
+                    || self
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|id| Some(id) != reported)
+                {
+                    eprintln!(
+                        "[orcharness] Claude ignored an init frame missing the active session id"
+                    );
+                    return Ok(());
+                }
+                if self.session_id.is_none() {
+                    self.session_id = reported.map(str::to_owned);
+                }
                 let payload = json!({
                     "tools": message["tools"], "model": message["model"],
                     "mcpServers": message["mcp_servers"], "permissionMode": message["permissionMode"],
@@ -144,7 +193,6 @@ impl ClaudeEngine {
                     kind: "claude.init".into(),
                     payload,
                 });
-                self.check_init(&message)?;
             }
             // Claude Code's own compaction (`SDKCompactBoundaryMessage`): orcharness neither
             // starts nor prevents it here, it only records each one with what the SDK says of it.
@@ -215,6 +263,9 @@ impl ClaudeEngine {
                     self.prompt_accepted = true;
                 }
                 let model = message["message"]["model"].as_str().unwrap_or_default();
+                if !model.is_empty() && foreground_progress(&message) {
+                    self.foreground_model = Some(model.to_owned());
+                }
                 if !model.is_empty()
                     && model != "<synthetic>"
                     && self.model.as_deref() != Some(model)
@@ -306,6 +357,12 @@ impl ClaudeEngine {
                         self.end_streamed_request();
                         self.awaiting_answer = self.config.mode == Mode::Orcharness;
                         self.streaming_request = event["message"]["id"].as_str().map(str::to_owned);
+                        if let Some(model) = event["message"]["model"]
+                            .as_str()
+                            .filter(|model| !model.is_empty() && *model != "<synthetic>")
+                        {
+                            self.foreground_model = Some(model.to_owned());
+                        }
                         if let Some((id, tokens)) = request_tokens(event) {
                             let model = event["message"]["model"].clone();
                             self.streamed_requests
@@ -488,6 +545,7 @@ impl ClaudeEngine {
             }
             Some("result") => {
                 self.deadline = None;
+                self.record_model_ran(&message);
                 // A stream the turn's end cut: its request is still journaled.
                 self.end_streamed_request();
                 let permission_denials = message["permission_denials"].as_array();
@@ -535,11 +593,11 @@ impl ClaudeEngine {
                     }),
                 });
                 // Before a failure too: what a failed turn used counts.
-                let usage = turn_tokens(
-                    &self.announced_usage(),
+                let usage = self.cumulative_usage(turn_tokens(
+                    &self.provider_usage(),
                     &message["usage"],
                     self.model.as_deref(),
-                );
+                ));
                 self.request_usage.clear();
                 self.steps.push_back(EngineStep::Usage(usage.clone()));
                 self.turn_tokens = Some(usage);

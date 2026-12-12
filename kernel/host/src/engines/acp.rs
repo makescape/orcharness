@@ -90,7 +90,19 @@ pub(super) fn connect(
 }
 
 pub(super) fn models(agent: &'static AcpAgent, data_dir: &Path) -> Result<Vec<ModelInfo>, String> {
-    catalog::models(&config(agent, data_dir, program(agent, data_dir).as_ref())?)
+    models_for(&config(agent, data_dir, program(agent, data_dir).as_ref())?)
+}
+
+fn models_for(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
+    let models = catalog::models(config)?;
+    if config.agent.id == "opencode" && models.iter().any(|m| m.id.starts_with("opencode/")) {
+        if let Ok(providers) = config.providers() {
+            return Ok(orcharness_kernel_engine_acp::opencode::usable_models(
+                models, &providers,
+            ));
+        }
+    }
+    Ok(models)
 }
 
 /// The flags of a data directory whose tests run [`scripted`] (kept in its `flags.json`,
@@ -181,6 +193,44 @@ mod tests {
 
     fn choice() -> EngineChoice {
         EngineChoice(Box::leak(Box::new(entry(&SCRIPTED))))
+    }
+
+    #[test]
+    fn the_opencode_catalog_requires_a_connection_before_listing_zen_models() {
+        use orcharness_kernel_engine_acp::opencode::{OPENCODE, OPENCODE_VERSION};
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+            return;
+        }
+        let Some(python) = orcharness_kernel_python::find_python() else {
+            orcharness_kernel_sandbox::testing::skip("Python unavailable for the fake ACP catalog");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("opencode");
+        let auth = dir.path().join("auth-list");
+        crate::executable_fixture::write(
+            &program,
+            format!("#!/bin/sh\nif [ \"$1\" = auth ]; then exec /bin/cat {:?}; fi\nexec {python:?} {:?} FAKE_NAME=OpenCode FAKE_VERSION={OPENCODE_VERSION} FAKE_ZEN_MODELS=1 \"$@\"\n",
+                auth, concat!(env!("CARGO_MANIFEST_DIR"), "/../engine-acp/tests/fake_acp.py")),
+            0o755,
+        );
+        let config = AcpConfig::new(&OPENCODE, dir.path())
+            .with_program(program.into_os_string(), vec![OPENCODE_VERSION.into()]);
+        let ids = || {
+            models_for(&config)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>()
+        };
+        for disconnected in ["[]", r#"[{"id":"opencode","connections":[]}]"#] {
+            std::fs::write(&auth, disconnected).unwrap();
+            assert_eq!(ids(), ["openrouter/other/model"]);
+        }
+        std::fs::write(&auth, r#"[{"id":"opencode","connections":[{"id":"zen"}]}]"#).unwrap();
+        assert_eq!(ids(), ["opencode/savant-free", "openrouter/other/model"]);
+        std::fs::write(&auth, "unreadable").unwrap();
+        assert_eq!(ids(), ["opencode/savant-free", "openrouter/other/model"]);
     }
 
     /// OpenCode starts from the registry like any kernel engine: the program chosen for it,
