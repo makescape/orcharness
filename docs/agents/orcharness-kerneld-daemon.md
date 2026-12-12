@@ -183,7 +183,13 @@ An explicit empty plan emits an empty list. This checklist is separate from fina
 
 ## Model reported by the provider
 
-`harness_status.modelRanProtocol` is `1`. Claude results with an identified model carry an
+`harness_status.modelRanProtocol` is `1`. On initialization an `activity` update carries
+`engine.claude.init` with only `{model}`. This is the model at launch. A subsequent
+`engine.claude.model_ran` activity names the model that responded. A client reading
+both live events and the journal reconciles them by event sequence, keeping the
+launch model separate from the last completed response.
+
+Claude results with an identified model carry an
 `engine.claude.model_ran` event on the turn:
 `{engine:"claude",model:string,requested:string|null,advertised:string|null,source:"message"|"usage",notice:boolean}`.
 A foreground provider message supplies the model when available. Otherwise, a result with new output

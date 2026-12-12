@@ -118,6 +118,7 @@ pub enum Update {
 fn is_activity(kind: &str) -> bool {
     kind == "budget.usage"
         || kind == "tool.requested"
+        || matches!(kind, "engine.claude.init" | "engine.claude.model_ran")
         || matches!(
             kind,
             "worker.spawned" | "plan.declared" | "plan.node" | "plan.held" | "plan.proposed"
@@ -212,11 +213,18 @@ impl EventSink for Hub {
             });
         }
         if is_activity(&event.kind) {
+            // Only the active model belongs in a live initialization update.
+            // Plugin sources, the provider session id and tools stay in the journal.
+            let payload = if event.kind == "engine.claude.init" {
+                serde_json::json!({"model":event.payload["model"]})
+            } else {
+                event.payload.clone()
+            };
             self.send(Update::Activity {
                 task_id: event.task_id.clone(),
                 seq: event.seq,
                 kind: event.kind.clone(),
-                payload: event.payload.clone(),
+                payload,
             });
         }
 
@@ -409,9 +417,9 @@ mod tests {
         harness.close_task(task).unwrap();
     }
 
-    /// What a turn uses and the tools it requests reach the client as they are committed.
+    /// Usage and tool requests reach the client as they are committed.
     #[test]
-    fn usage_and_tool_requests_are_sent_live_and_nothing_else_is() {
+    fn activity_sends_usage_tools_and_the_claude_model_without_session_metadata() {
         let hub = Hub::default();
         let (sender, receiver) = std::sync::mpsc::channel();
         hub.subscribe(move |update| sender.send(update).is_ok());
@@ -438,6 +446,16 @@ mod tests {
             "engine.codex.isolation",
             json!({ "isolation": "kernel" }),
         ));
+        hub.publish(&event(
+            6,
+            "engine.claude.init",
+            json!({"model":"claude-sonnet-5-5","sessionId":"fixture","plugins":["private"]}),
+        ));
+        hub.publish(&event(
+            7,
+            "engine.claude.model_ran",
+            json!({"model":"claude-opus-5-5","source":"message","notice":false}),
+        ));
         let sent: Vec<serde_json::Value> = receiver
             .try_iter()
             .map(|update| serde_json::to_value(update).unwrap())
@@ -449,6 +467,10 @@ mod tests {
                         "payload": { "tokens": 120, "usd": 0.01 } }),
                 json!({ "type": "activity", "taskId": "desk-1", "seq": 4, "kind": "engine.codex.usage",
                         "payload": { "modelContextWindow": 475000 } }),
+                json!({ "type":"activity","taskId":"desk-1","seq":6,"kind":"engine.claude.init",
+                        "payload":{"model":"claude-sonnet-5-5"}}),
+                json!({ "type":"activity","taskId":"desk-1","seq":7,"kind":"engine.claude.model_ran",
+                        "payload":{"model":"claude-opus-5-5","source":"message","notice":false}}),
             ]
         );
         assert!(is_activity("tool.requested") && is_activity("engine.claude.usage"));
