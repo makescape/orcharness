@@ -5,6 +5,7 @@ use serde_json::Value;
 /// Figures read back from the journal, comparable across engines.
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
+    /// Elapsed wall-clock time for the measured run, in seconds.
     pub seconds: f64,
     /// Compactions the harness ran (`runtime.compacted`, `runtime.context` only).
     pub compactions: usize,
@@ -12,7 +13,9 @@ pub struct Metrics {
     /// `engine.codex.compacted`). Kept apart from [`Self::compactions`]: another mechanism.
     /// An auxiliary session's (`runtime.auxiliary_event`) and the workers' count too.
     pub engine_compactions: usize,
+    /// Number of `runtime.resumed` events, including restarts that restored state.
     pub resumes: usize,
+    /// Number of `runtime.reconstructed` events.
     pub reconstructions: usize,
     /// Candidates verified (`verification.started`); kept under this name for older tables.
     pub reviews: usize,
@@ -22,25 +25,33 @@ pub struct Metrics {
     pub review_sessions: usize,
     /// Review trigger configured last (`verification.configured`), `None` when never set.
     pub review_trigger: Option<String>,
+    /// Number of continuations recorded after candidate verification.
     pub corrections: usize,
+    /// Completion reason on the last finished turn, when present.
     pub completion: Option<String>,
+    /// Total reported tokens across requests; absent when no usage was reported.
     pub tokens: Option<u64>,
     /// Input tokens, cached ones included (Codex `inputTokens`; Claude: input,
     /// cache writes and cache reads).
     pub input_tokens: Option<u64>,
+    /// Input tokens served from the model's prompt cache, when reported.
     pub cached_tokens: Option<u64>,
     /// The same usage by type, from the harness' normalized usage (`budget.usage`):
     /// prompt tokens billed at the input price, output tokens (reasoning included),
     /// cache writes of 5 minutes and of one hour (or of a duration not said).
     /// `None` when the engine reported no normalized usage.
     pub uncached_input_tokens: Option<u64>,
+    /// Billed output tokens, including reasoning tokens.
     pub output_tokens: Option<u64>,
+    /// Input tokens written to the short-lived prompt cache.
     pub cache_write_tokens: Option<u64>,
+    /// Input tokens written to the long-lived prompt cache.
     pub cache_write_long_tokens: Option<u64>,
     /// Prompt tokens a request sends again after the previous request of the
     /// same conversation, and how many of them were read from the cache. A
     /// token sent for the first time cannot be cached; these can.
     pub resent_tokens: Option<u64>,
+    /// Resent prompt tokens that were served from the cache.
     pub reused_tokens: Option<u64>,
     /// Prompt tokens the first request of each conversation read from the cache:
     /// left there by an earlier run, they make this one cheaper than a cold start.
@@ -58,6 +69,7 @@ pub struct Metrics {
     pub actions: usize,
     /// Failed cells + native commands with a non-zero exit code + Claude tool errors.
     pub failed_actions: usize,
+    /// Count of permission cards recorded by the task.
     pub cards: usize,
     /// Models that answered, as reported by the engine (Claude: `modelUsage`).
     pub models: Vec<String>,
@@ -79,6 +91,7 @@ pub struct Metrics {
     /// Files changed since the base commit, and how many of them a journal
     /// event names as written (see [`traced_writes`]).
     pub changed_files: usize,
+    /// Changed files for which a journal event records a write.
     pub traced_files: usize,
     /// Workers the coordinator started (`worker.spawned`, `--workers`): 0 when offered
     /// and never used. Their spending is added by [`super::add_workers`].

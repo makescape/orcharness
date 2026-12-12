@@ -49,13 +49,17 @@ pub struct KernelLimits {
 /// A cap as chosen by the driver: this machine's default, none, or a value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Cap<T> {
+    /// Apply the standard limit for this environment.
     #[default]
     Default,
+    /// Disable this configurable limit.
     Off,
+    /// Use the supplied explicit limit.
     Set(T),
 }
 
 impl<T> Cap<T> {
+    /// Converts an explicit limit's value, preserving the default and off choices.
     pub fn map<U>(self, convert: impl FnOnce(T) -> U) -> Cap<U> {
         match self {
             Self::Default => Cap::Default,
@@ -74,6 +78,7 @@ impl<T> Cap<T> {
 }
 
 impl KernelLimits {
+    /// Memory and cell CPU limits both disabled.
     pub const NONE: Self = Self {
         memory: None,
         cell_cpu: None,
@@ -96,6 +101,7 @@ impl KernelLimits {
         }
     }
 
+    /// Whether both configurable limits are disabled.
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
     }
@@ -120,7 +126,9 @@ pub fn default_memory() -> u64 {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitsReport {
+    /// Configured combined memory limit, in bytes.
     pub memory_bytes: Option<u64>,
+    /// Configured per-cell CPU time limit, in milliseconds.
     pub cell_cpu_ms: Option<u64>,
     /// `job` (Windows job object), `cgroup` (Linux cgroup v2) or `watch`
     /// (sampled every 25 ms during a cell, the kernel stopped beyond); `None`
@@ -144,10 +152,22 @@ pub struct LimitsReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Breach {
+    /// Kernel or child allocation hit the memory limit.
     #[serde(rename_all = "camelCase")]
-    Memory { limit_bytes: u64, used_bytes: u64 },
+    Memory {
+        /// Configured memory ceiling in bytes.
+        limit_bytes: u64,
+        /// Memory observed at or after the refusal, in bytes.
+        used_bytes: u64,
+    },
+    /// The current cell reached its CPU time budget.
     #[serde(rename_all = "camelCase")]
-    Cpu { limit_ms: u64, used_ms: u64 },
+    Cpu {
+        /// Configured cell CPU time ceiling in milliseconds.
+        limit_ms: u64,
+        /// CPU time measured across the cell's processes, in milliseconds.
+        used_ms: u64,
+    },
 }
 
 /// Whether the cell's processes survived the breach.

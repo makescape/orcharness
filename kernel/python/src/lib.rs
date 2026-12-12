@@ -1,6 +1,7 @@
 //! Python kernel process: spawn inside the sandbox, fd 3/4 channel, execution
 //! with timeout and interrupt, memory and CPU caps, supervision with a bounded
 //! restart budget.
+#![deny(missing_docs)]
 
 mod exec;
 mod home;
@@ -34,38 +35,51 @@ use std::time::Duration;
 /// Roots the kernel may never read; shared with the engine profiles.
 pub use orcharness_kernel_sandbox::default_denied_roots;
 
+/// Python kernel program embedded in the binary and installed when a kernel starts.
 pub const KERNEL_SOURCE: &str = include_str!("../kernel/orcharness_kernel_python.py");
 /// The Python output limit allows its truncation marker after the last byte.
 pub const CELL_OUTPUT_LIMIT: usize = 1024 * 1024 + "\n[output truncated at 1 MiB]\n".len();
 /// Marks output dropped by the host.
 pub const HOST_OUTPUT_TRUNCATION: &str = "\n[output truncated by the harness]\n";
 
+/// Failure to prepare, start or communicate with a task kernel.
 #[derive(Debug, thiserror::Error)]
 pub enum KernelError {
+    /// The requested sandbox could not grant a safe launch.
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+    /// Creating the command, runtime files, pipes or child process failed.
     #[error("kernel start: {0}")]
     Spawn(std::io::Error),
+    /// The kernel failed the startup handshake.
     #[error("the kernel did not announce itself: {0}")]
     Handshake(String),
+    /// The kernel failed to send its startup frame before the deadline.
     #[error("the kernel did not announce itself: start timed out")]
     StartupTimeout,
+    /// A framed message could not be read, written or decoded.
     #[error("kernel channel: {0}")]
     Channel(#[from] FrameError),
+    /// Too many recent crashes suspended automatic restarts.
     #[error("{MAX_RESTARTS} kernel crashes in 5 min: restart suspended")]
     CrashLoop,
+    /// No suitable Python 3 interpreter was located.
     #[error("no Python 3 interpreter found (set ORCHARNESS_KERNEL_PYTHON)")]
     NoPython,
 }
 
+/// Task kernel launch, confinement and execution settings.
 #[derive(Debug, Clone)]
 pub struct KernelConfig {
+    /// Python executable selected for the task before any per-task environment overlay.
     pub python: PathBuf,
     /// Set when `python` is orcharness's shared environment (DEV-ESC-95, 96): outside
     /// the sandbox the kernel runs the task's own environment over it instead,
     /// inside it starts with the environment's matplotlib font cache.
     pub python_env: Option<python_env::TaskEnv>,
+    /// Task identifier sent in the kernel handshake.
     pub task_id: String,
+    /// Task checkout and initial working directory of the kernel.
     pub worktree: PathBuf,
     /// Holds the kernel script; read-only for the kernel.
     pub runtime_dir: PathBuf,
@@ -112,8 +126,11 @@ pub struct KernelConfig {
     /// (`orcharness_kernel_sandbox::container_read_only_command`). Means nothing under any
     /// other backend; needs `read_only`.
     pub confined_in_container: bool,
+    /// Wall-clock duration allowed for a cell before the interrupt begins.
     pub exec_timeout: Duration,
+    /// Time the kernel has to unwind after an interrupt before it is stopped.
     pub interrupt_grace: Duration,
+    /// Longest time the host waits for the kernel's startup handshake.
     pub startup_timeout: Duration,
     /// Memory of the kernel and its processes, CPU time of a cell (DEV-ESC-87).
     pub limits: KernelLimits,
@@ -127,11 +144,15 @@ pub struct KernelConfig {
 /// `orcharness.service(...)`, the secret broker's helper (flag `secrets.broker`).
 pub const HELPER_SERVICE: &str = "service";
 
+/// How a kernel cell ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
+    /// The cell ran successfully.
     Ok,
+    /// The cell raised an exception or returned an execution error.
     Error,
+    /// The cell ended in response to an interrupt.
     Interrupted,
     /// Interrupt ignored past the grace period: the kernel was killed.
     TimedOut,
@@ -143,12 +164,17 @@ pub enum Outcome {
     CpuLimit,
 }
 
+/// Execution result and optional limit or termination diagnostics.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecOutcome {
+    /// Outcome of the cell, independent of whether it produced a value.
     pub status: Outcome,
+    /// Representation of the last expression, when one produced a value.
     pub value: Option<String>,
+    /// Diagnostic returned to the caller when execution failed.
     pub error: Option<String>,
+    /// Elapsed time reported for the cell, in milliseconds.
     pub duration_ms: u64,
     /// The cap gone over, for `memory_limit` and `cpu_limit`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,16 +193,21 @@ pub struct ExecOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KillDiagnostic {
+    /// Whether Python reported delivering the interrupt to the cell.
     pub interrupt_raised: bool,
+    /// Retained diagnostic tail from the kernel's standard error.
     pub stderr_tail: String,
 }
 
 /// Callbacks of one execution; host calls block the cell until they return.
 pub trait ExecHandler {
+    /// Handles the next chunk of standard output or standard error from the cell.
     fn on_output(&mut self, stream: Stream, text: &str);
+    /// Report once that the host truncated a stream at its byte limit.
     fn on_output_truncated(&mut self) {
         self.on_output(Stream::Stderr, HOST_OUTPUT_TRUNCATION);
     }
+    /// Handles a kernel request to invoke a host helper and returns its reply.
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String>;
 
     /// A long-lived host call returns no reply if the kernel is interrupted or gone.
@@ -200,6 +231,7 @@ pub trait ExecHandler {
         None
     }
 
+    /// Called when the handler's requested wake time expires before another frame arrives.
     fn on_wake(&mut self) {}
 }
 
@@ -223,6 +255,7 @@ pub struct InterruptHandle {
     open: Arc<AtomicBool>,
 }
 
+/// A running Python process and the host side of its framed protocol.
 pub struct Kernel {
     child: Child,
     writer: Arc<Mutex<PipeWriter>>,
@@ -240,10 +273,12 @@ pub struct Kernel {
     limits: LimitsReport,
     /// The cap this kernel was stopped for: its restart is not a crash.
     stopped_for: Option<Breach>,
+    /// Python version reported at startup.
     pub python_version: String,
     /// The interpreter started: `KernelConfig::python`, or the task's own
     /// environment over it in full access.
     pub executable: PathBuf,
+    /// Process identifier reported by the running kernel.
     pub pid: u32,
 }
 

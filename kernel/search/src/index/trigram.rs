@@ -1,11 +1,13 @@
 //! Trigrams over bytes, ASCII lowercased: one index serves case-sensitive and
 //! case-insensitive queries; the regex check restores exactness.
+/// Three ASCII-folded bytes packed into the low 24 bits.
 pub type Trigram = u32;
 
 fn fold(b: u8) -> u8 {
     b.to_ascii_lowercase()
 }
 
+/// Folds each byte to ASCII lowercase and packs them in their original order.
 pub fn of(a: u8, b: u8, c: u8) -> Trigram {
     (fold(a) as u32) << 16 | (fold(b) as u32) << 8 | fold(c) as u32
 }

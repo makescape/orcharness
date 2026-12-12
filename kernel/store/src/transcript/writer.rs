@@ -19,6 +19,7 @@ pub struct Transcripts {
 }
 
 impl Transcripts {
+    /// Creates a transcript writer, opening task files as their events arrive.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
@@ -39,6 +40,7 @@ impl Transcripts {
         }
     }
 
+    /// Directory containing this writer's task transcript files.
     pub fn dir(&self) -> &Path {
         &self.dir
     }

@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::ops::Range;
 
+/// Replacement printed in place of secret content matched by the filters.
 pub const REDACTED: &str = "[secret expurgé]";
 
 /// (prefix, minimum length of the token body after the prefix)
@@ -40,6 +41,7 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
 }
 
+/// Returns the input with recognized private keys, token formats and URL passwords masked.
 pub fn redact(text: &str) -> String {
     replace(text, &ranges(text))
 }
@@ -269,6 +271,7 @@ fn omit(data: Option<&mut Value>) {
     }
 }
 
+/// Masks recognized secrets in JSON string values recursively, leaving object keys in place.
 pub fn redact_value(value: &mut Value) {
     match value {
         Value::String(s) => {

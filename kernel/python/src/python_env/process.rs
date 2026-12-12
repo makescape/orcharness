@@ -32,6 +32,7 @@ impl PreparationStop {
         work()
     }
 
+    /// Signals the installer to stop at its next cancellation check.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }

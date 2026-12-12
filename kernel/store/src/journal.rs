@@ -20,40 +20,59 @@ const ERASE_INDEX: &str = "INSERT INTO events_fts(events_fts) VALUES('optimize')
 /// deletion or checkpoint.
 const ERASE_LOG: &str = "PRAGMA wal_checkpoint(TRUNCATE);";
 
+/// Failure to open, query or update a task's journal.
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
+    /// The SQLite operation failed.
     #[error("SQLite: {0}")]
     Sql(#[from] rusqlite::Error),
+    /// A journal payload could not be decoded or encoded as JSON.
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// The journal file or one of its sidecars could not be opened or secured.
     #[error("journal file: {0}")]
     Io(#[from] std::io::Error),
+    /// The stored schema version is newer than this reader supports.
     #[error("journal schema {0} is newer than this version")]
     FutureSchema(i64),
+    /// The connection mutex was poisoned by a prior failure.
     #[error("journal lock poisoned")]
     Lock,
+    /// The connection has been shut down and must be opened again by the host.
     #[error("the journal is closed: restart orcharness")]
     Closed,
+    /// An idempotency key matched a different request.
     #[error("the idempotency key was already used for another request")]
     IdempotencyConflict,
+    /// The target task has no active journal stream.
     #[error("the task is still starting or was deleted")]
     TaskMissing,
+    /// The supplied plan intent failed validation.
     #[error("invalid plan intent")]
     InvalidPlanIntent,
+    /// One transaction attempted to combine memory-only and durable event streams.
     #[error("a journal batch cannot mix ephemeral and other streams")]
     MixedRetention,
+    /// A journal stream already exists for the task.
     #[error("the task already has a journal")]
     TaskExists,
 }
 
+/// One ordered record received by the task journal.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
+    /// Sequence number within the backing journal stream.
     pub seq: i64,
+    /// Timestamp in Unix milliseconds.
     pub ts_ms: i64,
+    /// Task that owns the event.
     pub task_id: String,
+    /// Turn that produced the event, if it belongs to a turn.
     pub turn: Option<u32>,
+    /// Event name identifying the payload contract.
     pub kind: String,
+    /// Event-specific data represented as JSON.
     pub payload: Value,
 }
 
@@ -202,6 +221,7 @@ impl Journal {
         Ok(())
     }
 
+    /// Whether the task's journal stream is currently held in memory.
     pub fn is_ephemeral(&self, task: &str) -> bool {
         self.0
             .lock()
@@ -232,6 +252,7 @@ impl Journal {
         guard.ephemeral.clear();
         Ok(())
     }
+    /// Opens or creates the private durable SQLite journal and initializes a new schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let path = path.as_ref();
         // Create the file 0600 before SQLite does, so it is never world-readable.
@@ -588,6 +609,7 @@ impl Journal {
         Ok(retained)
     }
 
+    /// Returns up to `limit` events for the task after the exclusive sequence cursor, in journal order.
     pub fn events(
         &self,
         task_id: &str,
@@ -904,6 +926,7 @@ impl Journal {
         )?)
     }
 
+    /// Highest sequence in the durable journal, or `None` when it holds no events.
     pub fn last_seq(&self) -> Result<Option<i64>, JournalError> {
         let connection = self.connection()?;
         Ok(connection
@@ -942,7 +965,9 @@ type RawEvent = (i64, i64, String, Option<u32>, String, String);
 /// What [`Journal::usage_read`] reads.
 #[derive(Debug, Clone, Copy)]
 pub struct UsageQuery<'a> {
+    /// Inclusive start of the usage-query time window, in Unix milliseconds.
     pub since_ms: i64,
+    /// Exclusive end of the usage-query time window, in Unix milliseconds.
     pub until_ms: i64,
     /// Read in `[since_ms, until_ms)`.
     pub kinds: &'a [&'a str],

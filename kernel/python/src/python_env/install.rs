@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// What [`prepare`] did.
 #[derive(Debug, Clone)]
 pub struct Prepared {
+    /// Ready environment returned by the installer or reused from disk.
     pub env: ManagedEnv,
     /// False when the environment was already there.
     pub installed: bool,
@@ -26,6 +27,7 @@ pub struct Prepared {
     pub replaced: Option<String>,
     /// What became of matplotlib's font cache.
     pub fonts: Fonts,
+    /// Elapsed time spent preparing or locating the environment.
     pub duration: Duration,
 }
 

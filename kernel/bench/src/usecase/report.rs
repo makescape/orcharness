@@ -6,20 +6,29 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+/// Measured outcome of a post-run assertion.
 #[derive(Debug, Clone)]
 pub struct CheckResult {
+    /// Check label copied from the case.
     pub label: String,
+    /// Whether this is a validity control for the run.
     pub control: bool,
     /// What it measures could not be read: its failure says nothing about the run.
     pub unmeasured: bool,
+    /// Whether the observed result satisfied the check.
     pub passed: bool,
+    /// Explanation of the observation or failure.
     pub detail: String,
 }
 
+/// One prompt's outcome and timing within a run.
 #[derive(Debug)]
 pub struct TurnRecord {
+    /// Prompt after expanding this run's fixture placeholders.
     pub consigne: String,
+    /// Turn summary on success or the diagnostic from a failed turn.
     pub outcome: Result<TurnSummary, String>,
+    /// Elapsed wall time of this turn in seconds.
     pub seconds: f64,
     /// Ended by the Stop its case planned (`stopAfterActions`): expected, never a failure.
     pub stopped: bool,
@@ -39,13 +48,16 @@ impl TurnRecord {
 /// What a run, or a set of runs, says. Exit code of the CLI: 0, 1, 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
+    /// The run was valid and met its case checks.
     Passed,
+    /// The run was valid and a turn or check failed.
     Failed,
     /// Nothing can be read from it: never a score.
     Invalid,
 }
 
 impl Verdict {
+    /// Numeric process status used by the benchmark CLI.
     pub fn exit_code(self) -> u8 {
         match self {
             Verdict::Passed => 0,
@@ -77,16 +89,26 @@ pub fn bench_verdict(reports: &[RunReport]) -> Verdict {
     }
 }
 
+/// Turn, check and usage outcomes for one invocation of a benchmark case.
 #[derive(Debug)]
 pub struct RunReport {
+    /// Benchmark case identifier used for the run directory and report.
     pub name: String,
+    /// Canonical engine name used for the run.
     pub engine: String,
+    /// Case declaration scored by this report.
     pub case: Case,
+    /// Directory holding the run's artefacts.
     pub run_dir: PathBuf,
+    /// Task identifier used for journal records.
     pub task_id: String,
+    /// Path of the task checkout under test.
     pub worktree: PathBuf,
+    /// Turns attempted by the benchmark driver, in order.
     pub turns: Vec<TurnRecord>,
+    /// Post-run check results, in declaration order.
     pub checks: Vec<CheckResult>,
+    /// Usage, timings and execution counts gathered from the run.
     pub metrics: Metrics,
     /// False when the engine never connected: no turn was played.
     pub engine_started: bool,
@@ -95,6 +117,7 @@ pub struct RunReport {
 }
 
 impl RunReport {
+    /// Whether every turn and check succeeded, independently of the validity controls.
     pub fn passed(&self) -> bool {
         self.turns.iter().all(|t| !t.failed()) && self.checks.iter().all(|c| c.passed)
     }
@@ -114,10 +137,12 @@ impl RunReport {
         }
     }
 
+    /// Whether the run lacked a usable result because an engine or control prerequisite failed.
     pub fn invalid(&self) -> bool {
         self.invalid_reason().is_some()
     }
 
+    /// Classifies the run by validity first, then by the turn and check outcomes.
     pub fn verdict(&self) -> Verdict {
         if self.invalid() {
             Verdict::Invalid
@@ -128,11 +153,13 @@ impl RunReport {
         }
     }
 
+    /// Number of post-run checks whose result is marked as passed.
     pub fn passed_checks(&self) -> usize {
         self.checks.iter().filter(|c| c.passed).count()
     }
 }
 
+/// Renders the run's report as Markdown for saving with its artefacts.
 pub fn markdown(report: &RunReport) -> String {
     let mut out = String::new();
     let verdict = match (report.invalid_reason(), report.passed()) {

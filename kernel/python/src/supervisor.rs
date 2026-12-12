@@ -17,6 +17,7 @@ pub(crate) const MAX_RESTARTS: usize = 3;
 
 /// Starts the kernel on first use and restarts it after a crash, within budget.
 pub struct KernelSupervisor {
+    /// Settings used to start the current kernel or its next replacement.
     pub config: KernelConfig,
     kernel: Option<Kernel>,
     crashes: VecDeque<Instant>,
@@ -27,10 +28,13 @@ pub struct KernelSupervisor {
     state: Option<KernelState>,
 }
 
+/// Metadata returned when a task kernel successfully starts.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KernelStart {
+    /// Process identifier reported by the kernel.
     pub pid: u32,
+    /// Python version reported by the kernel handshake.
     pub python: String,
     /// The interpreter as called: orcharness's environment (the task's own over it in
     /// full access), the machine's Python, or the user's.
@@ -54,6 +58,7 @@ pub struct KernelStart {
 }
 
 impl KernelSupervisor {
+    /// Creates a supervisor without starting the child yet.
     pub fn new(config: KernelConfig) -> Self {
         Self {
             config,
@@ -165,6 +170,7 @@ impl KernelSupervisor {
         Ok(Some(start))
     }
 
+    /// Runs one cell on the started kernel and marks managed state as changed.
     pub fn exec(
         &mut self,
         code: &str,
@@ -185,6 +191,7 @@ impl KernelSupervisor {
         kernel.exec(code, &self.config, handler)
     }
 
+    /// Shuts down the current kernel and invalidates its shared interrupt target.
     pub fn shutdown(&mut self) {
         if let Ok(mut slot) = self.interrupt.lock() {
             *slot = None;
@@ -211,10 +218,12 @@ impl Drop for KernelSupervisor {
     }
 }
 
+/// Interrupt control that follows the supervisor's current kernel across restarts.
 #[derive(Clone)]
 pub struct Interrupter(Arc<Mutex<Option<InterruptHandle>>>);
 
 impl Interrupter {
+    /// Requests interruption of the current cell, returning false if no request can be sent.
     pub fn interrupt(&self) -> bool {
         self.0
             .lock()

@@ -112,6 +112,7 @@ struct Launched {
 }
 
 impl Kernel {
+    /// Starts the configured Python process and waits for its ready frame.
     pub fn spawn(config: &KernelConfig) -> Result<Self, KernelError> {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut setup = Setup::prepare(

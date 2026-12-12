@@ -18,17 +18,25 @@ pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// A NUL byte in the first bytes marks a binary file, as in ripgrep.
 const BINARY_PROBE: usize = 8192;
 
+/// Treats a file as binary if a NUL byte appears in its initial probe window.
 pub fn is_binary(content: &[u8]) -> bool {
     content[..content.len().min(BINARY_PROBE)].contains(&0)
 }
 
+/// Reason a worktree file was omitted from the search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
+    /// The entry disappeared or is absent from the worktree.
     Missing,
+    /// The entry is a symlink or another unsupported file type.
     NotRegular,
+    /// The regular file has multiple hard links.
     Linked,
+    /// The file exceeds the per-file search size limit.
     TooLarge,
+    /// The content contains a NUL byte in the binary probe window.
     Binary,
+    /// The path is invalid or could not be read safely.
     Unreadable,
 }
 
@@ -36,6 +44,7 @@ pub enum Skip {
 #[cfg(unix)]
 pub struct Root(OwnedFd);
 #[cfg(windows)]
+/// The worktree root handle used for reads beneath it without following reparse points.
 pub struct Root(orcharness_kernel_platform::beneath::Dir);
 
 #[cfg(unix)]
@@ -60,6 +69,7 @@ fn open_at(dir: i32, name: &CString, flags: i32) -> std::io::Result<OwnedFd> {
 
 #[cfg(windows)]
 impl Root {
+    /// Opens the directory once for subsequent reads relative to its handle.
     pub fn open(path: &Path) -> std::io::Result<Self> {
         orcharness_kernel_platform::beneath::Dir::open(path).map(Self)
     }
@@ -95,6 +105,7 @@ impl Root {
 
 #[cfg(unix)]
 impl Root {
+    /// Opens the directory once for subsequent relative reads without following links.
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let name = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
         open_at(libc::AT_FDCWD, &name, libc::O_RDONLY | libc::O_DIRECTORY).map(Self)

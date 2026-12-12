@@ -30,16 +30,22 @@ pub const DIR: &str = "transcripts";
 /// Longest text kept in one block; the journal keeps the full text.
 pub const MAX_TEXT: usize = 32 * 1024;
 
+/// Failure to read, project or persist a task transcript.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptError {
+    /// The task identifier cannot safely name a transcript file.
     #[error("invalid task id for a file: {0:?}")]
     InvalidTaskId(String),
+    /// A transcript file operation failed.
     #[error("transcript: {0}")]
     Io(#[from] std::io::Error),
+    /// A transcript entry could not be encoded or decoded.
     #[error("transcript: JSON {0}")]
     Json(#[from] serde_json::Error),
+    /// The source journal could not be queried.
     #[error(transparent)]
     Journal(#[from] JournalError),
+    /// A transcript writer mutex was poisoned.
     #[error("transcripts lock poisoned")]
     Lock,
 }

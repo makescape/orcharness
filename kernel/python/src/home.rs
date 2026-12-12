@@ -11,6 +11,7 @@ type FileIdentity = (u64, u64);
 /// each launch ([`HomeAccess::check`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeAccess {
+    /// Resolved home directory considered for a read-only sandbox grant.
     pub path: PathBuf,
     /// The hidden paths whose content must have no other name: the secret stores, and
     /// the folders of orcharness's data that hold logins and secrets. Also denied by

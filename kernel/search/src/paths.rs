@@ -2,6 +2,7 @@
 use crate::request::{GrepRequest, RequestError};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
+/// Compiled worktree-relative path and glob restrictions.
 pub struct PathFilter {
     prefix: Option<String>,
     include_full: GlobSet,
@@ -30,6 +31,7 @@ fn sets(globs: &[String]) -> Result<(GlobSet, GlobSet), RequestError> {
 }
 
 impl PathFilter {
+    /// Compiles the request's include and exclude globs and optional path prefix.
     pub fn new(request: &GrepRequest) -> Result<Self, RequestError> {
         let (include_full, include_name) = sets(&request.include)?;
         let (exclude_full, exclude_name) = sets(&request.exclude)?;
@@ -43,6 +45,7 @@ impl PathFilter {
         })
     }
 
+    /// Whether the relative path is within scope and passes the glob rules.
     pub fn allows(&self, path: &str) -> bool {
         if let Some(prefix) = &self.prefix {
             let inside = path == prefix

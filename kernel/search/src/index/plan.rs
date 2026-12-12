@@ -5,12 +5,16 @@ use super::trigram::{self, Trigram};
 use regex_syntax::hir::{Class, Hir, HirKind};
 use std::collections::BTreeSet;
 
+/// Candidate-selection expression evaluated against trigram postings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
     /// No constraint: every file is a candidate.
     All,
+    /// Files containing this trigram are candidates.
     Tri(Trigram),
+    /// Intersection of the candidate sets of all child expressions.
     And(Vec<Query>),
+    /// Union of the candidate sets of the child expressions.
     Or(Vec<Query>),
 }
 

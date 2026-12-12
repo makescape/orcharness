@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
+/// Remove only the supplied barred sessions from the owned OpenCode store.
+/// Other engines and an absent database leave the installation untouched.
 pub fn cleanup_sessions(
     data: &Path,
     engine: &str,

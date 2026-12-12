@@ -132,6 +132,7 @@ pub enum Located {
 }
 
 impl Located {
+    /// Borrows the interpreter path regardless of how it was found.
     pub fn path(&self) -> &Path {
         match self {
             Self::Explicit(path)
@@ -141,6 +142,7 @@ impl Located {
         }
     }
 
+    /// Returns the owned interpreter path, dropping the discovery source.
     pub fn into_path(self) -> PathBuf {
         match self {
             Self::Explicit(path)

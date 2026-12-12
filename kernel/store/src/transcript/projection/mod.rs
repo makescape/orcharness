@@ -19,10 +19,12 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// Creates an empty projector for a single task's ordered event stream.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Feeds the next event and emits any completed transcript entries.
     pub fn project(&mut self, event: &Event) -> Vec<Entry> {
         let emit = Emit { event };
         self.turn

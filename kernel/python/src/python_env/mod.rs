@@ -56,13 +56,17 @@ pub const DIR: &str = "python-env";
 /// Written last inside a complete environment: what it holds.
 pub const MANIFEST: &str = "orcharness-env.json";
 
+/// Locked Python distribution and the import used to verify it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Requirement {
+    /// Installable distribution name used in the requirements.
     pub dist: &'static str,
+    /// Module name imported to verify the distribution.
     pub module: &'static str,
 }
 
 impl Requirement {
+    /// Defines a distribution and its import check.
     pub const fn new(dist: &'static str, module: &'static str) -> Self {
         Self { dist, module }
     }
@@ -80,14 +84,18 @@ pub enum Index {
 /// What an environment is made of: [`LOCK`] and [`PACKAGES`] outside tests.
 #[derive(Debug, Clone)]
 pub struct Recipe<'a> {
+    /// Pinned requirements text used by the installer and environment fingerprint.
     pub lock: &'a str,
+    /// Distributions and modules that must import after installation.
     pub packages: &'a [Requirement],
+    /// Package index policy used to install the recipe.
     pub index: Index,
     /// Longest wait for the whole installation (downloads included).
     pub timeout: Duration,
 }
 
 impl Recipe<'static> {
+    /// Returns the supported recipe with the shipped requirements lock and packages.
     pub fn standard() -> Self {
         Self {
             lock: LOCK,
@@ -98,20 +106,31 @@ impl Recipe<'static> {
     }
 }
 
+/// Failure to identify the base interpreter or prepare its managed environment.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
+    /// The interpreter is not a supported CPython version.
     #[error("{found} does not fit: the orcharness environment needs CPython {}.{} at least", MIN_MINOR.0, MIN_MINOR.1)]
-    Unsuited { found: String },
+    Unsuited {
+        /// Implementation and version reported by the base interpreter.
+        found: String,
+    },
+    /// The candidate Python already belongs to a virtual environment.
     #[error("{0} is already in a virtual environment: it is not its base")]
     NotABase(PathBuf),
+    /// The interpreter did not return valid probe data.
     #[error("unreadable interpreter: {0}")]
     Probe(String),
+    /// Creating the virtual environment failed.
     #[error("creating the environment: {0}")]
     Venv(String),
+    /// Installing the pinned packages failed.
     #[error("installing the packages: {0}")]
     Install(String),
+    /// A package did not import successfully after installation.
     #[error("packages installed but not importable: {0}")]
     Verify(String),
+    /// A file or directory operation in the managed runtime failed.
     #[error("environment folder: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -122,11 +141,13 @@ pub enum EnvError {
 pub struct Probe {
     /// The interpreter as found, never resolved: a venv points back to this path.
     pub base: PathBuf,
+    /// Interpreter implementation, such as `cpython`.
     pub implementation: String,
     /// `3.14.0`.
     pub version: String,
     /// `3.14`: the ABI of the wheels.
     pub minor: String,
+    /// Architecture reported by the interpreter's platform module.
     pub machine: String,
     /// Already inside a virtual environment: not a base for one.
     pub in_venv: bool,
@@ -135,7 +156,9 @@ pub struct Probe {
 /// One package as installed and imported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Package {
+    /// Distribution name verified by the package probe.
     pub name: String,
+    /// Installed distribution version reported by the probe.
     pub version: String,
 }
 
@@ -143,8 +166,11 @@ pub struct Package {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
+    /// Compatibility key derived from the recipe and its base interpreter.
     pub fingerprint: String,
+    /// Hexadecimal SHA-256 digest of the pinned requirements text.
     pub lock_sha256: String,
+    /// Interpreter probe used when building the environment.
     pub base: Probe,
     /// Those of the recipe, in its order, with the version imported.
     pub packages: Vec<Package>,
@@ -159,8 +185,11 @@ pub struct Manifest {
 /// A complete environment: the interpreter a kernel runs, and what it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedEnv {
+    /// Managed virtual environment directory.
     pub dir: PathBuf,
+    /// Executable inside the environment that kernels should run.
     pub python: PathBuf,
+    /// Validated installation and package metadata.
     pub manifest: Manifest,
 }
 
@@ -179,6 +208,7 @@ pub fn interpreter(dir: &Path) -> PathBuf {
     }
 }
 
+/// Hexadecimal SHA-256 of the recipe's exact lock text.
 pub fn lock_sha256(lock: &str) -> String {
     hex(&Sha256::digest(lock.as_bytes()))
 }
@@ -296,7 +326,12 @@ pub enum Lookup {
     Absent,
     /// There, but not as it was made: never taken, made again by the next
     /// [`prepare`], which sets it aside first.
-    Altered { dir: PathBuf, reason: String },
+    Altered {
+        /// Existing managed directory that failed validation.
+        dir: PathBuf,
+        /// Validation diagnostic explaining why it cannot be reused.
+        reason: String,
+    },
 }
 
 /// The environment of `lock` on `probe`'s interpreter, checked: its manifest,

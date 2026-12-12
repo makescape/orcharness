@@ -39,6 +39,7 @@ struct Known {
     ignored: HashMap<String, bool>,
 }
 
+/// Filesystem watcher that reconciles observed changes with the Git baseline.
 pub struct Watch {
     _watcher: RecommendedWatcher,
     shared: Arc<(Mutex<Shared>, Condvar)>,
@@ -58,6 +59,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 }
 
 impl Watch {
+    /// Watches the root and a cookie directory used to synchronize event delivery.
     pub fn start(root: &Path, cookies: &Path) -> notify::Result<Self> {
         std::fs::create_dir_all(cookies)?;
         let root = orcharness_kernel_platform::canonicalize(root)?;
@@ -158,6 +160,7 @@ impl Watch {
         seen
     }
 
+    /// Combines the synchronized watcher state with Git changes, falling back to Git after an event gap.
     pub fn changes(
         &self,
         root: &Path,

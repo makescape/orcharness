@@ -39,6 +39,7 @@ impl Kernel {
         protocol::write_frame(&mut *writer, message)
     }
 
+    /// Current trimmed tail of the kernel process's diagnostic output.
     pub fn stderr(&self) -> String {
         self.stderr_tail
             .lock()
@@ -82,6 +83,7 @@ impl Kernel {
             .or_else(|| self.watch.as_ref()?.stopped().map(|(_, breach)| breach))
     }
 
+    /// Shares the current kernel's interrupt controls with another thread.
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle {
             writer: Arc::clone(&self.writer),
@@ -91,6 +93,7 @@ impl Kernel {
         }
     }
 
+    /// Runs one cell and dispatches its output and host calls until a result or terminal failure.
     pub fn exec(
         &mut self,
         code: &str,
@@ -388,6 +391,7 @@ impl Kernel {
         }
     }
 
+    /// Requests a graceful process exit and reaps the kernel, stopping it if necessary.
     pub fn shutdown(mut self) {
         // No kill of the watcher's own once the child may be reaped below.
         if let Some(watch) = &mut self.watch {

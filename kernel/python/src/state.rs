@@ -85,10 +85,15 @@ struct Header {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
+    /// Turn at the end of which these variables were saved.
     pub turn: u32,
+    /// Names of variables retained in the snapshot.
     pub saved: Vec<String>,
+    /// Variables excluded from the snapshot with the reason for each.
     pub skipped: Vec<StateSkip>,
+    /// Size of the snapshot file in bytes.
     pub bytes: u64,
+    /// Time spent saving the snapshot, in milliseconds.
     pub duration_ms: u64,
     /// Nothing new kept: `failed` (the kernel could not write it, or its hash did not
     /// match), `secrets` (it holds a known secret value: the old one is removed too),
@@ -107,8 +112,11 @@ pub enum Refusal {
     Damaged,
     /// A filesystem operation failed. Preserve the snapshot for a later opening.
     Unavailable,
+    /// The snapshot belongs to a different task.
     OtherTask,
+    /// The Python environment changed since the variables were saved.
     PythonChanged,
+    /// The kernel permission mode changed since the variables were saved.
     ModeChanged,
     /// Loading it stopped the kernel, or took longer than a cell may.
     KernelLost,
@@ -120,9 +128,11 @@ pub enum Refusal {
 pub struct Restored {
     /// The turn at whose end the variables were saved; 0 when unknown.
     pub turn: u32,
+    /// Names successfully restored into the new kernel.
     pub restored: Vec<String>,
     /// Left out when saved, or saved but failed to load.
     pub missing: Vec<StateSkip>,
+    /// Reason an otherwise available snapshot was refused or failed to load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refusal>,
 }
@@ -561,11 +571,14 @@ impl From<io::Error> for Keep {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateStorage {
+    /// Bytes in saved kernels and staging files, or unknown on an I/O failure.
     pub used_bytes: Option<u64>,
+    /// Shared ceiling checked before publishing another snapshot.
     pub limit_bytes: u64,
 }
 
 impl StateStorage {
+    /// Read the storage totals without creating or changing any snapshot.
     pub fn read(data_dir: &Path) -> Self {
         Self {
             used_bytes: snapshot_bytes(&data_dir.join(STATE_DIR)).ok(),

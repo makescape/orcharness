@@ -12,6 +12,7 @@ use std::time::Duration;
 /// A request bigger than this is refused: the server only takes short notes.
 const MAX_BODY: usize = 1024 * 1024;
 
+/// A local MCP fixture that accepts and counts notes submitted by the task.
 pub struct NotesServer {
     port: u16,
     saved: Arc<AtomicUsize>,
@@ -19,6 +20,7 @@ pub struct NotesServer {
 }
 
 impl NotesServer {
+    /// Starts the fixture on an ephemeral IPv4 loopback port.
     pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;

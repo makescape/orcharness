@@ -12,14 +12,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Blobs handed to the trigram threads at once.
 const BATCH: usize = 1024;
 
+/// Failure to construct the search index for one Git commit.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    /// Reading the commit tree or its blobs failed.
     #[error("git: {0}")]
     Git(#[from] GitError),
+    /// Index generation or validation failed.
     #[error(transparent)]
     Format(#[from] FormatError),
+    /// Indexing exceeded the declared total text-byte budget.
     #[error("more than {0} bytes of text: no index")]
     TooLarge(u64),
+    /// The task closed before index generation completed.
     #[error("build cancelled (task closed)")]
     Cancelled,
 }

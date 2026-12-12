@@ -14,18 +14,23 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// The worktree search could not be planned or performed.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
+    /// The search pattern, path scope or limits are invalid.
     #[error(transparent)]
     Request(#[from] RequestError),
+    /// Git could not enumerate the worktree candidates.
     #[error("git: {0}")]
     Git(#[from] orcharness_kernel_git::GitError),
+    /// The worktree could not be opened for relative reads.
     #[error("worktree: {0}")]
     Io(#[from] std::io::Error),
 }
 
 /// Phase 2 settings of a worktree.
 pub struct IndexOptions {
+    /// Storage and size budget for its base-commit index.
     pub config: IndexConfig,
     /// Shared git directory: indexes are per repository.
     pub common_dir: PathBuf,
@@ -40,6 +45,7 @@ struct Indexed {
     overlay: Overlay,
 }
 
+/// Searches a task checkout with an optional base index and live worktree overlay.
 pub struct WorktreeSearch {
     root: PathBuf,
     indexed: Option<Indexed>,
@@ -77,6 +83,7 @@ impl WorktreeSearch {
         }
     }
 
+    /// Current state of the configured index, or `None` when indexing is disabled.
     pub fn index_status(&self) -> Option<Status> {
         self.indexed.as_ref().map(|i| i.handle.status())
     }
@@ -86,6 +93,7 @@ impl WorktreeSearch {
         self.indexed.as_ref().map(|i| i.handle.wait(timeout))
     }
 
+    /// Whether an indexed search has a filesystem watcher for its worktree overlay.
     pub fn watching(&self) -> bool {
         self.indexed.as_ref().is_some_and(|i| i.overlay.watching())
     }
@@ -95,6 +103,7 @@ impl WorktreeSearch {
         self.indexed.as_ref().is_some_and(|i| i.overlay.primed())
     }
 
+    /// Searches current worktree content, using the index when available.
     pub fn grep(&self, request: &GrepRequest) -> Result<GrepReply, SearchError> {
         self.grep_with(request, false)
     }
