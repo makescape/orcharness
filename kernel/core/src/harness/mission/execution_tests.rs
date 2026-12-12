@@ -128,6 +128,7 @@ struct Scripted {
     verification_fault: Option<VerificationFault>,
     checks_only: bool,
     policy_revoked: AtomicBool,
+    correction: Option<correction_tests::Scenario>,
 }
 
 impl Scripted {
@@ -306,6 +307,22 @@ impl MissionExecutor for Scripted {
         Ok(format!("domain-{}", attempt.task_id))
     }
 
+    fn prepare_correction(
+        &self,
+        attempt: &MissionAttempt,
+        session: &str,
+        id: &str,
+    ) -> Result<String, String> {
+        let scenario = self.correction.ok_or("fixture has no correction worker")?;
+        assert_eq!(session, "worker-b");
+        assert_eq!(attempt.node, "b");
+        assert_eq!(attempt.number, 1);
+        if scenario == correction_tests::Scenario::ReusedDomain {
+            return Ok(attempt.domain.clone());
+        }
+        Ok(format!("correction-{id}"))
+    }
+
     fn launch(&self, attempt: &MissionAttempt, definition: &Value) -> Result<(), String> {
         self.record("launch", attempt);
         if let Some(diffs) = definition["dependencyDiffs"].as_array() {
@@ -365,7 +382,13 @@ impl MissionExecutor for Scripted {
             } else {
                 attempt.task_id.clone()
             },
-            worker_session: format!("worker-{}", attempt.node),
+            worker_session: if self.correction == Some(correction_tests::Scenario::ChangedWorker)
+                && !self.calls("correction").is_empty()
+            {
+                "another-worker".into()
+            } else {
+                format!("worker-{}", attempt.node)
+            },
             worker_provider: "scripted".into(),
             outcome: if question.is_some() {
                 MissionOutcome::Blocked
@@ -387,6 +410,31 @@ impl MissionExecutor for Scripted {
         continuation: &MissionContinuation,
     ) -> Result<(), String> {
         match continuation {
+            MissionContinuation::Correction {
+                id,
+                worker_session,
+                checkpoint,
+                failed_checks,
+                findings,
+            } => {
+                assert_eq!(worker_session, "worker-b");
+                assert_eq!(attempt.domain, format!("correction-{id}"));
+                let expected = if self.calls("correction").is_empty() {
+                    "node-b"
+                } else {
+                    "correction-1"
+                };
+                assert_eq!(*checkpoint, self.commit(expected));
+                if self.correction == Some(correction_tests::Scenario::FailedReview) {
+                    assert!(failed_checks.is_empty());
+                    assert_eq!(findings.len(), 1);
+                    assert_eq!(findings[0].file, "b.txt");
+                } else {
+                    assert_eq!(failed_checks, &["syntax"]);
+                    assert!(findings.is_empty());
+                }
+                self.record("correction", attempt);
+            }
             MissionContinuation::ResumeProvider { id } => {
                 assert_eq!(id.len(), 64);
                 self.record("provider_resume", attempt);
@@ -463,8 +511,15 @@ impl MissionExecutor for Scripted {
 
     fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String> {
         self.record("freeze", attempt);
+        let corrections = self.calls("correction").len();
         let checkpoint = MissionCheckpoint {
-            commit: self.commit(&format!("node-{}", attempt.node)),
+            commit: if corrections > 0
+                && self.correction != Some(correction_tests::Scenario::Unchanged)
+            {
+                self.commit(&format!("correction-{corrections}"))
+            } else {
+                self.commit(&format!("node-{}", attempt.node))
+            },
             base: attempt.base.clone(),
             changed_paths: Vec::new(),
         };
@@ -518,10 +573,15 @@ impl MissionExecutor for Scripted {
                 id: id.clone(),
                 binding: binding.clone(),
                 passed: !node_check
-                    || !matches!(
+                    || !(matches!(
                         self.verification_fault,
                         Some(VerificationFault::CheckFailed)
-                    ),
+                    ) || (attempt.node == "b"
+                        && self.correction.is_some_and(|scenario| {
+                            scenario == correction_tests::Scenario::RepeatedFailure
+                                || (scenario != correction_tests::Scenario::FailedReview
+                                    && self.calls("correction").is_empty())
+                        }))),
                 stop_receipt: format!("check-stopped-{id}"),
             })
             .collect())
@@ -551,11 +611,15 @@ impl MissionExecutor for Scripted {
         } else {
             format!("independent-{}", request.binding.operation_id)
         };
-        let failed = final_review
-            && matches!(
-                self.verification_fault,
-                Some(VerificationFault::FinalReviewFailed)
-            );
+        let failed = (!final_review
+            && attempt.node == "b"
+            && self.correction == Some(correction_tests::Scenario::FailedReview)
+            && self.calls("correction").is_empty())
+            || final_review
+                && matches!(
+                    self.verification_fault,
+                    Some(VerificationFault::FinalReviewFailed)
+                );
         Ok(MissionReview {
             binding: request.binding.clone(),
             session: identity,
@@ -3211,5 +3275,6 @@ fn losing_the_coordinator_session_retains_the_reservation_until_the_stop_is_prov
     assert_eq!(stopped["execution"]["ledger"]["spent"], json!(amounts(10)));
     assert_eq!(executor.decision.submissions.lock().unwrap().len(), 1);
 }
+mod correction_tests;
 mod provider_limits;
 mod recovery;

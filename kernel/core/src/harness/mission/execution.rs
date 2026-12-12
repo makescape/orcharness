@@ -22,6 +22,8 @@ const MAX_QUESTIONS: u8 = 3;
 const MAX_QUESTION_BYTES: usize = 2048;
 const BUDGET_STOP_GRACE_MS: i64 = 60_000;
 
+#[path = "corrections.rs"]
+mod corrections;
 #[path = "decisions.rs"]
 mod decisions;
 pub use decisions::{
@@ -102,6 +104,17 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     fn ceiling(&self, task: &Value, plan: &Value) -> Result<MissionAmounts, String>;
     /// Create an empty, durable and uniquely identified process domain. Idempotent.
     fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String>;
+    /// Reserve a fresh domain for the stopped worker's original session. Replaying
+    /// the same correction must return its original domain. Keep usage and active
+    /// time cumulative under the original ceiling. Start nothing until dispatch.
+    fn prepare_correction(
+        &self,
+        _attempt: &MissionAttempt,
+        _worker_session: &str,
+        _correction_id: &str,
+    ) -> Result<String, String> {
+        Err("the executor cannot resume a stopped worker for correction".into())
+    }
     /// Start once in the reserved, confined domain and enforce its ceiling.
     /// The optional `dependencyDiffs` in the definition are verified Git
     /// references with provenance. Preserve that provenance on any diff read
@@ -301,6 +314,19 @@ impl MissionWorkerReport {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissionContinuation {
+    /// Return only structured findings to the worker that owns this checkpoint.
+    Correction {
+        /// Durable correction identity for exactly-once dispatch.
+        id: String,
+        /// The original session. A new session cannot take over.
+        worker_session: String,
+        /// Frozen commit that failed verification.
+        checkpoint: String,
+        /// Failing check identifiers from the approved policy.
+        failed_checks: Vec<String>,
+        /// Findings produced by the independent verdict tool.
+        findings: Vec<super::MissionFinding>,
+    },
     /// Another turn in the same attempt, after the operator resumed a quota pause.
     ResumeProvider {
         /// Durable identity of this specific pause, reused after a lost reply.
@@ -382,6 +408,8 @@ struct Trial {
     proof: Option<MissionStopProof>,
     checkpoint: Option<MissionCheckpoint>,
     verification: Option<MissionVerification>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<corrections::RejectedCheckpoint>,
     worker_session: Option<String>,
     worker_provider: Option<String>,
     #[serde(default)]
@@ -1257,6 +1285,7 @@ impl Harness {
                 proof: None,
                 checkpoint: None,
                 verification: None,
+                corrections: Vec::new(),
                 worker_session: None,
                 worker_provider: None,
                 counted: false,
@@ -1317,20 +1346,16 @@ impl Harness {
         definition: &Value,
         repo: &Path,
     ) -> Result<(), HarnessError> {
-        let occupied_domains: BTreeSet<_> = run
-            .trials
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .map(|(_, trial)| trial.attempt.domain.clone())
-            .collect();
+        let occupied_domains = run.occupied_domains();
         let trial = &mut run.trials[index];
         match &trial.phase {
             Phase::Intent => {
                 debug_assert_eq!(trial.attempt.generation, run.generation);
                 self.register_mission_worker(coordinator, &trial.attempt, repo)?;
                 match backend.prepare(&trial.attempt) {
-                    Ok(domain) if !domain.is_empty() && !occupied_domains.contains(&domain) => {
+                    Ok(domain)
+                        if !domain.trim().is_empty() && !occupied_domains.contains(&domain) =>
+                    {
                         trial.attempt.domain = domain;
                     }
                     Ok(_) => trial.hold("executor returned a missing or reused process domain"),
@@ -1431,8 +1456,12 @@ impl Harness {
                                 .map_err(str::to_owned)
                         }) {
                             Ok(()) => {
+                                let progress = trial.check_correction_progress(repo, &checkpoint);
                                 trial.checkpoint = Some(checkpoint);
-                                trial.phase = Phase::Frozen { worker_session };
+                                match progress {
+                                    Ok(()) => trial.phase = Phase::Frozen { worker_session },
+                                    Err(reason) => trial.hold(reason),
+                                }
                             }
                             Err(reason) => trial.hold(reason),
                         }
@@ -1496,12 +1525,12 @@ impl Harness {
             self.persist_mission_run(coordinator, run)?;
         }
         if !green {
-            run.trials[index].hold("approved node checks failed");
+            run.correct_or_hold(index, backend, "approved node checks failed");
             return self.persist_mission_run(coordinator, run);
         }
-        let accepted = (|| {
+        let accepted: Result<MissionVerdict, String> = (|| {
             if VerificationMode::from_task(definition)? == VerificationMode::Checks {
-                return Ok(());
+                return Ok(MissionVerdict::Pass);
             }
             let provider = run.trials[index]
                 .worker_provider
@@ -1522,13 +1551,13 @@ impl Harness {
             if let Some(proof) = &mut run.trials[index].verification {
                 proof.review = Some(review);
             }
-            match verdict {
-                MissionVerdict::Pass => Ok(()),
-                MissionVerdict::Fail => Err("independent node review failed".to_owned()),
-            }
+            Ok(verdict)
         })();
         match accepted {
-            Ok(()) => run.trials[index].phase = Phase::Verified,
+            Ok(MissionVerdict::Pass) => run.trials[index].phase = Phase::Verified,
+            Ok(MissionVerdict::Fail) => {
+                run.correct_or_hold(index, backend, "independent node review failed");
+            }
             Err(reason) => run.trials[index].hold(reason),
         }
         self.persist_mission_run(coordinator, run)
@@ -2000,6 +2029,16 @@ fn observe_report(
     backend: &dyn MissionExecutor,
     report: MissionWorkerReport,
 ) {
+    if !trial.corrections.is_empty()
+        && (trial.worker_session.as_ref() != Some(&report.worker_session)
+            || trial.worker_provider.as_ref() != Some(&report.worker_provider))
+    {
+        trial.counted = true;
+        if prove_stop(trial, backend) && settle(ledger, trial, backend) {
+            trial.hold("correction changed the approved worker identity");
+        }
+        return;
+    }
     if !report.valid(&trial.attempt) {
         trial.counted = true;
         if prove_stop(trial, backend) && settle(ledger, trial, backend) {
