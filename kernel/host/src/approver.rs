@@ -204,6 +204,9 @@ impl Approver for UiApprover {
     }
 
     fn ask(&self, request: &QuestionRequest, cancelled: &dyn Fn() -> bool) -> QuestionAnswers {
+        if !self.hub.has_subscribers() {
+            return QuestionAnswers::new();
+        }
         let (reply, answers) = mpsc::channel();
         let deadline = Instant::now() + self.timeout;
         {
@@ -225,7 +228,7 @@ impl Approver for UiApprover {
         });
         let answers = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if cancelled() || remaining.is_zero() {
+            if cancelled() || remaining.is_zero() || !self.hub.has_subscribers() {
                 break QuestionAnswers::new();
             }
             match answers.recv_timeout(remaining.min(Duration::from_millis(100))) {
@@ -430,5 +433,42 @@ mod tests {
             Update::QuestionClosed { .. }
         ));
         assert!(turn.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_question_without_a_subscribed_client_does_not_wait_for_a_timeout() {
+        let hub = Arc::new(Hub::default());
+        let approver = Arc::new(UiApprover::new(hub, Duration::from_secs(2)));
+        let (send, receive) = mpsc::channel();
+        let turn = thread::spawn(move || {
+            send.send(approver.ask(&question(), &|| false)).unwrap();
+        });
+        assert!(receive
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap()
+            .is_empty());
+        turn.join().unwrap();
+    }
+
+    #[test]
+    fn the_last_client_disconnect_dismisses_its_waiting_question() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe_as(1, move |update| send.send(update).is_ok());
+        let approver = Arc::new(UiApprover::new(Arc::clone(&hub), Duration::from_secs(2)));
+        let (answer, done) = mpsc::channel();
+        let turn = thread::spawn(move || {
+            answer.send(approver.ask(&question(), &|| false)).unwrap();
+        });
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Update::Question { .. }
+        ));
+        hub.unsubscribe(1);
+        assert!(done
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap()
+            .is_empty());
+        turn.join().unwrap();
     }
 }

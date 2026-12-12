@@ -240,6 +240,11 @@ impl Daemon {
             std::thread::spawn(move || daemon.handle(&out, request, &client, disconnected));
         }
         disconnected.store(true, Ordering::SeqCst);
+        if let Ok(ready) = self.host.ready_ref() {
+            ready
+                .hub
+                .unsubscribe(std::ptr::from_ref(client.as_ref()) as usize);
+        }
     }
 
     fn remove_socket(&self) {
@@ -268,19 +273,29 @@ impl Daemon {
                     serde_json::from_value(request.params).map_err(crate::rpc::invalid_params)
                 };
                 params.and_then(|params| {
-                    self.host
+                    let client_key = std::ptr::from_ref(client) as usize;
+                    let connection = Arc::clone(&disconnected);
+                    let result = self
+                        .host
                         .subscribe_with_archived(
-                            std::ptr::from_ref(client) as usize,
+                            client_key,
                             params.include_archived.unwrap_or_default(),
                             move |update| {
-                                sink.send(&Event {
-                                    event: json!(update),
-                                })
+                                !connection.load(Ordering::SeqCst)
+                                    && sink.send(&Event {
+                                        event: json!(update),
+                                    })
                             },
                         )
                         .and_then(|snapshot| {
                             serde_json::to_value(snapshot).map_err(|e| e.to_string())
-                        })
+                        });
+                    if disconnected.load(Ordering::SeqCst) {
+                        if let Ok(ready) = self.host.ready_ref() {
+                            ready.hub.unsubscribe(client_key);
+                        }
+                    }
+                    result
                 })
             }
             SERVER_SHUTDOWN => self.shutdown(out, request.id, false),

@@ -125,6 +125,14 @@ impl Hub {
         channels.push((key, Box::new(channel)));
     }
 
+    pub(crate) fn unsubscribe(&self, key: usize) {
+        lock(&self.channels).retain(|(held, _)| *held != key);
+    }
+
+    pub(crate) fn has_subscribers(&self) -> bool {
+        !lock(&self.channels).is_empty()
+    }
+
     /// Best effort, to every client: one whose channel is gone is dropped. Without a
     /// client, the journal still holds everything and the next subscription reloads the
     /// transcript from it.

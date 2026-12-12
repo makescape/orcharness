@@ -640,7 +640,7 @@ impl CodexEngine {
                 });
                 let Some(questions) = questions else {
                     self.server
-                        .respond(&id, json!({ "answers": {} }))
+                        .respond_error(&id, -32602, "No supported questions were supplied")
                         .map_err(err)?;
                     return Ok(None);
                 };
@@ -1130,7 +1130,7 @@ impl PendingCall {
     fn abort(self, server: &mut AppServer) {
         let _ = match self {
             Self::Tool(id) => server.respond(&id, dynamic_response(false, "Operation aborted")),
-            Self::Question(id) => server.respond(&id, json!({ "answers": {} })),
+            Self::Question(id) => server.respond_error(&id, -32000, "Operation aborted"),
         };
     }
 }
@@ -1506,22 +1506,24 @@ impl CodexEngine {
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
-            let (id, reply) = match pending {
-                PendingCall::Tool(id) => (id, tool_response(&result)),
-                PendingCall::Question(id) => {
-                    let answers: serde_json::Map<String, Value> = match result {
-                        ToolResult::Completed { output, .. } => output["answers"]
+            match pending {
+                PendingCall::Tool(id) => self.server.respond(&id, tool_response(&result)),
+                PendingCall::Question(id) => match result {
+                    ToolResult::Completed { output, .. } => {
+                        let answers: serde_json::Map<String, Value> = output["answers"]
                             .as_object()
                             .into_iter()
                             .flatten()
                             .map(|(key, values)| (key.clone(), json!({ "answers": values })))
-                            .collect(),
-                        ToolResult::Denied { .. } => Default::default(),
-                    };
-                    (id, json!({ "answers": answers }))
-                }
-            };
-            self.server.respond(&id, reply).map_err(err)?;
+                            .collect();
+                        self.server.respond(&id, json!({ "answers": answers }))
+                    }
+                    ToolResult::Denied { reason, .. } => {
+                        self.server.respond_error(&id, -32000, &reason)
+                    }
+                },
+            }
+            .map_err(err)?;
         }
         loop {
             guard()?;

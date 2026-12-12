@@ -940,14 +940,24 @@ impl Harness {
                     };
                     let answers = self.approver.ask(&request, &cancelled);
                     if answers.is_empty() {
+                        let reason = if cancelled() {
+                            "The turn was stopped before the question was answered."
+                        } else {
+                            "The user did not answer the question. Do not assume a choice was approved."
+                        };
                         self.record(
                             &task.id,
                             Some(turn),
                             "question.unanswered",
                             json!({
-                                "questionId": request.id
+                                "questionId": request.id, "reason": reason
                             }),
                         )?;
+                        last = Some(ToolResult::Denied {
+                            id,
+                            reason: reason.into(),
+                        });
+                        continue;
                     } else {
                         self.record(
                             &task.id,
