@@ -658,16 +658,23 @@ impl Policy {
                 }
             }
         }
-        // Reading workers needs no card. Explicit policy refusals still apply; these
-        // tools never decide a permission card.
-        let reads = request.kind == RequestKind::Tool
-            && [crate::engine::WAIT_TOOL, crate::engine::RESULT_TOOL]
-                .contains(&request.name.as_str());
-        Evaluation::rule(self.rules.get(&request.key()).copied().unwrap_or(if reads {
-            Rule::Allow
-        } else {
-            self.default
-        }))
+        // Reading a worker or declaring its outcome grants no action. The
+        // mission still checks the assignment and all explicit rules apply.
+        let worker_status = request.kind == RequestKind::Tool
+            && (matches!(
+                request.name.as_str(),
+                crate::engine::WAIT_TOOL | crate::engine::RESULT_TOOL
+            ) || (cfg!(feature = "orchestration") && request.name == "report"));
+        Evaluation::rule(
+            self.rules
+                .get(&request.key())
+                .copied()
+                .unwrap_or(if worker_status {
+                    Rule::Allow
+                } else {
+                    self.default
+                }),
+        )
     }
 
     /// The protected path `path` (`a/b` style, relative to the task's folder) lies

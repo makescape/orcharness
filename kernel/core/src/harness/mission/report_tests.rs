@@ -22,6 +22,27 @@ fn success() -> Value {
     json!({"outcome":"succeeded","summary":"Updated the first file","changed_files":["a.txt"],"problems":[]})
 }
 
+#[test]
+fn a_report_declaration_requires_no_card_but_respects_the_operator_policy() {
+    use crate::permissions::{PermissionRequest, Policy, RequestKind, Rule};
+    let request = PermissionRequest {
+        kind: RequestKind::Tool,
+        name: "report".into(),
+        input: success(),
+    };
+    let mut policy = Policy::default();
+    assert_eq!(policy.evaluate(&request).rule, Rule::Allow);
+    for rule in [Rule::Deny, Rule::Ask] {
+        policy.rules.insert("tool:report".into(), rule);
+        assert_eq!(
+            PermissionMode::Auto
+                .apply(&request, policy.evaluate(&request))
+                .rule,
+            rule
+        );
+    }
+}
+
 fn submit(harness: &Harness, task: &mut Task, input: Value) -> ToolResult {
     let engine = ScriptedEngine::new(vec![]);
     harness
