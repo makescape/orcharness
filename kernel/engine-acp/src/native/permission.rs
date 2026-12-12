@@ -289,7 +289,7 @@ mod tests {
         let other = read(&json!(1), &request(all_options()), Some("s2"), true).unwrap_err();
         assert_eq!(other.reason, "request from another session");
         let idle = read(&json!(1), &request(all_options()), Some("s1"), false).unwrap_err();
-        assert_eq!(idle.reason, "aucun tour en cours");
+        assert_eq!(idle.reason, "no turn running");
     }
 
     #[test]
