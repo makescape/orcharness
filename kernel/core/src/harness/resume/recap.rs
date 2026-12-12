@@ -331,6 +331,7 @@ fn compose(
         }
     };
     let mut past: Vec<Part> = Vec::new();
+    let replayable = crate::harness::steering::replayable(events);
     let mut changes = None;
     let undispatched = crate::harness::mail::undispatched_turns(events);
     for event in events
@@ -371,7 +372,7 @@ fn compose(
                     }
                 }
             }
-            "turn.steered" => {
+            "turn.steered" if replayable(event) => {
                 if let Some(turn) = current {
                     let update = text(&event.payload, "text");
                     turn.request = capped(
@@ -522,6 +523,30 @@ mod tests {
         assert!(text.contains("answer a-1 from c"), "{text}");
         assert!(!text.contains("a-2"), "{text}");
         assert!(!text.contains("answer text"), "{text}");
+    }
+
+    #[test]
+    fn stopped_steering_input_never_reappears_as_a_new_instruction() {
+        let events = [
+            event(1, Some(1), "turn.started", json!({"consigne":"Start"})),
+            event(
+                2,
+                Some(1),
+                "turn.steered",
+                json!({"text":"kept-note","pendingConfirmation":true}),
+            ),
+            event(3, Some(1), "turn.steer_confirmed", json!({"messageSeq":2})),
+            event(
+                4,
+                Some(1),
+                "turn.steered",
+                json!({"text":"cancelled-note","pendingConfirmation":true}),
+            ),
+            event(5, Some(1), "turn.failed", json!({"error":"stopped"})),
+        ];
+        let text = recap(&events);
+        assert_eq!(text.matches("kept-note").count(), 1);
+        assert!(!text.contains("cancelled-note"));
     }
 
     #[test]

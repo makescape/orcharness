@@ -568,7 +568,7 @@ impl Harness {
         }
         self.confirm_model_selection(task, engine)?;
         let steering = task.turn_control.steering();
-        let _steering = steering.open(turn, engine.supports_steering());
+        let mut followups = steering.open(self, &task.id, turn, engine.supports_steering());
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
@@ -613,7 +613,7 @@ impl Harness {
                 .next_with_steering(result, &mut |send| {
                     self.check_task_system(task)
                         .map_err(|error| crate::engine::EngineError(error.to_string()))?;
-                    steering.poll(self, &task.id, turn, send)
+                    followups.poll(send)
                 })
                 .map_err(HarnessError::from);
             // A step that ends the model's writing, an error included: what waited goes
@@ -637,6 +637,11 @@ impl Harness {
                 *accepted = true;
             }
             self.confirm_model_selection(task, engine)?;
+            // A retry or a fallback can finish without ever having received
+            // the follow-up sent to the failed request.
+            if step.is_err() {
+                followups.settle(false)?;
+            }
             if let Some(reason) = seen_stop {
                 stopped = Some(HarnessError::Stopped(reason));
                 break;
@@ -788,6 +793,7 @@ impl Harness {
             }
             match step {
                 EngineStep::Done => {
+                    followups.settle(true)?;
                     if let Err(error) = self.turn_measured(task, turn, engine.name()) {
                         stopped = Some(error);
                         break;
@@ -881,6 +887,9 @@ impl Harness {
                 // Only the host can create a chat message in explicit mode.
                 EngineStep::Event { kind, .. } if explicit.is_some() && kind == "message" => {}
                 EngineStep::Event { kind, payload } => {
+                    if kind == "claude.steering_undelivered" {
+                        followups.settle(false)?;
+                    }
                     meter.observe(&kind, &payload);
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }

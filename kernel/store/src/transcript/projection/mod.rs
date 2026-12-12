@@ -370,6 +370,33 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_steering_notice_identifies_the_message_without_sending_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t8",
+                Some(2),
+                "turn.steered",
+                json!({"text":"Check the schema","pendingConfirmation":true}),
+            )
+            .unwrap();
+        journal
+            .append(
+                "t8",
+                Some(2),
+                "turn.steer_unconfirmed",
+                json!({"messageSeq":1,"preview":"Check the schema"}),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t8").unwrap());
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[1].content[0], Block::Notice {kind,text} if kind=="turn.steer_unconfirmed" && text.contains("Check the schema") && text.contains("not be resent"))
+        );
+    }
+
+    #[test]
     fn a_model_change_preview_is_a_notice_before_the_next_turn() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

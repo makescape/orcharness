@@ -73,6 +73,9 @@ impl Turn {
             "mail.wake" => vec![emit.notice("Wake-up: workers finished.".into())],
             "mail.wake_held" => vec![emit.notice("Wake-up held: limit of 10 wake-ups in 30 minutes. The news will come with your next message.".into())],
             "turn.steered" => vec![emit.text(Role::User, str_of(p, "text"))],
+            "turn.steer_unconfirmed" | "turn.steer_refused" if p["preview"].is_string() => vec![emit.notice(
+                format!("Delivery unconfirmed for follow-up “{}”. It will not be resent.", str_of(p, "preview")),
+            )],
             "user.shell_requested" => vec![emit.entry(Role::User, vec![Block::ToolUse {
                 id: format!("user-shell-{}", emit.event.seq),
                 name: "user_shell".into(),

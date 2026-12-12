@@ -276,6 +276,7 @@ pub(super) fn project_compaction_range(
 }
 
 fn project_rows(events: &[Event], includes: impl Fn(&Event) -> bool) -> String {
+    let replayable = crate::harness::steering::replayable(events);
     let edits = TurnEdits::read(events);
     let replacements = output_edits(events, &edits);
     let mut rows = Vec::new();
@@ -294,7 +295,9 @@ fn project_rows(events: &[Event], includes: impl Fn(&Event) -> bool) -> String {
             "user.shell_result" => Some(
                 json!({"seq":event.seq,"kind":"user_shell","command":p["command"],"result":p["result"]}),
             ),
-            "turn.steered" => Some(json!({"seq":event.seq,"role":"user","text":p["text"]})),
+            "turn.steered" if replayable(event) => {
+                Some(json!({"seq":event.seq,"role":"user","text":p["text"]}))
+            }
             "engine.message" => Some(json!({"seq":event.seq,"role":"assistant","text":p["text"]})),
             "tool.requested" => {
                 let matches = |r: &&Event| {
@@ -403,6 +406,32 @@ mod tests {
             payload,
         }
     }
+    #[test]
+    fn steering_replays_only_the_follow_up_confirmed_by_the_provider() {
+        let events = vec![
+            e(1, "turn.started", json!({"consigne":"Start"})),
+            e(
+                2,
+                "turn.steered",
+                json!({"text":"first-note","pendingConfirmation":true}),
+            ),
+            e(3, "turn.steer_confirmed", json!({"messageSeq":2})),
+            e(
+                4,
+                "turn.steered",
+                json!({"text":"second-note","pendingConfirmation":true}),
+            ),
+            e(5, "turn.steer_unconfirmed", json!({"messageSeq":4})),
+            e(6, "turn.steered", json!({"text":"old-note"})),
+            e(7, "turn.failed", json!({"error":"stopped"})),
+        ];
+        let text = project(&events, 0);
+        assert_eq!(text.matches("first-note").count(), 1);
+        assert!(text.contains("old-note"));
+        assert!(!text.contains("second-note"));
+        assert!(!project(&events[..2], 0).contains("first-note"));
+    }
+
     #[test]
     fn tool_pair_stays_whole_and_ambiguous_actions_are_not_replayable() {
         let events = vec![

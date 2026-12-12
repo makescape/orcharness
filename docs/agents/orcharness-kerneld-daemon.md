@@ -121,9 +121,34 @@ return `unsupported`. A stale turn is `unavailable`. If a tool or card prevents 
 to the engine for two seconds, the request expires as `busy`, so the client can queue instead.
 `rejected` means the input was refused without delivery. `uncertain` means delivery may have happened.
 
-The host journals the redacted input as `turn.steer_requested` before sending it. A delivered message
-becomes a user entry on the same turn through `turn.steered` with `{text}` and the existing `entries` update.
-A failed send records `turn.steer_refused` with `{status}`.
+The host journals the redacted input as `turn.steer_requested` before sending it. An accepted message
+becomes a user entry immediately through `turn.steered` with `{text,pendingConfirmation:true}`.
+The provider request finishing normally records `turn.steer_confirmed` with the entry's `messageSeq`.
+An interrupted or failed request records `turn.steer_unconfirmed` with that sequence and a short,
+masked one-line preview. A failed send records `turn.steer_refused` with `status` and, for an
+uncertain outcome, the same kind of preview. Clients must not automatically retry uncertain sends.
+Neither a recap nor a context rebuild promotes a provisional message to an instruction without the
+matching confirmation. Historical entries have no provisional flag. A crash before confirmation
+therefore leaves a visible entry that the harness will not submit a second time.
+
+On 12 December 2026, a Linux run interrupted a pending tool immediately after a follow-up.
+The [sanitized frame sequence](evidence/steering-2026-12-12.jsonl) uses ordinal prompt labels
+instead of identifiers and records no prompt text, paths, account metadata, credentials or tool inputs.
+Times are milliseconds from the first observed frame per transport. `stage` rows are harness markers.
+
+| Transport | Observation at interruption | Following Plan request |
+|---|---|---|
+| Claude Code 2.1.346, CLI | Prompt 2 cancelled. One result for prompt 1, 3,525 tokens including cache writes. | One result for prompt 3, 3,433 cached input tokens. |
+| Claude Code 2.1.346, SDK 0.3.318 | Prompt 2 cancelled. One result for prompt 1, 5,166 tokens including cache writes. | One result for prompt 3, 5,073 cached input tokens. |
+| Codex app-server 0.164.0 | The steering receipt names the same turn. Interrupt completed without a usage update or a second visible user item. Usage is unknown. | No further prompt. |
+
+The probe used a disposable folder, the engine sandbox and an existing CLI subscription.
+It requested one arithmetic tool call, sent a follow-up while the tool was pending, then issued Stop.
+The raw CLI injection was a transport experiment. Production steering for Claude requires the SDK.
+For each Claude transport the next message asked for one fixed word in Plan mode. Its answer matched
+once and the session stayed the same. No late second result was observed during that exchange or
+the following 750 ms. These observations cover one sequence per transport and give no guarantee
+about deliveries at other timings. A missing usage frame never establishes zero actual consumption.
 
 ## User shell commands
 
