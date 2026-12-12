@@ -358,7 +358,10 @@ impl Setup {
     /// The launcher can fail to fork before Python can explain an EAGAIN.
     pub(crate) fn launch_diagnostic(&self, detail: String) -> String {
         #[cfg(target_os = "linux")]
-        if detail.contains(&format!("(os error {})", libc::EAGAIN)) {
+        if detail.contains(&format!("(os error {})", libc::EAGAIN))
+            || detail.ends_with(": Resource temporarily unavailable")
+            || detail.ends_with("RuntimeError: can't start new thread")
+        {
             if let Some((scope, maximum)) = self.process_cap() {
                 let limit = if scope == "uid" {
                     "RLIMIT_NPROC shared by all processes and threads of the real user"
@@ -493,13 +496,19 @@ mod tests {
     #[test]
     fn a_fork_refused_before_python_starts_names_the_shared_cap_only_when_applied() {
         let mut setup = Setup::prepare(KernelLimits::NONE, false);
-        let reason = format!("fork: {}", std::io::Error::from_raw_os_error(libc::EAGAIN));
-        assert_eq!(setup.launch_diagnostic(reason.clone()), reason);
-        setup.cap_linux_resources = true;
-        let detail = setup.launch_diagnostic(reason.clone());
-        assert!(detail.starts_with(&reason));
-        assert!(detail.contains("RLIMIT_NPROC shared"));
-        assert!(detail.contains(&linux::UID_TASKS.to_string()));
+        for reason in [
+            format!("fork: {}", std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            "bwrap: Creating new namespace failed: Resource temporarily unavailable".into(),
+            "RuntimeError: can't start new thread".into(),
+        ] {
+            setup.cap_linux_resources = false;
+            assert_eq!(setup.launch_diagnostic(reason.clone()), reason);
+            setup.cap_linux_resources = true;
+            let detail = setup.launch_diagnostic(reason.clone());
+            assert!(detail.starts_with(&reason));
+            assert!(detail.contains("RLIMIT_NPROC shared"));
+            assert!(detail.contains(&linux::UID_TASKS.to_string()));
+        }
         let other = format!("exec: {}", std::io::Error::from_raw_os_error(libc::ENOENT));
         assert_eq!(setup.launch_diagnostic(other.clone()), other);
     }
