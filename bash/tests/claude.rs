@@ -17,6 +17,14 @@ struct Trial {
     fake: PathBuf,
 }
 
+fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
+}
+
 impl Trial {
     fn new(name: &str, script: Value) -> Trial {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lh-claude-{name}"));
@@ -60,16 +68,31 @@ impl Trial {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Even a usage error can fill a small pipe before the child can exit.
+        let stdout = drain(child.stdout.take().unwrap());
+        let diagnostics = drain(child.stderr.take().unwrap());
         let deadline = Instant::now() + Duration::from_secs(60);
-        while child.try_wait().unwrap().is_none() {
+        let (status, timed_out) = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break (status, false);
+            }
             if Instant::now() > deadline {
                 child.kill().unwrap();
-                let out = child.wait_with_output().unwrap();
-                panic!("harness still running after 60 s: {}", stderr(&out));
+                break (child.wait().unwrap(), true);
             }
             std::thread::sleep(Duration::from_millis(50));
-        }
-        child.wait_with_output().unwrap()
+        };
+        let out = Output {
+            status,
+            stdout: stdout.join().unwrap(),
+            stderr: diagnostics.join().unwrap(),
+        };
+        assert!(
+            !timed_out,
+            "harness still running after 60 s: {}",
+            stderr(&out)
+        );
+        out
     }
 
     fn journal(&self) -> Vec<Value> {
@@ -902,6 +925,16 @@ fn a_failure_of_the_model_stays_apart_from_one_of_the_service() {
         // The synthetic message is no request.
         assert_eq!(journal.last().unwrap()["turns"], 1, "{name}");
     }
+}
+
+#[test]
+fn a_diagnostic_larger_than_a_pipe_reaches_the_trial_before_exit() {
+    let t = Trial::new("big-diagnostic", json!({"steps": []}));
+    let flag = format!("--{}", "x".repeat(96 * 1024));
+    let out = t.run(&[&flag], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).starts_with(&format!("error: missing value for {flag}\n\nusage:")));
+    assert!(t.log().is_empty(), "claude was started");
 }
 
 #[test]
