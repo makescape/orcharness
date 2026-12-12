@@ -11,6 +11,66 @@ can supply an executor only when each approved engine and sandbox combination
 confines the engine, kernel and commands together and recovers stop evidence even
 if the supervisor crashes. Approval is separate from task permission policy.
 
+An embedder uses `HarnessHost::open_with_mission_executor`. A host wake reads
+the durable projection after a triggering event and takes at most four local
+steps, releasing the coordinator lock between steps. A periodic sweep every
+30 seconds catches missed events. An executor that stores progress outside
+the journal calls `notify_mission_reconciliation` after committing that progress.
+Repeated wakes coalesce. A projection write alone cannot start another sweep.
+
+## Admission and completion
+
+The revision pins the project limits and any bound system. Defaults are eight
+nodes, four simultaneous workers, sixteen started worker sessions and 45
+minutes of active time per node. The executor reads operator settings through
+`limits`. A system's `maxWorkers` narrows graph size and total starts.
+`maxRunning` narrows concurrent admission. Zero disables delegation. Revoking
+the system stops further work. With a configured `engineSlots` map the
+executor resolves the default engine and every selected engine needs a slot.
+Questions, pending cards and corrections keep the worker's place and paths.
+Only the stopped worker can lend its place to its own review. A review on
+another engine needs a separate place.
+
+An intent takes an attempt number. Only the durable launch marker charges a
+session. Recovery retires a pre-launch intent without reusing its number.
+After a launch marker, recovery observes the same domain before deciding
+whether any replacement is safe. `execution.admissionHolds` names nodes that
+exhausted their allowed attempts, sessions or budget. Work already admitted
+can finish. Missing or decreasing active time stops the attempt for inspection.
+
+An assigned worker ends a turn with `report`. The inputs are `outcome`
+(`succeeded`, `failed` or `blocked`), `summary` (up to 1,200 characters),
+`changed_files`, `problems` and, only for a block, `question`. The harness
+supplies the worker identity. An explicit permission rule still applies.
+Core consumes the journaled declaration once, even after losing the engine.
+The host must prove the stop before freezing and measuring the actual Git
+delta. A report alone never accepts a result.
+
+The project verification policy supplies named check definitions and reviewer
+destinations. A plan selects identifiers. `verify: checks` requires at least
+one approved check. The default `review` also requires a fresh read-only
+session to judge the frozen result against `done_when`. The executor passes
+only the approved assignment, frozen diff and collected evidence. Sending
+the diff to another provider requires project opt-in. The driver reports
+progress and a terminal `verdict` tool call. Text and worker identity claims
+cannot supply a verdict. The default limits are 60 seconds to start, five
+minutes idle and fifteen minutes in total. Polls alone cannot extend them.
+The driver must enforce deadlines during host outages and supply a stop
+receipt for each review operation.
+
+On Linux, `mission_checks::run_checks` uses the pinned Git object directory,
+a private persistent scratch directory (mode 0700) and a delegated cgroup.
+The process sees a read-only snapshot and temporary scratch space, with
+network access disabled and bounded time, memory, process count and output.
+Completed receipts can be reused for identical inputs. An interrupted
+dispatch with no receipt holds the operation for inspection.
+
+A failed node check or negative verdict can request up to two corrections
+in the same worker session, under the same reservation and a new process
+domain. An unchanged Git tree ends the loop. Each candidate is checked after
+integration. One final independent review evaluates the whole candidate.
+A negative final verdict holds the mission without a correction loop.
+
 ## Operator controls
 
 Read the current revision, its text changes, pending questions and execution state
@@ -23,6 +83,14 @@ Send `harness_mission_decide` with `taskId` and a `decision` object containing
 Drafts accept `approve`, `reject` and `cancel`. The controls on an approved
 mission include `pause`, `resume`, `stop` and `cancel`. A retry with the same
 decision key and payload returns the original receipt.
+
+Interrupting the coordinator turn leaves mission workers alone. Closing
+the coordinator pauses admissions, preserves reports already in flight
+and sends outstanding questions to the operator. A pause can finish a stop
+and freeze a checkpoint. Reviews and continuations wait for explicit resume.
+An open mission or unresolved stop or usage receipt blocks deletion of the
+coordinator. A quota or spending refusal pauses the same attempt. An exhausted
+transient retry can start a replacement once the first attempt is stopped.
 
 An `answer` decision also needs the pending `questionId` and `answer` text. The
 answer may be recorded during a pause. Its worker turn waits for resume and
@@ -100,6 +168,9 @@ with reconciled work. Include `budget` with `tokens`, `microDollars` and
 stays paused until a separate `resume` names the updated revision. An unknown
 receipt keeps its reservation. An estimated dollar policy publishes its maximum
 additional cost when the executor can certify one.
+At 80 percent of any limit, spent amounts and open reservations together
+produce a single transcript notice. The event that crosses the threshold
+contains the committed amounts and limit. Reopening does not repeat it.
 
 ## Stop, inspection and application
 
@@ -123,7 +194,9 @@ usable domain, a process-group exit and a missing cgroup are insufficient.
 
 A verified candidate can be applied only with `prepare_apply`, followed by
 `apply` with the returned `previewDigest` as `confirmation`. The receipt binds
-the checked candidate, revision, project HEAD and affected files. A conflict
+the checked candidate, revision, complete trial and integration evidence,
+project HEAD and affected files. Changed evidence invalidates the preview.
+The project comparison is confined to the affected paths. A conflict
 keeps the previous verified candidate available for inspection.
 
 ## Offline verification
@@ -151,3 +224,10 @@ receipt, the child's reaped `SIGKILL` status and the removal of the cgroup. The
 child runs no external program or provider. These probes test the Linux process
 domain. A full daemon-crash test and certification of each engine and sandbox
 combination remain separate.
+
+The Linux host tests also require unprivileged Bubblewrap and the memory and
+pids controllers enabled for children of the delegated cgroup. Run them with
+`cargo test --locked -p orcharness-kernel-host --lib mission_checks -- --ignored --test-threads=1`.
+The end-to-end fixture uses a temporary Git repository, real RPC decisions,
+isolated worker commands and native stop receipts. It scripts the model
+responses, including the independent reviews. It cannot certify a live provider.

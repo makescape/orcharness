@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "native_mission.rs"]
+mod native_mission;
+
 struct Fixture {
     repo: tempfile::TempDir,
     scratch: tempfile::TempDir,
