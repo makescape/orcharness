@@ -154,9 +154,12 @@ impl Harness {
             .as_str()
             .map(PathBuf::from)
             .unwrap_or_default();
-        let folder = orcharness_kernel_platform::canonicalize(&folder).unwrap_or(folder);
-        let sessions = orcharness_kernel_platform::canonicalize(data.join("sessions"));
-        if !sessions.is_ok_and(|root| folder.starts_with(root)) {
+        // Compare both canonical paths in the same form. On Windows the simplified
+        // canonical paths can have different prefixes when only the child is long.
+        let owned = std::fs::canonicalize(&folder).is_ok_and(|folder| {
+            std::fs::canonicalize(data.join("sessions")).is_ok_and(|root| folder.starts_with(root))
+        });
+        if !owned {
             return Err(HarnessError::Fork(format!(
                 "{} is a folder of yours, worked in place: a fork would work there along with the \
                  original session, or in a copy far from your folder. Go back to this \
@@ -207,6 +210,59 @@ mod tests {
     use crate::permissions::{Decision, StaticApprover};
     use serde_json::json;
     use std::sync::Arc;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_windows_session_folder_can_be_forked_again() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().to_string_lossy().encode_utf16().count();
+        let data = dir
+            .path()
+            .join("x".repeat(220usize.saturating_sub(prefix)))
+            .join("data");
+        let harness = Harness::open(
+            HarnessConfig::new(&data),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let source = super::session_folder(&data, "source").unwrap();
+        std::fs::write(source.join("example.txt"), "preserved").unwrap();
+        let task = harness.create_task_in_folder(&source, "source").unwrap();
+        harness.close_task(task).unwrap();
+
+        let long = "fork".repeat(16);
+        let first = harness.fork_task("source", "base", &long).unwrap();
+        assert!(
+            data.join("sessions")
+                .to_string_lossy()
+                .encode_utf16()
+                .count()
+                < 260
+        );
+        assert!(
+            first
+                .task
+                .worktree
+                .path
+                .to_string_lossy()
+                .encode_utf16()
+                .count()
+                > 260
+        );
+        harness.close_task(first.task).unwrap();
+        let second = harness.fork_task(&long, "base", "second-fork").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(second.task.worktree.path.join("example.txt")).unwrap(),
+            "preserved"
+        );
+        harness.close_task(second.task).unwrap();
+    }
 
     /// Refused before anything is made: no folder, no journal for the fork.
     #[test]

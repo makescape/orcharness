@@ -1405,6 +1405,7 @@ dependencies = [
  "orcharness-kernel-search",
  "orcharness-kernel-store",
  "rcgen",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

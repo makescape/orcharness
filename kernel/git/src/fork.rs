@@ -7,6 +7,16 @@ use crate::GitError;
 use std::path::Path;
 
 impl Worktree {
+    /// Remove only the checkpoint ref this unpublished fork pinned originally.
+    pub fn unpin_fork(&self, checkpoint: &str) -> Result<(), GitError> {
+        git_direct(
+            &self.repo,
+            ["update-ref", "-d", &self.checkpoint_ref, checkpoint],
+            &[],
+        )
+        .map(drop)
+    }
+
     /// A detached worktree of `repo` at `at`, a checkpoint of another task, for
     /// `task_id`. Its base stays `base`, the commit of the project that task
     /// started from, an ancestor of `at`: the changes of the fork are counted

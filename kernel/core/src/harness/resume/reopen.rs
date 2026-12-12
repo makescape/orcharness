@@ -386,6 +386,64 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn a_rejected_task_creation_removes_its_worktree_and_fork_ref() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let data = dir.path().join("data");
+        let harness = Harness::open(
+            HarnessConfig::new(data.clone()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        harness.create_task(&repo, "source", "HEAD").unwrap();
+        let db = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_task BEFORE INSERT ON events
+             WHEN NEW.kind = 'task.created' AND NEW.task_id IN ('failed', 'failed-fork')
+             BEGIN SELECT RAISE(FAIL, 'injected task.created refusal'); END;",
+        )
+        .unwrap();
+        for error in [
+            harness.create_task(&repo, "failed", "HEAD").err(),
+            harness.fork_task("source", "base", "failed-fork").err(),
+        ] {
+            assert!(error
+                .unwrap()
+                .to_string()
+                .contains("injected task.created refusal"));
+        }
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let list = git(&["worktree", "list", "--porcelain"]);
+        assert!(
+            list.contains("/source") || list.contains("\\source"),
+            "{list}"
+        );
+        for id in ["failed", "failed-fork"] {
+            assert!(!data.join("worktrees").join(id).exists(), "{id} remains");
+            assert!(!list.contains(id), "{list}");
+            assert!(harness.journal.task_events(id).unwrap().is_empty());
+        }
+        assert!(git(&["for-each-ref", "refs/orcharness/checkpoints/failed-fork"]).is_empty());
+        db.execute_batch("DROP TRIGGER reject_task").unwrap();
+        harness.create_task(&repo, "failed", "HEAD").unwrap();
+        harness.fork_task("source", "base", "failed-fork").unwrap();
+    }
+
+    #[test]
     fn a_turn_cut_off_by_a_stop_is_closed_in_the_journal_on_reopening() {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
             || orcharness_kernel_python::find_python().is_none()
@@ -467,6 +525,39 @@ mod tests {
 
     fn resolved(path: &Path) -> PathBuf {
         orcharness_kernel_platform::canonicalize(path).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_context_explains_hidden_worktrees_only_in_a_confined_worktree() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = repo(dir.path());
+        let folder = dir.path().join("plain");
+        std::fs::create_dir(&folder).unwrap();
+        let harness = open_in(dir.path());
+        let task = harness
+            .create_task(&project, "context-worktree", "HEAD")
+            .unwrap();
+        let context = task
+            .project_context(crate::harness::rules::RulesFor::Other)
+            .unwrap();
+        assert!(context.contains("may hide other Orcharness worktrees"));
+        assert!(context.contains("prunable even when they still exist"));
+        harness.close_task(task).unwrap();
+
+        let task = harness
+            .create_task_in_folder(&folder, "context-folder")
+            .unwrap();
+        let context = task
+            .project_context(crate::harness::rules::RulesFor::Other)
+            .unwrap();
+        assert!(!context.contains("prunable"), "{context}");
+        harness.close_task(task).unwrap();
     }
 
     /// A folder that holds the repository of a worktree task opens: the confined kernel

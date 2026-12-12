@@ -520,6 +520,11 @@ purpose: git commands that write it (`git checkout`, `git restore`, `git switch`
 `git stash`) fail with \"Permission denied\" on `index.lock`. Reading works: `git status`, `git diff`, `git log`, \
 `git show`. To bring back a file's committed content, write the output of `git show HEAD:<path>` to it.";
 
+const WORKTREE_VISIBILITY_NOTE: &str =
+    "The Linux sandbox may hide other Orcharness worktrees in its data directory. \
+`git worktree list` can mark those hidden worktrees as prunable even when they still exist. \
+Report that the sandbox hides the folders and do not prune them.";
+
 /// What the model is told of background commands (`kernel.jobs`).
 const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
 with `orcharness.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
@@ -621,6 +626,7 @@ impl Task {
                 "If the sandbox refuses a required host command, tell your coordinator its exact argv and purpose in your report so the coordinator can request orcharness.host_command(argv, reason) from the operator."
             ),
             git_read_only,
+            (cfg!(target_os = "linux") && git_read_only.is_some()).then_some(WORKTREE_VISIBILITY_NOTE),
             python,
             helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
             helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
@@ -1235,6 +1241,13 @@ impl Harness {
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Vec<UserRules>),
     ) -> Result<Task, HarnessError> {
+        let in_place = worktree.repo == worktree.path;
+        let mut creation = PendingWorktree {
+            worktree: (git_dir.is_none() && !in_place).then_some(&worktree),
+            fork_checkpoint: forked_from
+                .as_ref()
+                .and_then(|origin| origin["checkpoint"].as_str()),
+        };
         // Workers in another project are retired: refused, never started half way.
         if worker
             .as_ref()
@@ -1256,7 +1269,6 @@ impl Harness {
         }
         let rules = Rules::read(&worktree.path, dir, &user);
         // A worktree task: the git dir no session in place may write (`held_git_dirs`).
-        let in_place = worktree.repo == worktree.path;
         let common_dir = (git_dir.is_none() && !in_place)
             .then(|| worktree.common_dir())
             .transpose()?;
@@ -1289,14 +1301,16 @@ impl Harness {
             }
         }
         // A fork says where it comes from (`task.forked` on the other side).
-        if let Some(origin) = forked_from {
-            created["forkedFrom"] = origin;
+        if let Some(origin) = &forked_from {
+            created["forkedFrom"] = origin.clone();
         }
         // Absent rather than empty: a task the host creates journals what it always did.
         if !self.config.run_options.is_empty() {
             created["runOptions"] = Value::Object(self.config.run_options.clone());
         }
         self.record(task_id, None, "task.created", created)?;
+        creation.worktree = None;
+        drop(creation);
         let mut task = self.build_task(worktree, scratch, task_id, python, 0, mode, held)?;
         task.coordinator = worker
             .as_ref()
@@ -1719,6 +1733,28 @@ impl Harness {
         let forgotten = self.forget_barred_sessions(&task.id);
         self.forget_secrets(&task.id);
         jobs.and(closed.map(drop)).and(forgotten)
+    }
+}
+
+/// A linked worktree without a durable `task.created` cannot be reopened or deleted.
+struct PendingWorktree<'a> {
+    worktree: Option<&'a Worktree>,
+    fork_checkpoint: Option<&'a str>,
+}
+
+impl Drop for PendingWorktree<'_> {
+    fn drop(&mut self) {
+        if let Some(worktree) = self.worktree {
+            if let Err(error) = worktree.remove() {
+                eprintln!("orcharness: could not roll back worktree creation: {error}");
+                return;
+            }
+            if let Some(checkpoint) = self.fork_checkpoint {
+                if let Err(error) = worktree.unpin_fork(checkpoint) {
+                    eprintln!("orcharness: could not roll back fork checkpoint: {error}");
+                }
+            }
+        }
     }
 }
 

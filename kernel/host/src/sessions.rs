@@ -1529,7 +1529,6 @@ impl HarnessHost {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        workspace::remove_session_folder(&ready.data_dir, task_id)?;
         ready
             .harness
             .delete_task(task_id)
@@ -1832,6 +1831,44 @@ mod tests {
         assert!(!folder.exists());
         // Asked again, it has nothing left to do.
         host.delete("desk-earlier-1").unwrap();
+    }
+
+    #[test]
+    fn a_refused_deletion_keeps_the_project_less_sessions_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let task = "pending-apply";
+        let folder = workspace::session_folder(dir.path(), task).unwrap();
+        std::fs::write(folder.join("keep.txt"), "keep contents").unwrap();
+        let journal = host.ready_ref().unwrap().harness.journal();
+        journal
+            .append(
+                task,
+                None,
+                "task.created",
+                serde_json::json!({
+                    "repo": folder, "inPlace": true
+                }),
+            )
+            .unwrap();
+        journal
+            .append(
+                task,
+                None,
+                "task.apply_intent",
+                serde_json::json!({
+                    "from": "a", "to": "b"
+                }),
+            )
+            .unwrap();
+
+        let refusal = host.delete(task).unwrap_err();
+        assert!(refusal.contains("apply"), "{refusal}");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("keep.txt")).unwrap(),
+            "keep contents"
+        );
+        assert_eq!(journal.task_events(task).unwrap().len(), 2);
     }
 
     #[test]

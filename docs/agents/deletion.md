@@ -17,3 +17,8 @@ is checkpointed and emptied; a reader of another connection can keep old pages i
 Run `orcharness-kernel task delete <task>` to permanently remove a CLI task. Use the same `--data`
 directory as `orcharness-kernel run` if it was overridden. The command reports what was removed and
 returns an error for an unknown task or when the journal still has an unfinished turn for it.
+Task mutation commands reserve the data folder before opening the harness. For a data
+folder already open in a daemon, use its RPC to perform the operation.
+An interrupted assembly from the retired automatic plans feature holds the task against
+further work. Explicit deletion can still remove that task. An interrupted apply to the
+project still requires reconciliation before deletion.

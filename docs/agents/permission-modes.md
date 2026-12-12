@@ -98,6 +98,10 @@ asks the model to read the code first and give a complete plan with verification
 question tool, including ACP and OpenRouter, it asks for assumptions and open questions at the end of the plan. The
 note defers to the engine's workflow and template in engine-native Plan modes such as Codex's.
 
+On Linux, the sandbox can hide other Orcharness worktrees in the data directory. A confined
+kernel can therefore see them as `prunable` in Git even when those folders still exist.
+The linked worktree's context tells the model about that restricted view.
+
 ### What the model reads about its kernel (DEV-ESC-101)
 
 08/11/2026. `INSTRUCTIONS` promised everyone "The network is off and the home directory is unreadable" and "an isolated

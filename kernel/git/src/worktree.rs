@@ -259,8 +259,20 @@ impl Worktree {
             ],
             &[],
         )?;
-        let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
-        register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
+        let registered = (|| {
+            let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
+            register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
+            Ok(path)
+        })();
+        let path = match registered {
+            Ok(path) => path,
+            Err(error) => {
+                if let Err(cleanup) = remove_linked(&repo, path) {
+                    eprintln!("orcharness: could not roll back worktree creation: {cleanup}");
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             path,
             repo,
@@ -393,20 +405,25 @@ impl Worktree {
 
     /// Removes the worktree directory; checkpoints stay reachable by their ref.
     pub fn remove(&self) -> Result<(), GitError> {
-        git_direct(
-            &self.repo,
-            [
-                OsStr::new("worktree"),
-                "remove".as_ref(),
-                "--force".as_ref(),
-                self.path.as_os_str(),
-            ],
-            &[],
-        )?;
+        remove_linked(&self.repo, &self.path)?;
         let mut registry = SEPARATE.lock().unwrap_or_else(|p| p.into_inner());
         registry.retain(|known| known.work_tree != self.path);
         Ok(())
     }
+}
+
+fn remove_linked(repo: &Path, path: &Path) -> Result<(), GitError> {
+    git_direct(
+        repo,
+        [
+            "worktree".as_ref(),
+            "remove".as_ref(),
+            "--force".as_ref(),
+            path.as_os_str(),
+        ],
+        &[],
+    )
+    .map(drop)
 }
 
 #[cfg(test)]
