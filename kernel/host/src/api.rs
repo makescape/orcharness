@@ -20,6 +20,8 @@ pub struct StatusView {
     pub kernel_state: Option<orcharness_kernel_python::StateStorage>,
     pub review_protocol: u32,
     pub question_protocol: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_question_protocol: Option<u32>,
     #[serde(flatten)]
     pub approvals: orcharness_rpc::session::ApprovalCapabilities,
     #[serde(flatten)]

@@ -31,6 +31,7 @@
 pub mod logins;
 mod reads;
 mod sessions;
+mod side_question;
 mod web;
 
 /// Install the machine-side web services. The core still enforces the task flag.

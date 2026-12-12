@@ -697,6 +697,13 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 exit_code: result.exit_code,
             })
         }
+        "harness_side_question" => {
+            use orcharness_rpc::session::{SideQuestionAnswer, SideQuestionCall};
+            let call: SideQuestionCall = args(params)?;
+            json(SideQuestionAnswer {
+                answer: host.side_question(&task_id(&call.task_id)?, &call.question)?,
+            })
+        }
         "harness_steer" => {
             use orcharness_kernel_core::engine::SteeringResult;
             use orcharness_rpc::session::{SteerResult, SteerStatus, SteerTurn};
@@ -1534,6 +1541,7 @@ fn route(
         | "harness_resume"
         | "harness_send"
         | "harness_steer"
+        | "harness_side_question"
         | "harness_user_shell"
         | "harness_wake_set"
         | "harness_goal_set"

@@ -81,6 +81,7 @@ interrupts = {}
 stopped_workers = {}
 abandoned = set()
 web_search = 'web_search="live"' in sys.argv
+side_question = not web_search and 'sandbox_mode="read-only"' in sys.argv
 
 
 def log(entry):
@@ -155,6 +156,9 @@ def account():
 
 
 def tool_list():
+    if side_question:
+        tools = [] if not os.environ.get("FAKE_WEB_TOOL") else [{"type": "function", "name": os.environ["FAKE_WEB_TOOL"]}]
+        return {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": tools}
     if web_search:
         functions = [
             {"type": "function", "name": name}
@@ -186,6 +190,12 @@ def run_turn(thread_id, turn_id, prompt):
     if raw_events and not tools_sent and os.environ.get("FAKE_TOOLS", "ok") != "none":
         tools_sent = True
         send({"method": "rawResponseItem/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": tool_list()}})
+    if side_question:
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
+              "item": {"type": "agentMessage", "id": "m1", "text": "Side answer fixture"}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if web_search:
         if os.environ.get("FAKE_WEB_TOOL"):
             return
@@ -511,15 +521,15 @@ def main():
             kept = keep_login()
             signed_in = kept is None
             send({"method": "account/login/completed", "params": {"loginId": "L1", "success": kept is None, "error": kept}})
-        elif method == "config/read" and web_search:
+        elif method == "config/read" and (web_search or side_question):
             servers = search_mcp_servers()
             log({"search_mcp_servers": servers})
             send({"id": request_id, "result": {"config": {
-                "web_search": "live", "sandbox_mode": "read-only",
+                "web_search": "live" if web_search else "disabled", "sandbox_mode": "read-only",
                 "approval_policy": "never", "mcp_servers": servers,
             }}})
         elif method == "thread/start":
-            if web_search and any(server["enabled"] for server in search_mcp_servers().values()):
+            if (web_search or side_question) and any(server["enabled"] for server in search_mcp_servers().values()):
                 send({"id": request_id, "error": {"code": -32603, "message": "MCP server still enabled"}})
                 continue
             raw_events = params.get("experimentalRawEvents") is True

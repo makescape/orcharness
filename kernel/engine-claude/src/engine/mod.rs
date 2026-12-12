@@ -460,7 +460,7 @@ fn launch_with(
         }
     }
     let command = if let Some(search) = web_search {
-        config.web_search_command(cwd, &search.worktree)
+        config.one_shot_command(cwd, search)
     } else {
         config.agent_command(cwd, turn_timeout)
     }
@@ -616,7 +616,7 @@ impl ClaudeEngine {
         mut config: ClaudeConfig,
         search: &orcharness_kernel_core::engine::WebSearchSandbox,
     ) -> Result<ClaudeConfig, EngineError> {
-        if config.gateway.is_some() {
+        if search.allow_web_search && config.gateway.is_some() {
             return Err(EngineError(
                 "this Claude provider offers no native search".into(),
             ));
@@ -633,6 +633,26 @@ impl ClaudeEngine {
         config.mode = Mode::Orcharness;
         config.sdk_bridge = None;
         Ok(config)
+    }
+
+    /// Connect a fresh read-only session with no tools or persisted history for one side question.
+    pub fn connect_side_question(
+        config: ClaudeConfig,
+        worktree: &Path,
+        data_dir: &Path,
+        deadline: &orcharness_kernel_core::harness::AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        let scope = orcharness_kernel_core::engine::WebSearchSandbox::for_side_question(
+            worktree, data_dir,
+        )?;
+        let mut config = Self::web_search_config(config, &scope)?;
+        config.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);
+        config.refusal_fallback = false;
+        let mut engine = Self::connect(config, deadline.remaining().map_err(err)?)?;
+        engine.cwd = Some(scope.cwd.clone());
+        engine.web_search = Some(scope);
+        engine.activity_window = Duration::ZERO;
+        Ok(engine)
     }
 
     /// Starts a dedicated, sandboxed web-search session under the provided deadline.

@@ -233,6 +233,26 @@ impl Drop for Place<'_> {
 }
 
 impl Harness {
+    pub(super) fn take_side_question_place(
+        &self,
+        task_id: &str,
+        engine: &str,
+    ) -> Result<Place<'_>, String> {
+        let id = format!("side-question:{task_id}");
+        let mut state = self.places.lock();
+        if state.held.iter().any(|(_, task)| task == &id) {
+            return Err("a side question is already running for this task".into());
+        }
+        if state.first_waiting(engine).is_some() || !state.free(engine) {
+            return Err(format!("no free place for a side question on {engine}"));
+        }
+        state.held.push((engine.to_owned(), id.clone()));
+        Ok(Place {
+            places: &self.places,
+            task: id,
+        })
+    }
+
     pub(super) fn with_rlm_place<T>(
         &self,
         task: &str,

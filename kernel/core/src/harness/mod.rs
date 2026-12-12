@@ -91,6 +91,8 @@ mod secret_broker;
 mod secret_watch;
 mod secrets;
 mod session_metadata;
+mod side_question;
+pub use side_question::side_question_identity;
 mod shown;
 mod sink;
 mod steering;

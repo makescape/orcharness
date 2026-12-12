@@ -569,7 +569,10 @@ impl CodexConfig {
         let excluded = search.map(|scope| scope.worktree.as_path());
         let mut command = self.base_command_excluding(&["app-server"], excluded)?;
         let search_catalog = search.map(|scope| scope.cwd.join(MODEL_CATALOG_FILE));
-        command.args(self.app_server_overrides(search_catalog.as_deref())?);
+        command.args(self.app_server_overrides(
+            search_catalog.as_deref(),
+            search.is_some_and(|scope| scope.allow_web_search),
+        )?);
         if let Some(search) = search {
             command.current_dir(&search.cwd);
         }
@@ -579,25 +582,25 @@ impl CodexConfig {
     /// Configuration flags of app-server, shared with `codex debug prompt-input`
     /// in the contract test. Orcharness mode writes the model catalog first.
     pub fn overrides(&self) -> std::io::Result<Vec<OsString>> {
-        self.app_server_overrides(None)
+        self.app_server_overrides(None, false)
     }
 
     fn app_server_overrides(
         &self,
         search_catalog: Option<&Path>,
+        allow_web_search: bool,
     ) -> std::io::Result<Vec<OsString>> {
         let mut args: Vec<OsString> = Vec::new();
         let mut config = |value: String| args.extend(["-c".into(), value.into()]);
         if let Some(store) = &self.credentials_store {
             config(format!("cli_auth_credentials_store=\"{store}\""));
         }
+        let web_search = if allow_web_search { "live" } else { "disabled" };
+        config(format!("web_search=\"{web_search}\""));
         if search_catalog.is_some() {
-            config("web_search=\"live\"".into());
             config("sandbox_mode=\"read-only\"".into());
             config("approval_policy=\"never\"".into());
             config("agents.enabled=false".into());
-        } else {
-            config("web_search=\"disabled\"".into());
         }
         if let Some(effort) = &self.reasoning_effort {
             config(format!("model_reasoning_effort=\"{effort}\""));

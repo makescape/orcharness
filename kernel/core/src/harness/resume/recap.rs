@@ -37,6 +37,7 @@ struct PastTurn {
     ended: bool,
     /// The app stopped mid-turn (`turn.interrupted`, or no end at all).
     pub(crate) interrupted: bool,
+    pending_at_snapshot: bool,
 }
 
 impl PastTurn {
@@ -58,6 +59,10 @@ impl PastTurn {
         }
         if let Some(failure) = &self.failure {
             part.push_str(&format!("Turn {n} failed: {failure}\n"));
+        } else if self.pending_at_snapshot && !self.ended {
+            part.push_str(&format!(
+                "Turn {n} had not ended when the snapshot was taken.\n"
+            ));
         } else if self.interrupted || !self.ended {
             part.push_str(&format!(
                 "Turn {n} was cut off when orcharness stopped: its last cell may not have \
@@ -200,6 +205,10 @@ pub fn restart_recap(events: &[Event]) -> String {
     recap_after(RESTARTED, events)
 }
 
+pub(in crate::harness) fn side_question_recap(events: &[Event]) -> String {
+    recap_snapshot("Recorded conversation and file changes:", events, true)
+}
+
 /// The recap a new engine reads after a checkpoint restore or a rebase of an open task
 /// ended the conversation of the one before.
 pub fn renewed_recap(events: &[Event]) -> String {
@@ -222,6 +231,10 @@ pub fn switched_recap(events: &[Event], from: &str, to: &str) -> String {
 }
 
 fn recap_after(head: &str, events: &[Event]) -> String {
+    recap_snapshot(head, events, false)
+}
+
+fn recap_snapshot(head: &str, events: &[Event], current: bool) -> String {
     let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
     let events: Vec<_> = events
         .iter()
@@ -243,7 +256,13 @@ fn recap_after(head: &str, events: &[Event]) -> String {
             capped(recap, FORKED_MAX_CHARS)
         )
     });
-    let recap = compose(head, before.as_deref(), events, &left_behind(events));
+    let recap = compose(
+        head,
+        before.as_deref(),
+        events,
+        &left_behind(events),
+        current,
+    );
     // A plan of workers it declared and that is not finished: carried on, not declared
     // again. Without the `orchestration` feature there is no `wait` to carry it on.
     #[cfg(feature = "orchestration")]
@@ -288,11 +307,17 @@ pub fn fork_recap(events: &[Event], source: &str, at: &str) -> String {
          that checkpoint. The Python kernel is new: variables, imports and files kept in memory \
          by earlier cells are gone."
     );
-    compose(&head, None, events, "")
+    compose(&head, None, events, "", false)
 }
 
 /// `after`: notes that end the recap, within its budget.
-fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> String {
+fn compose(
+    head: &str,
+    before: Option<&str>,
+    events: &[Event],
+    after: &str,
+    pending_at_snapshot: bool,
+) -> String {
     // Preserve the legacy selection for sessions that never used messaging.
     // Messaging histories use characters for every share of the recap budget.
     let messaging = events
@@ -325,6 +350,7 @@ fn compose(head: &str, before: Option<&str>, events: &[Event], after: &str) -> S
                 failure: None,
                 ended: false,
                 interrupted: false,
+                pending_at_snapshot,
             })),
             "tool.result" => {
                 // Only results with a durable messaging receipt enter the standard
@@ -554,6 +580,7 @@ mod tests {
             failure: None,
             ended: true,
             interrupted: false,
+            pending_at_snapshot: false,
         };
         assert_eq!(latest.render().len(), 13_871);
         // The old mixed character/byte accounting made this latest turn alone
@@ -582,6 +609,7 @@ mod tests {
             failure: Some("错".repeat(2000)),
             ended: true,
             interrupted: false,
+            pending_at_snapshot: false,
         };
         let budget = 4500;
         let instruction = turn.request.clone();

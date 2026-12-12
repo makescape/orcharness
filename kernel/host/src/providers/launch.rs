@@ -234,6 +234,22 @@ impl HarnessHost {
         bind_entry(&data_dir, engine, id, entry)
     }
 
+    pub(crate) fn bind_instance_read_only(
+        &self,
+        engine: EngineChoice,
+        instance: Option<&InstanceId>,
+        account: &AccountId,
+    ) -> Result<Bound, String> {
+        let ready = self.ready_ref()?;
+        let _held = ready.providers.lock().map_err(|error| error.to_string())?;
+        let book = store::load(&ready.data_dir)?;
+        let id = instance
+            .cloned()
+            .unwrap_or_else(|| super::instance_of(engine, account));
+        let entry = entry_of(&book, engine, &id)?;
+        bind_entry(&ready.data_dir, engine, id, entry)
+    }
+
     /// The catalog of `engine` on `instance`: an instance billed to the API lists it
     /// with its key, read from the vault now. Refused when it is not ready.
     pub fn instance_models(

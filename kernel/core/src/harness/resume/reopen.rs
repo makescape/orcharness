@@ -228,7 +228,7 @@ fn journaled_skills(events: &[Event]) -> &serde_json::Value {
 }
 
 /// The engine that ran the task last: engines sign their events (`engine.<name>.…`).
-fn last_engine(events: &[Event]) -> Option<&str> {
+pub(in crate::harness) fn last_engine(events: &[Event]) -> Option<&str> {
     events.iter().rev().find_map(|e| {
         if e.kind == "task.engine_changed" {
             return e.payload["to"].as_str();

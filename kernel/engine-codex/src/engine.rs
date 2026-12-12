@@ -107,9 +107,13 @@ fn read_search_config(
         .map_err(err)
 }
 
-fn search_mcp_servers(response: &Value) -> Result<Option<&Map<String, Value>>, EngineError> {
+fn search_mcp_servers(
+    response: &Value,
+    allow_web_search: bool,
+) -> Result<Option<&Map<String, Value>>, EngineError> {
     let config = &response["config"];
-    if config["web_search"] != "live"
+    let mode = if allow_web_search { "live" } else { "disabled" };
+    if config["web_search"] != mode
         || config["sandbox_mode"] != "read-only"
         || config["approval_policy"] != "never"
     {
@@ -155,8 +159,13 @@ fn search_mcp_error(names: &[String], error: EngineError) -> EngineError {
     ))
 }
 
-fn verify_search_config(response: &Value, names: &[String]) -> Result<(), EngineError> {
-    let servers = search_mcp_servers(response).map_err(|error| search_mcp_error(names, error))?;
+fn verify_search_config(
+    response: &Value,
+    names: &[String],
+    allow_web_search: bool,
+) -> Result<(), EngineError> {
+    let servers = search_mcp_servers(response, allow_web_search)
+        .map_err(|error| search_mcp_error(names, error))?;
     let unconfirmed = servers
         .into_iter()
         .flatten()
@@ -187,7 +196,7 @@ pub(crate) fn web_search_config(
     mut config: CodexConfig,
     search: &WebSearchSandbox,
 ) -> Result<CodexConfig, EngineError> {
-    if config.gateway.is_some() {
+    if search.allow_web_search && config.gateway.is_some() {
         return Err(EngineError(
             "this Codex provider offers no native search".into(),
         ));
@@ -325,7 +334,7 @@ impl CodexEngine {
             // Discovery uses only the config API. Close that process before
             // starting the one that can handle a search thread.
             let response = read_search_config(&mut server, &cwd, config.request_timeout)?;
-            let mcp_names: Vec<_> = search_mcp_servers(&response)?
+            let mcp_names: Vec<_> = search_mcp_servers(&response, sandbox.allow_web_search)?
                 .into_iter()
                 .flat_map(Map::keys)
                 .cloned()
@@ -410,6 +419,24 @@ impl CodexEngine {
         )
     }
 
+    pub fn connect_side_question(
+        config: CodexConfig,
+        worktree: &Path,
+        data_dir: &Path,
+        deadline: &AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        let scope = WebSearchSandbox::for_side_question(worktree, data_dir)?;
+        let mut config = web_search_config(config, &scope)?;
+        config.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);
+        config.trace = false;
+        Self::connect_session(
+            config,
+            deadline.remaining().map_err(err)?,
+            Some(deadline.clone()),
+            Some(scope),
+        )
+    }
+
     /// How long the spent turn timeout still waits after the model's last output
     /// ([`orcharness_kernel_core::engine::turn_deadline`]). The host and the CLI keep
     /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; tests shorten it.
@@ -443,11 +470,14 @@ impl CodexEngine {
         if let Some(search) = &self.web_search {
             let config = read_search_config(&mut self.server, cwd, self.config.request_timeout)
                 .map_err(|error| search_mcp_error(&search.mcp_names, error))?;
-            verify_search_config(&config, &search.mcp_names)?;
+            verify_search_config(&config, &search.mcp_names, search._sandbox.allow_web_search)?;
             params["dynamicTools"] = json!([]);
             params["approvalPolicy"] = json!("never");
-            params["developerInstructions"] =
-                json!("You perform a single public web search and return structured results.");
+            params["developerInstructions"] = if search._sandbox.allow_web_search {
+                json!("You perform a single public web search and return structured results.")
+            } else {
+                json!(orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS)
+            };
         }
         if self.runtime {
             params["config"] = json!({"model_auto_compact_token_limit":i64::MAX});
@@ -693,8 +723,10 @@ impl CodexEngine {
                 let item = &params["item"];
                 // Full Responses sends its tool definitions separately from input
                 // items. Also check attempted calls in raw events on that transport.
-                if self.web_search.is_some() {
-                    if let Some(tool) = forbidden_search_call(item) {
+                if let Some(search) = &self.web_search {
+                    if let Some(tool) =
+                        forbidden_search_call(item, search._sandbox.allow_web_search)
+                    {
                         return Err(self.refuse_tools(format!(
                             "Codex called a tool forbidden during the web search: {tool}"
                         )));
@@ -703,8 +735,12 @@ impl CodexEngine {
                 let Some(tools) = ToolSet::from_item(item) else {
                     return Ok(self.trace(method, params));
                 };
-                let checked = if self.web_search.is_some() {
-                    tools.check_web_search()
+                let checked = if let Some(search) = &self.web_search {
+                    if search._sandbox.allow_web_search {
+                        tools.check_web_search()
+                    } else {
+                        tools.check_side_question()
+                    }
                 } else {
                     let native: Vec<String> = self
                         .config
@@ -906,7 +942,7 @@ impl CodexEngine {
     }
 }
 
-fn forbidden_search_call(item: &Value) -> Option<String> {
+fn forbidden_search_call(item: &Value, allow_web_search: bool) -> Option<String> {
     let kind = item["type"].as_str()?;
     match kind {
         "function_call" | "custom_tool_call" => {
@@ -915,10 +951,13 @@ fn forbidden_search_call(item: &Value) -> Option<String> {
                 Some(namespace) => format!("{namespace}.{name}"),
                 None => name.to_owned(),
             };
-            (kind != "function_call" || !INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
-                .then_some(tool)
+            (!allow_web_search
+                || kind != "function_call"
+                || !INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
+            .then_some(tool)
         }
         "tool_search_call" | "mcp_call" | "local_shell_call" => Some(kind.to_owned()),
+        "web_search_call" if !allow_web_search => Some(kind.to_owned()),
         _ => None,
     }
 }
@@ -1316,7 +1355,11 @@ impl Engine for CodexEngine {
         let images = std::mem::take(&mut self.images);
         let thread = self.ensure_thread()?;
         let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
-        if self.web_search.is_some() {
+        if self
+            .web_search
+            .as_ref()
+            .is_some_and(|scope| scope._sandbox.allow_web_search)
+        {
             params["outputSchema"] = json!({
                 "type": "object",
                 "properties": {
@@ -1901,6 +1944,31 @@ mod tests {
         extra_tool: &str,
         user_input: &str,
     ) -> Option<(Result<String, EngineError>, Vec<Value>)> {
+        let (result, frames) = fake_isolated(keep, extra_tool, user_input, true)?;
+        let observed = frames
+            .into_iter()
+            .filter_map(|frame| {
+                if frame["received"]["method"] == "thread/start" {
+                    return Some(json!("thread/start"));
+                }
+                frame.get("search_mcp_servers").map(|servers| {
+                    json!([
+                        servers["fixture"]["enabled"],
+                        servers["two.words"]["enabled"]
+                    ])
+                })
+            })
+            .collect();
+        Some((result, observed))
+    }
+
+    #[cfg(unix)]
+    fn fake_isolated(
+        keep: &str,
+        extra_tool: &str,
+        user_input: &str,
+        allow_web_search: bool,
+    ) -> Option<(Result<String, EngineError>, Vec<Value>)> {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
             || orcharness_kernel_sandbox::unwrapped()
         {
@@ -1933,7 +2001,8 @@ mod tests {
         std::fs::write(&config_file, original).unwrap();
         let timeout = Duration::from_secs(5);
         let deadline = AgentDeadline::with_timeout(timeout, Default::default());
-        let search = WebSearchSandbox::new(dir.path(), &dir.path().join("data")).unwrap();
+        let mut search = WebSearchSandbox::new(dir.path(), &dir.path().join("data")).unwrap();
+        search.allow_web_search = allow_web_search;
         let mut engine =
             CodexEngine::connect_session(config, timeout, Some(deadline), Some(search)).unwrap();
         let result = engine.start_turn("test search").and_then(|()| {
@@ -1957,22 +2026,44 @@ mod tests {
             }),
             "the auxiliary must never answer a user input request"
         );
-        let observed = frames
+        let frames = frames
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter_map(|frame| {
-                if frame["received"]["method"] == "thread/start" {
-                    return Some(json!("thread/start"));
-                }
-                frame.get("search_mcp_servers").map(|servers| {
-                    json!([
-                        servers["fixture"]["enabled"],
-                        servers["two.words"]["enabled"]
-                    ])
-                })
-            })
             .collect();
-        Some((result, observed))
+        Some((result, frames))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_side_question_has_an_ephemeral_thread_with_no_project_or_tools() {
+        let Some((answer, frames)) = fake_isolated("", "", "", false) else {
+            return;
+        };
+        assert_eq!(answer.unwrap(), "Side answer fixture");
+        let thread = frames
+            .iter()
+            .find(|frame| frame["received"]["method"] == "thread/start")
+            .unwrap();
+        let params = &thread["received"]["params"];
+        assert_eq!(params["ephemeral"], true);
+        assert_eq!(params["dynamicTools"], json!([]));
+        assert_eq!(params["environments"], json!([]));
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "read-only");
+        assert!(frames
+            .iter()
+            .all(|frame| frame["received"]["method"] != "thread/resume"));
+        let turn = frames
+            .iter()
+            .find(|frame| frame["received"]["method"] == "turn/start")
+            .unwrap();
+        assert!(turn["received"]["params"]["outputSchema"].is_null());
+
+        let (answer, _) = fake_isolated("", "run_code", "", false).unwrap();
+        assert!(answer
+            .unwrap_err()
+            .0
+            .contains("exposes a tool during the side question"));
     }
 
     #[cfg(unix)]
@@ -2038,19 +2129,19 @@ mod tests {
             "web_search": "live", "sandbox_mode": "read-only", "approval_policy": "never",
             "mcp_servers": { "fixture": { "enabled": false } },
         }});
-        assert!(verify_search_config(&config, &[]).is_ok());
+        assert!(verify_search_config(&config, &[], true).is_ok());
         config["config"]["mcp_servers"]["fixture"] = json!({});
-        assert!(verify_search_config(&config, &[])
+        assert!(verify_search_config(&config, &[], true)
             .unwrap_err()
             .0
             .contains("fixture"));
         config["config"]["mcp_servers"] = json!({});
-        assert!(verify_search_config(&config, &["fixture".into()])
+        assert!(verify_search_config(&config, &["fixture".into()], true)
             .unwrap_err()
             .0
             .contains("fixture"));
         config["config"]["sandbox_mode"] = json!("workspace-write");
-        assert!(verify_search_config(&config, &[])
+        assert!(verify_search_config(&config, &[], true)
             .unwrap_err()
             .0
             .contains("isolated"));

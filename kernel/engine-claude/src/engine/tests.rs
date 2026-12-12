@@ -416,10 +416,7 @@ fn web_search_only_advertises_websearch_and_reports_usage() {
             .unwrap(),
     );
     let search = engine.web_search.as_ref().unwrap();
-    let command = engine
-        .config
-        .web_search_command(&search.cwd, &search.worktree)
-        .unwrap();
+    let command = engine.config.one_shot_command(&search.cwd, search).unwrap();
     let args: Vec<_> = command
         .get_args()
         .map(|arg| arg.to_str().unwrap())
@@ -453,6 +450,38 @@ fn web_search_only_advertises_websearch_and_reports_usage() {
     assert_eq!(answer[0]["title"], "Claude result");
     assert!(searched);
     assert_eq!(usage.iter().map(TokenUsage::total).sum::<u64>(), 1116);
+}
+
+#[test]
+fn a_claude_side_question_disables_native_tools_mcp_and_session_persistence() {
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(engine) = scripted(dir.path(), "web_search") else {
+        return;
+    };
+    let scope = orcharness_kernel_core::engine::WebSearchSandbox::for_side_question(
+        dir.path(),
+        &dir.path().join("data"),
+    )
+    .unwrap();
+    let command = engine.config.one_shot_command(&scope.cwd, &scope).unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
+    assert!(args.windows(2).any(|pair| pair == ["--allowedTools", ""]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    assert!(args.contains(&"--no-session-persistence"));
+    assert!(args.contains(&"--restricted"));
+    assert!(!args.contains(&"--resume"));
+    assert_eq!(command.get_current_dir(), Some(scope.cwd.as_path()));
 }
 
 #[test]

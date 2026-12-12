@@ -678,8 +678,19 @@ impl ClaudeConfig {
         Ok(command)
     }
 
-    fn web_search_command(&self, cwd: &Path, worktree: &Path) -> std::io::Result<Command> {
-        let mut command = self.base_command_excluding(Some(worktree))?;
+    fn one_shot_command(
+        &self,
+        cwd: &Path,
+        scope: &orcharness_kernel_core::engine::WebSearchSandbox,
+    ) -> std::io::Result<Command> {
+        let search = scope.allow_web_search;
+        let tools = if search { "WebSearch" } else { "" };
+        let instructions = if search {
+            "You perform a single public web search and return structured results."
+        } else {
+            orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS
+        };
+        let mut command = self.base_command_excluding(Some(&scope.worktree))?;
         command.current_dir(cwd).args([
             "-p",
             "--output-format",
@@ -699,18 +710,23 @@ impl ClaudeConfig {
             r#"{"disableAllHooks":true}"#,
             "--no-chrome",
             "--tools",
-            "WebSearch",
+            tools,
             "--allowedTools",
-            "WebSearch",
+            tools,
             "--permission-mode",
             "dontAsk",
             "--permission-prompts",
             "none",
             "--system-prompt",
-            "You perform a single public web search and return structured results.",
+            instructions,
         ]);
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
+        }
+        if !search {
+            if let Some(effort) = &self.effort {
+                command.arg("--effort").arg(effort);
+            }
         }
         command.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         Ok(command)

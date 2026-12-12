@@ -144,6 +144,21 @@ impl ToolSet {
         }
     }
 
+    /// Runtime scaffolding (clock and empty resource listings) can still be
+    /// advertised, but the isolated driver refuses every attempted invocation.
+    pub(crate) fn check_side_question(&self) -> Result<(), String> {
+        if self
+            .tools
+            .iter()
+            .all(|tool| INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
+            && self.code_mode.is_empty()
+        {
+            Ok(())
+        } else {
+            Err("Codex exposes a tool during the side question".into())
+        }
+    }
+
     /// Accepts the set of a thread that must reach `run_code` and nothing else but the
     /// `native` MCP tools the harness gave it. A name Codex would change is not one of
     /// them: the thread stops, as for any tool outside the harness.

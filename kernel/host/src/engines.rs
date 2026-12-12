@@ -993,6 +993,44 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     Ok(Box::new(engine))
 }
 
+pub(crate) fn connect_side_question(
+    choice: EngineChoice,
+    identity: &EngineIdentity,
+    data_dir: &Path,
+    worktree: &Path,
+    model: &orcharness_kernel_core::engine::ModelChoice,
+    deadline: &orcharness_kernel_core::harness::AgentDeadline,
+) -> Result<Box<dyn Engine>, String> {
+    let program = choice.program(data_dir);
+    let mut engine: Box<dyn Engine> = match choice.id() {
+        "codex" => {
+            let config = codex_identity_config(data_dir, identity, program.as_ref())?;
+            Box::new(
+                CodexEngine::connect_side_question(config, worktree, data_dir, deadline)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        "claude" => {
+            let mut config = claude_identity_config(data_dir, identity)?;
+            if let Some(chosen) = program.and_then(|program| program.chosen) {
+                config.program = vec![chosen.path.into_os_string()];
+            }
+            Box::new(
+                ClaudeEngine::connect_side_question(config, worktree, data_dir, deadline)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        _ => {
+            return Err(format!(
+                "{} does not support isolated side questions",
+                choice.name()
+            ))
+        }
+    };
+    engine.set_model(model).map_err(|error| error.to_string())?;
+    Ok(engine)
+}
+
 /// Lifetime of Claude Code's prompt-cache writes on this machine, as the CLI's
 /// `--claude-cache-ttl` sets it: `5m` or `1h`. Unset, Claude Code keeps its own choice (one
 /// hour on a subscription). One hour pays a write twice the input price instead of 1.25

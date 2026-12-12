@@ -140,6 +140,25 @@ pub struct SteerTurn {
     pub text: String,
 }
 
+/// An isolated question about the current snapshot of one session.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionCall {
+    /// The session whose journal supplies the context.
+    pub task_id: String,
+    /// The operator's question, kept outside the session's transcript.
+    pub question: String,
+}
+
+/// The isolated answer sent only to the requesting client.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SideQuestionAnswer {
+    /// Plain text from the isolated model request.
+    pub answer: String,
+}
+
 /// What became of a steering message.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
