@@ -377,10 +377,22 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(flatten)]
                 retention: orcharness_rpc::session::StartRetention,
                 #[serde(flatten)]
+                directories: orcharness_rpc::session::StartDirectories,
+                #[serde(flatten)]
                 turn: TurnFields,
             }
             let call: Call = args(params)?;
             refuse_plan(Some(call.permission_mode))?;
+            let paths = call.directories.extra_directories.unwrap_or_default();
+            if paths.len() > 16 {
+                return Err(
+                    "At most 16 additional directories can be requested per session".into(),
+                );
+            }
+            let directories = paths
+                .iter()
+                .map(|path| folder(path))
+                .collect::<Result<Vec<_>, _>>()?;
             let mcp_disabled = call
                 .mcp_disabled
                 .iter()
@@ -404,6 +416,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 call.system_digest.as_deref(),
                 &mcp_disabled,
                 call.retention.ephemeral.unwrap_or_default(),
+                &directories,
             )?)
         }
         // A session about to start: set up now, so that `harness_start` on the same task
@@ -1481,6 +1494,13 @@ fn route(
     if matches!(
         method,
         "harness_resume" | "harness_prepare" | "harness_send"
+    ) && params.get("extraDirectories").is_some()
+    {
+        return Err("Additional directories can only be granted at session start".into());
+    }
+    if matches!(
+        method,
+        "harness_resume" | "harness_prepare" | "harness_send"
     ) && params["ephemeral"].as_bool() == Some(true)
     {
         return Err("ephemeral is only available when starting a new task".into());
@@ -1791,6 +1811,26 @@ mod tests {
                     .and_then(TurnFields::into_turn)
                     .is_err(),
                 "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_directories_are_never_silently_ignored_or_added_after_start() {
+        let host = HarnessHost::unavailable("should not reach admission");
+        let mut input = json!({
+            "taskId":"desk-directory-grant", "repo":std::env::temp_dir(),
+            "engine":"codex","placement":"folder","permissionMode":"auto",
+            "consigne":"Check", "attachments":[], "extraDirectories":["relative"]
+        });
+        let error = dispatch(&host, "harness_start", input.clone()).unwrap_err();
+        assert!(error.contains("absolute"), "{error}");
+        input["extraDirectories"] = json!([std::env::temp_dir()]);
+        for method in ["harness_prepare", "harness_send", "harness_resume"] {
+            let error = dispatch(&host, method, input.clone()).unwrap_err();
+            assert_eq!(
+                error, "Additional directories can only be granted at session start",
+                "{method}"
             );
         }
     }
@@ -2297,6 +2337,78 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn extra_directories_reach_the_new_folder_kernel_and_its_journal() {
+        use crate::engines::{self, AccountId};
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("main");
+        let shared = dir.path().join("other");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let shared = orcharness_kernel_platform::canonicalize(shared).unwrap();
+        engines::unsandboxed(&data);
+        let host = HarnessHost::open(data);
+        assert_eq!(
+            dispatch(&host, "harness_status", json!(null)).unwrap()["extraDirectoriesProtocol"],
+            1
+        );
+        let path = dir.path().join("code.py");
+        let target = shared.join("from_session");
+        std::fs::write(
+            &path,
+            format!(
+                "open({:?}, 'w').write('from user request')\n",
+                target.display().to_string()
+            ),
+        )
+        .unwrap();
+        let code = format!("FAKE_CODE={}", path.display());
+        let engine = engines::scripted_with("code", &dir.path().join("agent.log"), &[&code]);
+        let id = "desk-extra-start";
+        host.start_with_system(
+            id.into(),
+            &repo,
+            engine,
+            AccountId::default(),
+            None,
+            crate::workspace::Placement::Folder,
+            PermissionMode::Auto,
+            bonjour(),
+            false,
+            None,
+            None,
+            &[],
+            false,
+            std::slice::from_ref(&shared),
+        )
+        .unwrap();
+        idle(&host, id);
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            "from user request"
+        );
+        let events = host
+            .ready_ref()
+            .unwrap()
+            .harness
+            .journal()
+            .task_events(id)
+            .unwrap();
+        let created = &events
+            .iter()
+            .find(|e| e.kind == "task.created")
+            .unwrap()
+            .payload;
+        assert_eq!(created["extraDirectories"], json!([shared]));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ephemeral_one_shots_keep_the_live_result_off_disk() {
         use crate::engines::{self, AccountId};
         use crate::workspace::Placement;
@@ -2365,6 +2477,7 @@ mod tests {
                 None,
                 &[],
                 ephemeral,
+                &[],
             )
         };
         let durable = ["desk-durable-one", "desk-durable-two"];
@@ -2641,6 +2754,7 @@ mod tests {
             None,
             &off,
             false,
+            &[],
         )
         .unwrap();
         idle(host, task);

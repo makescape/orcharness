@@ -37,6 +37,7 @@ const REPORT_PAYLOAD_CHARS: usize = 4 * 1024;
 
 pub(super) struct TurnHandler<'a> {
     pub host_command: bool,
+    pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
     pub harness: &'a Harness,
     pub task_id: String,
     pub turn: u32,
@@ -804,7 +805,12 @@ impl TurnHandler<'_> {
                 if !self.host_command {
                     return Err("one-time host commands are unavailable in this session".into());
                 }
-                super::host_command::request(params, &self.worktree, self.scratch)?
+                super::host_command::request(
+                    params,
+                    &self.worktree,
+                    self.scratch,
+                    &self.extra_directories,
+                )?
             }
             "image.show" => show_params_summary(params),
             _ => params.clone(),
@@ -1076,12 +1082,17 @@ impl TurnHandler<'_> {
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
             Decision::Allow if method == "command.once" => {
-                let result =
-                    super::host_command::run(params, &self.worktree, self.scratch, &|| {
+                let result = super::host_command::run(
+                    params,
+                    &self.worktree,
+                    self.scratch,
+                    &self.extra_directories,
+                    &|| {
                         interrupted()
                             || self.turn_control.interrupted()
                             || self.turn_control.stopped().is_some()
-                    });
+                    },
+                );
                 self.harness.observe_tool(
                     super::hooks::ToolSite {
                         task_id: &self.task_id,

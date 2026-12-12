@@ -94,6 +94,7 @@ impl Harness {
         let host_command = task.host_command_available(task.mode) && engine.is_some();
         let mut handler = TurnHandler {
             host_command,
+            extra_directories: task.kernel.config.extra_directories.clone(),
             harness: self,
             task_id: task.id.clone(),
             turn,

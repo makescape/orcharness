@@ -112,6 +112,9 @@ impl Launch {
     ) -> Result<Box<dyn Engine>, String> {
         let (identity, resolved) = self.bound.identity(&self.data_dir)?;
         providers::mask(harness, task, &self.bound, &resolved)?;
+        if self.engine.is_native() && !task.kernel_config().extra_directories.is_empty() {
+            return Err("This native engine cannot enforce the session's extraDirectories".into());
+        }
         if task.system_binding().is_some() && self.engine.is_native() {
             return Err(
                 "This native engine cannot enforce the restrictions of the orchestration system"

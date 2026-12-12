@@ -15,6 +15,24 @@ A non-git folder may hold the repository of a worktree task (the user opens a se
 A non-git folder is refused above 20,000 files or 2 GB (`check_size`). Only what a snapshot includes counts: ignored files (`node_modules`) are excluded. Traversal uses the `ignore` crate, not `git ls-files`, which lists the whole folder before its first line: 73 s on a personal folder, versus stopping at the limit.
 Without a repository, there is nothing to compare: the task's base is its starting state, so a diff is empty at first. The agent receives `NO_GIT_NOTE` (`orcharness-kernel-core/src/engine.rs`, through `engine_notes` in `session.rs`): a review reads the files without asking for a diff or running `git init`. The user sees this in the status line of Nouvelle session and in "Pas de dépôt git" (No git repository) on the thread rail.
 
+## Extra working directories
+
+On a confined Unix host, `harness_status.extraDirectoriesProtocol: 1` allows up to
+16 absolute folder paths in `harness_start.extraDirectories`. This is a new,
+non-native Auto or Plan session without workers or an orchestration system.
+Use `orcli --add-dir <folder>` repeatedly or `/add-dir <folder>` before the first
+message. The daemon resolves aliases, rejects overlap with the project, another
+grant, account stores, system locations and private data, and records the
+accepted paths in `task.created.extraDirectories`. Reopening checks the original
+device and inode. Recreating the directory at the same path requires a new session.
+
+The kernel can use absolute paths there. Read-only kernels, including Plan, cannot
+write. Git metadata stays protected. Host write helpers and search still use the
+primary folder. Direct edits in other folders are **outside checkpoints, undo,
+restore and apply**, even when the primary task uses a detached worktree.
+Forking a task gives the fork no additional grants. Full and native modes cannot
+be selected for a session with grants. Windows does not advertise this protocol.
+
 ## Side questions
 
 `harness_side_question` accepts `taskId` and `question`, then returns `answer`. `harness_status.sideQuestionProtocol` announces support. The host reads a journal snapshot even during a turn. Codex and Claude answer on the same recorded account and model in a new, non-persistent conversation with an empty isolated working directory, no project access or tools, and a 60-second model request deadline. The question and answer stay out of the task journal, transcript and engine request trace.

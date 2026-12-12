@@ -5,6 +5,60 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// A session-local grant bound to the identity of an existing directory.
+/// The request names only a path. Identity comes from the trusted host.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryGrant {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl DirectoryGrant {
+    /// Capture the directory itself, resolving aliases once at admission.
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        if !path.is_absolute() {
+            return Err(io::Error::other("extraDirectories requires absolute paths"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = orcharness_kernel_platform::canonicalize(path)?;
+            let meta = path.symlink_metadata()?;
+            if !meta.is_dir()
+                || path
+                    .to_str()
+                    .is_none_or(|s| s.chars().any(char::is_control))
+            {
+                return Err(io::Error::other("invalid extra directory"));
+            }
+            Ok(Self {
+                path,
+                device: meta.dev(),
+                inode: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        Err(io::Error::other(
+            "extra directories are unavailable on this platform",
+        ))
+    }
+
+    /// Canonical path recorded when this grant was created.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reject removed or replaced directories, including symlink substitutions.
+    pub fn verify(&self) -> io::Result<()> {
+        if Self::capture(&self.path)? != *self {
+            return Err(io::Error::other("extra directory changed since admission"));
+        }
+        Ok(())
+    }
+}
+
 type FileIdentity = (u64, u64);
 
 /// The home a sandboxed kernel reads, and the hidden paths whose files are checked at

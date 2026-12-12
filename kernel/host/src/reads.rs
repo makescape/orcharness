@@ -121,6 +121,14 @@ impl HarnessHost {
                     turn_limits: orcharness_rpc::session::TurnLimitCapabilities {
                         turn_limits_protocol: Some(1),
                     },
+                    directories: orcharness_rpc::session::DirectoryCapabilities {
+                        extra_directories_protocol: (cfg!(unix)
+                            && orcharness_kernel_sandbox::host_reason().is_none()
+                            && orcharness_kernel_sandbox::backend().is_some_and(|backend| {
+                                backend != orcharness_kernel_sandbox::CONTAINER
+                            }))
+                        .then_some(1),
+                    },
                     agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
                         model_ran_protocol: 1,
@@ -182,6 +190,7 @@ impl HarnessHost {
                     output_schema_protocol: None,
                 },
                 turn_limits: Default::default(),
+                directories: Default::default(),
                 agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,
                     model_ran_protocol: 1,

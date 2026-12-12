@@ -66,6 +66,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         runtime_dir: base.join("runtime"),
         scratch_dir: base.join("scratch"),
         denied_roots: vec![home.clone()],
+        extra_directories: Vec::new(),
         readable_roots: vec![],
         home: None,
         write_denied: vec![],
@@ -770,6 +771,139 @@ sorted(r.items())"#,
     }
     assert!(!other.join("new.txt").exists());
     harness.close_task(task).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn extra_directories_are_scoped_read_only_in_plan_and_bound_across_reopen() {
+    use orcharness_kernel::harness::{placement::Placement, Identity, RulesFor};
+    use std::fs;
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let project = repo(dir.path());
+    let other = repo(&dir.path().join("sibling"));
+    let canonical = orcharness_kernel_platform::canonicalize(&other).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let grants = harness
+        .extra_directories(&project, PermissionMode::Auto, &[alias, other.clone()])
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    let mut task = harness
+        .create_task_with_directories(
+            &project,
+            "extra",
+            Placement::Worktree,
+            PermissionMode::Auto,
+            Identity::default(),
+            grants,
+        )
+        .unwrap();
+    let events = harness.journal().task_events("extra").unwrap();
+    let created = &events
+        .iter()
+        .find(|e| e.kind == "task.created")
+        .unwrap()
+        .payload;
+    assert_eq!(created["extraDirectories"], json!([canonical]));
+    assert!(task
+        .project_context(RulesFor::Codex)
+        .unwrap()
+        .contains(canonical.to_str().unwrap()));
+    let write = |name: &str| {
+        format!(
+        "try:\n    open({:?}, 'w').write('direct')\n    result = 'written'\nexcept OSError:\n    result = 'denied'\nresult",
+        canonical.join(name).display().to_string()
+    )
+    };
+    let wrote = cell(&harness, &mut task, &write("first"));
+    assert_eq!(wrote["value"], "'written'", "{wrote}");
+    assert_eq!(fs::read_to_string(other.join("first")).unwrap(), "direct");
+    let config = fs::read(other.join(".git/config")).unwrap();
+    assert_eq!(
+        cell(&harness, &mut task, &write(".git/config"))["value"],
+        "'denied'"
+    );
+    assert_eq!(fs::read(other.join(".git/config")).unwrap(), config);
+    assert!(harness.set_mode(&mut task, PermissionMode::Full).is_err());
+    harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+    assert_eq!(
+        cell(&harness, &mut task, &write("in_plan"))["value"],
+        "'denied'"
+    );
+    let read = format!(
+        "open({:?}).read()",
+        canonical.join("first").display().to_string()
+    );
+    assert_eq!(cell(&harness, &mut task, &read)["value"], "'direct'");
+    harness.close_task(task).unwrap();
+    let mut separate = harness.create_task(&project, "no-grant", "HEAD").unwrap();
+    assert_eq!(
+        cell(&harness, &mut separate, &write("other_task"))["value"],
+        "'denied'"
+    );
+    harness.close_task(separate).unwrap();
+    let mut resumed = harness.reopen_task("extra").unwrap().task;
+    assert_eq!(
+        cell(&harness, &mut resumed, &write("still_in_plan"))["value"],
+        "'denied'"
+    );
+    harness
+        .set_mode(&mut resumed, PermissionMode::Auto)
+        .unwrap();
+    assert_eq!(
+        cell(&harness, &mut resumed, &write("again"))["value"],
+        "'written'"
+    );
+    harness.close_task(resumed).unwrap();
+    fs::rename(&other, other.with_file_name("previous")).unwrap();
+    fs::create_dir(&other).unwrap();
+    assert!(harness.reopen_task("extra").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn extra_directories_refuse_data_ancestors_aliases_and_unconfined_access() {
+    use std::fs;
+    let dir = tempdir();
+    let project = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let data = dir.path().join("data");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    for path in [
+        data.clone(),
+        data.join("journal.sqlite3"),
+        alias,
+        dir.path().to_owned(),
+        project.clone(),
+        project.join(".git"),
+        PathBuf::from("/"),
+        PathBuf::from("relative"),
+    ] {
+        assert!(
+            harness
+                .extra_directories(&project, PermissionMode::Auto, std::slice::from_ref(&path))
+                .is_err(),
+            "{path:?}"
+        );
+    }
+    let sibling = dir.path().join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    assert!(harness
+        .extra_directories(&project, PermissionMode::Full, &[sibling])
+        .is_err());
 }
 
 /// A hidden file with another name in the home (a hard link of the SSH key) keeps the

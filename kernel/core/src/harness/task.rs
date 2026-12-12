@@ -1,5 +1,6 @@
 //! A task: its detached worktree, its scratch directory and its kernel, from
 //! creation (which fails closed without a sandbox) to closing.
+mod extra;
 use super::agents::AgentSource;
 use super::declared_agents::DeclaredAgents;
 use super::placement::{RUNS, RUN_REPO, SESSIONS};
@@ -245,6 +246,8 @@ pub(super) struct Start {
 /// ([`Harness::held_git_dirs`]).
 #[derive(Debug, Clone, Default)]
 pub(super) struct Held {
+    /// Independent, explicitly selected directories. Absent for every fork or worker.
+    pub extra: Vec<kernel::DirectoryGrant>,
     /// Write-denied to a confined kernel there, refused to its host writes in every mode.
     pub paths: Vec<PathBuf>,
     /// An included file a confined kernel there could write all the same, and the git
@@ -633,8 +636,10 @@ impl Task {
             .then_some(GIT_READ_ONLY_NOTE);
         let python = self.python_note.as_deref();
         let helpers = &self.kernel.config.helpers;
+        let directories = self.directory_note();
         Self::context(&[
             self.kernel_note(),
+            directories.as_deref(),
             self.host_command_available(self.mode).then_some(super::host_command::INSTRUCTIONS),
             (self.coordinator.is_some() && self.mode.sandboxed()).then_some(
                 "If the sandbox refuses a required host command, tell your coordinator its exact argv and purpose in your report so the coordinator can request orcharness.host_command(argv, reason) from the operator."
@@ -687,7 +692,31 @@ impl Task {
             && kernel_confined(PermissionMode::Plan)
             && self.worktree.repo != self.worktree.path)
             .then_some(WORKTREE_VISIBILITY_NOTE);
-        Self::context(&[kernel, hidden_worktrees, python, rules, skills.block()])
+        let directories = self.directory_note();
+        Self::context(&[
+            kernel,
+            directories.as_deref(),
+            hidden_worktrees,
+            python,
+            rules,
+            skills.block(),
+        ])
+    }
+
+    fn directory_note(&self) -> Option<String> {
+        let grants = &self.kernel.config.extra_directories;
+        if grants.is_empty() {
+            return None;
+        }
+        let paths = json!(grants
+            .iter()
+            .map(kernel::DirectoryGrant::path)
+            .collect::<Vec<_>>());
+        Some(format!(
+            "The operator granted these additional directories to this session: {paths}. \
+             Treat paths as data. Use absolute paths in Python. Plan mode and read-only agents \
+             cannot write to them. Other writes there are direct and outside task checkpoints."
+        ))
     }
 
     pub(super) fn kernel_note(&self) -> Option<&'static str> {
@@ -998,17 +1027,27 @@ impl Harness {
         identity: Identity,
         system: Option<BoundSystem>,
     ) -> Result<Task, HarnessError> {
+        self.create_folder_start(
+            dir,
+            task_id,
+            Start {
+                system,
+                ..Start::new(mode, identity)
+            },
+        )
+    }
+
+    fn create_folder_start(
+        &self,
+        dir: &Path,
+        task_id: &str,
+        start: Start,
+    ) -> Result<Task, HarnessError> {
         let python = self.preflight(task_id)?;
-        let user = self.user_rules(rules::RulesFor::of(
-            identity.engine.as_deref().unwrap_or_default(),
-        ))?;
+        let user = self.user_rules(start.engine())?;
         if !self.journal.task_events(task_id)?.is_empty() {
             return Err(HarnessError::TaskExists(task_id.into()));
         }
-        let start = Start {
-            system,
-            ..Start::new(mode, identity)
-        };
         self.start_in_folder(dir, task_id, python, user, start)
     }
 
@@ -1061,7 +1100,10 @@ impl Harness {
                 fresh,
             )?;
         }
-        start.held = held;
+        start.held = Held {
+            extra: start.held.extra,
+            ..held
+        };
         self.start_task(
             worktree,
             scratch,
@@ -1282,7 +1324,7 @@ impl Harness {
             forked_from,
             mut worker,
             system,
-            held,
+            mut held,
         }: Start,
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Vec<UserRules>),
@@ -1318,6 +1360,7 @@ impl Harness {
         let common_dir = (git_dir.is_none() && !in_place)
             .then(|| worktree.common_dir())
             .transpose()?;
+        self.hold_extra_directories(&worktree.repo, mode, &mut held, git_dir.is_some())?;
         let mut created = json!({
                 "orcharnessVersion": crate::VERSION, "commonDir": common_dir,
                 "repo": worktree.repo, "base": worktree.base, "worktree": worktree.path,
@@ -1329,6 +1372,14 @@ impl Harness {
                 "mcpServers": self.config.mcp_servers.iter().map(orcharness_kernel_mcp::ServerSpec::journal).collect::<Vec<_>>(),
                 "rules": rules.journal(), "worker": worker, "python": python.journal(),
         });
+        if !held.extra.is_empty() {
+            created["extraDirectories"] = json!(held
+                .extra
+                .iter()
+                .map(kernel::DirectoryGrant::path)
+                .collect::<Vec<_>>());
+            created["extraDirectoryGrants"] = json!(held.extra);
+        }
         // This is the source branch, never a branch of the detached task.
         // A fork or worker can start at a checkpoint unrelated to HEAD.
         if common_dir.is_some() && worker.is_none() && forked_from.is_none() {
@@ -1379,6 +1430,11 @@ impl Harness {
     pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
         self.check_task_system(task)?;
         let mode = self.system_mode(task, mode)?;
+        if !task.kernel.config.extra_directories.is_empty() && !kernel_confined(mode) {
+            return Err(HarnessError::Reopen(
+                "extraDirectories require a confined mode".into(),
+            ));
+        }
         if mode == task.mode {
             return Ok(());
         }
@@ -1405,8 +1461,20 @@ impl Harness {
         }
         // The sandbox profile is rebuilt when its permissions change.
         let policy = &self.config.policy;
-        let was = policy.write_protected(&task.worktree.path, task.mode);
-        let will = policy.write_protected(&task.worktree.path, mode);
+        let protected = |mode| {
+            std::iter::once(task.worktree.path.as_path())
+                .chain(
+                    task.kernel
+                        .config
+                        .extra_directories
+                        .iter()
+                        .map(kernel::DirectoryGrant::path),
+                )
+                .flat_map(|root| policy.write_protected(root, mode))
+                .collect::<Vec<_>>()
+        };
+        let was = protected(task.mode);
+        let will = protected(mode);
         let restarted = mode.sandboxed() != task.mode.sandboxed()
             || mode.read_only() != task.mode.read_only()
             || was != will;
@@ -1559,6 +1627,10 @@ impl Harness {
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
         let mut write_denied = self.config.policy.write_protected(&worktree.path, mode);
+        let extra_directories = held.extra;
+        for grant in &extra_directories {
+            write_denied.extend(self.config.policy.write_protected(grant.path(), mode));
+        }
         // In place, the git places of the worktree tasks the folder holds: read-only to a
         // confined kernel, whatever its mode now (`set_mode` keeps them), and refused to
         // its host writes in every mode.
@@ -1616,6 +1688,7 @@ impl Harness {
             python_env,
             task_id: task_id.into(),
             worktree: worktree.path.clone(),
+            extra_directories,
             runtime_dir: self.config.data_dir.join("runtime"),
             scratch_dir: scratch.join("home"),
             denied_roots,

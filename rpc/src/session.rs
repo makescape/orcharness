@@ -538,6 +538,28 @@ pub struct Idempotency {
     pub idempotency_key: Option<String>,
 }
 
+/// Additional directories requested only on a fresh `harness_start`.
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StartDirectories {
+    /// Absolute directories, validated and pinned by the host.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub extra_directories: Option<Vec<String>>,
+}
+
+/// Session directory support in `harness_status`.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryCapabilities {
+    /// Version 1 accepts grants at start and restores them on resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub extra_directories_protocol: Option<u32>,
+}
+
 /// Optional retention for a fresh `harness_start`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

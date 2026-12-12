@@ -12,7 +12,7 @@ mod spawn;
 mod state;
 mod supervisor;
 
-pub use home::HomeAccess;
+pub use home::{DirectoryGrant, HomeAccess};
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
@@ -81,6 +81,8 @@ pub struct KernelConfig {
     pub task_id: String,
     /// Task checkout and initial working directory of the kernel.
     pub worktree: PathBuf,
+    /// Operator-selected folders with the task's mode and no checkpoint coverage.
+    pub extra_directories: Vec<DirectoryGrant>,
     /// Holds the kernel script; read-only for the kernel.
     pub runtime_dir: PathBuf,
     /// HOME and TMPDIR of the kernel; writable.

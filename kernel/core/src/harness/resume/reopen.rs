@@ -75,6 +75,7 @@ impl Harness {
                 HarnessError::Reopen(format!("{task_id} is missing from the journal"))
             })?;
         let p = &created.payload;
+        let extra = Held::restore_extra_directories(p)?;
         let system = self.reopen_system(task_id, p)?;
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
         if p["inPlace"].as_bool() == Some(true) && git_dir.is_none() {
@@ -167,11 +168,14 @@ impl Harness {
         // Journaled as given to the engine: the journal says what the model was told.
         // In place: one snapshot of what the folder holds, and `PLACEMENT` held until the
         // kernel is built and the mark narrowed. Refused before anything is journaled.
-        let placement = git_dir.map(|_| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
-        let held = match git_dir {
+        let placement = (git_dir.is_some() || !extra.is_empty())
+            .then(|| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut held = match git_dir {
             Some(_) => self.held_git_dirs(&worktree.path)?,
             None => Held::default(),
         };
+        held.extra = extra;
+        self.hold_extra_directories(&worktree.repo, mode, &mut held, false)?;
         held.refuse(kernel_confined(mode))?;
         self.recover_rlm_jobs(task_id, events)?;
         let handoff = pending_engine_handoff(events);
@@ -202,7 +206,7 @@ impl Harness {
         }
         drop(placement);
         task.rules = rules;
-        task.advertised_capabilities = super::capabilities::previous(&events);
+        task.advertised_capabilities = super::capabilities::previous(events);
         task.refresh_capabilities = true;
         task.system = system;
         // What the earlier turns read stays in the recap and the worktree.

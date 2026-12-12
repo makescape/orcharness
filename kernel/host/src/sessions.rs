@@ -590,6 +590,7 @@ impl HarnessHost {
             None,
             &[],
             false,
+            &[],
         )
     }
 
@@ -609,6 +610,7 @@ impl HarnessHost {
         system_digest: Option<&str>,
         mcp_disabled: &[String],
         ephemeral: bool,
+        directories: &[PathBuf],
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         turn.check_output_schema(engine.id(), permission_mode, ready.harness.goal_enabled())?;
@@ -616,6 +618,13 @@ impl HarnessHost {
         if ephemeral && workers {
             return Err("ephemeral sessions cannot start writing workers".into());
         }
+        if !directories.is_empty() && (workers || system.is_some() || engine.is_native()) {
+            return Err("Additional directories require a non-native session without workers or an orchestration system".into());
+        }
+        let directories = ready
+            .harness
+            .extra_directories(repo, permission_mode, directories)
+            .map_err(|error| error.to_string())?;
         let wanted = New {
             task_id: &task_id,
             repo,
@@ -642,6 +651,7 @@ impl HarnessHost {
                 self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
             let Some(prepared) = prepared else {
                 spec.mcp_disabled = mcp_disabled.to_vec();
+                spec.extra_directories = directories;
                 if ephemeral {
                     ready
                         .harness
@@ -671,7 +681,7 @@ impl HarnessHost {
             };
             // Set up ahead for exactly this (`harness_prepare`): only the turn is left to
             // run. Another mode comes with it, as with any later message.
-            let serves = prepared.serves(&print, turn.model.as_ref());
+            let serves = directories.is_empty() && prepared.serves(&print, turn.model.as_ref());
             if let Some(session) = sessions.get(&task_id).filter(|_| serves) {
                 if prepared.mode != permission_mode {
                     turn.permission_mode = Some(permission_mode);
@@ -766,6 +776,7 @@ impl HarnessHost {
             postman: Some(Arc::clone(&ready.postman)),
             updates: Arc::clone(&ready.updates),
             mcp_disabled: Vec::new(),
+            extra_directories: Vec::new(),
         };
         Ok((spec, print))
     }
@@ -1042,6 +1053,7 @@ impl HarnessHost {
                 postman: Some(Arc::clone(&ready.postman)),
                 updates: Arc::clone(&ready.updates),
                 mcp_disabled: Vec::new(),
+                extra_directories: Vec::new(),
             },
             turn,
             identity,

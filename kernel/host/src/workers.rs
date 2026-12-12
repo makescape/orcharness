@@ -125,6 +125,7 @@ impl WorkerSource for HostWorkers {
                 postman: Some(Arc::clone(&self.postman)),
                 updates: Arc::clone(&self.updates),
                 mcp_disabled: Vec::new(),
+                extra_directories: Vec::new(),
             },
             first,
         )?;

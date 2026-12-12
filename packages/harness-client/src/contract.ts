@@ -384,6 +384,24 @@ export type StartRetention = {
 ephemeral?: boolean | null, };
 
 /**
+ * Additional directories requested only on a fresh `harness_start`.
+ */
+export type StartDirectories = {
+/**
+ * Absolute directories, validated and pinned by the host.
+ */
+extraDirectories?: Array<string> | null, };
+
+/**
+ * Session directory support in `harness_status`.
+ */
+export type DirectoryCapabilities = {
+/**
+ * Version 1 accepts grants at start and restores them on resume.
+ */
+extraDirectoriesProtocol?: number, };
+
+/**
  * One child task as seen from its coordinator.
  */
 export type WorkerSession = {

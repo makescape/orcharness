@@ -40,6 +40,9 @@ pub struct StatusView {
     /// Support for cost and tool-call limits on one message.
     #[serde(flatten)]
     pub turn_limits: orcharness_rpc::session::TurnLimitCapabilities,
+    /// Additional working folders pinned by the daemon.
+    #[serde(flatten)]
+    pub directories: orcharness_rpc::session::DirectoryCapabilities,
     #[serde(flatten)]
     /// Whether a client can run a user-initiated shell cell.
     pub shell: orcharness_rpc::session::ShellCapabilities,

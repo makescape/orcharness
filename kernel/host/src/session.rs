@@ -147,6 +147,8 @@ pub struct Spec {
     /// The MCP servers `harness_start` names off (`mcpDisabled`): off before the engine
     /// starts, so that it gets no native tool of theirs.
     pub mcp_disabled: Vec<String>,
+    /// Explicit daemon-validated grants for a new session. Later turns use its journal.
+    pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
 }
 
 impl Spec {
@@ -1103,6 +1105,16 @@ fn run(
     };
     let mut worker_notes = None;
     let opened = match spec.origin {
+        Origin::New if !spec.extra_directories.is_empty() => harness
+            .create_task_with_directories(
+                &spec.repo,
+                &spec.task_id,
+                spec.placement,
+                spec.permission_mode,
+                identity,
+                std::mem::take(&mut spec.extra_directories),
+            )
+            .map(|task| (task, None)),
         Origin::New if spec.placement == Placement::Folder => harness
             .create_folder_with_system(
                 &spec.repo,

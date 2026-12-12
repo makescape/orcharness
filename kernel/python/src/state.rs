@@ -957,6 +957,7 @@ mod tests {
             runtime_dir: dir.path().join("runtime"),
             scratch_dir: dir.path().join("home"),
             denied_roots: Vec::new(),
+            extra_directories: Vec::new(),
             readable_roots: Vec::new(),
             home: None,
             write_denied: Vec::new(),

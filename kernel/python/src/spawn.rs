@@ -277,7 +277,7 @@ impl Kernel {
             _ => config.python.clone(),
         };
         std::fs::create_dir_all(&config.scratch_dir).map_err(KernelError::Spawn)?;
-        let (writable, worktree) = match config.read_only {
+        let (mut writable, worktree) = match config.read_only {
             true => (
                 vec![config.scratch_dir.clone()],
                 Some(config.worktree.clone()),
@@ -287,12 +287,21 @@ impl Kernel {
                 None,
             ),
         };
+        let extra = config
+            .extra_directories
+            .iter()
+            .map(|dir| dir.path().to_path_buf());
+        if !config.read_only {
+            writable.extend(extra.clone());
+        }
         let profile = SandboxProfile {
             writable,
             writable_siblings: Vec::new(),
             write_denied: config.write_denied.clone(),
             git_protected: if config.git_protected {
-                vec![config.worktree.clone()]
+                std::iter::once(config.worktree.clone())
+                    .chain(extra.clone())
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -301,6 +310,7 @@ impl Kernel {
             readable: [config.runtime_dir.clone()]
                 .into_iter()
                 .chain(worktree)
+                .chain(extra.filter(|_| config.read_only))
                 .chain(python_prefix(&python))
                 .chain(config.readable_roots.iter().cloned())
                 .chain(config.home.iter().map(|home| home.path.clone()))
@@ -440,6 +450,18 @@ impl Kernel {
 /// alias of a protected file refuses the launch.
 fn with_home_checked(config: &KernelConfig) -> Result<KernelConfig, KernelError> {
     let mut config = config.clone();
+    for grant in &config.extra_directories {
+        if !config.sandboxed {
+            return Err(SandboxError::Grant(
+                grant.path().into(),
+                "extra directories require confinement".into(),
+            )
+            .into());
+        }
+        grant
+            .verify()
+            .map_err(|error| SandboxError::Grant(grant.path().into(), error.to_string()))?;
+    }
     if !config.sandboxed {
         return Ok(config);
     }
@@ -449,7 +471,13 @@ fn with_home_checked(config: &KernelConfig) -> Result<KernelConfig, KernelError>
             .chain(&config.readable_roots)
             .chain(&config.tool_dirs)
             .chain(&config.retained_outputs)
-            .map(PathBuf::as_path);
+            .map(PathBuf::as_path)
+            .chain(
+                config
+                    .extra_directories
+                    .iter()
+                    .map(crate::DirectoryGrant::path),
+            );
         match home.check_for_launch(roots).map_err(|error| {
             SandboxError::Grant(
                 config.worktree.clone(),
@@ -654,6 +682,7 @@ mod tests {
             runtime_dir: dir.path().join("runtime"),
             scratch_dir: dir.path().join("home"),
             denied_roots: Vec::new(),
+            extra_directories: Vec::new(),
             readable_roots: Vec::new(),
             home: None,
             write_denied: Vec::new(),

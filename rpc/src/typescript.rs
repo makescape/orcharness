@@ -109,6 +109,8 @@ fn contract() -> String {
     declare::<session::WorkerCapabilities>(&cfg, &mut out);
     declare::<session::SessionRetentionCapabilities>(&cfg, &mut out);
     declare::<session::StartRetention>(&cfg, &mut out);
+    declare::<session::StartDirectories>(&cfg, &mut out);
+    declare::<session::DirectoryCapabilities>(&cfg, &mut out);
     declare::<session::WorkerSession>(&cfg, &mut out);
     declare::<session::WorkerSessions>(&cfg, &mut out);
     declare::<session::InterruptAgent>(&cfg, &mut out);
