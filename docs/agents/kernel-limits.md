@@ -103,6 +103,9 @@ the backoffice (`/v1/outcomes`) counts them like any failed cell.
 On Linux, `kernel.started.limits` also reports the configured `processTasks`, `processHeldBy` (`cgroup` or `uid`),
 and `fileBytes`. A cell's file-size error reports the effective per-file maximum. A failure to start another task
 can report the process limit as a possible cause because Linux uses `EAGAIN` for several kinds of refusal.
+When the sandbox launcher reports that error before Python starts, the handshake error preserves the original
+diagnostic and identifies the configured cap. Under the UID fallback, parallel test suites and unrelated
+applications share that allowance. Set `RUST_TEST_THREADS` per test suite to bound their concurrency.
 
 ### Tests
 

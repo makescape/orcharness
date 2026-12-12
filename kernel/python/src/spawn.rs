@@ -245,11 +245,12 @@ impl Kernel {
             }
             Ok(Event::Closed(reason)) => {
                 kernel.kill();
-                Err(KernelError::Handshake(format!(
+                let detail = format!(
                     "{} {}",
                     reason.unwrap_or_else(|| "channel closed".into()),
                     kernel.stderr()
-                )))
+                );
+                Err(KernelError::Handshake(setup.launch_diagnostic(detail)))
             }
             Ok(Event::Limit { .. }) => {
                 kernel.kill();

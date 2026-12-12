@@ -345,8 +345,33 @@ impl Setup {
     }
 
     #[cfg(target_os = "linux")]
-    fn cgroup_holds_tasks(&self) -> bool {
-        self.cgroup.as_ref().is_some_and(|group| group.holds_tasks)
+    fn process_cap(&self) -> Option<(&'static str, u64)> {
+        if !self.cap_linux_resources {
+            None
+        } else if self.cgroup.as_ref().is_some_and(|group| group.holds_tasks) {
+            Some(("cgroup", linux::CGROUP_TASKS))
+        } else {
+            Some(("uid", linux::UID_TASKS))
+        }
+    }
+
+    /// The launcher can fail to fork before Python can explain an EAGAIN.
+    pub(crate) fn launch_diagnostic(&self, detail: String) -> String {
+        #[cfg(target_os = "linux")]
+        if detail.contains(&format!("(os error {})", libc::EAGAIN)) {
+            if let Some((scope, maximum)) = self.process_cap() {
+                let limit = if scope == "uid" {
+                    "RLIMIT_NPROC shared by all processes and threads of the real user"
+                } else {
+                    "pids.max for this kernel's cgroup"
+                };
+                return format!(
+                    "{detail}. The launcher may have reached {limit} (at most {maximum} tasks). \
+                     Reduce concurrent processes or threads."
+                );
+            }
+        }
+        detail
     }
 
     /// Hands what the launch needs to the command (Windows: the job's caps).
@@ -355,13 +380,8 @@ impl Setup {
         {
             use std::os::unix::process::CommandExt;
             const SCOPE: &str = "ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE";
-            if self.cap_linux_resources {
-                let uid_fallback = !self.cgroup_holds_tasks();
-                let (scope, maximum) = if uid_fallback {
-                    ("uid", linux::UID_TASKS)
-                } else {
-                    ("cgroup", linux::CGROUP_TASKS)
-                };
+            if let Some((scope, maximum)) = self.process_cap() {
+                let uid_fallback = scope == "uid";
                 command
                     .env(SCOPE, scope)
                     .env("ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS", maximum.to_string());
@@ -403,12 +423,7 @@ impl Setup {
         #[cfg(not(target_os = "linux"))]
         let owns_cgroup = false;
         #[cfg(target_os = "linux")]
-        if self.cap_linux_resources {
-            let (maximum, holder) = if self.cgroup_holds_tasks() {
-                (linux::CGROUP_TASKS, "cgroup")
-            } else {
-                (linux::UID_TASKS, "uid")
-            };
+        if let Some((holder, maximum)) = self.process_cap() {
             report.process_tasks = Some(maximum);
             report.process_held_by = Some(holder);
             report.file_bytes = Some(linux::FILE_BYTES);
@@ -473,6 +488,21 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fork_refused_before_python_starts_names_the_shared_cap_only_when_applied() {
+        let mut setup = Setup::prepare(KernelLimits::NONE, false);
+        let reason = format!("fork: {}", std::io::Error::from_raw_os_error(libc::EAGAIN));
+        assert_eq!(setup.launch_diagnostic(reason.clone()), reason);
+        setup.cap_linux_resources = true;
+        let detail = setup.launch_diagnostic(reason.clone());
+        assert!(detail.starts_with(&reason));
+        assert!(detail.contains("RLIMIT_NPROC shared"));
+        assert!(detail.contains(&linux::UID_TASKS.to_string()));
+        let other = format!("exec: {}", std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(setup.launch_diagnostic(other.clone()), other);
+    }
 
     #[test]
     fn the_defaults_fit_the_machine_and_a_container_gets_none() {
