@@ -1486,22 +1486,27 @@ fn mission_call(
     method: &str,
     params: &Value,
 ) -> Result<Value, String> {
-    if method == "harness_mission_state" {
-        let call: TaskCall = args(params)?;
-        return harness
-            .mission_state(&task_id(&call.task_id)?)
-            .map_err(|error| error.to_string());
+    match method {
+        "harness_mission_state" => {
+            let call: TaskCall = args(params)?;
+            harness
+                .mission_state(&task_id(&call.task_id)?)
+                .map_err(|error| error.to_string())
+        }
+        "harness_mission_decide" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Call {
+                task_id: String,
+                decision: orcharness_kernel_core::harness::MissionOperatorDecision,
+            }
+            let call: Call = args(params)?;
+            harness
+                .decide_mission(&task_id(&call.task_id)?, call.decision)
+                .map_err(|error| error.to_string())
+        }
+        _ => Err("unknown mission method".into()),
     }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Call {
-        task_id: String,
-        decision: orcharness_kernel_core::harness::MissionOperatorDecision,
-    }
-    let call: Call = args(params)?;
-    harness
-        .decide_mission(&task_id(&call.task_id)?, call.decision)
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "orchestration")]
