@@ -1256,6 +1256,15 @@ impl Harness {
                 "mcpServers": self.config.mcp_servers.iter().map(orcharness_kernel_mcp::ServerSpec::journal).collect::<Vec<_>>(),
                 "rules": rules.journal(), "worker": worker, "python": python.journal(),
         });
+        // This is the source branch, never a branch of the detached task.
+        // A fork or worker can start at a checkpoint unrelated to HEAD.
+        if common_dir.is_some() && worker.is_none() && forked_from.is_none() {
+            if let Ok(Some(branch)) = git::current_branch(&worktree.repo) {
+                if git::project_head(&worktree.repo).as_ref().ok() == Some(&worktree.base) {
+                    created["branch"] = json!(branch);
+                }
+            }
+        }
         if let Some(system) = &system {
             if worker.is_none() {
                 created["system"] = json!(system.binding);
