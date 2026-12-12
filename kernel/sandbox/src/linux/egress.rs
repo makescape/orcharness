@@ -841,16 +841,11 @@ pub(crate) fn start_forwarders(
     loopback: Option<HelperEnd>,
     ports: &[u16],
 ) -> Result<u16, String> {
-    let bind = |port: u16| {
+    let (forwarded, proxy) = bind_forwarders(ports, |port| {
         TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .map_err(|e| format!("sandbox local port {port}: {e}"))
-    };
-    let proxy = bind(0)?;
+    })?;
     let proxy_port = proxy.local_addr().map_err(|e| e.to_string())?.port();
-    let mut forwarded = Vec::new();
-    for port in ports {
-        forwarded.push((bind(*port)?, Some(*port)));
-    }
     // Each lane ready (its helper's workers started, its forwarder confined with its
     // listeners) before the program starts, or the launch fails.
     helper_ready(&hosts.channel, Some(&hosts.process))?;
@@ -860,6 +855,19 @@ pub(crate) fn start_forwarders(
         start_forwarder(loopback.channel, forwarded)?;
     }
     Ok(proxy_port)
+}
+
+type Listener = (TcpListener, Option<u16>);
+
+fn bind_forwarders(
+    ports: &[u16],
+    bind: impl Fn(u16) -> Result<TcpListener, String>,
+) -> Result<(Vec<Listener>, TcpListener), String> {
+    let mut forwarded = Vec::new();
+    for port in ports {
+        forwarded.push((bind(*port)?, Some(*port)));
+    }
+    Ok((forwarded, bind(0)?))
 }
 
 /// Forks a forwarder owning `listeners` and `helper`, its helper's end; returns once
@@ -1423,6 +1431,21 @@ fn write_out(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forwarded_ports_are_reserved_before_the_proxy_chooses_one() {
+        let local = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        let candidate = local(0).unwrap().local_addr().unwrap().port();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (forwarded, proxy) = bind_forwarders(&[candidate], |port| {
+            calls.borrow_mut().push(port);
+            local(port).map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert_eq!(*calls.borrow(), [candidate, 0]);
+        assert_eq!(forwarded[0].0.local_addr().unwrap().port(), candidate);
+        assert_ne!(proxy.local_addr().unwrap().port(), candidate);
+    }
+
     use super::*;
     use std::time::Instant;
 

@@ -199,9 +199,14 @@ fn gone(error: &std::io::Error) -> bool {
 }
 
 fn unreadable(path: &Path, error: &std::io::Error) -> SandboxError {
+    let advice = if error.raw_os_error() == Some(libc::ELOOP) {
+        "fix the symbolic link"
+    } else {
+        "make the folder traversable"
+    };
     SandboxError::InvalidPath(format!(
         "protected path {} unreadable ({error}) under a writable folder of the sandbox: \
-         make the folder traversable or remove it from the protected paths",
+         {advice} or remove this path from the protected paths",
         path.display()
     ))
 }
@@ -292,6 +297,8 @@ pub(super) fn resolve<A: AsRef<OsStr>>(
                 match std::fs::symlink_metadata(path) {
                     Err(e) if gone(&e) => {}
                     Err(e) if beneath_writable(&resolved_as_far_as_possible(path)) => {
+                        // The earlier resolution already refuses a stable unreadable path.
+                        // Recheck because permissions can change between the two lookups.
                         return Err(unreadable(path, &e));
                     }
                     _ => continue,
@@ -454,6 +461,15 @@ mod tests {
         assert_eq!(plan.protected, [wt.join("config/secret")]);
         let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profiles[1]).unwrap();
         assert_eq!(plan.absent, [wt.join("config/missing")]);
+    }
+
+    #[test]
+    fn a_looping_protected_path_names_the_link_to_fix() {
+        let path = Path::new("/synthetic/worktree/.env");
+        let refused = unreadable(path, &std::io::Error::from_raw_os_error(libc::ELOOP)).to_string();
+        assert!(refused.contains("/synthetic/worktree/.env"));
+        assert!(refused.contains("fix the symbolic link or remove this path"));
+        assert!(!refused.contains("traversable"));
     }
 
     #[test]

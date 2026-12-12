@@ -382,18 +382,37 @@ fn confine(plan: &Plan, filter: &BpfProgram) -> Result<(), String> {
     filter::apply(filter)
 }
 
+/// Observes an exited child without releasing its PID, disarms forwarding to it
+/// and only then reaps it. Only the single-threaded supervisor waits on children.
+pub(super) fn wait_and_disarm() -> std::io::Result<(libc::pid_t, libc::c_int)> {
+    // SAFETY: a valid siginfo buffer; WNOWAIT leaves the exited child waitable.
+    let mut exited: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let found = unsafe { libc::waitid(libc::P_ALL, 0, &mut exited, libc::WEXITED | libc::WNOWAIT) };
+    if found < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid retrieved a child exit record.
+    let pid = unsafe { exited.si_pid() };
+    let _ = FORWARD_TO.compare_exchange(pid, 0, Ordering::Relaxed, Ordering::Relaxed);
+    let mut raw = 0;
+    // SAFETY: waitpid on the exited direct child still owned by this supervisor.
+    if unsafe { libc::waitpid(pid, &mut raw, 0) } == pid {
+        Ok((pid, raw))
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Reaps every child until the program exits, and passes its wait status on.
 fn reap(program: libc::pid_t, mut status: PipeWriter) -> i32 {
     loop {
-        let mut raw = 0;
-        // SAFETY: plain syscall.
-        let pid = unsafe { libc::waitpid(-1, &mut raw, 0) };
-        if pid == program {
-            let _ = status.write_all(&raw.to_ne_bytes());
-            return code(raw);
-        }
-        if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return SETUP_FAILED;
+        match wait_and_disarm() {
+            Ok((pid, raw)) if pid == program => {
+                let _ = status.write_all(&raw.to_ne_bytes());
+                return code(raw);
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::Interrupted => return SETUP_FAILED,
+            _ => {}
         }
     }
 }
@@ -434,18 +453,15 @@ fn supervise(
 ) -> i32 {
     forward_signals(init);
     let own = loop {
-        let mut raw = 0;
-        // SAFETY: plain syscall; the init and the helper are its only children.
-        let pid = unsafe { libc::waitpid(-1, &mut raw, 0) };
-        if pid == init {
-            break raw;
-        }
-        if let Some(ended) = helpers.iter().position(|helper| helper.0 == pid) {
-            helpers.swap_remove(ended).reaped();
-            continue;
-        }
-        if pid < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return SETUP_FAILED;
+        match wait_and_disarm() {
+            Ok((pid, raw)) if pid == init => break raw,
+            Ok((pid, _)) => {
+                if let Some(ended) = helpers.iter().position(|helper| helper.0 == pid) {
+                    helpers.swap_remove(ended).reaped();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return SETUP_FAILED,
         }
     };
     drop(helpers);
@@ -504,8 +520,11 @@ pub(super) fn quiet(open: &[RawFd], keep: &[RawFd]) {
     {
         // SAFETY: plain syscalls on open descriptors.
         unsafe {
-            libc::dup2(null.as_raw_fd(), 0);
-            libc::dup2(null.as_raw_fd(), 1);
+            for fd in [0, 1] {
+                if !keep.contains(&fd) {
+                    libc::dup2(null.as_raw_fd(), fd);
+                }
+            }
         }
     }
 }
@@ -622,6 +641,26 @@ mod tests {
             unsafe { libc::_exit(7) };
         }
         assert_eq!(code(wait_child(ordinary).unwrap()), 7);
+    }
+
+    #[test]
+    fn reaping_the_forwarded_child_disarms_the_signal_target() {
+        let supervisor = fork_for_test();
+        if supervisor == 0 {
+            reset_sigchld();
+            let child = fork_for_test();
+            if child == 0 {
+                // SAFETY: exit only this test subprocess.
+                unsafe { libc::_exit(0) };
+            }
+            forward_signals(child);
+            let waited = wait_and_disarm();
+            let disarmed = FORWARD_TO.load(Ordering::Relaxed) == 0;
+            let good = waited.is_ok_and(|(pid, raw)| pid == child && code(raw) == 0) && disarmed;
+            // SAFETY: exit only the fake supervisor.
+            unsafe { libc::_exit(i32::from(!good)) };
+        }
+        assert_eq!(code(wait_child(supervisor).unwrap()), 0);
     }
 
     /// A stop sent to the init while it waits for its egress lanes is not lost: the

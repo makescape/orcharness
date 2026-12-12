@@ -272,7 +272,7 @@ impl Marks {
         for root in writable {
             let fd = super::ns::open_at(None, root, 0)
                 .map_err(|e| format!("{}: {e}", root.display()))?;
-            around(root, fd, self, read, write)?;
+            around(root, fd, self, &mut HashSet::new(), read, write)?;
         }
         Ok(())
     }
@@ -292,6 +292,7 @@ fn around(
     path: &Path,
     fd: OwnedFd,
     marks: &Marks,
+    ancestors: &mut HashSet<Inode>,
     read: &mut dyn FnMut(Found) -> Result<(), String>,
     write: &mut dyn FnMut(Found) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -305,6 +306,9 @@ fn around(
         return Ok(());
     }
     let dir = kind == libc::S_IFDIR;
+    if dir && ancestors.contains(&inode) {
+        return Err(format!("mount loop under writable path {}", path.display()));
+    }
     if !marks.leads_to_one(path, inode) {
         return write(Found { path, fd: &fd, dir });
     }
@@ -317,12 +321,14 @@ fn around(
     let Ok(entries) = std::fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd())) else {
         return Ok(());
     };
+    ancestors.insert(inode);
     for entry in entries.flatten() {
         let name = entry.file_name();
         if let Ok(child) = super::ns::open_at(Some(&fd), Path::new(&name), 0) {
-            around(&path.join(&name), child, marks, read, write)?;
+            around(&path.join(&name), child, marks, ancestors, read, write)?;
         }
     }
+    ancestors.remove(&inode);
     Ok(())
 }
 
@@ -402,6 +408,26 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reentering_an_ancestor_inode_refuses_a_mount_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fd = super::super::ns::open_at(None, root, 0).unwrap();
+        let stat = super::super::ns::stat(&fd).unwrap();
+        let mut ancestors = HashSet::from([(stat.st_dev, stat.st_ino)]);
+        let marks = Marks::read(&[root.to_path_buf()], &[]).unwrap();
+        let refuse = around(
+            root,
+            fd,
+            &marks,
+            &mut ancestors,
+            &mut |_| panic!("a loop must not be granted"),
+            &mut |_| panic!("a loop must not be granted"),
+        )
+        .unwrap_err();
+        assert!(refuse.contains("mount loop under writable path"));
+    }
 
     #[test]
     fn the_system_is_granted_around_the_denied_roots() {
