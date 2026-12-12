@@ -41,6 +41,8 @@ impl Fake {
         ];
         config.request_timeout = Duration::from_secs(10);
         std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
+        // The prepared-connection test creates a signed-out fixture after a signed-in
+        // one in the same process. Without this reset it inherits the first login.
         std::env::remove_var("FAKE_SIGNED_IN");
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
