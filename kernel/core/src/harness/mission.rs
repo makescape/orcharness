@@ -18,7 +18,8 @@ pub use evidence::{
 pub use execution::{
     MissionAttempt, MissionCandidate, MissionContinuation, MissionDecisionAnswer,
     MissionDecisionReceipt, MissionDecisionResult, MissionDecisionTopic, MissionDecisionTurn,
-    MissionExecutor, MissionOutcome, MissionQuestionContext, MissionReport, MissionWorkerReport,
+    MissionExecutor, MissionOutcome, MissionQuestionContext, MissionReport, MissionReviewPoll,
+    MissionWorkerReport,
 };
 pub use limits::MissionLimits;
 pub use verification::{
@@ -588,7 +589,9 @@ impl Harness {
             .as_array()
             .is_some_and(|trials| {
                 trials.iter().any(|trial| {
-                    trial["attempt"]["taskId"] == task_id && trial["proof"].is_object()
+                    trial["attempt"]["taskId"] == task_id
+                        && trial["proof"].is_object()
+                        && trial["review_watch"].is_null()
                 })
             });
         if !stopped {

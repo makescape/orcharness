@@ -179,7 +179,7 @@ impl MissionReview {
     }
 }
 
-fn valid_receipt(receipt: &str) -> bool {
+pub(super) fn valid_receipt(receipt: &str) -> bool {
     !receipt.trim().is_empty() && receipt.len() <= 256 && !receipt.chars().any(char::is_control)
 }
 

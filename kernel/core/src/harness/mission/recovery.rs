@@ -200,8 +200,12 @@ impl MissionExecutor for RecoveryExecutor {
         &self,
         attempt: &MissionAttempt,
         request: &MissionReviewRequest,
-    ) -> Result<MissionReview, String> {
+    ) -> Result<MissionReviewPoll, String> {
         self.scripted.review(attempt, request)
+    }
+
+    fn stop_review(&self, binding: &MissionEvidenceBinding) -> Result<String, String> {
+        self.scripted.stop_review(binding)
     }
 
     fn stage_candidate(

@@ -23,10 +23,13 @@ const BUDGET_STOP_GRACE_MS: i64 = 60_000;
 mod corrections;
 #[path = "decisions.rs"]
 mod decisions;
+#[path = "reviewer.rs"]
+mod reviewer;
 pub use decisions::{
     MissionDecisionAnswer, MissionDecisionReceipt, MissionDecisionResult, MissionDecisionTopic,
     MissionDecisionTurn, MissionQuestionContext,
 };
+pub use reviewer::MissionReviewPoll;
 
 /// An embedder may install an executor only when all of its process launches are
 /// confined and metered, including its check and independent review processes.
@@ -180,15 +183,20 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
         Err("isolated mission checks are unavailable".into())
     }
     /// Give only the approved context and untrusted frozen diff to a fresh,
-    /// read-only session at the exact approved provider and model. Accept only the
-    /// structured verdict tool, enforce all watchdog limits, and prove that the
-    /// review process domain has stopped. Reuse receipts by operation identity.
+    /// read-only session at the exact approved provider and model. Start once,
+    /// then poll the same operation without waiting for the model. The driver
+    /// also enforces these deadlines when the host is down.
     fn review(
         &self,
         _attempt: &MissionAttempt,
         _request: &MissionReviewRequest,
-    ) -> Result<MissionReview, String> {
+    ) -> Result<MissionReviewPoll, String> {
         Err("isolated independent review is unavailable".into())
+    }
+    /// Seal this exact review domain, including after a lost acknowledgement.
+    /// Return the original stop receipt when already sealed.
+    fn stop_review(&self, _binding: &MissionEvidenceBinding) -> Result<String, String> {
+        Err("independent review stop is unavailable".into())
     }
     /// Stage the delta in an isolated candidate. Return the commit, keeping the
     /// previous candidate and project untouched. Retries reuse the staged commit.
@@ -412,6 +420,10 @@ struct Trial {
     proof: Option<MissionStopProof>,
     checkpoint: Option<MissionCheckpoint>,
     verification: Option<MissionVerification>,
+    #[serde(default)]
+    review_watch: Option<reviewer::ReviewWatch>,
+    #[serde(default)]
+    review_stop: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     corrections: Vec<corrections::RejectedCheckpoint>,
     worker_session: Option<String>,
@@ -687,7 +699,7 @@ impl Run {
             }
             NodeControl::ForceStop => {
                 if trial.attempt.domain.is_empty()
-                    || trial.proof.is_some()
+                    || (trial.proof.is_some() && trial.review_watch.is_none())
                     || (!matches!(trial.phase, Phase::Held) && trial.requested_stop.is_none())
                 {
                     return Err(invalid(
@@ -724,10 +736,11 @@ impl Run {
         let refuse = |reason: &str| HarnessError::Plan(reason.into());
         if self.coordinator.is_some()
             || self.decisions.in_flight()
-            || self
-                .trials
-                .iter()
-                .any(|trial| trial.stage_attempt.is_some() || trial.requested_stop.is_some())
+            || self.trials.iter().any(|trial| {
+                trial.stage_attempt.is_some()
+                    || trial.requested_stop.is_some()
+                    || trial.review_watch.is_some()
+            })
         {
             return Err(refuse(
                 "reconcile the current coordinator or candidate check before revising",
@@ -891,7 +904,10 @@ impl Run {
         self.decisions.in_flight()
             || !self.ledger.reservations.is_empty()
             || self.trials.iter().any(|trial| {
-                trial.slot_open() && trial.proof.is_none() && !trial.attempt.domain.is_empty()
+                trial.review_watch.is_some()
+                    || (trial.slot_open()
+                        && trial.proof.is_none()
+                        && !trial.attempt.domain.is_empty())
             })
     }
 
@@ -899,6 +915,7 @@ impl Run {
         self.state == "running"
             && self.trials.iter().any(|trial| {
                 trial.requested_stop.is_none()
+                    && trial.review_watch.is_none()
                     && !self.abandoned.contains(&trial.attempt.node)
                     && match trial.phase {
                         Phase::Reported { .. } | Phase::Stopped { .. } | Phase::Frozen { .. } => {
@@ -929,18 +946,22 @@ impl Run {
         let Some(capacity) = engine.and_then(|name| limits.engine_slots.get(name)) else {
             return false;
         };
-        // Synchronous reviews hold the coordinator lock. A node may lend its
-        // own slot to its review only after its worker has proved it stopped.
+        // A node lends its own slot to the reviewer only after its worker
+        // has proved it stopped. A cross-provider review holds a separate slot.
         self.trials
             .iter()
             .enumerate()
             .filter(|(index, trial)| {
                 Some(*index) != loan
-                    && trial.occupies_slot(&self.ledger)
-                    && trial
-                        .definition
-                        .as_ref()
-                        .is_none_or(|task| limits.engine(task) == engine)
+                    && ((trial.occupies_slot(&self.ledger)
+                        && trial
+                            .definition
+                            .as_ref()
+                            .is_none_or(|task| limits.engine(task) == engine))
+                        || trial
+                            .review_watch
+                            .as_ref()
+                            .is_some_and(|watch| Some(watch.reviewer.provider.as_str()) == engine))
             })
             .count()
             < *capacity
@@ -1126,6 +1147,10 @@ impl Harness {
                 continue;
             };
             changed = true;
+            if let Err(reason) = trial.stop_review(backend) {
+                trial.reason = Some(reason);
+                continue;
+            }
             if matches!(trial.phase, Phase::Intent) {
                 close_unlaunched(trial, &mut run.ledger, "abandoned")?;
             } else if !prove_stop(trial, backend) || !settle(&mut run.ledger, trial, backend) {
@@ -1204,6 +1229,22 @@ impl Harness {
             return self.stop_budget_mission(coordinator, run, backend, now_ms());
         }
         for index in 0..run.trials.len() {
+            if run.state == "paused" {
+                if let Some(reason) = run.trials[index]
+                    .review_watch
+                    .as_ref()
+                    .and_then(|watch| watch.check(now_ms()).err())
+                {
+                    let trial = &mut run.trials[index];
+                    let reason = trial
+                        .stop_review(backend)
+                        .err()
+                        .unwrap_or_else(|| reason.into());
+                    trial.hold(reason);
+                    self.persist_mission_run(coordinator, run)?;
+                    continue;
+                }
+            }
             let trial = &run.trials[index];
             if !trial.slot_open()
                 || trial.requested_stop.is_some()
@@ -1381,6 +1422,8 @@ impl Harness {
                 proof: None,
                 checkpoint: None,
                 verification: None,
+                review_watch: None,
+                review_stop: None,
                 corrections: Vec::new(),
                 worker_session: None,
                 worker_provider: None,
@@ -1669,8 +1712,11 @@ impl Harness {
                 diff: checkpoint,
                 checks,
             };
-            let (review, verdict) =
-                run_independent_review(backend, &attempt, &request, run, coordinator)?;
+            let Some((review, verdict)) =
+                self.poll_independent_review(backend, &attempt, &request, run, coordinator, index)?
+            else {
+                return Ok(None);
+            };
             if let Some(proof) = &mut run.trials[index].verification {
                 proof.review = Some(review);
             }
@@ -1854,10 +1900,11 @@ impl Harness {
                 if !run.engine_available(&limits, Some(&request.reviewer.provider), Some(index)) {
                     return Err("no approved engine slot for final review".into());
                 }
-                run_independent_review(backend, &staging, &request, run, coordinator)
+                self.poll_independent_review(backend, &staging, &request, run, coordinator, index)
             });
             match verdict {
-                Ok((review, verdict)) => {
+                Ok(None) => return Ok(false),
+                Ok(Some((review, verdict))) => {
                     candidate.final_review = Some(review);
                     run.trials[index].staged_candidate = Some(candidate.clone());
                     self.persist_mission_run(coordinator, run)?;
@@ -2036,6 +2083,10 @@ impl Harness {
             self.settle_mission_coordinator(run, backend);
         }
         for trial in &mut run.trials {
+            if let Err(reason) = trial.stop_review(backend) {
+                trial.reason = Some(reason);
+                continue;
+            }
             if let Some(staging) = &trial.stage_attempt {
                 if let Some((receipt, actual)) = backend.usage(staging) {
                     if run
@@ -2083,29 +2134,6 @@ fn run_approved_checks(
         "approved checks unavailable: the executor did not provide isolated, bounded evidence"
             .into()
     })
-}
-
-fn run_independent_review(
-    backend: &dyn MissionExecutor,
-    attempt: &MissionAttempt,
-    request: &MissionReviewRequest,
-    run: &mut Run,
-    coordinator: &str,
-) -> Result<(MissionReview, MissionVerdict), String> {
-    let mut used_sessions = run.review_sessions.clone();
-    used_sessions.insert(coordinator.to_owned());
-    used_sessions.extend(
-        run.trials
-            .iter()
-            .filter_map(|trial| trial.worker_session.clone()),
-    );
-    let review = backend.review(attempt, request).map_err(|_| {
-        "independent review unavailable: the executor did not provide bounded verdict evidence"
-            .to_owned()
-    })?;
-    let verdict = review.validate(request, &used_sessions)?;
-    run.review_sessions.insert(review.session.clone());
-    Ok((review, verdict))
 }
 
 fn final_review_request(

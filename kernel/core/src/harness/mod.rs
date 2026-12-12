@@ -70,7 +70,7 @@ pub use mission::{
     MissionCoordinatorTurn, MissionDecisionAnswer, MissionDecisionReceipt, MissionDecisionResult,
     MissionDecisionTopic, MissionDecisionTurn, MissionEvidenceBinding, MissionExecutor,
     MissionFinding, MissionFindingSeverity, MissionLimits, MissionOutcome, MissionQuestionContext,
-    MissionReport, MissionReview, MissionReviewLimits, MissionReviewObjective,
+    MissionReport, MissionReview, MissionReviewLimits, MissionReviewObjective, MissionReviewPoll,
     MissionReviewRequest, MissionReviewTarget, MissionReviewer, MissionStopProof, MissionVerdict,
     MissionVerification, MissionVerificationPolicy, MissionWorkerReport,
     OperatorDecision as MissionOperatorDecision,

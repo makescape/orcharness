@@ -129,6 +129,8 @@ struct Scripted {
     verification_fault: Option<VerificationFault>,
     checks_only: bool,
     policy_revoked: AtomicBool,
+    no_review_start: bool,
+    review_stops: Arc<AtomicU64>,
     project_limits: Mutex<MissionLimits>,
     correction: Option<correction_tests::Scenario>,
 }
@@ -198,7 +200,11 @@ impl MissionExecutor for Scripted {
         if self.policy_revoked.load(Ordering::Acquire) {
             return Ok(MissionVerificationPolicy::default());
         }
-        Ok(fixture_verification_policy())
+        let mut policy = fixture_verification_policy();
+        if self.no_review_start {
+            policy.review_limits.start_seconds = 1;
+        }
+        Ok(policy)
     }
 
     fn coordinator_ceiling(
@@ -604,7 +610,10 @@ impl MissionExecutor for Scripted {
         &self,
         attempt: &MissionAttempt,
         request: &MissionReviewRequest,
-    ) -> Result<MissionReview, String> {
+    ) -> Result<MissionReviewPoll, String> {
+        if self.no_review_start {
+            return Ok(MissionReviewPoll::Starting);
+        }
         let final_review = request.target == MissionReviewTarget::Final;
         self.record(
             if final_review {
@@ -633,27 +642,31 @@ impl MissionExecutor for Scripted {
                     self.verification_fault,
                     Some(VerificationFault::FinalReviewFailed)
                 );
-        Ok(MissionReview {
+        let findings = if failed {
+            vec![MissionFinding {
+                file: "b.txt".into(),
+                line: 1,
+                severity: MissionFindingSeverity::High,
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(MissionReviewPoll::Active {
             binding: request.binding.clone(),
             session: identity,
-            provider: request.reviewer.provider.clone(),
-            model: request.reviewer.model.clone(),
-            verdict: Some(if failed {
-                MissionVerdict::Fail
-            } else {
-                MissionVerdict::Pass
-            }),
-            findings: if failed {
-                vec![MissionFinding {
-                    file: "b.txt".into(),
-                    line: 1,
-                    severity: MissionFindingSeverity::High,
-                }]
-            } else {
-                Vec::new()
-            },
-            stop_receipt: "reviewer-stopped".into(),
+            reviewer: request.reviewer.clone(),
+            progress: 1,
+            submission: Some(Box::new(EngineStep::UseTool {
+                id: "verdict-1".into(),
+                name: request.verdict_tool().name,
+                input: json!({"verdict":if failed {"fail"} else {"pass"},"findings":findings}),
+            })),
         })
+    }
+
+    fn stop_review(&self, binding: &MissionEvidenceBinding) -> Result<String, String> {
+        self.review_stops.fetch_add(1, Ordering::AcqRel);
+        Ok(format!("stopped-{}", binding.operation_id))
     }
 
     fn stage_candidate(
@@ -761,6 +774,44 @@ fn a_revoked_project_policy_refuses_approval_of_the_draft() {
         "the project no longer approves the pinned verification policy"
     );
     assert!(executor.calls("launch").is_empty());
+}
+
+#[test]
+fn a_reviewer_that_never_starts_is_stopped_and_cannot_promote_the_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(dir.path(), false),
+        no_review_start: true,
+        ..Default::default()
+    });
+    let harness = open(&dir.path().join("data"), &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let draft = propose_fixture(&harness, &task, &revisions_fixture(&executor, true));
+    revision_decision(&harness, &draft["revision"], "approve", "start").unwrap();
+    for _ in 0..2 {
+        harness.sweep_ready_missions().unwrap();
+    }
+    let mut pending = harness.mission_state("mission-test").unwrap()["execution"].clone();
+    assert_eq!(pending["state"], "running");
+    let watch = &mut pending["trials"][0]["review_watch"];
+    assert!(watch["requestedMs"].is_number());
+    // Reopen a journal in which the full start allowance has already elapsed.
+    watch["requestedMs"] = json!(now_ms() - 1_000);
+    harness
+        .record("mission-test", None, "mission.execution", pending)
+        .unwrap();
+    drop(harness);
+    let harness = open(&dir.path().join("data"), &executor);
+    harness.sweep_ready_missions().unwrap();
+    let view = harness.mission_state("mission-test").unwrap();
+    assert_eq!(view["state"], "held");
+    assert_eq!(view["execution"]["candidate"], executor.commit("base"));
+    assert_eq!(executor.review_stops.load(Ordering::Acquire), 1);
+    assert_eq!(executor.calls("launch"), ["a"]);
+    assert!(view["execution"]["trials"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("start"));
 }
 
 #[test]
