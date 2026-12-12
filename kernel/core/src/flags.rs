@@ -65,6 +65,8 @@ pub enum Flag {
     ChangesRebase,
     /// Import and run declarative orchestration packages.
     OrchestrationSystems,
+    /// Operator-reviewed mission plans, held until a process-stop proof backend is available.
+    Missions,
     /// A human publishes a task's change as one commit on a new branch pushed to `origin`,
     /// with a draft pull request (`harness::publish`).
     ChangesPublish,
@@ -91,6 +93,14 @@ pub struct FlagSpec {
 }
 
 pub const FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        flag: Flag::Missions,
+        name: "missions",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Workers and plans",
+        summary: "Review mission revisions and their budget. Worker admission remains held until the host can prove process termination.",
+    },
     FlagSpec {
         flag: Flag::ClaudeSdk,
         name: "claude.sdk",
@@ -533,6 +543,7 @@ impl Flags {
                 !matches!(
                     flag,
                     Flag::OrchestrationSystems
+                        | Flag::Missions
                         | Flag::RuntimeMeter
                         | Flag::RuntimeTrace
                         | Flag::RuntimeEditableContext

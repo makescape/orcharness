@@ -106,6 +106,25 @@ impl Harness {
     ) -> Result<(String, Vec<TaintSource>), Refusal> {
         let spawn: Spawn = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("spawn_task: invalid input: {e}")))?;
+        let lock = self
+            .missions_enabled()
+            .then(|| super::super::plan::run::coordinator_lock(&task.id));
+        let _coordinator = lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let _file = if lock.is_some() {
+            let file =
+                super::super::plan::run::coordinator_file_lock(&self.config.data_dir, &task.id)
+                    .map_err(Refusal::Model)?;
+            if self.mission_open(&task.id)? {
+                return Err(Refusal::Model(
+                    "spawn_task is unavailable while a mission revision is open".into(),
+                ));
+            }
+            Some(file)
+        } else {
+            None
+        };
         let started = self.start_worker(task, turn, tool_id, &spawn, None)?;
         if started.stopped {
             return Err(Refusal::Model(format!(

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 // All triggers for one coordinator must replay and admit against the same state.
 static PLAN_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
 
-pub(super) fn coordinator_lock(id: &str) -> Arc<Mutex<()>> {
+pub(in crate::harness) fn coordinator_lock(id: &str) -> Arc<Mutex<()>> {
     let mut locks = PLAN_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -31,7 +31,7 @@ pub(super) fn coordinator_lock(id: &str) -> Arc<Mutex<()>> {
 }
 
 /// Serialize different hosts using the same data directory across replay and admission.
-pub(super) fn coordinator_file_lock(
+pub(in crate::harness) fn coordinator_file_lock(
     data: &std::path::Path,
     id: &str,
 ) -> Result<std::fs::File, String> {
@@ -196,6 +196,9 @@ impl Harness {
         tool_id: &str,
         input: &Value,
     ) -> Result<(String, Vec<TaintSource>), Refusal> {
+        if self.missions_enabled() {
+            return self.propose_mission(task, turn, tool_id, input);
+        }
         let id = {
             let lock = coordinator_lock(&task.id);
             let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

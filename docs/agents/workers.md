@@ -1,4 +1,4 @@
-Frozen since 12/11/2026 pending the decisive benchmark (`tools/bench/decisive/`): no new behaviour here; bug fixes only. Two behaviours were added all the same on 13/11/2026, by the user's decision after the end-to-end suite: the coordinator's model inherited by its workers, and plan node ids accepted by `wait` and `result` (below). The CLI of the benchmark pins its workers' model itself, so only the second one reaches `tools/bench/decisive/`.
+Manual workers are frozen since 12/11/2026 pending the decisive benchmark (`tools/bench/decisive/`). Two behaviours were added all the same on 13/11/2026, by the user's decision after the end-to-end suite: the coordinator's model inherited by its workers, and plan node ids accepted by `wait` and `result` (below). The CLI of the benchmark pins its workers' model itself, so only the second one reaches `tools/bench/decisive/`.
 
 <!-- Moved verbatim from AGENTS.md on 2026-11-08; the short English rule lives in AGENTS.md. -->
 
@@ -41,3 +41,24 @@ automatic turns for the task's own background commands ([kernel-jobs.md](kernel-
   for the next human message.
 - **Old journals**: `mail.*` events written before the removal are still read by replay, recaps and portable context,
   so a reopened session keeps the messages it exchanged; no new one is written.
+
+## Mission draft review
+
+The experimental `missions` flag is off by default. When enabled on a
+coordinator with writing workers, `plan_tasks` journals a revision instead of
+launching a plan. The revision covers the repository, base, permission mode,
+dependency graph, tasks, common note, deadline and proposed token, dollar
+and active-time limits. Each task gives `done_when` and may give `touches`
+and `max_attempts`. The open revision blocks `spawn_task`, while `wait`
+reads its journaled status.
+
+`harness_status` advertises `missionsProtocol: 1` when the flag is on.
+`harness_mission_state {taskId}` reads the draft. The local operator sends
+`harness_mission_decide {taskId, decision: {operator, revision, idempotencyKey, action}}`
+with `approve`, `reject` or `cancel`. Reusing a decision key with the exact
+same identity, revision and action returns the original receipt.
+
+Approval currently returns a durable hold. The host cannot prove the engine,
+kernel and background processes all stopped after a supervisor failure.
+The budget is a proposed limit recorded with the revision. The flag enables
+draft review only.

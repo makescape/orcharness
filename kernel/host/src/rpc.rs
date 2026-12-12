@@ -437,12 +437,13 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
-        "harness_worktree_release_preview" | "harness_worktree_release" => {
+        "harness_worktree_release_preview" => {
             let call: TaskCall = args(params)?;
-            json(host.release_worktree(
-                &task_id(&call.task_id)?,
-                method == "harness_worktree_release_preview",
-            )?)
+            json(host.release_worktree(&task_id(&call.task_id)?, true)?)
+        }
+        "harness_worktree_release" => {
+            let call: TaskCall = args(params)?;
+            json(host.release_worktree(&task_id(&call.task_id)?, false)?)
         }
         "harness_session_title_set" => {
             let call: orcharness_rpc::session::SessionTitleSet = args(params)?;
@@ -619,6 +620,40 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
         "harness_plan_state" => {
             let call: TaskCall = args(params)?;
             json(host.plan_state(&task_id(&call.task_id)?)?)
+        }
+        "harness_mission_state" => {
+            #[cfg(feature = "orchestration")]
+            {
+                let call: TaskCall = args(params)?;
+                json(
+                    host.ready_ref()?
+                        .harness
+                        .mission_state(&task_id(&call.task_id)?)
+                        .map_err(|error| error.to_string())?,
+                )
+            }
+            #[cfg(not(feature = "orchestration"))]
+            return Err("missions are unavailable without orchestration".into());
+        }
+        "harness_mission_decide" => {
+            #[cfg(feature = "orchestration")]
+            {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Call {
+                    task_id: String,
+                    decision: orcharness_kernel_core::harness::MissionOperatorDecision,
+                }
+                let call: Call = args(params)?;
+                json(
+                    host.ready_ref()?
+                        .harness
+                        .decide_mission(&task_id(&call.task_id)?, call.decision)
+                        .map_err(|error| error.to_string())?,
+                )
+            }
+            #[cfg(not(feature = "orchestration"))]
+            return Err("missions are unavailable without orchestration".into());
         }
         "harness_close" => {
             let call: TaskCall = args(params)?;
@@ -1502,6 +1537,8 @@ fn route(
         | "harness_goal_get"
         | "harness_plan_control"
         | "harness_plan_state"
+        | "harness_mission_state"
+        | "harness_mission_decide"
         | "harness_interrupt"
         | "harness_interrupt_agent"
         | "harness_stop"

@@ -21,9 +21,9 @@
 //! after its declaration is still read back, and never advanced again.
 #[cfg(test)]
 pub(crate) mod golden;
-mod graph;
+pub(super) mod graph;
 mod replay;
-mod run;
+pub(super) mod run;
 
 pub use graph::PlanNode;
 pub use replay::{recap_line, replay, worker_node_state, NodeState, NodeView, PlanView};

@@ -61,6 +61,10 @@ mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
+#[cfg(feature = "orchestration")]
+mod mission;
+#[cfg(feature = "orchestration")]
+pub use mission::OperatorDecision as MissionOperatorDecision;
 mod outputs;
 pub mod placement;
 mod places;

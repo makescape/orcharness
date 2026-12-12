@@ -278,6 +278,8 @@ pub struct Capabilities {
     /// The engine also gets `spawn_task`, `plan_tasks`, `wait` and `result`: workers
     /// that write, each a task of its own ([`crate::engine_tools`]).
     pub workers: bool,
+    /// Mission proposals use a richer schema and require a separate operator decision.
+    pub missions: bool,
     /// The engines a sub-agent may run on, as the driver's registry names them
     /// (`codex`, `claude`): orcharness-kernel-core knows none.
     pub agent_engines: &'static [&'static str],
@@ -310,6 +312,7 @@ impl Capabilities {
             mcp_tools: Default::default(),
             agents: false,
             workers: false,
+            missions: cfg!(feature = "orchestration") && flags.on(Flag::Missions),
             agent_engines: &[],
             service: flags.on(Flag::SecretsBroker),
             host_command: false,
@@ -347,13 +350,14 @@ impl Capabilities {
             ),
             false => base,
         };
-        let base = match self.workers {
-            true => format!(
+        let base = match (self.workers, self.missions) {
+            (true, true) => format!("{base} {}", crate::engine_tools::MISSION_INSTRUCTIONS),
+            (true, false) => format!(
                 "{base} {}",
                 crate::engine_tools::WORKERS_INSTRUCTIONS
                     .replace("{engines}", &engine_choices(self.agent_engines))
             ),
-            false => base,
+            (false, _) => base,
         };
         if self.agents || self.workers {
             format!("{base} {}", crate::engine_tools::ORCHESTRATION_MATRIX)
@@ -1377,6 +1381,7 @@ mod tests {
                 agents: bits & 4 != 0,
                 container: (bits & 8 != 0).then_some(60),
                 workers: bits & 4 != 0,
+                missions: false,
                 agent_engines: &["codex", "claude"],
                 service: bits & 2 != 0,
                 host_command: bits & 4 != 0,
@@ -1540,6 +1545,7 @@ mod tests {
             mcp: false,
             agents: false,
             workers: false,
+            missions: false,
             agent_engines: &[],
             service: false,
             host_command: false,

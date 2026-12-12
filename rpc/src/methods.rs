@@ -108,6 +108,8 @@ pub const METHODS: &[Method] = &[
     reads("harness_goal_get"),
     works("harness_plan_control"),
     reads("harness_plan_state"),
+    reads("harness_mission_state"),
+    works("harness_mission_decide"),
     reads("harness_workers"),
     reads("harness_interrupt"),
     works("harness_interrupt_agent"),

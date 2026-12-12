@@ -54,12 +54,24 @@ impl Capabilities {
             });
             tools.push(ToolSpec {
                 name: PLAN_TOOL.into(),
-                description: PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string()),
-                input_schema: plan_input_schema(self.agent_engines),
+                description: if self.missions {
+                    "Propose a mission for operator review. Include completion criteria, affected paths and a shared budget. This call admits no worker.".into()
+                } else {
+                    PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string())
+                },
+                input_schema: if self.missions {
+                    mission_input_schema(self.agent_engines)
+                } else {
+                    plan_input_schema(self.agent_engines)
+                },
             });
             tools.push(ToolSpec {
                 name: WAIT_TOOL.into(),
-                description: WAIT_DESCRIPTION.replace("{max}", &MAX_WAIT_SECS.to_string()),
+                description: if self.missions {
+                    "Read the current mission state and the reason it is held.".into()
+                } else {
+                    WAIT_DESCRIPTION.replace("{max}", &MAX_WAIT_SECS.to_string())
+                },
                 input_schema: wait_input_schema(),
             });
             tools.push(ToolSpec {
@@ -114,6 +126,10 @@ declared `agent` allowed to write. At most 4 work at once and 8 in all, and a wo
 approve what a worker asks: when `wait` says one waits for the user, tell the user. What workers change stays in \
 their worktrees until the user applies it to the project.";
 
+/// Added to a coordinator's instructions only when the mission flag is on.
+pub(crate) const MISSION_INSTRUCTIONS: &str =
+    "Use `plan_tasks` to propose a mission with completion criteria and a budget. A proposal does not start any workers. While its revision is open, `wait` reads its status and `spawn_task` is unavailable. Only the operator can decide on a proposed revision. Report a hold when the harness cannot prove the required isolation and process shutdown.";
+
 /// Note for a worker, ahead of the instructions of its task.
 pub const WORKER_NOTE: &str = "You are a worker: a coordinating agent gave you this task and reads your report \
 and your diff. You work in your own git worktree, a copy of the repository: change there the files the task needs. \
@@ -166,6 +182,29 @@ pub fn plan_input_schema(engines: &[&str]) -> Value {
         "required": ["tasks"],
         "additionalProperties": false,
     })
+}
+
+fn mission_input_schema(engines: &[&str]) -> Value {
+    let mut schema = plan_input_schema(engines);
+    let node = &mut schema["properties"]["tasks"]["items"];
+    node["properties"]["done_when"] =
+        json!({"type": "string", "description": "Observable completion criteria."});
+    node["properties"]["touches"] = json!({"type": "array", "items": {"type": "string"}, "description": "Normalized repository-relative paths."});
+    node["properties"]["max_attempts"] = json!({"type": "integer", "minimum": 1, "maximum": 3});
+    node["required"] = json!(["id", "title", "prompt", "done_when"]);
+    schema["properties"]["note"] = json!({"type": "string"});
+    schema["properties"]["deadline_secs"] = json!({"type": "integer", "minimum": 1});
+    schema["properties"]["unattended"] = json!({"type": "boolean"});
+    schema["properties"]["budget"] = json!({
+        "type":"object", "required":["tokens","microDollars","activeSeconds"], "additionalProperties": false,
+        "properties":{
+            "tokens":{"type":"integer","minimum":1},
+            "microDollars":{"type":"integer","minimum":1},
+            "activeSeconds":{"type":"integer","minimum":1}
+        }
+    });
+    schema["required"] = json!(["tasks", "budget"]);
+    schema
 }
 
 fn wait_input_schema() -> Value {

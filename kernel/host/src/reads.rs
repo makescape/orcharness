@@ -132,6 +132,9 @@ impl HarnessHost {
                     session_metadata_protocol: 1,
                     idempotency_protocol: Some(1),
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
+                    missions_protocol: (cfg!(feature = "orchestration")
+                        && ready.flags.on(Flag::Missions))
+                    .then_some(1),
                     systems_protocol,
                     system_digest_protocol: systems_protocol,
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
@@ -186,6 +189,7 @@ impl HarnessHost {
                 session_metadata_protocol: 1,
                 idempotency_protocol: None,
                 plan_control_protocol: None,
+                missions_protocol: None,
                 systems_protocol: None,
                 system_digest_protocol: None,
                 goal_protocol: None,
