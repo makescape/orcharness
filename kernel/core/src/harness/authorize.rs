@@ -10,6 +10,7 @@ use crate::permissions::{
     RequestKind, Rule, Scope,
 };
 use crate::taint::TaintSource;
+use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
@@ -25,11 +26,14 @@ impl Harness {
         mode: PermissionMode,
         taint: &[TaintSource],
         request: PermissionRequest,
+        requested: Option<&Event>,
     ) -> Result<Decision, HarnessError> {
         let grouping = Some(request.key());
         // A method behind a flag that is off is no exit: it does not exist.
         let exit = crate::taint::is_exit(&request) && !self.unknown_host_method(&request);
-        self.authorize_grouped(task_id, turn, mode, taint, request, grouping, exit, false)
+        self.decide(
+            task_id, turn, mode, taint, request, grouping, exit, false, None, None, None, requested,
+        )
     }
 
     /// [`Self::authorize`] for an `mcp.call`, decided by the user's rules
@@ -59,6 +63,7 @@ impl Harness {
             Some(verdict),
             None,
             project_rule,
+            None,
         )
     }
 
@@ -84,6 +89,7 @@ impl Harness {
             false,
             None,
             Some(worktree),
+            None,
             None,
         )
     }
@@ -118,6 +124,7 @@ impl Harness {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -136,6 +143,7 @@ impl Harness {
         mcp: Option<McpVerdict>,
         write_root: Option<&std::path::Path>,
         project_rule: Option<Candidate>,
+        requested: Option<&Event>,
     ) -> Result<Decision, HarnessError> {
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
@@ -239,12 +247,21 @@ impl Harness {
                     secret_request: self.secret_request(&request),
                 };
                 // The card is on disk before anyone can answer it.
-                self.record(
-                    task_id,
-                    Some(turn),
-                    "permission.card",
-                    serde_json::to_value(&card).unwrap_or(Value::Null),
-                )?;
+                let mut journaled = serde_json::to_value(&card).unwrap_or(Value::Null);
+                if let Some(requested) = requested.filter(|event| {
+                    card.name == "run_code"
+                        && event
+                            .payload
+                            .pointer("/input/code")
+                            .is_some_and(Value::is_string)
+                }) {
+                    if let Some(input) = journaled["input"].as_object_mut() {
+                        input.remove("code");
+                    }
+                    journaled["toolId"] = requested.payload["toolId"].clone();
+                    journaled["requestSeq"] = json!(requested.seq);
+                }
+                self.record(task_id, Some(turn), "permission.card", journaled)?;
                 let answer = self.approver.decide_with_payload(&card, payload);
                 // A refusal, or a card that cannot be grouped, covers this card only.
                 let scope = if card.groupable
@@ -517,6 +534,69 @@ pub(super) fn journal_preview(input: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cell_card_references_the_source_without_changing_the_live_preview() {
+        use crate::harness::{HarnessConfig, NullSink};
+        use crate::permissions::{Answer, Approver};
+        use std::sync::Arc;
+
+        struct Review;
+        impl Approver for Review {
+            fn decide(&self, card: &Card) -> Answer {
+                assert_eq!(card.input["code"], "print(42)");
+                Decision::Allow.into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path()),
+            Arc::new(Review),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let input = json!({"code": "print(42)"});
+        let requested = harness
+            .record(
+                "cell",
+                Some(1),
+                "tool.requested",
+                json!({"toolId": "c1", "name": "run_code", "input": input}),
+            )
+            .unwrap();
+        let request = PermissionRequest {
+            kind: RequestKind::Tool,
+            name: "run_code".into(),
+            input,
+        };
+        assert_eq!(
+            harness
+                .decide(
+                    "cell",
+                    1,
+                    PermissionMode::Auto,
+                    &[],
+                    request,
+                    None,
+                    false,
+                    true,
+                    None,
+                    None,
+                    None,
+                    Some(&requested)
+                )
+                .unwrap(),
+            Decision::Allow
+        );
+        let cards = harness
+            .journal()
+            .task_kinds(&["cell"], &["permission.card"])
+            .unwrap();
+        assert_eq!(cards[0].payload["toolId"], "c1");
+        assert_eq!(cards[0].payload["requestSeq"], requested.seq);
+        assert!(cards[0].payload["input"].get("code").is_none());
+    }
 
     /// An entry names a declared agent, an engine, or neither: each one is counted.
     #[test]

@@ -517,11 +517,20 @@ fn files_and_commands_of_the_agent_go_through_the_kernel_and_its_policy() {
         fake.answers("terminal/wait_for_exit")[0]["result"]["exitCode"],
         3
     );
-    let codes: Vec<String> = events(&harness, "acp-2", "kernel.exec")
+    let journal = harness.journal().task_events("acp-2").unwrap();
+    let codes: Vec<String> = journal
         .iter()
-        .map(|e| {
-            e["code"]
+        .filter(|event| event.kind == "kernel.exec")
+        .map(|event| {
+            event.payload["code"]
                 .as_str()
+                .or_else(|| {
+                    let seq = event.payload["requestSeq"].as_i64()?;
+                    let request = journal.iter().find(|row| row.seq == seq)?;
+                    assert_eq!(request.kind, "tool.requested");
+                    assert_eq!(request.payload["toolId"], event.payload["toolId"]);
+                    request.payload.pointer("/input/code")?.as_str()
+                })
                 .unwrap()
                 .lines()
                 .next()

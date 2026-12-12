@@ -610,74 +610,55 @@ mod tests {
         assert!(!recap_line(&events).unwrap().contains("no longer advances"));
     }
 
-    /// The step an approved revision added is read back with its plan: its worker
-    /// keeps its node, so `wait` and `result` still find it by name. The journal is shaped
-    /// as an earlier version wrote it: a revision needed an automatic plan and the accepted
-    /// evidence of the step it follows.
+    /// Historical SQLite journal from fad3b739f8dd7bc6409c7e7d6359683c31194f70.
+    /// Append historical_revision_fixture.rs to crates/termorcharness-core/src/harness/plan/revision.rs
+    /// in that checkout, then run:
+    /// ORCHARNESS_REVISION_FIXTURE_OUTPUT="$PWD/historical_revision.json" cargo test -j 3
+    ///   -p termorcharness-core --lib export_durable_revision_receipt_fixture
+    /// The test seeds plan and worker metadata without a worker process. The old code
+    /// computes the identifier, creates the card, records the answer and verifies its replay.
     #[test]
     fn an_approved_revision_step_is_read_back_with_its_worker() {
-        let evidence = json!({ "node": "a", "checkpoint": "c1", "intentSeq": 2 });
-        let revision = json!({
-            "plan": "p1", "evidence": evidence, "task": node("fix", &["a"]),
-            "reason": "a missed a case", "scope": "fix it", "expectedEvidence": "tests pass"
-        });
-        let events = [
-            event(
-                1,
-                "co",
-                "plan.declared",
-                json!({ "toolId": "t1", "plan": "p1", "nodes": [node("a", &[])],
-                    "automatic": { "base": "b0", "mode": "auto", "authority": "x",
-                        "routes": { "a": "codex" } } }),
-            ),
-            event(
-                2,
-                "co",
-                "plan.attempt_intent",
-                json!({ "plan": "p1", "node": "a", "attempt": 1 }),
-            ),
-            event(
-                3,
-                "co",
-                "worker.spawned",
-                json!({ "plan": "p1", "node": "a", "task": "w-a", "attempt": 1,
-                    "intentSeq": 2 }),
-            ),
-            event(
-                4,
-                "co",
-                "plan.node",
-                json!({ "plan": "p1", "node": "a", "task": "w-a", "state": "done",
-                    "accepted": { "attempt": 1, "intentSeq": 2, "turn": 1, "base": "b0",
-                        "commit": "c1" } }),
-            ),
-            event(
-                5,
-                "co",
-                "plan.revision_proposed",
-                json!({ "proposalId": "r1", "proposal": { "declarationSeq": 1,
-                    "project": "/r", "revision": revision, "route": "codex" } }),
-            ),
-            event(
-                6,
-                "co",
-                "plan.revised",
-                json!({ "plan": "p1", "proposalId": "r1", "cardId": "card-1" }),
-            ),
-            event(
-                7,
-                "co",
-                "plan.attempt_intent",
-                json!({ "plan": "p1", "node": "fix", "attempt": 1 }),
-            ),
-            event(
-                8,
-                "co",
-                "worker.spawned",
-                json!({ "plan": "p1", "node": "fix", "task": "w-fix", "attempt": 1,
-                    "intentSeq": 7 }),
-            ),
-        ];
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Row {
+            seq: i64,
+            ts_ms: i64,
+            task_id: String,
+            turn: Option<u32>,
+            kind: String,
+            payload: Value,
+        }
+        let rows: Vec<Row> =
+            serde_json::from_str(include_str!("historical_revision.json")).unwrap();
+        let events: Vec<_> = rows
+            .into_iter()
+            .map(|row| Event {
+                seq: row.seq,
+                ts_ms: row.ts_ms,
+                task_id: row.task_id,
+                turn: row.turn,
+                kind: row.kind,
+                payload: row.payload,
+            })
+            .collect();
+        let proposed = events
+            .iter()
+            .find(|e| e.kind == "plan.revision_proposed")
+            .unwrap();
+        let decision = events
+            .iter()
+            .find(|e| e.kind == "permission.decided")
+            .unwrap();
+        let revised = events.iter().find(|e| e.kind == "plan.revised").unwrap();
+        let id = proposed.payload["proposalId"].as_str().unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(proposed.seq < decision.seq && decision.seq < revised.seq);
+        assert_eq!(decision.payload["by"], "human");
+        assert_eq!(decision.payload["decision"]["decision"], "allow");
+        assert_eq!(decision.payload["proposalId"], id);
+        assert_eq!(decision.payload["cardId"], revised.payload["cardId"]);
         let plans = replayed(&events);
         assert_eq!(plans.len(), 1);
         assert!(plans[0].retired);

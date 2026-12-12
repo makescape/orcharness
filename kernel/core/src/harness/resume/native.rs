@@ -114,11 +114,12 @@ impl Harness {
             return Ok(());
         };
         // Once per session id: one journaled before a restore never comes back after it.
-        let events = self.journal.task_events(task_id)?;
         let kind = format!("engine.{}.session", engine.id());
-        if events
+        if self
+            .journal
+            .task_kinds(&[task_id], &[&kind])?
             .iter()
-            .any(|e| e.kind == kind && e.payload["sessionId"] == session.as_str())
+            .any(|e| e.payload["sessionId"] == session.as_str())
         {
             return Ok(());
         }

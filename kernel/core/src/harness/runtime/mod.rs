@@ -19,9 +19,33 @@ use super::{Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError};
 use crate::flags::Flag;
 use context::{boundary, digest, Saved, MAX_CHECKPOINT_CHARS};
+use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::path::PathBuf;
+
+/// Only earlier activity belongs to the portable context. Ordinarily the
+/// current turn is a contiguous suffix. An edit accepted in that suffix is
+/// historical context, so preserve it even though it carries this turn's ID.
+fn runtime_history(events: &[Event], turn: u32) -> Cow<'_, [Event]> {
+    let keeps = |event: &Event| event.turn != Some(turn) || event.kind == "runtime.context_edited";
+    let end = events
+        .iter()
+        .position(|event| !keeps(event))
+        .unwrap_or(events.len());
+    if events[end..].iter().any(keeps) {
+        Cow::Owned(
+            events
+                .iter()
+                .filter(|event| keeps(event))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(&events[..end])
+    }
+}
 
 /// Removes `session`'s own files under the folder where its engine keeps them (`path`,
 /// Claude Code's `projects`), with the checks the runtime's caches get.
@@ -138,6 +162,7 @@ impl Harness {
         &self,
         task: &mut Task,
         engine: &mut dyn Engine,
+        events: &[Event],
     ) -> Result<Option<String>, HarnessError> {
         // Options taken from the flags at the task's creation, never seen by `configure_runtime`.
         check_built(&task.runtime)?;
@@ -145,11 +170,7 @@ impl Harness {
             return Ok(None);
         }
         engine.enable_runtime(&task.id)?;
-        let events = self.journal.task_events(&task.id)?;
-        let previous: Vec<_> = events
-            .into_iter()
-            .filter(|e| e.turn != Some(task.turn) || e.kind == "runtime.context_edited")
-            .collect();
+        let previous = runtime_history(events, task.turn);
         let state = context::load(&self.runtime_path(task, engine))?;
         let current_boundary = boundary(&previous);
         // An engine already on a session of its own (Claude Code's id is chosen ahead, and a
@@ -169,8 +190,7 @@ impl Harness {
             // Only the session `native_session` chooses is ever loaded again, here as by the
             // host: none after a restore, a rebase, a mode or engine change, nor for a task
             // that saw a secret. Another one indexed here is rebuilt below instead.
-            let journaled = self.journal.task_events(&task.id)?;
-            let chosen = super::native_session(&journaled, engine.id());
+            let chosen = super::native_session(events, engine.id());
             if coherent.is_some_and(|state| chosen.as_ref().is_none_or(|c| c.id != state.session)) {
                 coherent = None;
             }
@@ -238,8 +258,29 @@ impl Harness {
         if !task.runtime.context {
             return Ok(());
         }
-        let events = self.journal.task_events(&task.id)?;
-        if let Some((used, max)) = context::context_usage(&events) {
+        let events = self.journal.task_kinds(
+            &[&task.id],
+            &[
+                "engine.claude.context",
+                "engine.codex.usage",
+                "runtime.compacted",
+                "runtime.context_edited",
+                "checkpoint.restored",
+            ],
+        )?;
+        self.check_runtime_room_with_events(task, prompt, &events)
+    }
+
+    pub(super) fn check_runtime_room_with_events(
+        &self,
+        task: &Task,
+        prompt: &str,
+        events: &[Event],
+    ) -> Result<(), HarnessError> {
+        if !task.runtime.context {
+            return Ok(());
+        }
+        if let Some((used, max)) = context::context_usage(events) {
             if used.saturating_add(prompt.len() as u64) > max.saturating_mul(80) / 100 {
                 return Err(EngineError(
                     "context reserve of 20% too small: shorten the message or open a new task"
@@ -273,7 +314,15 @@ impl Harness {
         let Some(session) = engine.runtime_session() else {
             return Ok(());
         };
-        let events = self.journal.task_events(&task.id)?;
+        let (through, boundary) = if complete {
+            let events = self.journal.task_events(&task.id)?;
+            (
+                events.last().map_or(0, |event| event.seq),
+                boundary(&events),
+            )
+        } else {
+            (self.journal.last_task_seq(&task.id)?.unwrap_or(0), -1)
+        };
         let path = self.runtime_path(task, engine);
         let mut caches = context::load(&path)?.map_or_else(Vec::new, |s| s.caches);
         for path in engine.runtime_cache_paths() {
@@ -289,8 +338,8 @@ impl Harness {
             version: 1,
             identity: digest(&engine.runtime_identity()),
             session,
-            through: events.last().map_or(0, |e| e.seq),
-            boundary: if complete { boundary(&events) } else { -1 },
+            through,
+            boundary,
             caches,
         };
         context::save(&self.runtime_path(task, engine), &state)?;
@@ -386,7 +435,8 @@ impl Harness {
         }
         self.check_task_system(task)?;
         let _place = self.take_place(task, task.turn, engine.id())?;
-        self.compact_runtime(task, engine, true)?;
+        let events = self.journal.task_events(&task.id)?;
+        self.compact_runtime(task, engine, true, &events)?;
         Ok(())
     }
 
@@ -395,12 +445,12 @@ impl Harness {
         task: &mut Task,
         engine: &mut dyn Engine,
         idle: bool,
+        events: &[Event],
     ) -> Result<Option<String>, HarnessError> {
         if !task.runtime.context || !engine.supports_runtime() {
             return Ok(None);
         }
-        let events = self.journal.task_events(&task.id)?;
-        let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(&events);
+        let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
         let forced = idle
             || events
                 .iter()
@@ -413,16 +463,13 @@ impl Harness {
                     )
                 })
                 .is_some_and(|e| e.kind == "runtime.compaction_requested");
-        let usage = context::context_usage(&events);
+        let usage = context::context_usage(events);
         if !forced && !usage.is_some_and(|(used, max)| used >= max.saturating_mul(70) / 100) {
             return Ok(None);
         }
         let (used, max) = usage.unwrap_or((0, 0));
         let turn = (!idle).then_some(task.turn);
-        let old: Vec<_> = events
-            .into_iter()
-            .filter(|e| idle || e.turn != turn || e.kind == "runtime.context_edited")
-            .collect();
+        let old = turn.map_or(Cow::Borrowed(events), |turn| runtime_history(events, turn));
         let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(&old);
         let last = context::latest_compaction(&old);
         let split = old
@@ -477,11 +524,13 @@ mod tests {
     fn idle_compaction_uses_the_same_checkpoint_and_restores_it_on_the_next_turn() {
         use crate::engine::{EngineStep, ScriptedEngine, ToolResult};
         use crate::permissions::{Decision, StaticApprover};
+        use orcharness_kernel_store::journal::Journal;
         use std::sync::Arc;
 
         struct Driver {
             reset: usize,
             prompt: String,
+            startup_reads: usize,
         }
 
         impl Engine for Driver {
@@ -513,6 +562,7 @@ mod tests {
 
             fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
                 self.prompt = prompt.into();
+                self.startup_reads = Journal::full_task_reads_on_thread();
                 Ok(())
             }
 
@@ -541,6 +591,7 @@ mod tests {
         let mut driver = Driver {
             reset: 0,
             prompt: String::new(),
+            startup_reads: 0,
         };
         assert!(harness
             .compact_idle_task(&mut task, &mut driver)
@@ -589,7 +640,13 @@ mod tests {
         // summary. Reopening the context must still show that request exactly once.
         harness.request_compaction(&task).unwrap();
         let current = "Request that starts the compaction turn";
+        let reads_before = Journal::full_task_reads_on_thread();
         harness.run_turn(&mut task, current, &mut driver).unwrap();
+        assert_eq!(
+            driver.startup_reads - reads_before,
+            1,
+            "full reads per turn start"
+        );
         let events = harness.journal().task_events(&task.id).unwrap();
         let compacted = context::latest_compaction(&events).unwrap();
         assert_eq!(compacted.turn, Some(task.turn()));

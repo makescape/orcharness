@@ -15,7 +15,7 @@ impl Harness {
     ) -> Result<(ToolResult, Option<HarnessError>), HarnessError> {
         let turn = task.turn;
         let mut stopped = None;
-        self.record(
+        let requested = self.record(
             &task.id,
             Some(turn),
             "tool.requested",
@@ -58,6 +58,7 @@ impl Harness {
                 authorized_mode,
                 task.taint.sources(),
                 request,
+                Some(&requested),
             )?,
         };
         #[cfg(feature = "orchestration")]
@@ -116,7 +117,17 @@ impl Harness {
                 }
                 match (name.as_str(), input.get("code").and_then(Value::as_str)) {
                     ("run_code", Some(code)) => {
-                        let (output, images) = self.run_code(task, &id, code, messages, engine)?;
+                        let (output, images) = self.run_code_for_turn(
+                            task,
+                            None,
+                            &id,
+                            super::super::cell::CellCode::Requested {
+                                code,
+                                seq: requested.seq,
+                            },
+                            messages,
+                            engine,
+                        )?;
                         ToolResult::Completed { id, output, images }
                     }
                     ("run_code", None) => ToolResult::Denied {

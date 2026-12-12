@@ -357,15 +357,9 @@ impl Harness {
             TaskTrust::Open => false,
             TaskTrust::Unread => self
                 .journal
-                .task_events(&task.id)?
-                .iter()
-                .rev()
-                .find_map(|e| match e.kind.as_str() {
-                    "project.trust_declined" => Some(true),
-                    "project.trusted" => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(false),
+                .task_kinds(&[&task.id], &["project.trust_declined", "project.trusted"])?
+                .last()
+                .is_some_and(|event| event.kind == "project.trust_declined"),
         })
     }
 }

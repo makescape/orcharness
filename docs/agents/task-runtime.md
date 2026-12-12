@@ -788,3 +788,16 @@ equivalent API cost than native. With review on every turn, the cost exceeds nat
 success rate. Review is therefore not a general cost optimization; `runtime.context` and `runtime.verify` remain
 experimental, with no change to their defaults or app preferences (`claude.sdk` alone became the default on 12/11/2026). Without review, do not present the produced result as `verified`. The benchmark validates
 shared acceptance, not universally higher quality or an OAuth quota gain.
+
+### Journal records for Python cells
+
+An engine's `run_code` source is recorded in `tool.requested.input.code`. Its
+`kernel.exec` and `permission.card` records carry the same `toolId` and the
+`requestSeq` of that request. Older journals carry the code inline. Synthetic
+cells without a matching source in `tool.requested` keep their execution source
+in `kernel.exec.code`. Live approval cards still display the sanitized preview.
+Approval of a Python cell grants no authority to a background command it
+constructs. An `rlm.job_start` call is evaluated separately and any required
+approval applies to that command alone. The older Ask mode prompted for each
+uncovered job. Auto allows confined jobs unless a rule explicitly refuses
+them. A refusal of the job still applies when the cell itself is allowed.

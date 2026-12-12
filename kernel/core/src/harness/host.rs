@@ -948,6 +948,7 @@ impl TurnHandler<'_> {
         } else if let Some(refusal) = guarded {
             Ok(refusal)
         } else if method == "rlm.job_start" {
+            // The cell's approval cannot authorize the command it computes at runtime.
             self.harness.authorize_grouped(
                 &self.task_id,
                 self.turn,
@@ -1057,6 +1058,7 @@ impl TurnHandler<'_> {
                 self.mode,
                 self.taint.sources(),
                 request,
+                None,
             )
         };
         let decision = match authorized {

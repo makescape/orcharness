@@ -61,6 +61,11 @@ pub struct Event {
 /// after version 1, which a busy or long journal may not have yet ([`create_kind_index`]).
 pub struct Journal(Mutex<Connections>, AtomicBool);
 
+#[cfg(feature = "journal-read-counter")]
+thread_local! {
+    static FULL_TASK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 struct Connections {
     durable: Option<Connection>,
@@ -589,6 +594,10 @@ impl Journal {
         after_seq: i64,
         limit: u32,
     ) -> Result<Vec<Event>, JournalError> {
+        #[cfg(feature = "journal-read-counter")]
+        if after_seq == 0 && limit == u32::MAX {
+            FULL_TASK_READS.with(|count| count.set(count.get() + 1));
+        }
         let connection = self.task_connection(Some(task_id))?;
         let mut query = connection.prepare(
             "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
@@ -601,6 +610,12 @@ impl Journal {
     /// Every event of one task, by `seq`.
     pub fn task_events(&self, task_id: &str) -> Result<Vec<Event>, JournalError> {
         self.events(task_id, 0, u32::MAX)
+    }
+
+    #[cfg(feature = "journal-read-counter")]
+    #[doc(hidden)]
+    pub fn full_task_reads_on_thread() -> usize {
+        FULL_TASK_READS.with(std::cell::Cell::get)
     }
 
     /// A task's events whose kind matches a SQLite glob, in journal order.
@@ -877,6 +892,16 @@ impl Journal {
         )?;
         let rows = statement.query_map(params![query, limit], Self::row)?;
         rows.map(|row| Self::decode(row?)).collect()
+    }
+
+    /// The tail of one task without decoding its payloads.
+    pub fn last_task_seq(&self, task_id: &str) -> Result<Option<i64>, JournalError> {
+        let connection = self.task_connection(Some(task_id))?;
+        Ok(connection.query_row(
+            "SELECT MAX(seq) FROM events WHERE task_id = ?1",
+            [task_id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn last_seq(&self) -> Result<Option<i64>, JournalError> {

@@ -351,7 +351,7 @@ mod tests {
                                 false,
                             )
                         } else {
-                            harness.authorize(&task, turn, mode, taint, request.clone())
+                            harness.authorize(&task, turn, mode, taint, request.clone(), None)
                         }
                         .unwrap()
                     };

@@ -250,7 +250,11 @@ impl Harness {
         editor_prompt: Option<&str>,
         operator_turn: bool,
     ) -> Result<TurnSummary, HarnessError> {
-        super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
+        super::assembly_recovery::ensure_resolved(
+            &self
+                .journal
+                .task_events_matching(&task.id, "plan.assembly_*")?,
+        )?;
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
         if task.system.is_some() {

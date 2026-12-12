@@ -459,6 +459,51 @@ time.sleep(1)  # `other` ends meanwhile; reading its status would tell its end.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn an_allowed_cell_keeps_one_source_and_cannot_authorize_its_background_command() {
+    use orcharness_kernel::permissions::{Decision, Rule, StaticApprover};
+    use orcharness_kernel::{Harness, HarnessConfig};
+
+    let Some(_) = python() else { return };
+    let dir = tempdir();
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config
+        .policy
+        .rules
+        .insert("host:rlm.job_start".into(), Rule::Deny);
+    let h = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let root = repo(dir.path());
+    let mut t = h
+        .create_task(&root, "job-separate-approval", "HEAD")
+        .unwrap();
+    let code = "orcharness.run('/bin/true', timeout=20)";
+    let mut engine = ScriptedEngine::from_cells(&[code]);
+    assert_eq!(
+        h.run_turn(&mut t, "Run a command", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+    let events = h.journal().task_events(&t.id).unwrap();
+    let source = events.iter().find(|e| e.kind == "tool.requested").unwrap();
+    assert_eq!(source.payload["input"]["code"], code);
+    let execution = events.iter().find(|e| e.kind == "kernel.exec").unwrap();
+    assert_eq!(execution.payload["toolId"], source.payload["toolId"]);
+    assert_eq!(execution.payload["requestSeq"], source.seq);
+    assert!(execution.payload.get("code").is_none());
+    assert!(events.iter().any(|e| e.kind == "permission.decided"
+        && e.payload["key"] == "host:rlm.job_start"
+        && e.payload["decision"]["decision"] == "deny"));
+    assert!(!events.iter().any(|e| e.kind == "kernel.job_started"));
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn orcharness_kernel_run_takes_a_command_line_and_its_end_comes_with_the_next_result() {
     let Some(_) = python() else { return };
     let directory = tempdir();

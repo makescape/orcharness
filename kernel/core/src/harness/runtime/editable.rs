@@ -116,9 +116,9 @@ impl Harness {
         &self,
         task: &Task,
         engine: &dyn Engine,
+        events: &[Event],
     ) -> Result<Option<&'static str>, HarnessError> {
-        let events = self.journal.task_events(&task.id)?;
-        match View::edits(engine, &events, task) {
+        match View::edits(engine, events, task) {
             Ok(outputs) if !outputs.is_empty() => {
                 self.record(
                     &task.id,
@@ -148,7 +148,17 @@ impl Harness {
         new_result: Option<i64>,
     ) -> Result<bool, HarnessError> {
         let events = self.journal.task_events(&task.id)?;
-        let mut view = View::new(engine, &events);
+        self.write_runtime_output_view(task, engine, new_result, &events)
+    }
+
+    pub(in crate::harness) fn write_runtime_output_view(
+        &self,
+        task: &Task,
+        engine: &dyn Engine,
+        new_result: Option<i64>,
+        events: &[Event],
+    ) -> Result<bool, HarnessError> {
+        let mut view = View::new(engine, events);
         if let Some(new_result) = new_result {
             // The execution just added one result. Preserve earlier draft edits until
             // the next user turn. Leave an invalid draft for that turn to report.

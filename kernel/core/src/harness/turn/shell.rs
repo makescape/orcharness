@@ -48,7 +48,7 @@ impl Harness {
             name: "run_code".into(),
             input: json!({"code": code, "command": command, "source": "user_shell"}),
         };
-        let decision = self.authorize(&task.id, turn, mode, task.taint.sources(), request)?;
+        let decision = self.authorize(&task.id, turn, mode, task.taint.sources(), request, None)?;
         if task.system.is_some() {
             self.set_mode(task, mode)?;
         }
@@ -70,7 +70,14 @@ impl Harness {
                 exit_code: None,
             }
         } else {
-            let run = self.run_code_for_turn(task, Some(turn), &id, &code, None, None);
+            let run = self.run_code_for_turn(
+                task,
+                Some(turn),
+                &id,
+                super::super::cell::CellCode::Inline(&code),
+                None,
+                None,
+            );
             self.save_kernel_state(task);
             match run {
                 Ok((output, _)) => UserShellResult {

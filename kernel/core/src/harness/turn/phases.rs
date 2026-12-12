@@ -2,6 +2,7 @@
 use super::{CompletionStatus, Harness, HarnessError, Task, TurnSummary};
 use crate::engine::{Engine, ToolResult};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
+use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
 impl Harness {
     pub(super) fn start_runtime_turn(
@@ -27,19 +28,29 @@ impl Harness {
         engine.set_mode(task.mode)?;
         let editable_runtime = self.runtime_outputs_editable(task, engine);
         let editable = operator_turn && editable_runtime;
+        let mut history = if task.runtime.context {
+            self.journal.task_events(&task.id)?
+        } else {
+            Vec::new()
+        };
         let rejected = if editable {
-            self.apply_runtime_output_edits(task, engine)?
+            let rejected = self.apply_runtime_output_edits(task, engine, &history)?;
+            self.refresh_startup_history(task, &mut history)?;
+            rejected
         } else {
             None
         };
-        let restored = self.prepare_runtime(task, engine)?;
+        let restored = self.prepare_runtime(task, engine, &history)?;
         // A compaction freezes earlier stdout into its summary and retained exchanges.
         // Let the next user turn read the draft before starting that compaction.
         let context = if restored.is_some() || (!operator_turn && editable_runtime) {
             restored
         } else {
-            self.compact_runtime(task, engine, false)?
+            self.compact_runtime(task, engine, false, &history)?
         };
+        if task.runtime.context {
+            self.refresh_startup_history(task, &mut history)?;
+        }
         let prompt = noted.as_deref().unwrap_or(consigne);
         let prompt = context.map_or_else(
             || prompt.to_owned(),
@@ -51,14 +62,14 @@ impl Harness {
                 note =
                     format!("Context file edit rejected ({reason}). Previous history retained.\n");
             }
-            if self.refresh_runtime_output_view(task, engine, None)? {
+            if self.write_runtime_output_view(task, engine, None, &history)? {
                 note.push_str("In your kernel HOME, orcharness-context.json lists prior tool stdout by result ID. Shorten text values in place or use an empty string to remove stdout. Valid edits take effect on the next user turn. The tool records remain historical data.");
             }
             format!("{note}\n\n{prompt}")
         } else {
             prompt
         };
-        self.check_runtime_room(task, &prompt)?;
+        self.check_runtime_room_with_events(task, &prompt, &history)?;
         engine.reserve_runtime_session()?;
         self.save_runtime(task, engine, false)?;
         // Journaled before the prompt leaves, so that a crash right after the send still
@@ -78,6 +89,16 @@ impl Harness {
         task.spend.start_turn();
         Ok(())
     }
+    fn refresh_startup_history(
+        &self,
+        task: &Task,
+        history: &mut Vec<Event>,
+    ) -> Result<(), HarnessError> {
+        let after = history.last().map_or(0, |event| event.seq);
+        history.extend(self.journal.events(&task.id, after, u32::MAX)?);
+        Ok(())
+    }
+
     pub(super) fn native_permission(
         &self,
         task: &Task,
