@@ -140,6 +140,8 @@ def shutdown_daemon(rpc, process, directory, timeout=30):
     """Never force-kill an unconfirmed daemon: detached preparation may still write."""
     if rpc is None:
         raise ShutdownUncertain(f"daemon shutdown not confirmed (pid {process.pid}); preserve {directory}")
+    # Only the host's explicit preparation refusal means the connection is reusable.
+    busy = "server_shutdown_for_update: the Python environment is being prepared: the update waits for its end"
     until = time.monotonic() + timeout
     while True:
         rpc.deadline = until
@@ -147,7 +149,7 @@ def shutdown_daemon(rpc, process, directory, timeout=30):
             rpc.call("server_shutdown_for_update", timeout=3)
             return
         except (RunError, OSError, ValueError) as error:
-            if "l’environnement Python se prépare" not in str(error) or time.monotonic() >= until:
+            if not isinstance(error, RunError) or str(error) != busy or time.monotonic() >= until:
                 raise ShutdownUncertain(
                     f"daemon shutdown not confirmed (pid {process.pid}); preserve {directory}: {error}"
                 ) from error
