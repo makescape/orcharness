@@ -62,6 +62,8 @@ impl Harness {
                 let backend = backend.ok_or_else(|| {
                     HarnessError::Plan("the approved mission executor is unavailable".into())
                 })?;
+                self.ensure_mission_executor(&view["plan"], run.ledger.policy)
+                    .map_err(HarnessError::Plan)?;
                 self.mission_authority_current(task_id, &events, &view["plan"])?
                     .map_err(HarnessError::Plan)?;
                 if self.settle_mission_coordinator(&mut run, backend) {

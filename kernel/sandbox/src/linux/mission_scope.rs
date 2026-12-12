@@ -47,8 +47,24 @@ impl MissionScope {
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let dir = open_at(&parent, &name, libc::O_DIRECTORY | libc::O_RDONLY)?;
-        Ok(Self { parent, dir, name })
+        let checked = (|| {
+            let dir = open_at(&parent, &name, libc::O_DIRECTORY | libc::O_RDONLY)?;
+            let kill = CString::new("cgroup.kill").expect("fixed control name");
+            open_at(&dir, &kill, libc::O_WRONLY)?;
+            if scope_populated(&dir)? {
+                return Err(io::Error::other(
+                    "new mission cgroup was unexpectedly populated",
+                ));
+            }
+            Ok(dir)
+        })();
+        match checked {
+            Ok(dir) => Ok(Self { parent, dir, name }),
+            Err(error) => {
+                remove_empty(&parent, &name)?;
+                Err(error)
+            }
+        }
     }
 
     /// Read the identity from the open directory, independent of path replacement.
@@ -66,40 +82,108 @@ impl MissionScope {
         self.dir.try_clone()
     }
 
-    /// A receipt exists only after the cgroup is empty and removed. An empty
-    /// but still live cgroup can accept new processes, so observation alone
-    /// is insufficient. Missing, changed or inaccessible state proves nothing.
-    pub fn seal_and_stop(self, timeout: Duration) -> io::Result<MissionScopeId> {
+    /// Verify that this empty domain can start a trusted child atomically.
+    /// The child waits on a private pipe, runs no program and exits when the
+    /// host closes the pipe. This tests the kernel primitive for a launcher,
+    /// independently of any engine, interpreter or sandbox profile.
+    pub fn probe_atomic_launch(&self) -> io::Result<()> {
+        if scope_populated(&self.dir)? {
+            return Err(io::Error::other(
+                "atomic launch probe requires an empty mission cgroup",
+            ));
+        }
+        let mut channel = [-1; 2];
+        // SAFETY: pipe2 writes two descriptors into the initialized array.
+        if unsafe { libc::pipe2(channel.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the successful call returned two new and distinct descriptors.
+        let (reader, writer) =
+            unsafe { (File::from_raw_fd(channel[0]), File::from_raw_fd(channel[1])) };
+        // Include through the cgroup field in Linux's clone_args ABI.
+        // All unused fields are zero.
+        const CLONE_INTO_CGROUP: u64 = 1 << 33;
+        let mut args = [0_u64; 11];
+        args[0] = CLONE_INTO_CGROUP;
+        args[4] = libc::SIGCHLD as u64;
+        args[10] = self.dir.as_raw_fd() as u64;
+        // SAFETY: args holds the clone_args fields, aligned and initialized.
+        // In the child only async-signal-safe syscalls run; it never unwinds,
+        // allocates, invokes an application or inherits an executable workload.
+        let pid = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                args.as_ptr(),
+                std::mem::size_of_val(&args),
+            )
+        };
+        if pid == 0 {
+            // SAFETY: these are valid pipe descriptors inherited by the child.
+            unsafe {
+                libc::close(channel[1]);
+                let mut byte = 0_u8;
+                let result = libc::read(channel[0], (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(if result == 0 { 0 } else { 1 });
+            }
+        }
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let appeared = scope_populated(&self.dir);
+        drop(writer);
+        drop(reader);
+        let mut status = 0;
+        loop {
+            // SAFETY: clone3 returned this direct child and waitpid writes the
+            // status into the live integer on success.
+            if unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } > 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if !appeared?
+            || !libc::WIFEXITED(status)
+            || libc::WEXITSTATUS(status) != 0
+            || scope_populated(&self.dir)?
+        {
+            return Err(io::Error::other(
+                "atomic launch probe did not observe the exact domain lifecycle",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Seal an already drained domain after admission has been closed. A live
+    /// but empty directory can still accept processes. Only successful removal
+    /// returns an identity suitable for a durable stop receipt.
+    pub fn seal_when_empty(&self) -> io::Result<Option<MissionScopeId>> {
+        if scope_populated(&self.dir)? {
+            return Ok(None);
+        }
         let identity = self.id()?;
+        let current = open_at(&self.parent, &self.name, libc::O_DIRECTORY | libc::O_RDONLY)?;
+        let meta = current.metadata()?;
+        if meta.dev() != identity.device || meta.ino() != identity.inode {
+            return Err(io::Error::other("mission cgroup replaced during stop"));
+        }
+        // If a task arrived between the observation and removal, the kernel
+        // rejects removal and the caller has no stop receipt.
+        remove_empty(&self.parent, &self.name)?;
+        Ok(Some(identity))
+    }
+
+    /// Force termination over the exact cgroup, then prove it is sealed and
+    /// empty. A missing, changed or inaccessible domain does not prove a stop.
+    pub fn seal_and_stop(self, timeout: Duration) -> io::Result<MissionScopeId> {
         let kill = CString::new("cgroup.kill").expect("fixed control name");
-        let events = CString::new("cgroup.events").expect("fixed control name");
         open_at(&self.dir, &kill, libc::O_WRONLY)?.write_all(b"1")?;
         let started = Instant::now();
         loop {
-            let mut state = String::new();
-            open_at(&self.dir, &events, libc::O_RDONLY)?
-                .take(4096)
-                .read_to_string(&mut state)?;
-            if !populated(&state)? {
-                let current =
-                    open_at(&self.parent, &self.name, libc::O_DIRECTORY | libc::O_RDONLY)?;
-                let meta = current.metadata()?;
-                if meta.dev() != identity.device || meta.ino() != identity.inode {
-                    return Err(io::Error::other("mission cgroup replaced during stop"));
-                }
-                // SAFETY: the directory fd and basename refer to the host-owned cgroup
-                // checked above. A cgroup that is populated cannot be removed.
-                if unsafe {
-                    libc::unlinkat(
-                        self.parent.as_raw_fd(),
-                        self.name.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    )
-                } == 0
-                {
-                    return Ok(identity);
-                }
-                return Err(io::Error::last_os_error());
+            if let Some(identity) = self.seal_when_empty()? {
+                return Ok(identity);
             }
             if started.elapsed() >= timeout {
                 return Err(io::Error::new(
@@ -107,8 +191,29 @@ impl MissionScope {
                     "mission cgroup still populated",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(
+                Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())),
+            );
         }
+    }
+}
+
+fn scope_populated(dir: &File) -> io::Result<bool> {
+    let events = CString::new("cgroup.events").expect("fixed control name");
+    let mut state = String::new();
+    open_at(dir, &events, libc::O_RDONLY)?
+        .take(4096)
+        .read_to_string(&mut state)?;
+    populated(&state)
+}
+
+fn remove_empty(parent: &File, name: &CString) -> io::Result<()> {
+    // SAFETY: the live directory fd and validated NUL-terminated basename
+    // are held during the syscall. The kernel refuses populated cgroups.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -186,6 +291,45 @@ mod tests {
         let result = MissionScope::create(directory.path(), &name);
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
         assert!(!directory.path().join(name).exists());
+    }
+
+    #[test]
+    fn a_restart_cannot_reopen_a_regular_directory_as_a_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let name = format!("mission-{}", "b".repeat(48));
+        let path = directory.path().join(&name);
+        std::fs::create_dir(&path).unwrap();
+        let meta = path.metadata().unwrap();
+        let id = MissionScopeId {
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        let result = MissionScope::reopen(directory.path(), &name, id);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+        assert!(path.is_dir());
+    }
+
+    // Only an explicitly provided, already delegated Linux cgroup may be
+    // written. The ordinary suite exercises refusal without changing the host.
+    #[test]
+    #[ignore = "requires an explicitly delegated cgroup v2 directory"]
+    fn native_atomic_probe_reopens_and_seals_the_domain() {
+        let root = std::env::var_os("ORCHARNESS_TEST_MISSION_CGROUP")
+            .expect("supply a dedicated delegated cgroup v2 directory");
+        let root = Path::new(&root);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("mission-{:048x}", nonce);
+        let scope = MissionScope::create(root, &name).unwrap();
+        let id = scope.id().unwrap();
+        let result = scope.probe_atomic_launch();
+        drop(scope);
+        let reopened = MissionScope::reopen(root, &name, id).unwrap();
+        assert_eq!(reopened.seal_when_empty().unwrap(), Some(id));
+        assert!(MissionScope::reopen(root, &name, id).is_err());
+        result.unwrap();
     }
 
     #[test]

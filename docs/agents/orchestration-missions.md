@@ -1,18 +1,75 @@
-# Orchestrator Missions (DEV-ESC-112)
+# Orchestration missions
 
-The desktop development feature `orchestrator` defaults to off. The
-coordinator keeps its thread and composer. The right column adds Missions,
-using the existing session catalog and worker relationship from
-`task.created.worker.coordinator`. A row opens the worker transcript inside
-the column and does not change the active task. The column preserves the
-selected tab per session. A missing worker transcript shows a loading or
-read error state.
+The experimental `missions` flag defaults to off. With the flag on, a coordinator
+with writing workers uses `plan_tasks` to propose a durable revision. The proposal
+pins the repository and base, permission mode, tasks, dependencies, completion
+criteria, path scopes, check identifiers and budget. It does not launch a worker.
 
-The coordinator presents its own pending card first, then workers' pending
-cards in mission order. A dock carries the worker's title. Its answer uses
-the original card and machine association, and the worker remains the
-owner of the pending approval. The dock is in the thread and remains
-available when the right column is hidden.
+The shipped daemon has no certified executor. An operator can inspect or decide
+a draft, but approval stays held and `executionAvailable` is false. An embedder
+can supply an executor only when each approved engine and sandbox combination
+confines the engine, kernel and commands together and recovers stop evidence even
+if the supervisor crashes. Approval is separate from task permission policy.
 
-A worker counts as waiting when it has a permission card. No separate
-dashboard or permission path is introduced.
+## Operator controls
+
+Read the current revision, its text changes, pending questions and execution state
+with `harness_mission_state {"taskId":"…"}`. The top-level `reason` describes an
+execution hold. For a running revision, the execution ledger includes policy,
+usage, reservations and the first requested budget-stop deadline, when present.
+
+Send `harness_mission_decide` with `taskId` and a `decision` object containing
+`operator`, the exact current `revision`, a unique `idempotencyKey` and `action`.
+Drafts accept `approve`, `reject` and `cancel`. The controls on an approved
+mission include `pause`, `resume`, `stop` and `cancel`. A retry with the same
+decision key and payload returns the original receipt.
+
+An `answer` decision also needs the pending `questionId` and `answer` text. The
+answer may be recorded during a pause. Its worker turn waits for resume and
+reuses the same continuation identity after a lost acknowledgement. A closed
+attempt or expired mission cannot accept its question.
+
+An operator can call `revise_budget` on a stopped, paused or budget-held mission
+with reconciled work. Include `budget` with `tokens`, `microDollars` and
+`activeSeconds`. The revision preserves spend and accepted results, and it
+stays paused until a separate `resume` names the updated revision. An unknown
+receipt keeps its reservation. An estimated dollar policy publishes its maximum
+additional cost when the executor can certify one.
+
+## Stop, inspection and application
+
+A mission worker's journal remains readable. Normal task controls cannot resume,
+apply, publish, restore or delete its worktree until the owner is final and the
+attempt has a stop proof. Its checkout is pinned to the admitted repository,
+base and dedicated task worktree. The harness excludes stdio MCP servers at
+worker creation, from refreshed declarations and from driver additions. The
+executor must also guarantee that the engine cannot independently use a stdio
+configuration outside that boundary.
+
+On Linux, `MissionScope` opens only a delegated cgroup v2 directory. Restart
+reopens the exact cgroup device and inode. Graceful shutdown closes admission
+and lets the current tool finish. The executor must arm an independent watchdog
+for the recorded deadline, at most 60 seconds after budget exhaustion. Where
+that behavior cannot be guaranteed, the default is an immediate stop. Forced
+stop uses `cgroup.kill`. Only successful removal after the kernel reports the
+domain empty can produce the stop proof. An empty but still usable domain, a
+process-group exit and a missing cgroup are insufficient.
+
+A verified candidate can be applied only with `prepare_apply`, followed by
+`apply` with the returned `previewDigest` as `confirmation`. The receipt binds
+the checked candidate, revision, project HEAD and affected files. A conflict
+keeps the previous verified candidate available for inspection.
+
+## Offline verification
+
+`tools/bench/decisive/mission_campaign.py --plan` prepares the matched solo,
+manual 0.2.24 and mission arms. `--grade` reads the exact final coordinator
+checkpoint from a retained journal and Git object database, leaving the project
+untouched. `--report` checks the registration digest before applying H3 to
+retained measurements. Both real execution gates remain separate.
+
+The Linux atomic-launch probe can run only with a dedicated cgroup v2 directory
+already delegated by the machine operator. Its child runs no provider or
+program. See the ignored `native_atomic_probe_reopens_and_seals_the_domain`
+sandbox test. Passing that probe alone leaves the engine and sandbox
+combination uncertified.

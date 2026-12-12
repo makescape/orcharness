@@ -41,7 +41,7 @@ pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
 pub(crate) use opencode::project_servers as opencode_project_servers;
 use opencode::Timeout;
-use orcharness_kernel_mcp::{Hub, ServerSpec, Status, Timeouts};
+use orcharness_kernel_mcp::{Hub, ServerSpec, Status, Timeouts, TransportKind};
 pub use prompts::{McpPromptArgument, McpPromptView};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -868,6 +868,7 @@ impl Harness {
     /// harness (`--mcp`), which replace any. A server that cannot be built is left out,
     /// with its reason. The user's global `mcp.timeout` goes under every file's server.
     fn declared_servers(&self, task: &Task) -> Result<Declaration, HarnessError> {
+        let no_stdio = self.task_bars_stdio(&task.id)?;
         let mut slots: Vec<Declared> = Vec::new();
         let mut skipped = Vec::new();
         let mut skip = |name: &str, source: &str, reason: String| {
@@ -995,6 +996,13 @@ impl Harness {
         for slot in slots {
             match slot.entry {
                 Ok(entry) if entry.disabled => {}
+                Ok(entry) if no_stdio && matches!(entry.kind, format::Kind::Stdio { .. }) => {
+                    skip(
+                        &entry.name,
+                        &slot.source,
+                        "stdio is unavailable to mission workers".into(),
+                    );
+                }
                 Ok(mut entry) => {
                     entry.timeout = level.timeout.then(entry.timeout);
                     entries.push((slot.source, slot.file, entry));
@@ -1019,6 +1027,14 @@ impl Harness {
         }
         for spec in &self.config.mcp_servers {
             servers.retain(|found| found.spec.name != spec.name);
+            if no_stdio && spec.transport == TransportKind::Stdio {
+                skip(
+                    &spec.name,
+                    "cli",
+                    "stdio is unavailable to mission workers".into(),
+                );
+                continue;
+            }
             servers.push(Found {
                 source: "cli".into(),
                 file: None,
@@ -1039,8 +1055,11 @@ impl Harness {
     pub fn add_task_mcp(
         &self,
         task: &mut Task,
-        servers: Vec<ServerSpec>,
+        mut servers: Vec<ServerSpec>,
     ) -> Result<(), HarnessError> {
+        if self.task_bars_stdio(&task.id)? {
+            servers.retain(|server| server.transport != TransportKind::Stdio);
+        }
         if servers.is_empty() {
             return Ok(());
         }
@@ -1208,6 +1227,18 @@ impl Harness {
                 (event.kind, event.payload)
             })
             .collect()
+    }
+
+    pub(super) fn task_bars_stdio(&self, task_id: &str) -> Result<bool, HarnessError> {
+        #[cfg(feature = "orchestration")]
+        {
+            self.is_mission_worker(task_id)
+        }
+        #[cfg(not(feature = "orchestration"))]
+        {
+            let _ = task_id;
+            Ok(false)
+        }
     }
 
     /// Gives `task` the servers declared now, before its engine starts: whether it

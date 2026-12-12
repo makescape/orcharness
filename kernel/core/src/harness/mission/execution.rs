@@ -16,11 +16,13 @@ const MAX_SESSIONS: usize = 16;
 const MAX_NODE_SECONDS: u64 = 45 * 60;
 const MAX_QUESTIONS: u8 = 3;
 const MAX_QUESTION_BYTES: usize = 2048;
+const BUDGET_STOP_GRACE_MS: i64 = 60_000;
 
 /// An embedder may install an executor only when all of its process launches are
 /// confined and metered, including its check and independent review processes.
 pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
-    /// Confirm the exact approved plan can use a sealed stop domain and report its budget guarantee.
+    /// Check the exact plan's current stop guarantee and budget policy.
+    /// This capability check starts no processes and changes no state.
     fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String>;
 
     /// Quote the entire coordinator turn, including auxiliary inference and tools.
@@ -73,6 +75,34 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     ) -> Result<(), String>;
     /// Seal admission in the domain, stop all its members and observe that it is empty.
     fn stop(&self, attempt: &MissionAttempt) -> Result<MissionStopProof, String>;
+    /// Immediately close admission and stop after the in-progress tool, by the
+    /// absolute deadline. An armed watchdog must survive a host restart.
+    /// Return a receipt only when the domain is sealed and empty. The default
+    /// stops immediately when the executor cannot guarantee a graceful deadline.
+    fn stop_after_tool(
+        &self,
+        attempt: &MissionAttempt,
+        _deadline_ms: i64,
+    ) -> Result<Option<MissionStopProof>, String> {
+        self.stop(attempt).map(Some)
+    }
+
+    /// The corresponding closure of a coordinator's admission.
+    fn stop_coordinator_after_tool(
+        &self,
+        turn: &MissionCoordinatorTurn,
+        _deadline_ms: i64,
+    ) -> Result<(), String> {
+        self.stop_coordinator(turn)
+    }
+
+    /// Cumulative wall time in milliseconds during which an inference or command
+    /// in this attempt was active. Overlap counts once and idle waits count zero.
+    /// The executor owns the clock and recovers its cumulative value on restart.
+    fn active_ms(&self, _attempt: &MissionAttempt) -> Option<u64> {
+        None
+    }
+
     /// Stage a checkpoint in the stopped worktree. Idempotent for this attempt.
     fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String>;
     /// Run approved checks on the frozen tree in a disposable, offline sandbox.
@@ -269,6 +299,10 @@ struct Trial {
     reminded: bool,
     untrusted_report: Option<MissionWorkerReport>,
     reason: Option<String>,
+    #[serde(default)]
+    active_ms: Option<u64>,
+    #[serde(default)]
+    activity_observed_at_ms: Option<i64>,
 }
 
 impl Trial {
@@ -288,6 +322,8 @@ pub(super) struct Run {
     pub(super) revision: String,
     candidate: String,
     deadline_ms: i64,
+    #[serde(default)]
+    pub(super) budget_stop_deadline_ms: Option<i64>,
     generation: u64,
     pub(super) state: String,
     trials: Vec<Trial>,
@@ -296,6 +332,8 @@ pub(super) struct Run {
     pub(super) coordinator: Option<MissionCoordinatorTurn>,
     #[serde(default)]
     pub(super) coordinator_hold: Option<String>,
+    #[serde(default)]
+    pub(super) certification_reason: Option<String>,
     integrated: BTreeMap<String, MissionCandidate>,
     pub(super) warned: bool,
 }
@@ -320,12 +358,14 @@ impl Run {
             revision: revision.to_owned(),
             candidate: base.to_owned(),
             deadline_ms: deadline,
+            budget_stop_deadline_ms: None,
             generation: 1,
             state: "running".into(),
             trials: Vec::new(),
             ledger: Ledger::new(policy),
             coordinator: None,
             coordinator_hold: None,
+            certification_reason: None,
             integrated: BTreeMap::new(),
             warned: false,
         })
@@ -340,10 +380,29 @@ impl Run {
         Ok(())
     }
 
-    pub(super) fn answer_question(&mut self, id: &str, text: String) -> Result<(), HarnessError> {
+    pub(super) fn answer_question(
+        &mut self,
+        id: &str,
+        text: String,
+        at_ms: i64,
+        backend: &dyn MissionExecutor,
+    ) -> Result<(), HarnessError> {
+        if at_ms >= self.deadline_ms {
+            return Err(HarnessError::Plan(
+                "the mission deadline expired this question".into(),
+            ));
+        }
         let trial = self.trials.iter_mut().find(|trial| {
             matches!(&trial.phase, Phase::Question { id: pending, .. } if pending == id)
         }).ok_or_else(|| HarnessError::Plan("unknown or already answered mission question".into()))?;
+        if backend.active_ms(&trial.attempt).is_some_and(|active| {
+            trial.active_ms.is_some_and(|previous| active < previous)
+                || active >= trial.attempt.ceiling.active_seconds.saturating_mul(1000)
+        }) {
+            return Err(HarnessError::Plan(
+                "the attempt can no longer accept this question".into(),
+            ));
+        }
         trial.phase = Phase::Continuation {
             request: MissionContinuation::Answer {
                 question_id: id.into(),
@@ -451,25 +510,34 @@ impl Harness {
         {
             return self.stop_mission_run(coordinator, run, backend, "deadline");
         }
-        if run.state != "running" {
+        if !matches!(run.state.as_str(), "running" | "paused") {
             return Ok(());
         }
-        if run.ledger.violated || run.ledger.spent.exhausted(limit) {
-            run.change_state("budget_held")?;
+        if let Err(reason) = self.ensure_mission_executor(plan, run.ledger.policy) {
+            run.certification_reason = Some(reason);
+            run.change_state("executor_unavailable")?;
             self.persist_mission_run(coordinator, run)?;
-            return self.stop_mission_run(coordinator, run, backend, "budget_held");
+            return self.stop_mission_run(coordinator, run, backend, "executor_unavailable");
+        }
+        if run.ledger.violated || run.ledger.spent.exhausted(limit) {
+            return self.stop_budget_mission(coordinator, run, backend, now_ms());
         }
         for index in 0..run.trials.len() {
             let trial = &run.trials[index];
             let Some(task) = ordered.iter().find(|task| task["id"] == trial.attempt.node) else {
                 return Err(fail("attempt references an absent node"));
             };
-            self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+            let stopped =
+                self.observe_mission_activity(coordinator, run, backend, index, now_ms())?;
+            if !stopped && run.state == "running" {
+                self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+            }
         }
         if run.ledger.violated || run.ledger.spent.exhausted(limit) {
-            run.change_state("budget_held")?;
-            self.persist_mission_run(coordinator, run)?;
-            return self.stop_mission_run(coordinator, run, backend, "budget_held");
+            return self.stop_budget_mission(coordinator, run, backend, now_ms());
+        }
+        if run.state != "running" {
+            return Ok(());
         }
         if plan["unattended"] == true
             && run
@@ -502,9 +570,7 @@ impl Harness {
                 break;
             }
             if run.ledger.violated || run.ledger.spent.exhausted(limit) {
-                run.change_state("budget_held")?;
-                self.persist_mission_run(coordinator, run)?;
-                return self.stop_mission_run(coordinator, run, backend, "budget_held");
+                return self.stop_budget_mission(coordinator, run, backend, now_ms());
             }
         }
         for task in &ordered {
@@ -576,6 +642,8 @@ impl Harness {
                 reminded: false,
                 untrusted_report: None,
                 reason: None,
+                active_ms: None,
+                activity_observed_at_ms: None,
             });
             let index = run.trials.len() - 1;
             self.persist_mission_run(coordinator, run)?;
@@ -638,6 +706,7 @@ impl Harness {
         let trial = &mut run.trials[index];
         match &trial.phase {
             Phase::Intent => {
+                self.register_mission_worker(coordinator, &trial.attempt, repo)?;
                 match backend.prepare(&trial.attempt) {
                     Ok(domain) if !domain.is_empty() && !occupied_domains.contains(&domain) => {
                         trial.attempt.domain = domain;
@@ -880,6 +949,74 @@ impl Harness {
         Ok(true)
     }
 
+    fn observe_mission_activity(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        index: usize,
+        at_ms: i64,
+    ) -> Result<bool, HarnessError> {
+        let trial = &mut run.trials[index];
+        if trial.proof.is_some()
+            || !matches!(
+                trial.phase,
+                Phase::Launched | Phase::Question { .. } | Phase::Continuation { .. }
+            )
+        {
+            return Ok(false);
+        }
+        let Some(active_ms) = backend.active_ms(&trial.attempt) else {
+            return Ok(false);
+        };
+        let regressed = trial.active_ms.is_some_and(|previous| active_ms < previous);
+        let changed = !regressed && trial.active_ms != Some(active_ms);
+        if changed {
+            trial.active_ms = Some(active_ms);
+            trial.activity_observed_at_ms = Some(at_ms);
+        }
+        if regressed || active_ms >= trial.attempt.ceiling.active_seconds.saturating_mul(1000) {
+            trial.counted = true;
+            if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                if regressed {
+                    trial.hold("executor reported a regressing active-time counter");
+                } else {
+                    trial.phase = Phase::Closed;
+                    trial.reason = Some("timeout".into());
+                }
+            }
+            self.persist_mission_run(coordinator, run)?;
+            return Ok(true);
+        }
+        // Keep the high-water mark across daemon restarts even if the worker has
+        // no new report or is waiting for its question to be answered.
+        if changed {
+            self.persist_mission_run(coordinator, run)?;
+        }
+        Ok(false)
+    }
+
+    pub(super) fn stop_budget_mission(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        at_ms: i64,
+    ) -> Result<(), HarnessError> {
+        let deadline = match run.budget_stop_deadline_ms {
+            Some(deadline) => deadline,
+            None => {
+                let deadline = at_ms.saturating_add(BUDGET_STOP_GRACE_MS);
+                run.change_state("budget_held")?;
+                run.budget_stop_deadline_ms = Some(deadline);
+                self.persist_mission_run(coordinator, run)?;
+                deadline
+            }
+        };
+        let grace = (at_ms < deadline).then_some(deadline);
+        self.stop_mission_work(coordinator, run, backend, "budget_held", grace)
+    }
+
     pub(super) fn stop_mission_run(
         &self,
         coordinator: &str,
@@ -887,8 +1024,23 @@ impl Harness {
         backend: &dyn MissionExecutor,
         state: &str,
     ) -> Result<(), HarnessError> {
+        self.stop_mission_work(coordinator, run, backend, state, None)
+    }
+
+    fn stop_mission_work(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        state: &str,
+        grace: Option<i64>,
+    ) -> Result<(), HarnessError> {
         if let Some(turn) = &run.coordinator {
-            run.coordinator_hold = backend.stop_coordinator(turn).err();
+            run.coordinator_hold = match grace {
+                Some(deadline) => backend.stop_coordinator_after_tool(turn, deadline),
+                None => backend.stop_coordinator(turn),
+            }
+            .err();
             self.settle_mission_coordinator(run, backend);
         }
         for trial in &mut run.trials {
@@ -900,12 +1052,17 @@ impl Harness {
                 run.ledger
                     .settle(&trial.attempt.task_id, &receipt, MissionAmounts::default())
                     .map_err(|error| HarnessError::Plan(error.into()))?;
-                trial.phase = Phase::Closed;
-                trial.reason = Some(state.into());
-            } else if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
-                trial.phase = Phase::Closed;
-                trial.reason = Some(state.into());
+            } else {
+                let proved = match grace {
+                    Some(deadline) => prove_stop_after_tool(trial, backend, deadline),
+                    None => prove_stop(trial, backend),
+                };
+                if !proved || !settle(&mut run.ledger, trial, backend) {
+                    continue;
+                }
             }
+            trial.phase = Phase::Closed;
+            trial.reason = Some(state.into());
         }
         run.state = state.into();
         self.persist_mission_run(coordinator, run)
@@ -969,7 +1126,10 @@ fn git_object(repo: &Path, commit: &str, suffix: &str) -> Option<String> {
     .map(|tree| tree.trim().to_owned())
 }
 
-fn complete_paths(checkpoint: &mut MissionCheckpoint, repo: &Path) -> Result<(), String> {
+pub(super) fn complete_paths(
+    checkpoint: &mut MissionCheckpoint,
+    repo: &Path,
+) -> Result<(), String> {
     if !commit_id(&checkpoint.base) || !commit_id(&checkpoint.commit) {
         return Err("checkpoint does not contain full Git identifiers".into());
     }
@@ -996,7 +1156,18 @@ fn complete_paths(checkpoint: &mut MissionCheckpoint, repo: &Path) -> Result<(),
     Ok(())
 }
 
+fn prove_stop_after_tool(trial: &mut Trial, backend: &dyn MissionExecutor, deadline: i64) -> bool {
+    prove_stop_with(trial, |attempt| backend.stop_after_tool(attempt, deadline))
+}
+
 fn prove_stop(trial: &mut Trial, backend: &dyn MissionExecutor) -> bool {
+    prove_stop_with(trial, |attempt| backend.stop(attempt).map(Some))
+}
+
+fn prove_stop_with(
+    trial: &mut Trial,
+    stop: impl FnOnce(&MissionAttempt) -> Result<Option<MissionStopProof>, String>,
+) -> bool {
     if trial.proof.is_some() {
         return true;
     }
@@ -1004,12 +1175,13 @@ fn prove_stop(trial: &mut Trial, backend: &dyn MissionExecutor) -> bool {
         trial.hold("stop proof has no process domain");
         return false;
     }
-    match backend.stop(&trial.attempt) {
-        Ok(proof) if proof.domain == trial.attempt.domain && !proof.receipt.is_empty() => {
+    match stop(&trial.attempt) {
+        Ok(Some(proof)) if proof.domain == trial.attempt.domain && !proof.receipt.is_empty() => {
             trial.proof = Some(proof);
             true
         }
-        Ok(_) => {
+        Ok(None) => false,
+        Ok(Some(_)) => {
             trial.hold("stop proof does not match the admitted domain");
             false
         }
@@ -1025,6 +1197,14 @@ fn settle(ledger: &mut Ledger, trial: &mut Trial, backend: &dyn MissionExecutor)
         trial.hold("usage is unknown; reservation retained");
         return false;
     };
+    if trial
+        .active_ms
+        .is_some_and(|observed| actual.active_seconds.saturating_mul(1000) < observed)
+    {
+        ledger.violated = true;
+        trial.hold("usage receipt lost observed active mission time");
+        return false;
+    }
     match ledger.settle(&trial.attempt.task_id, &receipt, actual) {
         Ok(()) => true,
         Err(reason) => {

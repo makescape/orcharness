@@ -255,6 +255,7 @@ impl HarnessHost {
     }
 
     #[cfg(not(feature = "orchestration"))]
+    /// Reports that this daemon cannot list writing workers.
     pub fn worker_sessions(
         &self,
         _task_id: &str,
@@ -356,6 +357,7 @@ impl HarnessHost {
     }
 
     #[cfg(not(feature = "orchestration"))]
+    /// Reports that this daemon cannot inspect an orchestration plan.
     pub fn plan_state(
         &self,
         _task_id: &str,
@@ -397,6 +399,7 @@ impl HarnessHost {
     }
 
     #[cfg(not(feature = "orchestration"))]
+    /// Rejects plan changes on a daemon built without orchestration.
     pub fn plan_control(
         &self,
         _task_id: &str,

@@ -636,37 +636,9 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             let call: TaskCall = args(params)?;
             json(host.plan_state(&task_id(&call.task_id)?)?)
         }
-        "harness_mission_state" => {
+        "harness_mission_state" | "harness_mission_decide" => {
             #[cfg(feature = "orchestration")]
-            {
-                let call: TaskCall = args(params)?;
-                json(
-                    host.ready_ref()?
-                        .harness
-                        .mission_state(&task_id(&call.task_id)?)
-                        .map_err(|error| error.to_string())?,
-                )
-            }
-            #[cfg(not(feature = "orchestration"))]
-            return Err("missions are unavailable without orchestration".into());
-        }
-        "harness_mission_decide" => {
-            #[cfg(feature = "orchestration")]
-            {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase", deny_unknown_fields)]
-                struct Call {
-                    task_id: String,
-                    decision: orcharness_kernel_core::harness::MissionOperatorDecision,
-                }
-                let call: Call = args(params)?;
-                json(
-                    host.ready_ref()?
-                        .harness
-                        .decide_mission(&task_id(&call.task_id)?, call.decision)
-                        .map_err(|error| error.to_string())?,
-                )
-            }
+            return mission_call(&host.ready_ref()?.harness, method, params);
             #[cfg(not(feature = "orchestration"))]
             return Err("missions are unavailable without orchestration".into());
         }
@@ -1508,6 +1480,70 @@ fn public_error(params: &Value, error: String) -> String {
     error
 }
 
+#[cfg(feature = "orchestration")]
+fn mission_call(
+    harness: &orcharness_kernel_core::harness::Harness,
+    method: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    if method == "harness_mission_state" {
+        let call: TaskCall = args(params)?;
+        return harness
+            .mission_state(&task_id(&call.task_id)?)
+            .map_err(|error| error.to_string());
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Call {
+        task_id: String,
+        decision: orcharness_kernel_core::harness::MissionOperatorDecision,
+    }
+    let call: Call = args(params)?;
+    harness
+        .decide_mission(&task_id(&call.task_id)?, call.decision)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "orchestration")]
+fn block_locked_mission_worktree(
+    harness: &orcharness_kernel_core::harness::Harness,
+    method: &str,
+    task: &str,
+) -> Result<(), String> {
+    if matches!(
+        method,
+        "harness_start"
+            | "harness_prepare"
+            | "harness_resume"
+            | "harness_send"
+            | "harness_steer"
+            | "harness_user_shell"
+            | "harness_side_question"
+            | "harness_wake_set"
+            | "harness_goal_set"
+            | "harness_goal_control"
+            | "harness_plan_control"
+            | "harness_apply_changes"
+            | "harness_delete"
+            | "harness_publish_changes"
+            | "harness_rebase_task"
+            | "harness_worktree_release"
+            | "harness_restore_checkpoint"
+            | "harness_undo_turn"
+            | "harness_redo_turn"
+            | "harness_compact"
+            | "harness_fork_task"
+    ) {
+        harness
+            .guard_mission_worker_mutation(
+                task,
+                matches!(method, "harness_start" | "harness_prepare"),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn route(
     host: &HarnessHost,
     method: &str,
@@ -1539,6 +1575,10 @@ fn route(
         return Err("ephemeral is only available when starting a new task".into());
     }
     if let Some(task) = params["taskId"].as_str() {
+        #[cfg(feature = "orchestration")]
+        if let Ok(ready) = host.ready_ref() {
+            block_locked_mission_worktree(&ready.harness, method, task)?;
+        }
         if !matches!(
             method,
             "harness_start"
@@ -1685,6 +1725,86 @@ fn route(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "orchestration")]
+    #[test]
+    fn mission_rpc_shows_unavailable_execution_and_replays_the_operator_receipt() {
+        use orcharness_kernel_core::harness::{Harness, HarnessConfig, NullSink};
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HarnessConfig::new(dir.path());
+        config.flags =
+            orcharness_kernel_core::flags::Flags::load(dir.path(), Some("missions"), &[]).unwrap();
+        // Exercise the same RPC handlers against SQLite without opening a service.
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Deny {
+                reason: "fixture denies tools".into(),
+            })),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let journal = harness.journal();
+        journal.append("desk-mission", None, "mission.revision_proposed", json!({
+            "number":1,"revision":"fixture","plan":{"permissionMode":"auto"},"planDigest":"fixture"
+        })).unwrap();
+        let state = |task: &str| {
+            mission_call(&harness, "harness_mission_state", &json!({"taskId":task})).unwrap()
+        };
+        let decide = |revision: &str, action: &str| {
+            mission_call(
+                &harness,
+                "harness_mission_decide",
+                &json!({
+                    "taskId":"desk-mission","decision":{
+                        "operator":"fixture","idempotencyKey":"same-request","revision":revision,"action":action
+                    }
+                }),
+            )
+        };
+        assert_eq!(state("desk-mission")["state"], "awaiting_approval");
+        assert_eq!(state("desk-mission")["executionAvailable"], false);
+        assert!(decide("former", "approve").unwrap_err().contains("stale"));
+        let held = decide("fixture", "approve").unwrap();
+        assert_eq!(held["approved"], false);
+        assert_eq!(held["state"], "held");
+        assert_eq!(state("desk-mission")["executionAvailable"], false);
+        assert!(state("desk-mission")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("stops"));
+        assert_eq!(decide("fixture", "approve").unwrap(), held);
+        assert!(decide("fixture", "cancel")
+            .unwrap_err()
+            .contains("idempotency"));
+
+        let worker = format!("mission-{}", "a".repeat(48));
+        assert!(block_locked_mission_worktree(&harness, "harness_start", &worker).is_err());
+        journal
+            .append(
+                &worker,
+                None,
+                "mission.worker_assigned",
+                json!({"coordinator":"desk-mission"}),
+            )
+            .unwrap();
+        for method in [
+            "harness_resume",
+            "harness_apply_changes",
+            "harness_publish_changes",
+            "harness_restore_checkpoint",
+            "harness_delete",
+        ] {
+            assert!(
+                block_locked_mission_worktree(&harness, method, &worker).is_err(),
+                "{method}"
+            );
+        }
+        assert!(block_locked_mission_worktree(&harness, "harness_transcript", &worker).is_ok());
+        assert!(block_locked_mission_worktree(&harness, "harness_delete", "ordinary-task").is_ok());
+    }
 
     #[test]
     fn idempotency_fingerprints_include_the_complete_request_and_method() {

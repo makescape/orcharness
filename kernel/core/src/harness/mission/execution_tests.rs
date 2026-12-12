@@ -2,7 +2,7 @@ use super::*;
 use crate::engine::{Engine, EngineStep, ScriptedEngine};
 use crate::harness::{HarnessConfig, NullSink};
 use crate::permissions::{Decision, StaticApprover};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn git(repo: &std::path::Path, args: &[&str]) -> String {
@@ -87,6 +87,11 @@ struct Scripted {
     budget_limit: Option<u64>,
     coordinator_bindings: Mutex<Vec<MissionCoordinatorTurn>>,
     coordinator_usage_ready: AtomicBool,
+    coordinator_cost: u64,
+    activity_ms: AtomicU64,
+    grace_deadlines: Mutex<Vec<i64>>,
+    grace_pending: bool,
+    capability_lost: AtomicBool,
 }
 
 impl Scripted {
@@ -134,7 +139,16 @@ fn check(attempt: &MissionAttempt, checkpoint: &str, id: &str) -> MissionCheck {
 impl MissionExecutor for Scripted {
     fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String> {
         assert_eq!(plan["permissionMode"], "auto");
-        Ok(MissionBudgetPolicy::Strict)
+        if self.capability_lost.load(Ordering::Acquire) {
+            return Err("scripted scope is no longer available".into());
+        }
+        Ok(if self.coordinator_cost > 30 {
+            MissionBudgetPolicy::Estimated {
+                maximum_overrun_micro_dollars: None,
+            }
+        } else {
+            MissionBudgetPolicy::Strict
+        })
     }
 
     fn coordinator_ceiling(
@@ -167,7 +181,15 @@ impl MissionExecutor for Scripted {
     fn coordinator_usage(&self, turn: &MissionCoordinatorTurn) -> Option<(String, MissionAmounts)> {
         self.coordinator_usage_ready
             .load(Ordering::Acquire)
-            .then(|| (format!("usage-{}", turn.id), amounts(5)))
+            .then(|| {
+                (
+                    format!("usage-{}", turn.id),
+                    MissionAmounts {
+                        micro_dollars: self.coordinator_cost.max(5),
+                        ..amounts(5)
+                    },
+                )
+            })
     }
 
     fn ceiling(&self, _: &Value) -> Result<MissionAmounts, String> {
@@ -270,6 +292,24 @@ impl MissionExecutor for Scripted {
         })
     }
 
+    fn stop_after_tool(
+        &self,
+        attempt: &MissionAttempt,
+        deadline_ms: i64,
+    ) -> Result<Option<MissionStopProof>, String> {
+        self.grace_deadlines.lock().unwrap().push(deadline_ms);
+        if self.grace_pending {
+            Ok(None)
+        } else {
+            self.stop(attempt).map(Some)
+        }
+    }
+
+    fn active_ms(&self, attempt: &MissionAttempt) -> Option<u64> {
+        let amount = self.activity_ms.load(Ordering::Acquire);
+        (amount > 0 && attempt.node == "a").then_some(amount)
+    }
+
     fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String> {
         self.record("freeze", attempt);
         let checkpoint = MissionCheckpoint {
@@ -335,7 +375,17 @@ impl MissionExecutor for Scripted {
     }
 
     fn usage(&self, attempt: &MissionAttempt) -> Option<(String, MissionAmounts)> {
-        (!self.no_usage).then(|| (format!("usage-{}", attempt.task_id), amounts(15)))
+        (!self.no_usage).then(|| {
+            (
+                format!("usage-{}", attempt.task_id),
+                MissionAmounts {
+                    active_seconds: self
+                        .active_ms(attempt)
+                        .map_or(15, |ms| ms.div_ceil(1000).max(15)),
+                    ..amounts(15)
+                },
+            )
+        })
     }
 }
 
@@ -955,17 +1005,8 @@ fn the_operator_can_compare_both_texts_before_deciding_on_a_new_revision() {
     assert!(executor.calls("launch").is_empty());
 }
 
-#[test]
-fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {
-    let directory = tempfile::tempdir().unwrap();
-    let executor = Arc::new(Scripted {
-        repo: repository(directory.path(), false),
-        coordinator_usage_ready: AtomicBool::new(true),
-        ..Default::default()
-    });
-    let harness = open(&directory.path().join("harness-data"), &executor);
-    // This engine exercises the normal turn path without any Python or provider launch.
-    let id = "mission-test";
+fn start_scripted_task(harness: &Harness, executor: &Scripted, id: &str) -> Task {
+    // The Worktree and task setup are real. This fixture has no Python process.
     let (path, scratch) = harness.worktree_slot(&executor.repo, id).unwrap();
     let worktree = orcharness_kernel_git::Worktree::create_at(
         &executor.repo,
@@ -976,15 +1017,27 @@ fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {
     )
     .unwrap();
     let python = crate::harness::KernelPython {
-        path: directory.path().join("unused-fixture-python"),
+        path: harness.config.data_dir.join("unused-fixture-python"),
         source: crate::harness::PythonSource::Configured,
         version: None,
         env: None,
     };
     let start = crate::harness::task::Start::new(PermissionMode::Auto, Default::default());
-    let mut task = harness
+    harness
         .start_task(worktree, scratch, id, python, None, start, ("", Vec::new()))
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        coordinator_usage_ready: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let harness = open(&directory.path().join("harness-data"), &executor);
+    let mut task = start_scripted_task(&harness, &executor, "mission-test");
     draft(&harness, &executor);
     // Approval shares the owner turn lock even before there is an execution record.
     let mut engine = ScriptedEngine::new(vec![EngineStep::Say {
@@ -1306,4 +1359,280 @@ fn a_crash_after_freezing_keeps_the_stop_receipt_and_reconciles_the_same_checkpo
     assert_eq!(executor.calls("freeze"), ["a", "a", "b"]);
     assert_eq!(executor.calls("freeze_effect"), ["a", "b"]);
     assert_eq!(executor.calls("launch"), ["a", "b"]);
+}
+
+#[test]
+fn active_time_survives_reopen_and_expires_a_question_even_while_paused() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ask: true,
+        activity_ms: AtomicU64::new(20_000),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    harness.sweep_missions().unwrap();
+    decide(&harness, "pause", "pause").unwrap();
+    let before = harness.mission_state("mission-test").unwrap();
+    let trial = &before["execution"]["trials"][0];
+    let question = &trial["phase"]["question"]["id"];
+    assert_eq!(trial["active_ms"], 20_000);
+    assert!(trial["activity_observed_at_ms"].as_i64().unwrap() > 0);
+    drop(harness);
+
+    let restarted = open(directory.path(), &executor);
+    for _ in 0..2 {
+        restarted.sweep_missions().unwrap();
+    }
+    let idle = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(idle["execution"]["trials"][0]["active_ms"], 20_000);
+    assert_eq!(
+        idle["execution"]["trials"][0]["phase"]["question"]["id"],
+        *question
+    );
+    executor.activity_ms.store(40_000, Ordering::Release);
+    let answer: OperatorDecision = serde_json::from_value(json!({
+        "operator":"fixture","revision":"fixture-revision","idempotencyKey":"expired","action":"answer",
+        "questionId":question,"answer":"Use a neutral label",
+    })).unwrap();
+    assert!(restarted
+        .decide_mission("mission-test", answer)
+        .unwrap_err()
+        .to_string()
+        .contains("no longer"));
+    restarted.sweep_missions().unwrap();
+    let expired = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(expired["state"], "paused");
+    assert_eq!(expired["execution"]["trials"][0]["reason"], "timeout");
+    assert_eq!(
+        expired["execution"]["trials"][0]["proof"]["receipt"],
+        "stop-a"
+    );
+    assert_eq!(expired["execution"]["ledger"]["spent"]["activeSeconds"], 40);
+    assert!(executor.calls("answer").is_empty());
+}
+
+#[test]
+fn overtime_cleanup_retains_the_original_grace_deadline_across_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        budget_limit: Some(100),
+        coordinator_cost: 101,
+        grace_pending: true,
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    let mut engine = ScriptedEngine::new(vec![]);
+    let guard = harness
+        .begin_mission_coordinator("mission-test", 2, &mut engine)
+        .unwrap();
+    drop(guard);
+    executor
+        .coordinator_usage_ready
+        .store(true, Ordering::Release);
+
+    let before = now_ms();
+    harness.sweep_missions().unwrap();
+    let state = harness.mission_state("mission-test").unwrap();
+    let deadline = state["execution"]["budgetStopDeadlineMs"].as_i64().unwrap();
+    assert!(deadline >= before + 60_000 && deadline <= now_ms() + 60_000);
+    assert_eq!(state["state"], "budget_held");
+    assert!(state["execution"]["trials"][0]["proof"].is_null());
+    assert_eq!(executor.calls("launch"), ["a"]);
+    assert!(executor.calls("stop").is_empty());
+    drop(harness);
+
+    let restarted = open(directory.path(), &executor);
+    restarted.sweep_missions().unwrap();
+    assert_eq!(
+        *executor.grace_deadlines.lock().unwrap(),
+        [deadline, deadline]
+    );
+    let mut run: execution::Run = serde_json::from_value(
+        restarted.mission_state("mission-test").unwrap()["execution"].clone(),
+    )
+    .unwrap();
+    restarted
+        .stop_budget_mission("mission-test", &mut run, executor.as_ref(), deadline)
+        .unwrap();
+    let forced = restarted.mission_state("mission-test").unwrap();
+    assert_eq!(
+        forced["execution"]["trials"][0]["proof"]["receipt"],
+        "stop-a"
+    );
+    assert_eq!(
+        forced["execution"]["ledger"]["reservations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(restarted
+        .begin_mission_coordinator("mission-test", 3, &mut engine)
+        .is_err());
+    restarted.sweep_missions().unwrap();
+    assert_eq!(executor.calls("launch"), ["a"]);
+    assert_eq!(executor.calls("stop"), ["a"]);
+}
+
+#[test]
+fn losing_the_certified_executor_clears_the_available_status_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["executionAvailable"],
+        true
+    );
+    drop(harness);
+
+    let mut config = HarnessConfig::new(directory.path());
+    config.flags = crate::flags::Flags::load(directory.path(), Some("missions"), &[]).unwrap();
+    let offline = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let state = offline.mission_state("mission-test").unwrap();
+    assert_eq!(state["executionAvailable"], false);
+    assert_eq!(state["reason"], STOP_UNAVAILABLE);
+    offline.sweep_missions().unwrap();
+    assert!(executor.calls("launch").is_empty());
+}
+
+#[test]
+fn assigned_worker_keeps_its_worktree_locked_and_never_advertises_stdio() {
+    use orcharness_kernel_mcp::{ServerSpec, TransportKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("harness-data");
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let local = ServerSpec::stdio("local", vec!["unused-fixture-process".into()]).unwrap();
+    let remote = ServerSpec::remote(
+        "remote",
+        TransportKind::StreamableHttp,
+        "https://example.invalid",
+    )
+    .unwrap();
+    let mut config = HarnessConfig::new(&data);
+    config.flags = crate::flags::Flags::load(&data, Some("missions"), &[]).unwrap();
+    config.mission_executor = Some(executor.clone());
+    config.declared_mcp = true;
+    config.mcp_servers = vec![local.clone(), remote];
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Deny {
+            reason: "fixture denies tools".into(),
+        })),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    let state = harness.mission_state("mission-test").unwrap();
+    let id = state["execution"]["trials"][0]["attempt"]["taskId"]
+        .as_str()
+        .unwrap();
+    assert!(harness.guard_mission_worker_mutation(id, false).is_err());
+
+    let mut worker = start_scripted_task(&harness, &executor, id);
+    assert!(harness
+        .guard_mission_checkout(id, &worker.worktree, PermissionMode::Full)
+        .is_err());
+    let names = |task: &Task| {
+        task.mcp
+            .as_ref()
+            .unwrap()
+            .servers()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&worker), ["remote"]);
+    std::fs::write(
+        data.join("mcp.json"),
+        r#"{"mcp":{"servers":{"project-local":{"type":"local","command":["unused-fixture"]}}}}"#,
+    )
+    .unwrap();
+    harness.refresh_mcp(&mut worker).unwrap();
+    assert_eq!(names(&worker), ["remote"]);
+    harness.add_task_mcp(&mut worker, vec![local]).unwrap();
+    assert_eq!(names(&worker), ["remote"]);
+    let messages = harness
+        .journal
+        .task_kinds(&[id], &["task.created", "mcp.servers"])
+        .unwrap();
+    assert!(messages.iter().any(|e| e.payload["mcpServers"]
+        .as_array()
+        .is_some_and(|s| s.len() == 1)));
+    assert!(messages
+        .iter()
+        .any(|e| e.payload["skipped"].as_array().is_some_and(|skipped| {
+            skipped.iter().any(|s| {
+                s["name"] == "project-local"
+                    && s["reason"] == "stdio is unavailable to mission workers"
+            })
+        })));
+
+    decide(&harness, "cancel", "cancel").unwrap();
+    assert!(harness.guard_mission_worker_mutation(id, false).is_ok());
+    assert!(harness.task_bars_stdio(id).unwrap());
+}
+
+#[test]
+fn numeric_path_segments_are_exact_git_paths_in_the_frozen_delta() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = repository(directory.path(), false);
+    std::fs::create_dir(repo.join("17")).unwrap();
+    std::fs::write(repo.join("17/08"), "payload\n").unwrap();
+    git(&repo, &["add", "17/08"]);
+    git(&repo, &["commit", "-qm", "Numeric path"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["mv", "17/08", "17/009"]);
+    git(&repo, &["commit", "-qm", "Numeric rename"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let mut checkpoint = MissionCheckpoint {
+        base: base.clone(),
+        commit: head,
+        changed_paths: vec![],
+    };
+    execution::complete_paths(&mut checkpoint, &repo).unwrap();
+    assert_eq!(checkpoint.changed_paths, ["17/009", "17/08"]);
+    assert!(checkpoint.validate(&base, Some(&["17".into()])).is_ok());
+    assert!(checkpoint
+        .validate(&base, Some(&["17/009".into()]))
+        .is_err());
+}
+
+#[test]
+fn losing_a_previously_certified_combination_seals_admission_before_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    executor.capability_lost.store(true, Ordering::Release);
+    let status = harness.mission_state("mission-test").unwrap();
+    assert_eq!(status["executionAvailable"], false);
+    assert_eq!(status["reason"], "scripted scope is no longer available");
+    harness.sweep_missions().unwrap();
+    let held = harness.mission_state("mission-test").unwrap();
+    assert_eq!(held["state"], "executor_unavailable");
+    assert_eq!(held["executionAvailable"], false);
+    assert!(executor.calls("launch").is_empty());
 }

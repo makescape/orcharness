@@ -1355,6 +1355,9 @@ impl Harness {
         // The folder of the session under the task's, and the user's rules read before.
         (dir, user): (&str, Vec<UserRules>),
     ) -> Result<Task, HarnessError> {
+        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
+        #[cfg(feature = "orchestration")]
+        self.guard_mission_checkout(task_id, &worktree, mode)?;
         let in_place = worktree.repo == worktree.path;
         let mut creation = PendingWorktree {
             worktree: (git_dir.is_none() && !in_place).then_some(&worktree),
@@ -1371,7 +1374,6 @@ impl Harness {
                 "workers in another project are no longer supported".into(),
             ));
         }
-        let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         if system.is_some() && sandbox::host_reason().is_some() {
             return Err(HarnessError::System(
                 "This system needs a machine with isolation".into(),
@@ -1387,6 +1389,16 @@ impl Harness {
             .then(|| worktree.common_dir())
             .transpose()?;
         self.hold_extra_directories(&worktree.repo, mode, &mut held, git_dir.is_some())?;
+        let bars_stdio = self.task_bars_stdio(task_id)?;
+        let mcp_servers: Vec<_> = self
+            .config
+            .mcp_servers
+            .iter()
+            .filter(|server| {
+                !bars_stdio || server.transport != orcharness_kernel_mcp::TransportKind::Stdio
+            })
+            .map(orcharness_kernel_mcp::ServerSpec::journal)
+            .collect();
         let mut created = json!({
                 "orcharnessVersion": crate::VERSION, "commonDir": common_dir,
                 "repo": worktree.repo, "base": worktree.base, "worktree": worktree.path,
@@ -1395,7 +1407,7 @@ impl Harness {
                 "permissionMode": mode, "account": account, "instance": instance, "inPlace": in_place, "gitDir": git_dir, "execTimeoutSecs": self.config.exec_timeout.as_secs(),
                 "kernelLimits": self.kernel_limits().journal(),
                 "flags": self.config.flags.snapshot(), "toolchains": self.config.toolchains,
-                "mcpServers": self.config.mcp_servers.iter().map(orcharness_kernel_mcp::ServerSpec::journal).collect::<Vec<_>>(),
+                "mcpServers": mcp_servers,
                 "rules": rules.journal(), "worker": worker, "python": python.journal(),
         });
         if !held.extra.is_empty() {
@@ -1459,6 +1471,12 @@ impl Harness {
         if !task.kernel.config.extra_directories.is_empty() && !kernel_confined(mode) {
             return Err(HarnessError::Reopen(
                 "extraDirectories require a confined mode".into(),
+            ));
+        }
+        #[cfg(feature = "orchestration")]
+        if !mode.sandboxed() && self.is_mission_worker(&task.id)? {
+            return Err(HarnessError::Plan(
+                "a mission worker must remain sandboxed".into(),
             ));
         }
         if mode == task.mode {
@@ -1746,9 +1764,19 @@ impl Harness {
             })
             .flatten();
         let search = self.search_for(&worktree, common_dir, task_id);
-        let mcp = (!self.config.mcp_servers.is_empty()).then(|| {
+        let bars_stdio = self.task_bars_stdio(task_id)?;
+        let servers: Vec<_> = self
+            .config
+            .mcp_servers
+            .iter()
+            .filter(|server| {
+                !bars_stdio || server.transport != orcharness_kernel_mcp::TransportKind::Stdio
+            })
+            .cloned()
+            .collect();
+        let mcp = (!servers.is_empty()).then(|| {
             let folder = Some(worktree.path.clone());
-            self.hub(self.config.mcp_servers.clone(), folder, Some(task_id))
+            self.hub(servers, folder, Some(task_id))
         });
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),

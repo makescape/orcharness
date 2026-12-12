@@ -101,6 +101,12 @@ fn sha(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
+fn reserved_worker_id(task_id: &str) -> bool {
+    task_id
+        .strip_prefix("mission-")
+        .is_some_and(|id| id.len() == 48 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 fn valid_scope(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
@@ -284,6 +290,12 @@ fn project(events: &[Event]) -> Value {
             execution::STATE_EVENT if view["revision"] == event.payload["revision"] => {
                 view["execution"] = event.payload.clone();
                 view["state"] = event.payload["state"].clone();
+                if let Some(reason) = event.payload["certificationReason"].as_str() {
+                    view["reason"] = json!(reason);
+                }
+                if view["state"] == "executor_unavailable" {
+                    view["executionAvailable"] = json!(false);
+                }
             }
             _ => {}
         }
@@ -305,6 +317,7 @@ fn opened(view: &Value) -> bool {
                 | "cancelling"
                 | "applying"
                 | "application_uncertain"
+                | "executor_unavailable"
         )
     ) || view["execution"].as_object().is_some_and(|_| {
         serde_json::from_value::<execution::Run>(view["execution"].clone())
@@ -322,9 +335,151 @@ impl Harness {
         Ok(self.journal.task_kinds(&[task_id], EVENT_KINDS)?)
     }
 
+    pub(super) fn register_mission_worker(
+        &self,
+        coordinator: &str,
+        attempt: &MissionAttempt,
+        repo: &std::path::Path,
+    ) -> Result<(), HarnessError> {
+        let task_id = &attempt.task_id;
+        let expected = json!({"coordinator":coordinator,"repo":repo,"base":attempt.base});
+        let events = self
+            .journal
+            .task_kinds(&[task_id], &["mission.worker_assigned", "task.created"])?;
+        match events.first() {
+            Some(event) if event.kind == "mission.worker_assigned" && event.payload == expected => {
+                Ok(())
+            }
+            Some(_) => Err(HarnessError::Plan(
+                "mission attempt task already belongs to another launch".into(),
+            )),
+            None => self
+                .record(task_id, None, "mission.worker_assigned", expected)
+                .map(drop),
+        }
+    }
+
+    pub(in crate::harness) fn guard_mission_checkout(
+        &self,
+        task_id: &str,
+        checkout: &orcharness_kernel_git::Worktree,
+        mode: PermissionMode,
+    ) -> Result<(), HarnessError> {
+        let Some(event) = self.mission_worker_owner(task_id)? else {
+            return Ok(());
+        };
+        let expected_path = self.config.data_dir.join("worktrees").join(task_id);
+        if !mode.sandboxed()
+            || checkout.path != expected_path
+            || event.payload["repo"] != json!(checkout.repo)
+            || event.payload["base"] != checkout.base
+        {
+            return Err(HarnessError::Plan(
+                "mission workers require their pinned sandboxed worktree and base".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn mission_worker_owner(&self, task_id: &str) -> Result<Option<Event>, HarnessError> {
+        if !reserved_worker_id(task_id) {
+            return Ok(None);
+        }
+        Ok(self
+            .journal
+            .task_kinds(&[task_id], &["mission.worker_assigned"])?
+            .into_iter()
+            .next())
+    }
+
+    pub(in crate::harness) fn is_mission_worker(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, HarnessError> {
+        Ok(self.mission_worker_owner(task_id)?.is_some())
+    }
+
+    /// Reject ordinary mutation of a mission worktree until its owner is final
+    /// and the exact attempt has a durable proof that its scope was sealed.
+    /// New operator sessions cannot claim the mission worker identifier space.
+    pub fn guard_mission_worker_mutation(
+        &self,
+        task_id: &str,
+        new_task: bool,
+    ) -> Result<(), HarnessError> {
+        if new_task && reserved_worker_id(task_id) {
+            return Err(HarnessError::Plan(
+                "this task identifier is reserved for mission workers".into(),
+            ));
+        }
+        let Some(event) = self.mission_worker_owner(task_id)? else {
+            return Ok(());
+        };
+        let denied = || {
+            HarnessError::Plan(
+                "mission worker is locked until its mission ends and its stop is proved".into(),
+            )
+        };
+        let coordinator = event.payload["coordinator"].as_str().ok_or_else(denied)?;
+        let current = self.mission_state(coordinator)?;
+        if !matches!(
+            current["state"].as_str(),
+            Some(
+                "verified"
+                    | "applied"
+                    | "cancelled"
+                    | "deadline"
+                    | "authority_changed"
+                    | "unattended_failed"
+            )
+        ) {
+            return Err(denied());
+        }
+        let stopped = current["execution"]["trials"]
+            .as_array()
+            .is_some_and(|trials| {
+                trials.iter().any(|trial| {
+                    trial["attempt"]["taskId"] == task_id && trial["proof"].is_object()
+                })
+            });
+        if !stopped {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     /// Reconstruct the current mission and its approvals from journaled events.
     pub fn mission_state(&self, task_id: &str) -> Result<Value, HarnessError> {
-        Ok(project(&self.mission_events(task_id)?))
+        let mut view = project(&self.mission_events(task_id)?);
+        if view["executionAvailable"] == true {
+            let policy = serde_json::from_value::<execution::Run>(view["execution"].clone())
+                .map(|run| run.ledger.policy)
+                .map_err(|error| error.to_string());
+            if let Err(reason) =
+                policy.and_then(|policy| self.ensure_mission_executor(&view["plan"], policy))
+            {
+                view["executionAvailable"] = json!(false);
+                view["reason"] = json!(reason);
+            }
+        }
+        Ok(view)
+    }
+
+    fn ensure_mission_executor(
+        &self,
+        plan: &Value,
+        policy: MissionBudgetPolicy,
+    ) -> Result<(), String> {
+        let backend = self
+            .config
+            .mission_executor
+            .as_deref()
+            .filter(|_| self.missions_enabled())
+            .ok_or_else(|| STOP_UNAVAILABLE.to_owned())?;
+        if backend.certify(plan)? != policy {
+            return Err("the executor no longer certifies the approved budget guarantee".into());
+        }
+        Ok(())
     }
 
     pub(super) fn propose_mission(
@@ -605,6 +760,9 @@ impl Harness {
                         "the stopped attempt awaits proof or a usage receipt",
                     ));
                 }
+                self.ensure_mission_executor(&current["plan"], run.ledger.policy)
+                    .map_err(HarnessError::Plan)?;
+                run.certification_reason = None;
                 run.change_state("running")?;
                 next = Some(run);
                 ("running", None)
@@ -646,6 +804,7 @@ impl Harness {
                     sha(&json!({"task":task_id,"number":number,"planDigest":plan_digest}));
                 run.revision = revision.clone();
                 run.warned = run.ledger.spent.nearing(raised);
+                run.budget_stop_deadline_ms = None;
                 run.change_state("paused")?;
                 updated_revision = Some(json!({
                     "number":number,"previous":call.revision,"revision":revision,
@@ -654,12 +813,14 @@ impl Harness {
                 next = Some(run);
                 ("paused", None)
             }
-            (Action::Answer, Some(_))
+            (Action::Answer, Some(backend))
                 if matches!(current["state"].as_str(), Some("running" | "paused")) =>
             {
                 let (id, text) = answer.ok_or_else(|| invalid("mission answer is missing"))?;
                 let mut run = existing_run()?;
-                run.answer_question(id, text.to_owned())?;
+                self.ensure_mission_executor(&current["plan"], run.ledger.policy)
+                    .map_err(HarnessError::Plan)?;
+                run.answer_question(id, text.to_owned(), now_ms(), backend)?;
                 let state = if run.state == "paused" {
                     "paused"
                 } else {
@@ -830,11 +991,13 @@ impl Harness {
             {
                 self.stop_mission_run(task_id, &mut run, backend.as_ref(), "cancelled")?;
             } else if view["state"] == "budget_held" && run.unreconciled_work() {
-                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "budget_held")?;
+                self.stop_budget_mission(task_id, &mut run, backend.as_ref(), now_ms())?;
             } else if view["state"] == "stopping"
                 || (view["state"] == "stopped" && run.unreconciled_work())
             {
                 self.stop_mission_run(task_id, &mut run, backend.as_ref(), "stopped")?;
+            } else if view["state"] == "executor_unavailable" && run.unreconciled_work() {
+                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "executor_unavailable")?;
             } else if (run.state == "running" || run.unreconciled_work())
                 && self
                     .mission_authority_current(task_id, &events, &view["plan"])?
