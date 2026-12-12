@@ -523,13 +523,20 @@ impl Harness {
         engine.watch_stop(stop_probe.clone());
         // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
         // ends as one stopped before it began, its prompt never sent.
-        if let Err(error) = self.start_runtime_turn(task, consigne, engine, origin, &stop_probe) {
+        let mut capability_update = self.capability_update(task, engine);
+        let capability_note = capability_update
+            .as_ref()
+            .and_then(|update| update.note.as_deref());
+        if let Err(error) =
+            self.start_runtime_turn(task, consigne, engine, origin, &stop_probe, capability_note)
+        {
             return Err(match stop_probe.take_seen() {
                 Some(reason) => HarnessError::Stopped(reason),
                 None => error,
             });
         }
         if engine.prompt_accepted() {
+            self.record_capabilities(task, capability_update.take())?;
             if self.jobs_enabled() || user_shell {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
             }
@@ -598,6 +605,7 @@ impl Harness {
             // A deferred engine may accept the prompt, then fail in this same call.
             // Preserve that boundary before propagating the error.
             if !*accepted && engine.prompt_accepted() {
+                self.record_capabilities(task, capability_update.take())?;
                 if self.jobs_enabled() || user_shell {
                     self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
                 }

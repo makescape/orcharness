@@ -202,6 +202,8 @@ impl Harness {
         }
         drop(placement);
         task.rules = rules;
+        task.advertised_capabilities = super::capabilities::previous(&events);
+        task.refresh_capabilities = true;
         task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
         task.taint = crate::harness::taint::Taint::journaled(events);
@@ -408,6 +410,87 @@ mod tests {
     use crate::harness::{HarnessConfig, NullSink};
     use crate::permissions::{Decision, StaticApprover};
     use std::sync::Arc;
+
+    #[test]
+    fn reopening_reports_a_changed_capability_once_in_the_next_prompt() {
+        use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
+
+        #[derive(Default)]
+        struct RecordingEngine(Vec<String>);
+
+        impl Engine for RecordingEngine {
+            fn name(&self) -> &str {
+                "recording fixture"
+            }
+
+            fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+                self.0.push(prompt.to_owned());
+                Ok(())
+            }
+
+            fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+                Ok(EngineStep::Done)
+            }
+        }
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let open = |web| {
+            let mut config = HarnessConfig::new(data.clone());
+            config.flags = crate::flags::Flags::load(&data, Some(web), &[]).unwrap();
+            Harness::open(
+                config,
+                Arc::new(StaticApprover(Decision::Allow)),
+                Arc::new(NullSink),
+            )
+            .unwrap()
+        };
+        let mut engine = RecordingEngine::default();
+        let original = open("web.access=off");
+        let mut task = original
+            .create_task_in_folder(&project, "changed-caps")
+            .unwrap();
+        original
+            .run_turn(&mut task, "Do we have public web access?", &mut engine)
+            .unwrap();
+        original.close_task(task).unwrap();
+        drop(original);
+
+        let updated = open("web.access=on");
+        let mut task = updated.reopen_task("changed-caps").unwrap().task;
+        let mode_note = task.mode().engine_note();
+        task.add_note(mode_note.to_owned());
+        updated
+            .run_turn(&mut task, "Check the current capabilities.", &mut engine)
+            .unwrap();
+        updated
+            .run_turn(&mut task, "Continue this session.", &mut engine)
+            .unwrap();
+        updated.close_task(task).unwrap();
+
+        let mut task = updated.reopen_task("changed-caps").unwrap().task;
+        updated
+            .run_turn(&mut task, "Continue the reopened session.", &mut engine)
+            .unwrap();
+        updated.close_task(task).unwrap();
+
+        let messages: Vec<_> = engine
+            .0
+            .iter()
+            .filter(|prompt| prompt.contains("Harness capabilities changed"))
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("orcharness.web_search"));
+        assert!(messages[0].contains(mode_note));
+        assert!(messages[0].ends_with("Check the current capabilities."));
+    }
 
     #[test]
     fn a_rejected_task_creation_removes_its_worktree_and_fork_ref() {

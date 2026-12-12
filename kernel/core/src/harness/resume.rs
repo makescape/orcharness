@@ -2,6 +2,7 @@
 //! checkpoints, a new kernel, and a recap of the earlier turns taken from the
 //! journal, for an engine that starts a new conversation.
 
+pub(super) mod capabilities;
 mod native;
 mod recap;
 mod reopen;

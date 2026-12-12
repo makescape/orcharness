@@ -12,12 +12,18 @@ impl Harness {
         engine: &mut dyn Engine,
         origin: TurnOrigin<'_>,
         stop: &StopProbe,
+        capability_note: Option<&str>,
     ) -> Result<(), HarnessError> {
         // For the model only: the journal keeps the note with the event that made it.
-        let noted = (!engine.uses_native_tools())
-            .then_some(task.note.as_ref())
-            .flatten()
-            .map(|note| format!("Operator note: {note}\n\n{consigne}"));
+        let notes: Vec<_> = task
+            .note
+            .as_deref()
+            .into_iter()
+            .chain(capability_note)
+            .filter(|_| !engine.uses_native_tools())
+            .collect();
+        let noted = (!notes.is_empty())
+            .then(|| format!("Operator note: {}\n\n{consigne}", notes.join("\n\n")));
         if (task.runtime.context || task.runtime.verify) && !engine.supports_runtime() {
             return Err(crate::engine::EngineError(
                 "this engine does not support the experimental loop; Claude needs the Agent SDK"

@@ -450,6 +450,10 @@ pub struct Task {
     pub(super) mode: PermissionMode,
     /// For the engine, with its next consigne: what changed since the last turn.
     pub(super) note: Option<String>,
+    /// The harness-owned capabilities from the last prompt the engine accepted.
+    pub(super) advertised_capabilities: Option<Value>,
+    /// Compare old and current capabilities on the first prompt after reopening.
+    pub(super) refresh_capabilities: bool,
     /// `orcharness.grep` of this worktree; `None` when the `search.*` flags are off.
     pub(super) search: Option<WorktreeSearch>,
     /// Tree of the worktree after the last cell, for `kernel.files`.
@@ -532,7 +536,7 @@ const WORKTREE_VISIBILITY_NOTE: &str =
 Report that the sandbox hides the folders and do not prune them.";
 
 /// What the model is told of background commands (`kernel.jobs`).
-const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
+pub(super) const JOBS_NOTE: &str = "Run builds, test suites, servers and any program that may take more than a few seconds \
 with `orcharness.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
 rights of this kernel. It returns a handle at once. Wait with `handle.wait()`, never with `sleep`: it returns as soon \
 as the command ends, and the cell time limit pauses while waiting (`handle.wait(seconds)` to wait for less). \
@@ -541,6 +545,9 @@ as the command ends, and the cell time limit pauses while waiting (`handle.wait(
 next tool result or at the next turn, which starts by itself when the session is idle. Up to 8 commands run at once, \
 each up to `timeout` seconds (`None`: 24 h) with CPU time in proportion to that timeout, as a cell's is to the cell time limit, \
 and this kernel's memory cap; a command stopped by a cap says which one in its `status`. Each command has its own scratch directory in `ORCHARNESS_KERNEL_JOB_SCRATCH`.";
+
+/// What the model is told of the persistent goal helper.
+pub(super) const GOAL_NOTE: &str = "The user may give this session a goal that persists across turns: its messages start with `[goal]`. `orcharness.goal.get()` returns it (or `None`); `orcharness.goal.complete(summary)` claims it done, `orcharness.goal.block(reason)` says only the user can lift what stops it.";
 
 /// What the model is told of `orcharness.report` (DEV-TOAUTH-49), in every turn of a
 /// task: a sub-agent is not told, it reports in words.
@@ -620,8 +627,6 @@ impl Task {
     /// always some, since `REPORT_NOTE` is in every task's.
     pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
-        let home = self.kernel_home_visible();
-        let kernel = Confinement::current().map(|c| self.mode.kernel_note(c, home));
         let git_read_only = (Confinement::current() == Some(Confinement::Sandbox)
             && self.mode.sandboxed()
             && self.worktree.repo != self.worktree.path)
@@ -629,7 +634,7 @@ impl Task {
         let python = self.python_note.as_deref();
         let helpers = &self.kernel.config.helpers;
         Self::context(&[
-            kernel,
+            self.kernel_note(),
             self.host_command_available(self.mode).then_some(super::host_command::INSTRUCTIONS),
             (self.coordinator.is_some() && self.mode.sandboxed()).then_some(
                 "If the sandbox refuses a required host command, tell your coordinator its exact argv and purpose in your report so the coordinator can request orcharness.host_command(argv, reason) from the operator."
@@ -637,11 +642,23 @@ impl Task {
             git_read_only,
             (cfg!(target_os = "linux") && git_read_only.is_some()).then_some(WORKTREE_VISIBILITY_NOTE),
             python,
-            helpers.iter().any(|helper| helper == "say").then_some(super::messages::INSTRUCTIONS),
-            helpers.iter().any(|helper| helper == "rlm_jobs").then_some(JOBS_NOTE),
-            helpers.iter().any(|helper| helper == "web").then_some(super::web::INSTRUCTIONS),
+            helpers
+                .iter()
+                .any(|helper| helper == "say")
+                .then_some(super::messages::INSTRUCTIONS),
+            helpers
+                .iter()
+                .any(|helper| helper == "rlm_jobs")
+                .then_some(JOBS_NOTE),
+            helpers
+                .iter()
+                .any(|helper| helper == "web")
+                .then_some(super::web::INSTRUCTIONS),
             Some(REPORT_NOTE),
-            helpers.iter().any(|helper| helper == "goal").then_some("The user may give this session a goal that persists across turns: its messages start with `[goal]`. `orcharness.goal.get()` returns it (or `None`); `orcharness.goal.complete(summary)` claims it done, `orcharness.goal.block(reason)` says only the user can lift what stops it."),
+            helpers
+                .iter()
+                .any(|helper| helper == "goal")
+                .then_some(GOAL_NOTE),
             self.system
                 .as_ref()
                 .filter(|_| self.system_ready && self.coordinator.is_none())
@@ -671,6 +688,13 @@ impl Task {
             && self.worktree.repo != self.worktree.path)
             .then_some(WORKTREE_VISIBILITY_NOTE);
         Self::context(&[kernel, hidden_worktrees, python, rules, skills.block()])
+    }
+
+    pub(super) fn kernel_note(&self) -> Option<&'static str> {
+        Confinement::current().map(|confinement| {
+            self.mode
+                .kernel_note(confinement, self.kernel_home_visible())
+        })
     }
 
     /// Whether the task can ask the operator to authorize one host command in this mode.
@@ -1639,6 +1663,8 @@ impl Harness {
             turn,
             mode,
             note: None,
+            advertised_capabilities: None,
+            refresh_capabilities: false,
             search,
             last_tree: None,
             mcp,
