@@ -3582,7 +3582,7 @@ fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
 }
 
 #[test]
-fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
+fn claude_keeps_the_same_tools_and_restricts_proposals_to_plan_mode() {
     use orcharness_kernel_core::engine::DeltaKind;
     use orcharness_kernel_core::permissions::{Answer, Approver, Card};
     use orcharness_kernel_core::questions::{QuestionAnswers, QuestionRequest};
@@ -3661,11 +3661,27 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
     }
 
     let log = fake.log();
-    let modes: Vec<_> = log
+    let tools: Vec<_> = log
         .iter()
-        .filter_map(|entry| entry["offers_plan"].as_bool())
+        .filter_map(|entry| entry["plan_tools"].as_array())
         .collect();
-    assert_eq!(modes, [false, true, false]);
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0], tools[1], "the tools changed on entry to Plan");
+    assert_eq!(tools[1], tools[2], "the tools changed on exit from Plan");
+    assert!(tools[0].iter().any(|tool| tool["name"] == "propose_plan"));
+    let refusals: Vec<_> = log
+        .iter()
+        .filter_map(|entry| entry.get("plan_refusal"))
+        .map(|entry| &entry["response"]["mcp_response"]["result"])
+        .collect();
+    assert_eq!(refusals.len(), 2);
+    for failure in refusals {
+        assert_eq!(failure["isError"], true);
+        assert!(failure["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("only available in Plan mode"));
+    }
     assert!(log
         .iter()
         .any(|entry| entry["argv"].as_array().is_some_and(|argv| {
@@ -3681,7 +3697,7 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
                     == "notifications/tools/list_changed"
             })
             .count(),
-        2
+        0
     );
 
     let prompts: Vec<_> = log
@@ -3751,6 +3767,14 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
         .iter()
         .any(|event| event.kind == "permission.card" || event.kind == "engine.message"));
     let plan = "# Plan \"Claude\"\nDecision: 🚗";
+    let proposals: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "plan.proposed")
+        .collect();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].turn, Some(2));
+    assert_eq!(proposals[0].payload["engine"], "claude");
+    assert_eq!(proposals[0].payload["text"], plan);
     let updates = updates.0.lock().unwrap();
     let (committed, deltas) = updates.split_last().unwrap();
     assert_eq!(*committed, json!({"plan": plan}));

@@ -421,15 +421,14 @@ def run_mode(prompt, mode, web):
         return
     if mode == "plan_questions":
         tools = mcp({"jsonrpc": "2.0", "id": 31, "method": "tools/list"})["response"]["mcp_response"]["result"]["tools"]
-        offers_plan = any(tool["name"] == "propose_plan" for tool in tools)
-        log({"offers_plan": offers_plan, "plan_prompt": prompt})
+        log({"plan_tools": tools, "plan_prompt": prompt})
         questions = [{"question": "Which checks?", "header": "Checks", "multiSelect": True,
                       "options": [{"label": label, "description": label, "preview": "Preview"}
                                   for label in ("Unit", "Integration", "Other")]}]
         reply = ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
                      "tool_use_id": "tu-question", "input": {"questions": questions}})
         log({"question_answer": reply})
-        if offers_plan:
+        if "Before presenting the plan, use AskUserQuestion" in prompt:
             api = {**request(0, 0), "model": "claude-fake"}
 
             def event(e):
@@ -450,6 +449,10 @@ def run_mode(prompt, mode, web):
             reply = mcp({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {
                 "name": "propose_plan", "arguments": content}})
             log({"plan_answer": reply})
+        else:
+            reply = mcp({"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {
+                "name": "propose_plan", "arguments": {"plan": "An invalid-time proposal."}}})
+            log({"plan_refusal": reply})
         result()
         return
     global cut_done, stall_done, reasoning_cut_done

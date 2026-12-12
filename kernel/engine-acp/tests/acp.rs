@@ -638,11 +638,31 @@ fn the_model_and_plan_mode_go_to_the_session() {
         })
         .unwrap();
     harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
-    harness
+    let planned = harness
         .run_turn(&mut task, "Plan ahead", &mut engine)
         .unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let proposal = events
+        .iter()
+        .find(|event| event.kind == "plan.proposed")
+        .unwrap();
+    assert_eq!(proposal.turn, Some(planned.turn));
+    assert_eq!(proposal.payload["engine"], engine.id());
+    assert_eq!(proposal.payload["text"], "Bonjour.");
+    let approved = harness
+        .plan_decision_prompt(
+            &task.id,
+            proposal.payload["planId"].as_str().unwrap(),
+            PermissionMode::Auto,
+            None,
+        )
+        .unwrap();
     harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
-    harness.run_turn(&mut task, "Do it", &mut engine).unwrap();
+    harness.run_turn(&mut task, &approved, &mut engine).unwrap();
+    assert!(fake.received("session/prompt")[1]["prompt"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Bonjour."));
     let option = &fake.received("session/set_config_option")[0];
     assert_eq!(
         (option["configId"].clone(), option["value"].clone()),

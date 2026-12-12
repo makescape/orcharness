@@ -75,6 +75,7 @@ pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
 mod plan;
+mod plan_approval;
 mod publish;
 mod python;
 mod rebase;
@@ -280,6 +281,31 @@ impl Harness {
         self.grants
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Announces the observed Claude cache prefix before the host changes the chosen model.
+    pub fn note_claude_model_change(
+        &self,
+        task_id: &str,
+        next_model: &str,
+    ) -> Result<(), HarnessError> {
+        let estimate = self
+            .cache_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .claude_model_change(task_id, next_model);
+        if let Some((from, tokens)) = estimate {
+            self.record(
+                task_id,
+                None,
+                "cache.model_change",
+                serde_json::json!({
+                    "engine": "claude", "fromModel": from, "toModel": next_model,
+                    "estimatedUncachedTokens": tokens,
+                }),
+            )?;
+        }
+        Ok(())
     }
 
     /// Write-before-publish: an event that failed to commit is never shown.

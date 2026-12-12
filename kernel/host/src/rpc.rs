@@ -715,6 +715,33 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 answer: host.side_question(&task_id(&call.task_id)?, &call.question)?,
             })
         }
+        "harness_plan_decide" => {
+            use orcharness_rpc::session::{ProposedPlanDecision, ProposedPlanDecisionCall};
+            let mut call: ProposedPlanDecisionCall = args(params)?;
+            call.task_id = task_id(&call.task_id)?;
+            if !call
+                .plan_id
+                .strip_prefix("plan-")
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err("invalid plan proposal identifier".into());
+            }
+            if call
+                .note
+                .as_ref()
+                .is_some_and(|note| note.len() > 4096 || note.contains('\0'))
+            {
+                return Err("plan note is over 4096 bytes or contains a null character".into());
+            }
+            let mode = match (&call.decision, call.mode.as_deref(), call.note.as_deref()) {
+                (ProposedPlanDecision::Approve, Some("auto"), None) => PermissionMode::Auto,
+                (ProposedPlanDecision::KeepPlanning, None, _) => PermissionMode::Plan,
+                _ => return Err("approval requires explicit Auto mode; staying in Plan only accepts an optional note".into()),
+            };
+            refuse_plan(Some(mode))?;
+            host.decide_plan(&call, mode)?;
+            json(())
+        }
         "harness_steer" => {
             use orcharness_kernel_core::engine::SteeringResult;
             use orcharness_rpc::session::{SteerResult, SteerStatus, SteerTurn};
@@ -1561,6 +1588,7 @@ fn route(
         | "harness_send"
         | "harness_steer"
         | "harness_side_question"
+        | "harness_plan_decide"
         | "harness_user_shell"
         | "harness_wake_set"
         | "harness_goal_set"

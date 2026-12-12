@@ -6,7 +6,7 @@ const input = { code: 'print(3 + 5)' }
 
 test('default allows registered kernel tools and denies all others locally', async () => {
   const request = mock(async () => { throw new Error('Unexpected host permission request') })
-  const canUseTool = createCanUseTool(new Set([runCode]), () => 'default', request)
+  const canUseTool = createCanUseTool(new Set([runCode]), () => 'default', request, () => false)
   const options = { requestId: 'req1', toolUseID: 'tu1', signal: new AbortController().signal }
 
   expect(await canUseTool(runCode, input, options)).toEqual({
@@ -22,7 +22,7 @@ test('switching to auto forwards can_use_tool and honors the host decision', asy
   let mode: PermissionMode = 'default'
   const denial = { behavior: 'deny', toolUseID: 'tu1', message: 'Permission denied' } as const
   const request = mock(async (_permission: Record<string, unknown>) => denial)
-  const canUseTool = createCanUseTool(new Set([runCode]), () => mode, request)
+  const canUseTool = createCanUseTool(new Set([runCode]), () => mode, request, () => false)
   const options = { requestId: 'req1', toolUseID: 'tu1', signal: new AbortController().signal }
 
   mode = 'auto'
@@ -43,7 +43,7 @@ test('AskUserQuestion forwards in every mode and uses the host answers', async (
   const request = mock(async (_permission: Record<string, unknown>) => allow as typeof allow | typeof deny)
   const options = { requestId: 'req1', toolUseID: 'tu1', signal: new AbortController().signal }
   for (const mode of ['default', 'plan', 'auto'] as const) {
-    const canUseTool = createCanUseTool(new Set([runCode]), () => mode, request)
+    const canUseTool = createCanUseTool(new Set([runCode]), () => mode, request, () => false)
     expect(await canUseTool('AskUserQuestion', input, options)).toEqual(allow)
     expect(await canUseTool('ExitPlanMode', {}, options)).toMatchObject({ behavior: 'deny' })
   }
@@ -52,6 +52,24 @@ test('AskUserQuestion forwards in every mode and uses the host answers', async (
     subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input, tool_use_id: 'tu1',
   })
   request.mockResolvedValueOnce(deny)
-  const canUseTool = createCanUseTool(new Set([runCode]), () => 'default', request)
+  const canUseTool = createCanUseTool(new Set([runCode]), () => 'default', request, () => false)
   expect(await canUseTool('AskUserQuestion', input, options)).toEqual(deny)
+})
+
+test('the advertised plan tool only accepts calls in Plan mode', async () => {
+  const name = 'mcp__kernel__propose_plan'
+  let inPlan = false
+  const canUseTool = createCanUseTool(
+    new Set([name]),
+    () => 'default',
+    () => { throw new Error('propose_plan must not send a permission request in SDK Plan mode') },
+    () => inPlan,
+  )
+  const input = { plan: '# Plan' }
+  const options = { signal: new AbortController().signal, toolUseID: 'plan', requestId: 'request-plan' }
+  expect(await canUseTool(name, input, options)).toMatchObject({
+    behavior: 'deny', message: 'propose_plan is only available in Plan mode.',
+  })
+  inPlan = true
+  expect(await canUseTool(name, input, options)).toMatchObject({ behavior: 'allow', updatedInput: input })
 })

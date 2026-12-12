@@ -1985,6 +1985,21 @@ fn codex_relays_plan_questions_and_stores_only_the_completed_plan() {
             .payload["text"],
         "# Final plan"
     );
+    let proposal = events
+        .iter()
+        .find(|event| event.kind == "plan.proposed")
+        .unwrap();
+    assert_eq!(proposal.turn, Some(1));
+    assert_eq!(proposal.payload["engine"], "codex");
+    assert_eq!(proposal.payload["text"], "# Final plan");
+    assert_eq!(
+        proposal.payload["revision"],
+        events
+            .iter()
+            .find(|event| event.kind == "turn.finished")
+            .unwrap()
+            .payload["checkpoint"]
+    );
     let path =
         orcharness_kernel_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
     let transcript = std::fs::read_to_string(path).unwrap();

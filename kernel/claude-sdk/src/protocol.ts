@@ -3,7 +3,7 @@ import { z } from 'zod'
 import packageJson from '../package.json'
 
 // 4: Orcharness bridge options use the --orcharness-sdk- prefix.
-export const VERSION = 4
+export const VERSION = 5
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 

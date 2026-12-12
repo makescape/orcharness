@@ -419,6 +419,7 @@ impl Harness {
         self.save_kernel_state(task);
         match ran {
             Ok(summary) => {
+                self.record_plan_proposal(task, engine.id(), &summary)?;
                 self.record(
                     &task.id,
                     Some(turn),

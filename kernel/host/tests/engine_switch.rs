@@ -247,7 +247,7 @@ impl Setup {
                  echo 'codex broken' >&2; exit 3\n\
                  fi\n\
                  exec '{python}' '{FAKE_CODEX}' FAKE_VERSION={version} FAKE_TURN=tool \
-                 'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' \"$@\"\n",
+                 'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' 'FAKE_PLAN_CASE={root}/plan_decisions' \"$@\"\n",
                 python = python.display(),
                 version = orcharness_kernel_engine_codex::CODEX_VERSION,
                 root = root.display(),
@@ -846,4 +846,77 @@ fn a_model_the_new_engine_refuses_refuses_the_switch() {
     daemon.finished(2);
     assert_eq!(daemon.task()["engine"], "claude");
     assert_eq!(setup.claude_prompts().last().unwrap(), "Without effort");
+}
+
+#[test]
+fn the_daemon_keeps_then_approves_the_latest_plan_exactly_once() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    setup.switch("plan_decisions", true);
+    let daemon = Daemon::start(&setup);
+    assert_eq!(
+        daemon.call("harness_status", Value::Null)["planDecisionProtocol"],
+        1
+    );
+    let mut start = on("codex", "Make a plan for hello.txt");
+    start["repo"] = json!(setup.repo);
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("plan");
+    daemon.call("harness_start", start);
+    daemon.finished(1);
+
+    let plans = daemon.kinds("plan.proposed");
+    assert_eq!(plans.len(), 1);
+    let original = &plans[0]["planId"];
+    let worktree = PathBuf::from(
+        daemon.kinds("task.created")[0]["worktree"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(!worktree.join("hello.txt").exists());
+    let approve = |plan_id: &Value| json!({"taskId":TASK, "planId":plan_id, "decision":"approve", "mode":"auto"});
+    let mut unspecified = approve(original);
+    unspecified.as_object_mut().unwrap().remove("mode");
+    assert!(daemon
+        .try_call("harness_plan_decide", unspecified)
+        .unwrap_err()
+        .contains("explicit Auto"));
+
+    let keep = json!({
+        "taskId": TASK, "planId": original, "decision": "keep_planning", "note": "Check the spelling.",
+    });
+    assert!(daemon.call("harness_plan_decide", keep.clone()).is_null());
+    assert!(daemon.call("harness_plan_decide", keep).is_null());
+    daemon.finished(2);
+    assert!(!worktree.join("hello.txt").exists());
+    assert!(daemon.kinds("turn.started")[1]["consigne"]
+        .as_str()
+        .unwrap()
+        .contains("Check the spelling."));
+    assert!(daemon.kinds("task.mode_changed").is_empty());
+
+    assert!(daemon
+        .try_call("harness_plan_decide", approve(original))
+        .is_err());
+    let plans = daemon.kinds("plan.proposed");
+    assert_eq!(plans.len(), 2);
+    let approval = approve(&plans[1]["planId"]);
+    assert!(daemon
+        .call("harness_plan_decide", approval.clone())
+        .is_null());
+    assert!(daemon.call("harness_plan_decide", approval).is_null());
+    daemon.finished(3);
+    assert_eq!(daemon.kinds("turn.started").len(), 3);
+    assert_eq!(daemon.kinds("turn.queued_by_user").len(), 2);
+    assert_eq!(daemon.kinds("task.mode_changed")[0]["to"], "auto");
+    assert!(daemon.kinds("turn.started")[2]["consigne"]
+        .as_str()
+        .unwrap()
+        .ends_with("Write bonjour to hello.txt."));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("hello.txt")).unwrap(),
+        "bonjour\n"
+    );
+    daemon.close();
 }

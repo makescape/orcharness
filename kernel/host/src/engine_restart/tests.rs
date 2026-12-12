@@ -1037,3 +1037,106 @@ fn a_session_loaded_again_knows_the_runtime_context_before_it_starts() {
     assert_eq!(*calls.lock().unwrap(), ["runtime", "restore"]);
     harness.close_task(task).unwrap();
 }
+
+#[test]
+fn a_claude_model_change_previews_the_cached_prefix_before_the_engine_changes() {
+    use orcharness_kernel_core::engine::{
+        Engine, EngineError, EngineStep, ModelChoice, ToolResult,
+    };
+    use orcharness_kernel_core::Harness;
+    use serde_json::json;
+
+    struct Inspect<'a> {
+        harness: &'a Harness,
+        task: &'a str,
+    }
+
+    impl Engine for Inspect<'_> {
+        fn name(&self) -> &str {
+            "Claude fixture"
+        }
+
+        fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+            let notices: Vec<_> = self
+                .harness
+                .journal()
+                .task_events(self.task)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.kind == "cache.model_change")
+                .collect();
+            if choice.model.as_deref() == Some("m2") {
+                assert_eq!(notices.len(), 1);
+                assert_eq!(
+                    notices[0].payload,
+                    json!({"engine":"claude","fromModel":"m1","toModel":"m2","estimatedUncachedTokens":3100})
+                );
+            } else {
+                assert!(notices.is_empty());
+            }
+            Ok(())
+        }
+
+        fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+            Ok(())
+        }
+
+        fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            Ok(EngineStep::Done)
+        }
+    }
+
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, repo) = picky_harness(dir.path());
+    let mut task = harness.create_task(&repo, "model-preview", "HEAD").unwrap();
+    let id = task.id.clone();
+    let mut engine = Inspect {
+        harness: &harness,
+        task: &id,
+    };
+    let mut models = super::Models {
+        id: "claude",
+        session: None,
+        applied: None,
+    };
+    let choice = |model: &str| {
+        Some(ModelChoice {
+            model: Some(model.into()),
+            ..Default::default()
+        })
+    };
+    models
+        .choose(&harness, &mut task, &mut engine, choice("m1"))
+        .unwrap();
+
+    for (parent, cached, written) in [(None, 2300, 800), (Some("aux"), 4000, 2000)] {
+        harness
+            .record_engine_fact(
+                &id,
+                "claude",
+                "request",
+                json!({
+                    "parent": parent, "model": "m1", "inputTokens": 9000,
+                    "cachedInputTokens": cached, "cacheWriteTokens": written,
+                }),
+            )
+            .unwrap();
+    }
+    let mut same_model = choice("m1").unwrap();
+    same_model.effort = Some("high".into());
+    models
+        .choose(&harness, &mut task, &mut engine, Some(same_model))
+        .unwrap();
+    models
+        .choose(&harness, &mut task, &mut engine, choice("m2"))
+        .unwrap();
+    models
+        .choose(&harness, &mut task, &mut engine, choice("m2"))
+        .unwrap();
+    harness.close_task(task).unwrap();
+}

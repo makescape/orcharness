@@ -159,6 +159,38 @@ pub struct SideQuestionAnswer {
     pub answer: String,
 }
 
+/// The operator's choice for a completed plan proposal.
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ProposedPlanDecision {
+    /// Start a turn to implement the exact proposal in explicitly chosen Auto mode.
+    Approve,
+    /// Start another Plan-mode turn using the operator's remarks.
+    KeepPlanning,
+}
+
+/// `harness_plan_decide`: act on the session's current `plan.proposed` event.
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedPlanDecisionCall {
+    /// The session that proposed the plan.
+    pub task_id: String,
+    /// Opaque identifier from the proposal.
+    pub plan_id: String,
+    /// What the operator chose.
+    pub decision: ProposedPlanDecision,
+    /// Required as `auto` for approval, absent when remaining in Plan mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable, type = "\"auto\" | null"))]
+    pub mode: Option<String>,
+    /// Optional feedback when remaining in Plan mode, up to 4096 bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub note: Option<String>,
+}
+
 /// What became of a steering message.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

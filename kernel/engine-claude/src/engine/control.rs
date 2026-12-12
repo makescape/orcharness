@@ -73,7 +73,7 @@ impl ClaudeEngine {
         check_tools(init, |name| {
             is_ours(&self.config.capabilities, name)
                 || self.question_tool(name)
-                || (self.sdk_kernel_plan() && name == PROPOSE_PLAN_ID)
+                || (self.config.sdk_bridge.is_some() && name == PROPOSE_PLAN_ID)
         })
     }
 
@@ -108,8 +108,13 @@ impl ClaudeEngine {
                 let offered =
                     self.config.capabilities.offers(&name) || (kernel_plan && name == PROPOSE_PLAN);
                 if request["server_name"] != MCP_SERVER || !offered {
+                    let reason = if name == PROPOSE_PLAN && !kernel_plan {
+                        "propose_plan is only available in Plan mode.".to_owned()
+                    } else {
+                        format!("Unknown tool {name}: only {TOOL_NAME} exists.")
+                    };
                     let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
-                        "content": [{ "type": "text", "text": format!("Unknown tool {name}: only {TOOL_NAME} exists.") }],
+                        "content": [{ "type": "text", "text": reason }],
                         "isError": true,
                     } });
                     process

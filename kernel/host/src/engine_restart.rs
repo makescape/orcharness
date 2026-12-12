@@ -269,6 +269,17 @@ impl Models {
         let Some(choice) = named else {
             return self.apply_session(harness, task, engine);
         };
+        if self.id == "claude"
+            && self
+                .applied
+                .as_ref()
+                .and_then(|applied| applied.model.as_deref())
+                != choice.model.as_deref()
+        {
+            harness
+                .note_claude_model_change(&task.id, choice.model.as_deref().unwrap_or("default"))
+                .map_err(|error| error.to_string())?;
+        }
         if let Err(error) = self.apply(engine, &choice) {
             self.refused(harness, task, engine, &choice, &error)?;
             return Err(error);

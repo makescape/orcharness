@@ -1260,6 +1260,23 @@ impl HarnessHost {
         session.send(turn)
     }
 
+    pub(crate) fn decide_plan(
+        &self,
+        call: &orcharness_rpc::session::ProposedPlanDecisionCall,
+        mode: PermissionMode,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let sessions = self.sessions()?;
+        self.refuse_held(&call.task_id)?;
+        self.refuse_prepared(&call.task_id)?;
+        let session = sessions
+            .get(&call.task_id)
+            .ok_or_else(|| format!("task {} unknown in this app window", call.task_id))?;
+        self.refuse_during_update(session.view().engine)?;
+        session.decide_plan(call, mode)
+    }
+
     pub(crate) fn send_keyed(
         &self,
         task_id: &str,

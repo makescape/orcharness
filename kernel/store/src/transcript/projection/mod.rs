@@ -370,6 +370,30 @@ mod tests {
     }
 
     #[test]
+    fn a_model_change_preview_is_a_notice_before_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t8",
+                None,
+                "cache.model_change",
+                json!({"engine": "claude", "fromModel": "m1", "toModel": "m2", "estimatedUncachedTokens": 3100}),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t8").unwrap());
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "cache.model_change".into(),
+                text:
+                    "Changing model to m2 may resend about 3\u{202f}100 tokens without the cache."
+                        .into(),
+            }
+        );
+    }
+
+    #[test]
     fn a_quota_wait_decision_is_a_notice() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

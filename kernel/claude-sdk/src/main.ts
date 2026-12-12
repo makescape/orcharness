@@ -1,7 +1,7 @@
 import { query, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
-import { ASK_USER_QUESTION, createCanUseTool, type PermissionMode } from './permissions'
+import { ASK_USER_QUESTION, createCanUseTool, PLAN_ONLY_MESSAGE, PROPOSE_PLAN, PROPOSE_PLAN_ID, type PermissionMode } from './permissions'
 import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 import { kernelServer } from './kernel'
 
@@ -9,7 +9,7 @@ const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined
 let permissionMode: PermissionMode = 'default'
-let setPlanTool: ((enabled: boolean) => void) | undefined
+let kernelPlan = false
 let serial = 0
 let closing = false
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
@@ -53,19 +53,14 @@ async function initialize() {
   }
   const { kernel, names } = kernelServer(response.result.tools, callTool, text => write(process.stderr, text))
   const kernelTools = new Set(names.map(name => `mcp__kernel__${name}`))
-  const plan = 'propose_plan'
-  const planId = `mcp__kernel__${plan}`
-  const planTool = kernel.instance.registerTool(plan, {
-    description: 'Show the final plan to the user. Call once at the end of a Plan turn, after any AskUserQuestion call.',
+  // Keep the advertised definitions stable across permission modes for the prompt cache.
+  kernel.instance.registerTool(PROPOSE_PLAN, {
+    description: 'Show the final plan to the user. Call once in Plan mode, after any AskUserQuestion call.',
     inputSchema: { plan: z.string().describe('The complete Markdown plan, starting with its title, without a greeting or closing remark.') },
-  }, arguments_ => callTool(plan, arguments_))
-  planTool.disable()
-  setPlanTool = enabled => {
-    // The MCP SDK sends a tool-list notification even when the requested state is already set.
-    if (planTool.enabled === enabled) return
-    if (enabled) { planTool.enable(); kernelTools.add(planId) }
-    else { planTool.disable(); kernelTools.delete(planId) }
-  }
+  }, arguments_ => kernelPlan
+    ? callTool(PROPOSE_PLAN, arguments_)
+    : { isError: true, content: [{ type: 'text', text: PLAN_ONLY_MESSAGE }] })
+  kernelTools.add(PROPOSE_PLAN_ID)
   session = query({ prompt: input, options: {
     pathToClaudeCodeExecutable: args.executable,
     cwd: process.cwd(),
@@ -84,7 +79,7 @@ async function initialize() {
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: createCanUseTool(kernelTools,
-      () => permissionMode, permission => request(() => permission)),
+      () => permissionMode, permission => request(() => permission), () => kernelPlan),
     stderr: text => write(process.stderr, text),
   } })
   const current = session
@@ -114,10 +109,10 @@ async function control(frame: Message) {
       case 'set_model': await session.setModel(z.string().parse(req.model)); result = {}; break
       case 'set_permission_mode': {
         const mode = z.enum(['default', 'plan', 'auto']).parse(req.mode)
-        const kernelPlan = z.boolean().default(false).parse(req.kernelPlan)
+        const planning = z.boolean().default(false).parse(req.kernelPlan)
         await session.setPermissionMode(mode)
         permissionMode = mode
-        setPlanTool?.(kernelPlan)
+        kernelPlan = planning && mode === 'default'
         result = {}
         break
       }

@@ -189,7 +189,7 @@ interrupted this way. Durable workers remain separate tasks with their own contr
 
 A request contains one to four questions, each with two to four options. The client adds the free-text choice.
 Claude question IDs are zero-based index strings. Codex uses its own IDs, with indices substituted if the IDs
-require masking. Codex secret questions receive no answer. The separate Codex web search thread still refuses
+require masking. Codex refuses requests that contain only secret or unsupported questions. The separate Codex web search thread still refuses
 interactive requests. Claude's `AskUserQuestion` is available through the SDK bridge in every permission mode.
 Auxiliary runs, sub-agents and approvers without an interactive question handler dismiss questions.
 
@@ -198,12 +198,29 @@ labels or free text, up to 2,000 characters per string. Each provided key must n
 A single-select takes one string and a multi-select takes one to four. An absent or empty answers map dismisses
 the request. Invalid answers leave the question waiting. An unknown or closed request ID returns an error.
 
-Resolution, timeout, interruption or task closure produces
+Resolution, timeout, interruption, last subscriber disconnect or task closure produces
 `{"type":"questionClosed","taskId":"desk-example","questionId":"question-12"}`. The host uses the card timeout
 and records `question.asked` and `question.answered` or `question.unanswered` with the turn.
+The engine receives an explicit refusal when a question has no answer.
 Questions create no permission card, grant, scope or policy entry. See [streaming](streaming.md#plans) for how
 completed plans reach the transcript.
 
+
+## Plan decisions
+
+`harness_status.planDecisionProtocol` is `1`. A successful Plan-mode turn journals
+`plan.proposed` with `{planId,text,engine,revision}` and sends it as an activity update.
+The opaque ID identifies this session's proposal at its checkpoint revision. Codex and
+Claude use their explicit plan; other engines use their last nonempty response.
+
+When the task is idle, call `harness_plan_decide` with the `taskId` and `planId`.
+Set `decision` to `approve` with `mode:"auto"` to start an execution turn carrying the
+approved plan. Set `decision` to `keep_planning` with an optional `note` (up to 4096 bytes)
+to start a new Plan-mode turn with the feedback. A successful admission returns `null`.
+Approval uses the task's permission ceiling and the ordinary sandbox and tool rules.
+A newer turn, mode change, engine change or checkpoint move invalidates an undecided
+proposal. Repeating the same successful decision returns `null` without starting another
+turn. Submitting a different decision for that proposal returns an error.
 
 ## Turn undo and redo
 

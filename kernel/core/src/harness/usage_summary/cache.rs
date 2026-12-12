@@ -170,6 +170,20 @@ impl CacheWatch {
         kind.starts_with("engine.") || kind.ends_with(".compacted") || RESETS.contains(&kind)
     }
 
+    /// The main Claude conversation's last observed prefix, if a named model would change.
+    pub(in crate::harness) fn claude_model_change(
+        &self,
+        task: &str,
+        to: &str,
+    ) -> Option<(String, u64)> {
+        let session = self.sessions.get(task).map_or("", String::as_str);
+        let previous =
+            self.previous
+                .get(&cache_key(task, session, "engine.claude.request|null"))?;
+        let from = previous.model.as_deref()?;
+        (from != to && previous.cached > 0).then(|| (from.to_owned(), previous.cached))
+    }
+
     fn reset(&mut self, task: &str) {
         let prefix = format!("{task}|");
         self.previous.retain(|key, _| !key.starts_with(&prefix));
@@ -203,7 +217,7 @@ impl CacheWatch {
             "engine.claude.request" => self.sessions.get(task).map_or("", String::as_str),
             _ => "",
         };
-        let key = format!("{task}|{session}|{}", request.conversation);
+        let key = cache_key(task, session, &request.conversation);
         // When the request left, which refreshed the cache: Claude's streamed requests say
         // (`startedAtMs`); the event itself is journaled when the answer is complete.
         let at = event.payload["startedAtMs"].as_i64().unwrap_or(event.ts_ms);
@@ -231,6 +245,10 @@ impl CacheWatch {
             idle_ms: (at - before.at).max(0),
         })
     }
+}
+
+fn cache_key(task: &str, session: &str, conversation: &str) -> String {
+    format!("{task}|{session}|{conversation}")
 }
 
 #[cfg(test)]

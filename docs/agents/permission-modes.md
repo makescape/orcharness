@@ -14,9 +14,10 @@ journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan
 and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent to the engine (`Engine::set_mode`):
 `collaborationMode` on `turn/start` for Codex and `set_permission_mode` for Claude. Codex uses its own Plan mode and
 sends the final plan as a completed plan item. Claude with the SDK bridge uses `KernelPlan` (wire mode `default`);
-Claude Code's own Plan mode expects a plan file and an `ExitPlanMode` call. The bridge offers `propose_plan` alongside
-`run_code` in Plan, with input `{ "plan": "<Markdown>" }`. The Claude SDK Plan prompt is added on every Plan turn,
-including after a mode change. It asks the model to read the relevant code and use one `AskUserQuestion` call for
+Claude Code's own Plan mode expects a plan file and an `ExitPlanMode` call. The bridge advertises `propose_plan` and
+`run_code` with the same tool definitions across modes. It accepts a `propose_plan` call with
+`{ "plan": "<Markdown>" }` only in Plan mode. This keeps the MCP tool definitions stable for the prompt cache.
+The Claude SDK Plan instructions go in the current turn's user message, including after a mode change. It asks the model to read the relevant code and use one `AskUserQuestion` call for
 decisions the repository cannot answer before presenting the plan, with up to four questions and two to four options
 each, recommended option first. The plan records answers as decisions and unanswered choices as assumptions. It has
 no open-questions section. `propose_plan` takes the complete plan starting with its title, without a greeting or

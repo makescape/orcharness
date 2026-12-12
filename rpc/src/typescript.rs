@@ -99,6 +99,8 @@ fn contract() -> String {
     declare::<session::SteerTurn>(&cfg, &mut out);
     declare::<session::SideQuestionCall>(&cfg, &mut out);
     declare::<session::SideQuestionAnswer>(&cfg, &mut out);
+    declare::<session::ProposedPlanDecision>(&cfg, &mut out);
+    declare::<session::ProposedPlanDecisionCall>(&cfg, &mut out);
     declare::<session::SteerStatus>(&cfg, &mut out);
     declare::<session::SteerResult>(&cfg, &mut out);
     declare::<session::SteeringCapabilities>(&cfg, &mut out);

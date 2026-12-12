@@ -2,6 +2,9 @@ import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 
 export const ASK_USER_QUESTION = 'AskUserQuestion'
+export const PROPOSE_PLAN = 'propose_plan'
+export const PROPOSE_PLAN_ID = `mcp__kernel__${PROPOSE_PLAN}`
+export const PLAN_ONLY_MESSAGE = 'propose_plan is only available in Plan mode.'
 
 export type PermissionMode = 'default' | 'plan' | 'auto'
 
@@ -9,12 +12,15 @@ export function createCanUseTool(
   kernelTools: ReadonlySet<string>,
   getMode: () => PermissionMode,
   request: (permission: Record<string, unknown>) => Promise<unknown>,
+  isKernelPlan: () => boolean,
 ): CanUseTool {
   return async (name, input, { toolUseID, signal }) => {
     const question = name === ASK_USER_QUESTION
     if (!question && !kernelTools.has(name))
       return { behavior: 'deny', message: 'Only the host kernel tools are available.' }
     if (signal.aborted) return { behavior: 'deny', message: 'The permission request was cancelled.' }
+    if (name === PROPOSE_PLAN_ID && !isKernelPlan())
+      return { behavior: 'deny', message: PLAN_ONLY_MESSAGE }
     if (question || getMode() === 'auto') {
       const response = z.discriminatedUnion('behavior', [
         z.object({ behavior: z.literal('allow'), toolUseID: z.literal(toolUseID),

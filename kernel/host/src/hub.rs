@@ -120,7 +120,7 @@ fn is_activity(kind: &str) -> bool {
         || kind == "tool.requested"
         || matches!(
             kind,
-            "worker.spawned" | "plan.declared" | "plan.node" | "plan.held"
+            "worker.spawned" | "plan.declared" | "plan.node" | "plan.held" | "plan.proposed"
         )
         || (kind.starts_with("engine.") && kind.ends_with(".usage"))
 }

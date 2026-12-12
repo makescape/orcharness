@@ -28,6 +28,9 @@ pub struct StatusView {
     /// Version of isolated, non-persisted questions, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_question_protocol: Option<u32>,
+    /// Version of checkpoint-bound plan decisions offered to interactive clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_decision_protocol: Option<u32>,
     #[serde(flatten)]
     /// Supported approval decisions and their scopes.
     pub approvals: orcharness_rpc::session::ApprovalCapabilities,

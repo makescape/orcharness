@@ -673,6 +673,42 @@ impl Session {
         self.enqueue(turn, false, Some(identity))
     }
 
+    pub(crate) fn decide_plan(
+        &self,
+        call: &orcharness_rpc::session::ProposedPlanDecisionCall,
+        mode: PermissionMode,
+    ) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+
+        let mut admission = self.admission();
+        let queue = self.queue.as_ref().ok_or("durable queue unavailable")?;
+        // RPC request keys are UTF-8. A separate digest prefix reserves this key for plan decisions.
+        let mut key = Sha256::new();
+        key.update(b"\xfforcharness-plan-decision\0");
+        key.update(format!("{}\0{}", call.task_id, call.plan_id));
+        let identity = crate::attachments::RequestIdentity {
+            key_digest: format!("{:x}", key.finalize()),
+            request_digest: format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(call).map_err(|error| error.to_string())?)
+            ),
+        };
+        if queue.lookup(&call.task_id, &identity)?.is_some() {
+            return Ok(());
+        }
+        let prompt = queue
+            .harness
+            .plan_decision_prompt(&call.task_id, &call.plan_id, mode, call.note.as_deref())
+            .map_err(|error| error.to_string())?;
+        let turn = Turn {
+            consigne: prompt,
+            permission_mode: Some(mode),
+            ..Turn::mail()
+        };
+        self.admit(&mut admission, turn, false, Some(&identity))
+            .map(drop)
+    }
+
     pub(crate) fn deliver(&self) -> Result<(), String> {
         self.enqueue(Turn::mail(), true, None)
     }
