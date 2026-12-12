@@ -187,6 +187,8 @@ impl HarnessHost {
         config.flags = flags.clone();
         config.standby_engines = engines::STANDBY;
         configure_web(&mut config);
+        config.native_session_cleanup =
+            Some(orcharness_kernel_engine_acp::opencode::cleanup_sessions);
         // The user's rules of this machine, besides each project's: the file each agent
         // reads natively for that engine, else orcharness's.
         config.user_rules = orcharness_kernel_core::harness::user_rules_path();

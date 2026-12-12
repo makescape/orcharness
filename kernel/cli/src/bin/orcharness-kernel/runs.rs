@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub fn harness(options: &Options) -> Result<Harness, String> {
     let mut config = HarnessConfig::new(options.data_dir());
     orcharness_kernel_host::configure_web(&mut config);
+    config.native_session_cleanup = Some(orcharness_kernel::acp::opencode::cleanup_sessions);
     config.standby_engines = orcharness_kernel_host::engines::STANDBY;
     config.flags = options.flags()?;
     config.toolchains = options.toolchains.clone();

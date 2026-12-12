@@ -7,7 +7,10 @@ use super::super::{Harness, HarnessError};
 use crate::engine::Engine;
 use orcharness_kernel_store::journal::Event;
 use serde_json::json;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub type NativeSessionCleanup = fn(&Path, &str, &BTreeSet<&str>) -> Result<(), String>;
 
 /// The session a task last ran in on one engine, as the journal names it.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,13 +160,25 @@ impl Harness {
         task_id: &str,
         events: &[Event],
     ) -> Result<(), HarnessError> {
-        let sessions = events
-            .iter()
-            .filter(|e| e.kind.starts_with("engine.") && e.kind.ends_with(".session"));
-        for event in sessions {
+        let mut stored = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let cleanup = self
+            .config
+            .native_session_cleanup
+            .filter(|_| native_resume_barred(events));
+        let sessions = events.iter().filter_map(|event| {
+            let engine = event
+                .kind
+                .strip_prefix("engine.")?
+                .strip_suffix(".session")?;
+            Some((engine, event))
+        });
+        for (engine, event) in sessions {
             let Some(session) = event.payload["sessionId"].as_str() else {
                 continue;
             };
+            if cleanup.is_some() {
+                stored.entry(engine).or_default().insert(session);
+            }
             let caches = event.payload["caches"].as_array().into_iter().flatten();
             for path in caches.filter_map(|p| p.as_str()) {
                 super::super::runtime::delete_session_files(
@@ -172,6 +187,12 @@ impl Harness {
                     PathBuf::from(path),
                     session.to_owned(),
                 )?;
+            }
+        }
+        if let Some(cleanup) = cleanup {
+            for (engine, ids) in stored {
+                cleanup(&self.config.data_dir, engine, &ids)
+                    .map_err(|error| std::io::Error::other(format!("{engine}: {error}")))?;
             }
         }
         Ok(())

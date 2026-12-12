@@ -193,6 +193,8 @@ pub struct HarnessConfig {
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
     pub web_fetch: Option<super::web::Fetch>,
     pub web_search_fallback: Option<super::web::SearchFallback>,
+    /// Removes secret-bearing native sessions from an engine's shared store.
+    pub native_session_cleanup: Option<super::resume::NativeSessionCleanup>,
     /// Engines on standby, absent from this build, as `(id, name)`: a task that ran on
     /// one never reopens ([`super::Harness::refuse_standby`]). Empty: none.
     pub standby_engines: &'static [(&'static str, &'static str)],
@@ -326,6 +328,7 @@ impl HarnessConfig {
             secret_store: None,
             web_fetch: None,
             web_search_fallback: None,
+            native_session_cleanup: None,
             standby_engines: &[],
         }
     }

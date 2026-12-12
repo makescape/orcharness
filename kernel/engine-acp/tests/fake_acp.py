@@ -38,6 +38,7 @@ FAKE_LOAD=1             declares loadSession; `session/load` replays the session
                         session `gone` is refused, as one OpenCode no longer has; with
                         FAKE_LOAD_FAIL_ONCE=1 the first load of the process fails, a later one works
 FAKE_NEW=silent         `session/new` is never answered
+FAKE_SESSION_ID          session identifier reported by `session/new` (default S1)
 FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
 FAKE_BROKEN             a file which, when it exists, makes the agent die at `initialize` (code 4)
@@ -318,7 +319,7 @@ def handle(message):
         servers = params.get("mcpServers", [])
         if servers:
             state["mcp"] = Mcp(servers[0])
-        result = {"sessionId": "S1"}
+        result = {"sessionId": os.environ.get("FAKE_SESSION_ID", "S1")}
         if os.environ.get("FAKE_MODELS") == "1":
             result["modes"] = {"currentModeId": "build", "availableModes": [
                 {"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}]}

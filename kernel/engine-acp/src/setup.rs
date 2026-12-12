@@ -269,7 +269,7 @@ pub fn login_script_text(
 }
 
 /// Runs `command` without stdin, killing it (and its group) after `timeout`.
-fn run(mut command: Command, timeout: Duration) -> io::Result<Output> {
+pub(super) fn run(mut command: Command, timeout: Duration) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -439,6 +439,19 @@ impl AcpConfig {
             return Err(failure(self.agent.name, &output));
         }
         Ok(())
+    }
+
+    /// The sign-in process the SSH terminal launches with the service's environment.
+    pub fn terminal_login_command(&self) -> io::Result<Command> {
+        let setup = self.setup().map_err(io::Error::other)?;
+        let program = self
+            .program
+            .first()
+            .ok_or_else(|| io::Error::other("empty ACP agent program"))?;
+        let mut command = Command::new(program);
+        command.args(setup.auth.login);
+        self.prepare(&mut command, None)?;
+        Ok(command)
     }
 
     /// Writes the script a terminal runs to sign a provider in (`login` of its entry),

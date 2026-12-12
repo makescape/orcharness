@@ -344,6 +344,107 @@ fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
     );
 }
 
+#[test]
+fn closing_a_secret_bearing_opencode_session_erases_its_database_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, acp, _)) = scripted(dir.path(), "FAKE_SESSION_ID=ses_remove") else {
+        return;
+    };
+    let python = orcharness_kernel_python::find_python().unwrap();
+    let program = dir.path().join("opencode-with-sqlite");
+    let commands = dir.path().join("sqlite_commands.py");
+    std::fs::write(
+        &commands,
+        r#"
+import os
+import pathlib
+import sqlite3
+import sys
+
+database = pathlib.Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+if sys.argv[1:] == ["debug", "paths", "db"]:
+    print(database)
+else:
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA secure_delete=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        if sys.argv[1:] == ["session", "delete", "ses_remove", "--standalone"]:
+            db.execute("DELETE FROM session_v2 WHERE id = ?", ("ses_remove",))
+        elif sys.argv[1:] == ["session", "list", "--standalone"]:
+            print(" ".join(row[0] for row in db.execute("SELECT id FROM session_v2")))
+        else:
+            sys.exit(1)
+"#,
+    )
+    .unwrap();
+    executable_fixture::write(
+        &program,
+        format!("#!/bin/sh\ncase \"$1\" in\n  debug|session) exec {python:?} {commands:?} \"$@\" ;;\n  *) exec {acp:?} \"$@\" ;;\nesac\n"),
+        0o755,
+    );
+    let xdg = data.join("acp/opencode/xdg/data");
+    let database = xdg.join("opencode/opencode.db");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA secure_delete=OFF;
+         CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+         CREATE TABLE session_message(
+            session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
+            content TEXT NOT NULL
+         );
+         INSERT INTO session_v2 VALUES ('ses_remove'), ('ses_keep');",
+    )
+    .unwrap();
+    let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    db.execute(
+        "INSERT INTO session_message VALUES ('ses_remove', ?1)",
+        [secret],
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    let has_secret = |file: &Path| {
+        std::fs::read(file)
+            .unwrap_or_default()
+            .windows(secret.len())
+            .any(|bytes| bytes == secret.as_bytes())
+    };
+    assert!(has_secret(&database));
+    assert!(has_secret(&database.with_extension("db-wal")));
+
+    let daemon = Daemon::start(&data, &program);
+    let mut start = turn(&format!("Read this value: {secret}"));
+    start["repo"] = json!(repository(dir.path()));
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("full");
+    daemon.call("harness_start", start);
+    daemon.finished(1);
+    assert_eq!(daemon.kinds("turn.started")[0]["secretInMessage"], true);
+    assert_eq!(
+        daemon.kinds("engine.opencode.session")[0]["sessionId"],
+        "ses_remove"
+    );
+    daemon.call("harness_close", json!({ "taskId": TASK }));
+    let deadline = Instant::now() + WAIT;
+    while has_secret(&database) || has_secret(&database.with_extension("db-wal")) {
+        assert!(
+            Instant::now() < deadline,
+            "the closed session's value still exists on disk"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let listed = Command::new(&program)
+        .args(["session", "list", "--standalone"])
+        .env_clear()
+        .env("XDG_DATA_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).trim(), "ses_keep");
+    assert!(!has_secret(&database.with_extension("db-shm")));
+}
+
 /// A checkpoint restored while the task is open ends the agent's session: the next turn
 /// opens a new one with the recap, and the session from before the restore is never loaded
 /// back, even when the agent names the new one as it did the old (`S1`, the scripted agent).

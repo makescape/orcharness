@@ -121,10 +121,23 @@ mod server {
     pub fn main() {
         // The kernels and engines of the daemon are launched through this very binary.
         orcharness_kernel_sandbox::run_launcher_if_asked();
+        let command = std::env::args().nth(1).unwrap_or_default();
+        if command == "terminal-login" {
+            let outcome = std::env::args_os()
+                .nth(2)
+                .ok_or_else(|| std::io::Error::other("login socket missing"))
+                .and_then(|path| {
+                    orcharness_kernel_host::engine_setup::run_terminal_login(Path::new(&path))
+                });
+            if let Err(error) = outcome {
+                eprintln!("orcharness-kernel-server: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         let root = root();
         let prepared = std::fs::create_dir_all(&root)
             .and_then(|()| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)));
-        let command = std::env::args().nth(1).unwrap_or_default();
         let outcome = prepared
             .map_err(|e| e.to_string())
             .and_then(|()| match command.as_str() {

@@ -6,6 +6,7 @@ mod native;
 mod recap;
 mod reopen;
 
+pub(super) use native::NativeSessionCleanup;
 pub use native::{native_resume_barred, native_session, NativeSession};
 pub(super) use recap::fork_recap;
 pub use recap::{left_behind, recap, renewed_recap, restart_recap, switched_recap};

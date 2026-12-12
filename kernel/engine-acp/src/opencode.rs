@@ -43,6 +43,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod cleanup;
+pub use cleanup::cleanup_sessions;
 /// The version its contract test validated (`tests/opencode.rs`).
 pub const OPENCODE_VERSION: &str = "2.5.1";
 
@@ -247,6 +249,7 @@ pub static CONTRACT: Contract = Contract::new(
         #[cfg(feature = "agy")]
         contract_source!("src/native/turn.rs"),
         contract_source!("src/opencode.rs"),
+        contract_source!("src/opencode/cleanup.rs"),
         contract_source!("src/opencode-read.ts"),
         contract_source!("src/rpc.rs"),
         contract_source!("src/setup.rs"),
