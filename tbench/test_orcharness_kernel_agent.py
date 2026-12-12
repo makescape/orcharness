@@ -841,11 +841,12 @@ class ReviewArm(unittest.TestCase):
             # Main thread total (150) plus the reviewer's request (30); cost of all three requests.
             self.assertEqual((context.n_input_tokens, context.n_output_tokens), (180, 30))
             self.assertAlmostEqual(context.cost_usd, 0.18)
-            # One unpriced reviewer request: the attempt is unpriced, never priced in part.
-            orcharness._request_cost = lambda last: None if last.get("inputTokens") == 30 else 0.1
-            context = types.SimpleNamespace(cost_usd=None)
-            orcharness.populate_context_post_run(context)
-            self.assertIsNone(context.cost_usd)
+            for unpriced_input in (30, 50):
+                with self.subTest(unpriced_input=unpriced_input):
+                    orcharness._request_cost = lambda last: None if last.get("inputTokens") == unpriced_input else 0.1
+                    context = types.SimpleNamespace(cost_usd=None)
+                    orcharness.populate_context_post_run(context)
+                    self.assertIsNone(context.cost_usd)
 
     def test_a_run_without_review_says_so(self):
         with tempfile.TemporaryDirectory() as tmp:

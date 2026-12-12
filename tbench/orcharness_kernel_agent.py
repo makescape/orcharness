@@ -627,12 +627,13 @@ class OrcharnessAgent(BaseInstalledAgent):
         )
         if check.return_code != 0:
             manager = await self._get_system_package_manager(environment)
-            install = {
+            install_commands = {
                 "apt-get": "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3",
                 "dnf": "dnf install -y -q python3",
                 "yum": "yum install -y -q python3",
                 "apk": "apk add --no-cache python3",
-            }.get(manager)
+            }
+            install = install_commands.get(manager) if manager is not None else None
             if install is None:
                 raise RuntimeError("orcharness agent: no Python 3.9+ and no known package manager")
             await self.exec_as_root(environment, command=install)
@@ -914,6 +915,12 @@ exit 0
         )
         return float(input_cost + output_cost)
 
+    @staticmethod
+    def _sum_costs(costs: list[float | None]) -> float | None:
+        if None in costs:
+            return None
+        return sum(cost for cost in costs if cost is not None)
+
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Codex reports the thread total after every request (the last one
         counts) and that request alone (`last`, priced one by one); claude@orcharness is
@@ -986,6 +993,7 @@ exit 0
         metadata["requests"] = len(usages)
         # The reviewer's and the summary's requests, priced and counted like the main ones.
         metadata["auxiliaryRequests"] = len(auxiliary)
+        main_cost = 0.0
         if usages:
             if self.worktree:
                 # Each worker has its own cumulative total. Sum per-request deltas.
@@ -998,15 +1006,17 @@ exit 0
             context.n_output_tokens = total.get("outputTokens")
             metadata["reasoningOutputTokens"] = total.get("reasoningOutputTokens")
             costs = [self._request_cost(u.get("last", {})) for u in usages]
-            if all(c is not None for c in costs):
-                context.cost_usd = sum(costs)
+            main_cost = self._sum_costs(costs)
+            context.cost_usd = main_cost
         if auxiliary:
             for field, key in (("n_input_tokens", "inputTokens"), ("n_cache_tokens", "cachedInputTokens"),
                                ("n_output_tokens", "outputTokens")):
                 spent = sum(last.get(key) or 0 for last in auxiliary)
                 setattr(context, field, (getattr(context, field, None) or 0) + spent)
             costs = [self._request_cost(last) for last in auxiliary]
-            main = getattr(context, "cost_usd", None) if usages else 0.0
+            auxiliary_cost = self._sum_costs(costs)
             # One unpriced request leaves the attempt unpriced, never priced in part.
-            context.cost_usd = main + sum(costs) if main is not None and all(c is not None for c in costs) else None
+            context.cost_usd = (
+                main_cost + auxiliary_cost if main_cost is not None and auxiliary_cost is not None else None
+            )
         context.metadata = metadata
