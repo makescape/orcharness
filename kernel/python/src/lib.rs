@@ -16,7 +16,9 @@ pub use home::{DirectoryGrant, HomeAccess};
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
-pub use state::{Refusal, Restored, Saved, StateStorage, STATE_DIR, STATE_LIMIT};
+pub use state::{
+    Refusal, Restored, Saved, SnapshotExclusions, StateStorage, STATE_DIR, STATE_LIMIT,
+};
 pub use supervisor::{Interrupter, KernelStart, KernelSupervisor};
 
 use crate::supervisor::MAX_RESTARTS;

@@ -335,6 +335,14 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   cannot be created, a full disk, even while writing one value) fails whole, keeps the old snapshot, and is tried
   again at the next. A kernel that dies during a snapshot takes its
   snapshot with it (`lost`).
+- **Deletions** are tracked before serialization. The kernel checks which live names from the preceding snapshot are gone.
+  If the new save fails, only the newly removed record positions and the old payload's SHA-256 are added to
+  `kernel.snapshot`. The journal uses sparse positions or a bitmap. This field carries no names or values and fits
+  within 3 MiB of JSON even for the largest snapshot. Failed saves accumulate removals until a successful save, even
+  when it keeps an identical payload. Reopening checks the payload hash and skips matching removed records before
+  loading them. The old snapshot remains intact and its other variables can still come back. If the kernel cannot
+  report removals or the
+  journal cannot persist them before shutdown, those deletions cannot be guaranteed to survive.
 - **Load**: only the first kernel of a task's supervisor, so at a reopening, and never a background command's or a
   sub-agent's kernel. The harness never unpickles. A header that does not match is refused (`other_task`,
   `python_changed`, `mode_changed`), a payload whose hash differs is refused (`damaged`) without being given to the
@@ -354,7 +362,7 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   (`secret_values::find_bytes`), in the snapshot's bytes, and keeps none that holds one, removing the old one too
   (`error: secrets`). A value kept on disk could come back after its file changed, past the masking of known values.
 - **Dropped on purpose**: a change of mode across the sandbox, a restored checkpoint, a rebase and a kernel that died
-  (crash, cap) remove the snapshot, as does an emptied namespace: the snapshot always mirrors the live kernel. Deleting
+  (crash, cap) remove the snapshot, as does a successful save of an emptied namespace. Deleting
   the task and a factory reset remove `kernel-state/`.
 - **Limits**: a process with the user's rights can rewrite header and payload together, and the loaded code then runs
   in the kernel's sandbox; a MAC key kept beside the file would not stop it. A library upgraded in the machine's

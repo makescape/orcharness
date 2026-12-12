@@ -213,6 +213,17 @@ impl Harness {
         task.taint = crate::harness::taint::Taint::journaled(events);
         if !task.taint.sources().is_empty() {
             task.kernel.discard_state();
+        } else {
+            let exclusions = events
+                .iter()
+                .rev()
+                .filter(|event| event.kind == "kernel.snapshot")
+                .take_while(|event| !event.payload["error"].is_null())
+                .filter_map(|event| {
+                    serde_json::from_value(event.payload["exclusions"].clone()).ok()
+                })
+                .collect();
+            task.kernel.recover_snapshot_exclusions(exclusions);
         }
         // Its budget and what it spent go on from where they were.
         task.spend = crate::harness::budget::Spend::journaled(events);
@@ -1990,6 +2001,114 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_deleted_variable_stays_deleted_after_failed_turn_and_close_saves() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let id = "state-delete";
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        turn(&harness, &mut task, "x = 41\ny = 42");
+        let snapshot = snapshot_of(dir.path(), id);
+        let before = std::fs::read(&snapshot).unwrap();
+        let scratch = task.kernel.config.scratch_dir.clone();
+        std::fs::create_dir(scratch.join(".orcharness-snapshot")).unwrap();
+        turn(&harness, &mut task, "del x");
+        harness.close_task(task).unwrap();
+        let events = harness.journal().task_events(id).unwrap();
+        let saves: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "kernel.snapshot")
+            .map(|event| &event.payload)
+            .collect();
+        assert_eq!(saves.len(), 3);
+        assert_eq!(saves[0]["saved"], json!(["x", "y"]));
+        assert_eq!(saves[1]["error"], "failed");
+        assert!(saves[1]["exclusions"].is_object());
+        assert_eq!(saves[2]["error"], "failed");
+        assert!(saves[2]["exclusions"].is_null());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task(id).unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "('x' in globals(), y)", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "(False, 42)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_host_saves_accumulate_removals_until_a_new_snapshot() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let id = "state-delete-two";
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        turn(&harness, &mut task, "x = 41\ny = 42\nz = 43");
+        let snapshot = snapshot_of(dir.path(), id);
+        let before = std::fs::read(&snapshot).unwrap();
+        let part = snapshot.with_file_name("snapshot.part");
+        std::fs::create_dir(&part).unwrap();
+        // The kernel writes two candidates, but the host keeps the original.
+        turn(&harness, &mut task, "del x");
+        turn(&harness, &mut task, "del y");
+        harness.close_task(task).unwrap();
+        let events = harness.journal().task_events(id).unwrap();
+        let failures: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "kernel.snapshot" && event.payload["error"] == "failed")
+            .map(|event| &event.payload)
+            .collect();
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures[0]["saved"], json!(["y", "z"]));
+        assert_eq!(failures[1]["saved"], json!(["z"]));
+        assert!(failures[0]["exclusions"].is_object());
+        assert!(failures[1]["exclusions"].is_object());
+        assert!(failures[2]["exclusions"].is_null());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task(id).unwrap().task;
+        let (output, _) = harness
+            .run_code(
+                &mut task,
+                "t-1",
+                "('x' in globals(), 'y' in globals(), z)",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(output["value"], "(False, False, 43)");
+
+        // Recreate the original payload to exercise reuse of the same hash.
+        std::fs::remove_dir(part).unwrap();
+        turn(&harness, &mut task, "del z\nx = 41\ny = 42\nz = 43");
+        harness.close_task(task).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task(id).unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "(x, y, z)", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "(41, 42, 43)");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_blocked_restore_file_leaves_the_snapshot_available_for_a_later_reopen() {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
             || orcharness_kernel_python::find_python().is_none()
@@ -2079,19 +2198,20 @@ mod tests {
         let repo = repo(dir.path());
         let harness = open_timed(dir.path(), std::time::Duration::from_secs(2));
         let mut task = harness.create_task(&repo, "slow-1", "HEAD").unwrap();
-        turn(&harness, &mut task, "x = 41");
+        turn(&harness, &mut task, "x = 41\ndiscarded = 17");
         let snapshot = snapshot_of(dir.path(), "slow-1");
         let before = std::fs::read(&snapshot).unwrap();
         // Pickling it takes 6 s, whatever interrupts it.
         turn(
             &harness,
             &mut task,
-            "import time\nclass Slow:\n    def __reduce__(self):\n        end = time.monotonic() + 6\n        \
+            "del discarded\nimport time\nclass Slow:\n    def __reduce__(self):\n        end = time.monotonic() + 6\n        \
              while time.monotonic() < end:\n            try:\n                time.sleep(end - time.monotonic())\n            \
              except KeyboardInterrupt:\n                pass\n        return (int, ())\nslow = Slow()",
         );
         let events = harness.journal().task_events("slow-1").unwrap();
         assert_eq!(last(&events, "kernel.snapshot")["error"], "timed_out");
+        assert!(last(&events, "kernel.snapshot")["exclusions"].is_object());
         assert_eq!(std::fs::read(&snapshot).unwrap(), before);
         // The snapshot ends in the kernel, then the next cell runs in it.
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -2110,8 +2230,23 @@ mod tests {
         let events = harness.journal().task_events("slow-1").unwrap();
         let again = last(&events, "kernel.snapshot");
         assert_eq!(again["error"], "timed_out");
+        assert!(again["exclusions"].is_null());
         assert!(again["durationMs"].as_u64().unwrap() < 1000, "{again}");
         assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task("slow-1").unwrap().task;
+        let (output, _) = harness
+            .run_code(
+                &mut task,
+                "t-1",
+                "(x, 'discarded' in globals())",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(output["value"], "(41, False)");
     }
 
     /// A restore that takes longer than a cell may kills that new kernel: a clean one

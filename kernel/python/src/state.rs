@@ -26,6 +26,11 @@ pub const STATE_LIMIT: u64 = 64 * 1024 * 1024;
 pub const STATE_DIR: &str = "kernel-state";
 /// Maximum total bytes reserved to persistent snapshots and their staging files.
 pub const STATE_STORAGE_LIMIT: u64 = 1024 * 1024 * 1024;
+// A record holds at least a kind byte, a u16 name length, a nonempty
+// name and a u64 value length. A bitmap of every possible record fits
+// in 683 KiB, even for an older snapshot with more than 500 names.
+const RECORD_LIMIT: usize = STATE_LIMIT as usize / 12;
+const BITMAP_LIMIT: usize = RECORD_LIMIT.div_ceil(8);
 const HEADER_LIMIT: u64 = 256 * 1024;
 const FORMAT: u32 = 1;
 const SNAPSHOT: &str = "snapshot";
@@ -102,6 +107,126 @@ pub struct Saved {
     /// snapshot kept), `lost` (the kernel died).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
+    /// Old records removed while a new snapshot could not be kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<SnapshotExclusions>,
+}
+
+/// Positions in a particular durable snapshot, with no names or Python values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotExclusions {
+    // Numeric fields keep journal secret redaction from rewriting the bitmap
+    // or digest if their encoded text happens to match a known secret.
+    sha256: [u8; 32],
+    removed: RemovedRecords,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RemovedRecords {
+    Bits(Vec<u8>),
+    Positions(Vec<u32>),
+}
+
+impl RemovedRecords {
+    fn new(bits: &[u8]) -> Self {
+        let count = bits
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum::<usize>();
+        if count <= bits.len() / 2 {
+            Self::Positions(
+                bits.iter()
+                    .enumerate()
+                    .filter(|&(_, byte)| *byte != 0)
+                    .flat_map(|(offset, byte)| {
+                        (0..8)
+                            .filter(move |bit| byte & (1 << bit) != 0)
+                            .map(move |bit| (offset * 8 + bit) as u32)
+                    })
+                    .collect(),
+            )
+        } else {
+            Self::Bits(bits.to_vec())
+        }
+    }
+
+    fn apply(self, target: &mut Vec<u8>) {
+        match self {
+            Self::Bits(bits) if bits.len() <= BITMAP_LIMIT => {
+                target.resize(target.len().max(bits.len()), 0);
+                for (target, bits) in target.iter_mut().zip(bits) {
+                    *target |= bits;
+                }
+            }
+            Self::Positions(positions) if positions.len() <= BITMAP_LIMIT / 2 => {
+                for index in positions {
+                    let index = index as usize;
+                    if index < RECORD_LIMIT {
+                        target.resize(target.len().max(index / 8 + 1), 0);
+                        target[index / 8] |= 1 << (index % 8);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PreviousSnapshot {
+    sha256: String,
+    digest: [u8; 32],
+    excluded: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl PreviousSnapshot {
+    fn new(sha256: String) -> Option<Self> {
+        let digest = decode_hex(&sha256, 32)?.try_into().ok()?;
+        Some(Self {
+            sha256,
+            digest,
+            excluded: Vec::new(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn remove(&mut self, hex: &str) {
+        let Some(bits) = decode_hex(hex, BITMAP_LIMIT) else {
+            return;
+        };
+        self.excluded.resize(self.excluded.len().max(bits.len()), 0);
+        for (index, bits) in bits.into_iter().enumerate() {
+            let new = bits & !self.excluded[index];
+            if new != 0 {
+                self.excluded[index] |= new;
+                self.pending.resize(self.pending.len().max(index + 1), 0);
+                self.pending[index] |= new;
+            }
+        }
+    }
+
+    fn exclusions(&self) -> Option<SnapshotExclusions> {
+        (!self.pending.is_empty()).then(|| SnapshotExclusions {
+            sha256: self.digest,
+            removed: RemovedRecords::new(&self.pending),
+        })
+    }
+}
+
+fn decode_hex(hex: &str, limit: usize) -> Option<Vec<u8>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() > limit {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|[high, low]| {
+            let high = char::from(*high).to_digit(16)?;
+            let low = char::from(*low).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
 }
 
 /// Why a snapshot did not come back.
@@ -264,6 +389,9 @@ pub(crate) struct KernelState {
     pub(crate) dirty: bool,
     /// A failed filesystem operation left earlier variables recoverable on another opening.
     pub(crate) unavailable: bool,
+    previous: Option<PreviousSnapshot>,
+    /// Journaled deltas to use once the reopened file's identity is checked.
+    pub(crate) recovered_exclusions: Vec<SnapshotExclusions>,
 }
 
 impl KernelState {
@@ -273,6 +401,8 @@ impl KernelState {
             restore: true,
             dirty: false,
             unavailable: false,
+            previous: None,
+            recovered_exclusions: Vec::new(),
         }
     }
 
@@ -280,8 +410,16 @@ impl KernelState {
     pub(crate) fn discard(&mut self) -> bool {
         self.restore = false;
         self.unavailable = false;
+        self.previous = None;
+        self.recovered_exclusions.clear();
         remove(&self.dir.join(PART));
         remove(&self.dir.join(SNAPSHOT))
+    }
+
+    pub(crate) fn confirm_exclusions(&mut self) {
+        if let Some(previous) = &mut self.previous {
+            previous.pending.clear();
+        }
     }
 
     /// Takes a snapshot of `kernel`, alive and between cells. `holds_secret` says
@@ -303,9 +441,19 @@ impl KernelState {
             path: exchange.to_string_lossy().into_owned(),
             limit: STATE_LIMIT,
             budget_ms: config.exec_timeout.as_millis() as u64,
+            previous_sha256: self
+                .previous
+                .as_ref()
+                .map(|previous| previous.sha256.clone()),
         });
         let answer = match asked {
-            Ok(()) => kernel.state_answer(id, config.exec_timeout, config.interrupt_grace),
+            Ok(()) => {
+                kernel.state_answer(id, config.exec_timeout, config.interrupt_grace, |bits| {
+                    if let Some(previous) = &mut self.previous {
+                        previous.remove(&bits);
+                    }
+                })
+            }
             Err(_) => Answer::Dead,
         };
         let mut saved = Saved {
@@ -315,6 +463,7 @@ impl KernelState {
             bytes: 0,
             duration_ms: 0,
             error: None,
+            exclusions: None,
         };
         match answer {
             Answer::Frame(FromKernel::Saved {
@@ -344,7 +493,12 @@ impl KernelState {
                     self.keep(&exchange, &header, holds_secret)
                 };
                 match kept {
-                    Ok(()) => self.dirty = false,
+                    Ok(()) => {
+                        self.dirty = false;
+                        if !saved.saved.is_empty() || !saved.skipped.is_empty() {
+                            self.previous = PreviousSnapshot::new(header.sha256);
+                        }
+                    }
                     Err(Keep::Secret) => {
                         self.discard();
                         saved.error = Some("secrets");
@@ -363,6 +517,12 @@ impl KernelState {
                 self.discard();
                 saved.error = Some("lost");
             }
+        }
+        if saved.error.is_some() {
+            saved.exclusions = self
+                .previous
+                .as_ref()
+                .and_then(PreviousSnapshot::exclusions);
         }
         remove(&exchange);
         saved.duration_ms = started.elapsed().as_millis() as u64;
@@ -492,6 +652,14 @@ impl KernelState {
             }
             Err(_) => return Some(self.unavailable()),
         };
+        let Some(mut previous) = PreviousSnapshot::new(header.sha256.clone()) else {
+            return Some(self.refuse(Refusal::Damaged));
+        };
+        for excluded in self.recovered_exclusions.drain(..) {
+            if excluded.sha256 == previous.digest {
+                excluded.removed.apply(&mut previous.excluded);
+            }
+        }
         let exchange = config.scratch_dir.join(RESTORE_EXCHANGE);
         remove(&exchange);
         let written = orcharness_kernel_platform::private_file(
@@ -510,11 +678,12 @@ impl KernelState {
             path: exchange.to_string_lossy().into_owned(),
             sha256: header.sha256.clone(),
             limit: STATE_LIMIT,
+            excluded: previous.excluded.clone(),
         });
         // No interrupt: a restore cut halfway would leave half a namespace. It may take
         // as long as a cell; past that, this new kernel is killed.
         let answer = match asked {
-            Ok(()) => kernel.state_answer(id, config.exec_timeout, Duration::ZERO),
+            Ok(()) => kernel.state_answer(id, config.exec_timeout, Duration::ZERO, |_| {}),
             Err(_) => Answer::Dead,
         };
         remove(&exchange);
@@ -525,6 +694,7 @@ impl KernelState {
                 refused: false,
                 ..
             }) => {
+                self.previous = Some(previous);
                 let mut missing = header.skipped;
                 missing.extend(valid_skips(failed));
                 Some(Restored {
@@ -622,7 +792,13 @@ enum Answer {
 
 impl Kernel {
     /// The answer `id` to a snapshot or a restore; a dead kernel is killed (reaped).
-    fn state_answer(&mut self, id: u64, timeout: Duration, grace: Duration) -> Answer {
+    fn state_answer(
+        &mut self,
+        id: u64,
+        timeout: Duration,
+        grace: Duration,
+        removed: impl FnMut(String),
+    ) -> Answer {
         let writer = std::sync::Arc::clone(&self.writer);
         let interrupt = || {
             if let Ok(mut writer) = writer.lock() {
@@ -649,6 +825,7 @@ impl Kernel {
                 })
                 .is_ok()
             },
+            removed,
         );
         if matches!(answer, Answer::Dead) {
             self.kill();
@@ -666,15 +843,23 @@ fn next_answer(
     grace: Duration,
     interrupt: impl Fn(),
     refuse_call: impl Fn(u64) -> bool,
+    mut removed: impl FnMut(String),
 ) -> Answer {
     let mut deadline = Instant::now() + timeout;
     let mut interrupted = false;
+    let mut saw_removed = false;
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
         match receive(wait) {
             Ok(Event::Frame(
                 answer @ (FromKernel::Saved { id: got, .. } | FromKernel::Restored { id: got, .. }),
             )) if got == id => return Answer::Frame(answer),
+            Ok(Event::Frame(FromKernel::SnapshotRemoved { id: got, bits }))
+                if got == id && !saw_removed =>
+            {
+                saw_removed = true;
+                removed(bits);
+            }
             Ok(Event::Frame(FromKernel::HostCall { id: call, .. })) => {
                 if !refuse_call(call) {
                     return Answer::Dead;
@@ -848,7 +1033,8 @@ mod tests {
                 wait,
                 wait,
                 || {},
-                |_| true
+                |_| true,
+                |_| {}
             ),
             Answer::Frame(FromKernel::Saved { id: 7, .. })
         ));
@@ -868,7 +1054,8 @@ mod tests {
                 wait,
                 wait,
                 || {},
-                |_| true
+                |_| true,
+                |_| {}
             ),
             Answer::Dead
         ));
@@ -882,7 +1069,8 @@ mod tests {
                 short,
                 short,
                 || interrupts.set(interrupts.get() + 1),
-                |_| true
+                |_| true,
+                |_| {}
             ),
             Answer::TimedOut
         ));
@@ -913,6 +1101,7 @@ mod tests {
                     refused.set(Some(call));
                     true
                 },
+                |_| {},
             ),
             Answer::Dead
         ));

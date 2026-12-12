@@ -1,6 +1,6 @@
 //! Starts the kernel on first use and restarts it within a bounded budget.
 
-use crate::state::{KernelState, Restored, Saved};
+use crate::state::{KernelState, Restored, Saved, SnapshotExclusions};
 use crate::{
     Breach, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
     LimitsReport,
@@ -100,6 +100,21 @@ impl KernelSupervisor {
                 None
             }
             None => None,
+        }
+    }
+
+    /// Marks the exclusions reported by the last save as durably journaled.
+    pub fn confirm_snapshot_exclusions(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.confirm_exclusions();
+        }
+    }
+
+    /// Restores exclusions from failed saves after the last successful save.
+    /// They apply only to the same validated snapshot.
+    pub fn recover_snapshot_exclusions(&mut self, exclusions: Vec<SnapshotExclusions>) {
+        if let Some(state) = &mut self.state {
+            state.recovered_exclusions = exclusions;
         }
     }
 

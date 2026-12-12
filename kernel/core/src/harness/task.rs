@@ -1884,13 +1884,19 @@ impl Harness {
         // known values are looked for in the snapshot itself, in every form.
         let values = task.secrets.values();
         let holds_secret = |bytes: &[u8]| !values.find_bytes(bytes).is_empty();
-        if let Some(saved) = task.kernel.save_state(task.turn, &holds_secret) {
-            let _ = self.record(
+        let Some(saved) = task.kernel.save_state(task.turn, &holds_secret) else {
+            return;
+        };
+        if self
+            .record(
                 &task.id,
                 Some(task.turn),
                 "kernel.snapshot",
                 serde_json::to_value(saved).unwrap_or(Value::Null),
-            );
+            )
+            .is_ok()
+        {
+            task.kernel.confirm_snapshot_exclusions();
         }
     }
 

@@ -1825,6 +1825,29 @@ SIZED_ITEMS = 10000
 # The namespace of the last snapshot that went past the harness's time: not tried again
 # until a name is bound to another object.
 _slow_snapshot = None
+# The host tells us which candidate is durable. Keep its exact record order
+# even if later attempts failed after producing a file.
+_checkpoint_names = (None, ())
+_candidate_names = (None, ())
+
+
+def _report_removed(message, namespace):
+    global _checkpoint_names
+    previous = message.get("previous_sha256")
+    if previous is None:
+        return
+    if previous == _candidate_names[0]:
+        _checkpoint_names = _candidate_names
+    digest, names = _checkpoint_names
+    if previous != digest:
+        return
+    removed = bytearray((len(names) + 7) // 8)
+    for index, name in enumerate(names):
+        if name is not None and name not in namespace:
+            removed[index // 8] |= 1 << (index % 8)
+    removed = removed.rstrip(b"\0")
+    if removed:
+        send({"type": "snapshot_removed", "id": message["id"], "bits": removed.hex()})
 
 
 def _own_size(value):
@@ -1874,7 +1897,7 @@ def _size_hint(value):
 
 
 def _snapshot(message, namespace):
-    global _slow_snapshot
+    global _slow_snapshot, _candidate_names
     # `tools` is the kernel's own unless a cell bound the name to something else.
     names = [(name, value) for name, value in list(namespace.items())
              if _state_name(name) and not isinstance(value, McpCatalog)]
@@ -1948,9 +1971,11 @@ def _snapshot(message, namespace):
     budget = message.get("budget_ms")
     if budget is None or time.monotonic() - started <= int(budget) / 1000:
         _slow_snapshot = None
+    sha256 = digest.hexdigest()
+    _candidate_names = (sha256, tuple(saved))
     saved, skipped = _state_summary(saved, skipped)
     return {"saved": saved, "skipped": skipped,
-            "bytes": out.used, "sha256": digest.hexdigest()}
+            "bytes": out.used, "sha256": sha256}
 
 
 def _records(data):
@@ -1978,6 +2003,7 @@ def _records(data):
 
 
 def _restore(message, namespace):
+    global _checkpoint_names
     limit = int(message["limit"])
     path = message["path"]
     # Read once, then hashed and loaded from memory: what is checked is what is loaded.
@@ -1991,17 +2017,23 @@ def _restore(message, namespace):
     if len(data) > limit or hashlib.sha256(data).hexdigest() != message["sha256"]:
         return {"refused": True}
     restored, failed = {}, []
-    for module, name, blob in _records(data):
-        if not _state_name(name):
+    records = _records(data)
+    excluded = bytes(message.get("excluded", ()))
+    names = [None] * len(records)
+    for index, (module, name, blob) in enumerate(records):
+        if (index // 8 < len(excluded) and excluded[index // 8] & (1 << (index % 8))
+                or not _state_name(name)):
             continue
         try:
             if module:
                 restored[name] = importlib.import_module(str(blob, "utf-8"))
             else:
                 restored[name] = pickle.loads(blob)
+            names[index] = name
         except (Exception, SystemExit):
             failed.append({"name": name, "reason": "load_failed"})
     namespace.update(restored)
+    _checkpoint_names = (message["sha256"], tuple(names))
     names, failures = _state_summary(restored, failed)
     return {"restored": names, "failed": failures}
 
@@ -2015,6 +2047,8 @@ def _state_operation(message, namespace):
             # `truncated`: what a `__reduce__` prints goes nowhere.
             _state.update(exec_id=message["id"], interrupt=None, output_bytes=0, truncated=True)
         try:
+            if snapshot:
+                _report_removed(message, namespace)
             reply.update((_snapshot if snapshot else _restore)(message, namespace))
         finally:
             with _state_lock:
