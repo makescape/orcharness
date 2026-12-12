@@ -52,9 +52,9 @@ from every file of /logs/agent.
 Claude Code is installed in the task container exactly as Harbor's own
 `claude-code` agent installs it (`claude_install_command`, the official
 bootstrap script, npm on Alpine), at `claude_version` when given. No Codex
-binary and no login file is uploaded. Authentication follows that same agent,
-from the operator's environment (or `--ae`), one credential kind per run
-(`claude_auth_kind`):
+binary and no login file is uploaded. Never pass credentials with `--ae`.
+Harbor adds them to trial commands. Set one credential kind per run in the
+operator's environment (`claude_auth_kind`).
 
 - `api-key`: `ANTHROPIC_API_KEY` (or the variable named by `api_key_env`), an
   Anthropic Console key; orcharness reads it with `--claude-api-key-file`.
@@ -230,8 +230,8 @@ def claude_version_of(output: str) -> str | None:
 
 
 def api_key_env(name: str, get_env) -> dict[str, str]:
-    """The API key under its own name, as the operator's environment (or Harbor's `--ae`) gives
-    it, for the trial's secret file. Refuses an OAuth token."""
+    """Read the named API key from the operator's environment for the trial's
+    secret file. Refuse an OAuth token."""
     if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name or "") or name == OAUTH_ENV:
         raise RuntimeError(f"orcharness agent: api_key_env must name an API key variable, not {name!r}")
     value = (get_env(name) or "").strip()
