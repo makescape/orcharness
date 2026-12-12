@@ -325,6 +325,10 @@ export type AgentCapabilities = {
  */
 codexChecklistProtocol: number,
 /**
+ * The version of journal events identifying the model that answered a turn.
+ */
+modelRanProtocol: number,
+/**
  * The version of `harness_interrupt_agent` this host speaks.
  */
 agentInterruptProtocol: number, };

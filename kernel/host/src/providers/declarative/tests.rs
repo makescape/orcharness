@@ -659,11 +659,15 @@ fn contract_a_turn_with_a_tool_call_against_the_mock() {
         }
     }
     assert_eq!(said, "done");
-    assert!(
-        kinds.iter().all(|kind| kind == "openai-compatible.usage"),
-        "{kinds:?}"
+    assert_eq!(
+        kinds,
+        [
+            "openai-compatible.usage",
+            "openai-compatible.response_usage",
+            "openai-compatible.usage",
+            "openai-compatible.response_usage",
+        ]
     );
-    assert_eq!(kinds.len(), 2);
     let second = seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(second.body["messages"][3]["tool_call_id"], "call-1");
 }

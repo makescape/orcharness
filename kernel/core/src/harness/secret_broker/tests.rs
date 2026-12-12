@@ -1359,8 +1359,7 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
             .collect();
         out.push(json!({
             "grep": caps.grep, "mcp": caps.mcp, "agents": caps.agents, "workers": caps.workers,
-            // Matrix guidance is an intentional addition independent of the
-            // secrets flag; compare the remaining historical contract.
+            // The fixture includes the orchestration guidance verbatim.
             "instructions": historical(&caps.instructions())
                 .replace(crate::engine::MCP_INSTRUCTIONS, MCP_HISTORICAL),
             "toolDescription": caps.tool_description().replace(MCP_HELPERS, MCP_HISTORICAL_HELPERS),
