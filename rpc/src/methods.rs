@@ -291,6 +291,7 @@ mod tests {
             "harness_goal_set",
             "harness_goal_control",
             "harness_plan_control",
+            "harness_mission_decide",
             "harness_answer",
             "harness_project_rule_revoke",
             "harness_answer_question",

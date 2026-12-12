@@ -1,5 +1,16 @@
 //! Operator-reviewed revisions. No backend currently proves that a mission's engine,
 //! kernel and commands all stopped, including after a supervisor crash.
+mod budget;
+mod evidence;
+mod execution;
+pub use budget::MissionAmounts;
+pub use evidence::{
+    MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof, MissionVerification,
+};
+pub use execution::{
+    MissionAttempt, MissionCandidate, MissionContinuation, MissionExecutor, MissionReport,
+};
+
 use super::plan::{self, PlanNode};
 use super::workers::{self, Refusal, WorkerState};
 use super::{Harness, HarnessError, Task};
@@ -11,21 +22,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-const EVENT_KINDS: &[&str] = &["mission.revision_proposed", "mission.operator_decided"];
+const EVENT_KINDS: &[&str] = &[
+    "mission.revision_proposed",
+    "mission.operator_decided",
+    execution::STATE_EVENT,
+];
 const STOP_UNAVAILABLE: &str =
     "No engine and sandbox combination proves that every process stops after a supervisor failure.";
 const MAX_NODES: usize = 8;
 const MAX_PROMPT: usize = 12 * 1024;
 const MAX_NOTE: usize = 6 * 1024;
 const DAY: u64 = 24 * 60 * 60;
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Envelope {
-    tokens: u64,
-    micro_dollars: u64,
-    active_seconds: u64,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,18 +44,24 @@ struct Proposal {
     deadline_secs: u64,
     #[serde(default)]
     unattended: bool,
-    budget: Envelope,
+    #[serde(default)]
+    final_checks: Vec<String>,
+    budget: MissionAmounts,
 }
 
 const fn one_day() -> u64 {
     DAY
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Action {
     Approve,
     Reject,
+    Pause,
+    Resume,
+    Answer,
+    Stop,
     Cancel,
 }
 
@@ -59,6 +72,16 @@ pub struct OperatorDecision {
     idempotency_key: String,
     revision: String,
     action: Action,
+    question_id: Option<String>,
+    answer: Option<String>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(i64::MAX)
 }
 
 fn sha(value: &Value) -> String {
@@ -73,6 +96,24 @@ fn valid_scope(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
+}
+
+fn valid_checks(checks: &[String]) -> bool {
+    checks.len() <= 16
+        && checks.iter().all(|id| valid_label(id, 64))
+        && checks
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == checks.len()
+}
+
+fn valid_label(value: &str, limit: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= limit
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
 fn checked_tasks(entries: Vec<Map<String, Value>>, max_nodes: usize) -> Result<Vec<Value>, String> {
@@ -102,6 +143,15 @@ fn checked_tasks(entries: Vec<Map<String, Value>>, max_nodes: usize) -> Result<V
         {
             return Err("touches contains too many paths or a non-normalized path".into());
         }
+        let checks = entry
+            .remove("checks")
+            .map(serde_json::from_value::<Vec<String>>)
+            .transpose()
+            .map_err(|_| "checks must contain approved identifiers")?
+            .unwrap_or_default();
+        if !valid_checks(&checks) {
+            return Err("mission checks must name distinct approved identifiers".into());
+        }
         let max_attempts = match entry.remove("max_attempts") {
             None => 2,
             Some(value) => value
@@ -110,16 +160,17 @@ fn checked_tasks(entries: Vec<Map<String, Value>>, max_nodes: usize) -> Result<V
                 .ok_or("a model may propose 1 to 3 attempts")?,
         };
         nodes.push(serde_json::from_value(Value::Object(entry)).map_err(|e| e.to_string())?);
-        extras.push((done_when, touches, max_attempts));
+        extras.push((done_when, touches, checks, max_attempts));
     }
     let nodes = plan::graph::check(nodes, max_nodes)?;
     Ok(nodes
         .into_iter()
         .zip(extras)
-        .map(|(node, (done_when, touches, max_attempts))| {
+        .map(|(node, (done_when, touches, checks, max_attempts))| {
             let mut value = serde_json::to_value(node).expect("plan node is serializable");
             value["done_when"] = json!(done_when);
             value["max_attempts"] = json!(max_attempts);
+            value["checks"] = json!(checks);
             if let Some(paths) = touches {
                 value["touches"] = json!(paths);
             }
@@ -141,9 +192,17 @@ fn project(events: &[Event]) -> Value {
             "mission.operator_decided" if view["revision"] == event.payload["revision"] => {
                 view["state"] = event.payload["state"].clone();
                 view["lastDecision"] = event.payload.clone();
+                if let Some(run) = event.payload.get("execution") {
+                    view["execution"] = run.clone();
+                    view["executionAvailable"] = json!(true);
+                }
                 if let Some(reason) = event.payload.get("reason") {
                     view["reason"] = reason.clone();
                 }
+            }
+            execution::STATE_EVENT if view["revision"] == event.payload["revision"] => {
+                view["execution"] = event.payload.clone();
+                view["state"] = event.payload["state"].clone();
             }
             _ => {}
         }
@@ -152,7 +211,22 @@ fn project(events: &[Event]) -> Value {
 }
 
 fn opened(view: &Value) -> bool {
-    matches!(view["state"].as_str(), Some("awaiting_approval" | "held"))
+    matches!(
+        view["state"].as_str(),
+        Some(
+            "awaiting_approval"
+                | "held"
+                | "running"
+                | "paused"
+                | "stopping"
+                | "stopped"
+                | "budget_held"
+                | "cancelling"
+        )
+    ) || view["execution"].as_object().is_some_and(|_| {
+        serde_json::from_value::<execution::Run>(view["execution"].clone())
+            .map_or(true, |run| run.unconfirmed_stop())
+    })
 }
 
 impl Harness {
@@ -184,12 +258,7 @@ impl Harness {
         }
         let input: Proposal = serde_json::from_value(input.clone())
             .map_err(|error| Refusal::Model(format!("invalid mission proposal: {error}")))?;
-        if input.note.len() > MAX_NOTE
-            || input.deadline_secs == 0
-            || input.budget.tokens == 0
-            || input.budget.micro_dollars == 0
-            || input.budget.active_seconds == 0
-        {
+        if input.note.len() > MAX_NOTE || input.deadline_secs == 0 || !input.budget.all_positive() {
             return Err(reject(
                 "mission note is too long or a budget or deadline is zero",
             ));
@@ -220,9 +289,14 @@ impl Harness {
             }
         }
         let current = self.mission_state(&task.id)?;
+        if opened(&current) && current["execution"].is_object() {
+            return Err(reject(
+                "cancel this approved mission before proposing another revision",
+            ));
+        }
         let mut plan = json!({
             "tasks": tasks, "note": input.note, "unattended": input.unattended,
-            "deadlineSecs": input.deadline_secs, "budget": input.budget,
+            "deadlineSecs": input.deadline_secs, "budget": input.budget, "finalChecks": input.final_checks,
             "repo": task.worktree.repo, "base": task.worktree.base, "permissionMode": task.mode(),
             "tainted": !task.taint.sources().is_empty()
         });
@@ -281,16 +355,33 @@ impl Harness {
             return Err(invalid("missions are unavailable for this task"));
         }
         let valid_id = |value: &str| {
-            !value.is_empty()
-                && value.len() <= 128
-                && value
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            valid_label(value, 128)
                 && orcharness_kernel_store::redact::redact(value) == value
                 && self
                     .secret_values(task_id)
                     .is_none_or(|values| values.find(value).is_empty())
         };
+        let answer = match (
+            call.action,
+            call.question_id.as_deref(),
+            call.answer.as_deref(),
+        ) {
+            (Action::Answer, Some(id), Some(text))
+                if valid_label(id, 64)
+                    && !text.trim().is_empty()
+                    && text.len() <= 2048
+                    && orcharness_kernel_store::redact::redact(text) == text
+                    && self
+                        .secret_values(task_id)
+                        .is_none_or(|values| values.find(text).is_empty()) =>
+            {
+                Some((id, text))
+            }
+            (Action::Answer, _, _) => return Err(invalid("invalid mission question or answer")),
+            (_, None, None) => None,
+            _ => return Err(invalid("question data requires an answer decision")),
+        };
+        let answer_digest = answer.map(|(_, text)| sha(&json!(text)));
         if !valid_id(&call.operator) || !valid_id(&call.idempotency_key) {
             return Err(invalid("invalid operator or idempotency key"));
         }
@@ -306,6 +397,8 @@ impl Harness {
             if previous.payload["operator"] == call.operator
                 && previous.payload["revision"] == call.revision
                 && previous.payload["action"] == json!(call.action)
+                && previous.payload["questionId"] == json!(call.question_id)
+                && previous.payload["answerDigest"] == json!(answer_digest)
             {
                 return Ok(previous.payload.clone());
             }
@@ -317,19 +410,209 @@ impl Harness {
         if !opened(&current) || current["revision"] != call.revision {
             return Err(invalid("mission revision is missing, closed or stale"));
         }
-        let (state, reason) = match call.action {
-            Action::Approve => ("held", Some(STOP_UNAVAILABLE)),
-            Action::Reject => ("rejected", None),
-            Action::Cancel => ("cancelled", None),
+        let mut next = None;
+        let mut stop = None;
+        let backend = self.config.mission_executor.as_deref();
+        let existing_run = || {
+            serde_json::from_value::<execution::Run>(current["execution"].clone())
+                .map_err(|error| HarnessError::Plan(error.to_string()))
         };
-        let decided = self.record(task_id, None, "mission.operator_decided", json!({
+        let (state, reason) = match (call.action, backend) {
+            (Action::Approve, Some(backend)) if current["execution"].is_null() => {
+                let plan = &current["plan"];
+                match self
+                    .mission_authority_current(task_id, &events, plan)?
+                    .and_then(|()| {
+                        if plan["finalChecks"].as_array().is_none_or(Vec::is_empty) {
+                            return Err("the revision names no approved candidate check".into());
+                        }
+                        backend.certify(plan)
+                    }) {
+                    Ok(()) => {
+                        next = Some(
+                            execution::Run::approved(&call.revision, plan, now_ms())
+                                .map_err(HarnessError::Plan)?,
+                        );
+                        ("running", None)
+                    }
+                    Err(reason) => ("held", Some(reason)),
+                }
+            }
+            (Action::Approve, _) if current["execution"].is_null() => {
+                ("held", Some(STOP_UNAVAILABLE.to_owned()))
+            }
+            (Action::Reject, _) if current["execution"].is_null() => ("rejected", None),
+            (Action::Pause, Some(_)) if current["state"] == "running" => {
+                let mut run = existing_run()?;
+                run.change_state("paused")?;
+                next = Some(run);
+                ("paused", None)
+            }
+            (Action::Resume, Some(_))
+                if matches!(current["state"].as_str(), Some("paused" | "stopped")) =>
+            {
+                let mut run = existing_run()?;
+                if current["state"] == "stopped" && run.unconfirmed_stop() {
+                    return Err(invalid("the stopped attempt has no stop proof yet"));
+                }
+                run.change_state("running")?;
+                next = Some(run);
+                ("running", None)
+            }
+            (Action::Answer, Some(_))
+                if matches!(current["state"].as_str(), Some("running" | "paused")) =>
+            {
+                let (id, text) = answer.ok_or_else(|| invalid("mission answer is missing"))?;
+                let mut run = existing_run()?;
+                run.answer_question(id, text.to_owned())?;
+                let state = if run.state == "paused" {
+                    "paused"
+                } else {
+                    "running"
+                };
+                next = Some(run);
+                (state, None)
+            }
+            (Action::Stop | Action::Cancel, Some(backend)) if current["execution"].is_object() => {
+                let mut run = existing_run()?;
+                let state = if call.action == Action::Cancel {
+                    "cancelling"
+                } else {
+                    "stopping"
+                };
+                let settled = if call.action == Action::Cancel {
+                    "cancelled"
+                } else {
+                    "stopped"
+                };
+                run.change_state(state)?;
+                next = Some(run);
+                stop = Some((backend, settled));
+                (state, None)
+            }
+            (Action::Cancel, _) if current["execution"].is_null() => ("cancelled", None),
+            _ => {
+                return Err(invalid(
+                    "this mission state does not allow that operator decision",
+                ))
+            }
+        };
+        let approved = call.action == Action::Approve && next.is_some();
+        let mut payload = json!({
             "revision":call.revision,"operator":call.operator,"idempotencyKey":call.idempotency_key,
-            "action":call.action,"state":state,"approved":false,"reason":reason,
-        }))?;
+            "action":call.action,"state":state,"approved":approved,"reason":reason,
+            "questionId":call.question_id, "answerDigest":answer_digest,
+        });
+        if let Some(run) = &next {
+            payload["execution"] = json!(run);
+        }
+        let decided = self.record(task_id, None, "mission.operator_decided", payload)?;
+        if let (Some((backend, state)), Some(mut run)) = (stop, next) {
+            self.stop_mission_run(task_id, &mut run, backend, state)?;
+        }
         Ok(decided.payload)
+    }
+
+    fn mission_authority_current(
+        &self,
+        task_id: &str,
+        events: &[Event],
+        plan: &Value,
+    ) -> Result<Result<(), String>, HarnessError> {
+        let changes = self.journal.task_kinds(
+            &[task_id],
+            &[
+                "task.mode_changed",
+                "task.rebased",
+                "task.engine_changed",
+                "task.tainted",
+                "task.rules_changed",
+            ],
+        )?;
+        let since = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "mission.revision_proposed")
+            .map_or(0, |event| event.seq);
+        if plan["permissionMode"] != "auto" || changes.iter().any(|e| e.seq > since) {
+            return Ok(Err(
+                "coordinator authority changed after the proposal".into()
+            ));
+        }
+        Ok(Ok(()))
+    }
+
+    pub fn mission_execution_enabled(&self) -> bool {
+        self.missions_enabled() && self.config.mission_executor.is_some()
+    }
+
+    /// The host calls this at startup and periodically. Re-reading durable facts
+    /// makes a lost wake or a daemon restart safe.
+    pub fn sweep_missions(&self) -> Result<(), HarnessError> {
+        if !self.mission_execution_enabled() {
+            return Ok(());
+        }
+        let tasks: std::collections::BTreeSet<_> = self
+            .journal
+            .kinds_since(0, &["mission.operator_decided"])?
+            .into_iter()
+            .filter(|event| event.payload["approved"] == true)
+            .map(|event| event.task_id)
+            .collect();
+        let mut failure = None;
+        for task in tasks {
+            if let Err(error) = self.reconcile_mission(&task) {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Reconcile approved work from SQLite, whether the coordinator is open or closed.
+    pub fn reconcile_mission(&self, task_id: &str) -> Result<Value, HarnessError> {
+        if !self.missions_enabled() || self.config.mission_executor.is_none() {
+            return self.mission_state(task_id);
+        }
+        let lock = plan::run::coordinator_lock(task_id);
+        let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _file = plan::run::coordinator_file_lock(&self.config.data_dir, task_id)
+            .map_err(HarnessError::Plan)?;
+        let events = self.mission_events(task_id)?;
+        let view = project(&events);
+        if let (Some(backend), Some(run)) = (&self.config.mission_executor, view.get("execution")) {
+            let mut run: execution::Run = serde_json::from_value(run.clone())
+                .map_err(|error| HarnessError::Plan(error.to_string()))?;
+            if view["state"] == "cancelling"
+                || (view["state"] == "cancelled" && run.unconfirmed_stop())
+            {
+                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "cancelled")?;
+            } else if view["state"] == "stopping"
+                || (view["state"] == "stopped" && run.unconfirmed_stop())
+            {
+                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "stopped")?;
+            } else if (run.state == "running" || run.unconfirmed_stop())
+                && self
+                    .mission_authority_current(task_id, &events, &view["plan"])?
+                    .is_err()
+            {
+                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "authority_changed")?;
+            } else {
+                self.reconcile_approved_mission(
+                    task_id,
+                    &view["plan"],
+                    &mut run,
+                    backend.as_ref(),
+                )?;
+            }
+        }
+        self.mission_state(task_id)
     }
 
     pub(super) fn mission_open(&self, task_id: &str) -> Result<bool, HarnessError> {
         Ok(opened(&self.mission_state(task_id)?))
     }
 }
+
+#[cfg(test)]
+#[path = "mission/execution_tests.rs"]
+mod execution_tests;

@@ -178,6 +178,9 @@ pub struct HarnessConfig {
     /// The budget of each new task (DEV-ESC-32), journaled in its `budget.set`; empty
     /// for none. A worker takes its coordinator's instead.
     pub budget: super::Budget,
+    /// A locally installed, confined and metered mission executor.
+    #[cfg(feature = "orchestration")]
+    pub mission_executor: Option<std::sync::Arc<dyn super::MissionExecutor>>,
     /// Turns that may run at once per engine (registry id, [`crate::engine::Engine::id`]);
     /// an engine absent from it has no limit. Beyond, a turn waits in line.
     pub max_agents: BTreeMap<String, usize>,
@@ -322,6 +325,8 @@ impl HarnessConfig {
             user_agents: None,
             user_hooks: None,
             budget: super::Budget::default(),
+            #[cfg(feature = "orchestration")]
+            mission_executor: None,
             max_agents: BTreeMap::new(),
             python_env: orcharness_kernel_python::python_env::Recipe::standard(),
             run_options: serde_json::Map::new(),

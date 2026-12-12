@@ -1,0 +1,859 @@
+use super::budget::{Ledger, MissionAmounts};
+use super::evidence::{
+    check_receipts, commit_id, MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof,
+    MissionVerification,
+};
+use super::{now_ms, sha, Harness, HarnessError};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+pub(super) const STATE_EVENT: &str = "mission.execution";
+const MAX_ACTIVE: usize = 4;
+const MAX_SESSIONS: usize = 16;
+const MAX_NODE_SECONDS: u64 = 45 * 60;
+const MAX_QUESTIONS: u8 = 3;
+const MAX_QUESTION_BYTES: usize = 2048;
+
+/// An embedder may install an executor only when all of its process launches are
+/// confined and metered, including its check and independent review processes.
+pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
+    /// Confirm the exact approved plan can use a sealed stop domain and strict budgets.
+    fn certify(&self, plan: &Value) -> Result<(), String>;
+    /// Reserve ceilings for the attempt, its continuation turns, checks,
+    /// review and staged integration.
+    fn ceiling(&self, task: &Value) -> Result<MissionAmounts, String>;
+    /// Create an empty, durable and uniquely identified process domain. Idempotent.
+    fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String>;
+    /// Start once in the reserved, confined domain. It must enforce the ceiling.
+    fn launch(&self, attempt: &MissionAttempt, definition: &Value) -> Result<(), String>;
+    fn poll(&self, attempt: &MissionAttempt) -> MissionReport;
+    /// Open a bounded turn in the existing attempt. The continuation identity
+    /// stays attached to the request so that its receipt is recoverable.
+    fn continue_attempt(
+        &self,
+        attempt: &MissionAttempt,
+        continuation: &MissionContinuation,
+    ) -> Result<(), String>;
+    /// Seal admission in the domain, stop all its members and observe that it is empty.
+    fn stop(&self, attempt: &MissionAttempt) -> Result<MissionStopProof, String>;
+    /// Stage a checkpoint in the stopped worktree. Idempotent for this attempt.
+    fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String>;
+    /// Run approved checks on the frozen tree in a disposable, offline sandbox.
+    /// Then send that checkpoint and its evidence to a fresh read-only reviewer.
+    /// On retry, reconstruct the same receipts by attempt and checkpoint without
+    /// consuming a second reservation.
+    fn verify(
+        &self,
+        attempt: &MissionAttempt,
+        definition: &Value,
+        checkpoint: &MissionCheckpoint,
+    ) -> Result<MissionVerification, String>;
+    /// Stage the delta in an isolated candidate and test that exact tree. Do not
+    /// alter the previous candidate or apply anything to the project. Replaying a
+    /// staged candidate must also reuse its bounded checks and review receipts.
+    fn stage_candidate(
+        &self,
+        attempt: &MissionAttempt,
+        parent: &str,
+        checkpoint: &MissionCheckpoint,
+        expected_tree: &str,
+        final_node: bool,
+    ) -> Result<MissionCandidate, String>;
+    /// Complete usage across the attempt and its verification/integration.
+    fn usage(&self, attempt: &MissionAttempt) -> Option<(String, MissionAmounts)>;
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionAttempt {
+    pub task_id: String,
+    pub node: String,
+    pub number: u64,
+    pub generation: u64,
+    pub revision: String,
+    pub base: String,
+    pub domain: String,
+    pub ceiling: MissionAmounts,
+}
+
+pub enum MissionReport {
+    Running,
+    /// The tool returned a success declaration. The coordinator must still prove
+    /// stop and verify the actual checkpoint.
+    Succeeded {
+        worker_session: String,
+        worker_provider: String,
+    },
+    Failed {
+        reason: String,
+        retryable: bool,
+    },
+    Blocked {
+        question: String,
+    },
+    NoReport,
+    Unknown,
+}
+
+/// Structured data sent to the same worker's next turn.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionContinuation {
+    Reminder { id: String },
+    Answer { question_id: String, text: String },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionCandidate {
+    pub parent: String,
+    pub commit: String,
+    pub checks: Vec<MissionCheck>,
+    pub final_review: Option<MissionReview>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Phase {
+    Intent,
+    Launched,
+    Question { id: String, untrusted_text: String },
+    Continuation { request: MissionContinuation },
+    Reported { worker_session: String },
+    Stopped { worker_session: String },
+    Frozen { worker_session: String },
+    Verified,
+    Integrated,
+    Closed,
+    Held,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Trial {
+    attempt: MissionAttempt,
+    phase: Phase,
+    proof: Option<MissionStopProof>,
+    checkpoint: Option<MissionCheckpoint>,
+    verification: Option<MissionVerification>,
+    worker_session: Option<String>,
+    worker_provider: Option<String>,
+    counted: bool,
+    questions: u8,
+    reminded: bool,
+    continuation: Option<MissionContinuation>,
+    reason: Option<String>,
+}
+
+impl Trial {
+    fn slot_open(&self) -> bool {
+        !matches!(self.phase, Phase::Integrated | Phase::Closed)
+    }
+
+    fn hold(&mut self, reason: impl Into<String>) {
+        self.phase = Phase::Held;
+        self.reason = Some(reason.into());
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Run {
+    revision: String,
+    candidate: String,
+    deadline_ms: i64,
+    generation: u64,
+    pub(super) state: String,
+    trials: Vec<Trial>,
+    ledger: Ledger,
+    integrated: BTreeMap<String, MissionCandidate>,
+    warned: bool,
+}
+
+impl Run {
+    pub(super) fn approved(revision: &str, plan: &Value, now_ms: i64) -> Result<Self, String> {
+        let base = plan["base"]
+            .as_str()
+            .filter(|base| commit_id(base))
+            .ok_or("invalid base")?;
+        let deadline = i64::try_from(plan["deadlineSecs"].as_u64().unwrap_or(0))
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1000))
+            .and_then(|ms| now_ms.checked_add(ms))
+            .ok_or("invalid deadline")?;
+        Ok(Self {
+            revision: revision.to_owned(),
+            candidate: base.to_owned(),
+            deadline_ms: deadline,
+            generation: 1,
+            state: "running".into(),
+            trials: Vec::new(),
+            ledger: Ledger::default(),
+            integrated: BTreeMap::new(),
+            warned: false,
+        })
+    }
+
+    pub(super) fn change_state(&mut self, state: &str) -> Result<(), HarnessError> {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| HarnessError::Plan("mission generation exhausted".into()))?;
+        self.state = state.into();
+        Ok(())
+    }
+
+    pub(super) fn answer_question(&mut self, id: &str, text: String) -> Result<(), HarnessError> {
+        let trial = self.trials.iter_mut().find(|trial| {
+            matches!(&trial.phase, Phase::Question { id: pending, .. } if pending == id)
+        }).ok_or_else(|| HarnessError::Plan("unknown or already answered mission question".into()))?;
+        trial.phase = Phase::Continuation {
+            request: MissionContinuation::Answer {
+                question_id: id.into(),
+                text,
+            },
+        };
+        Ok(())
+    }
+
+    pub(super) fn unconfirmed_stop(&self) -> bool {
+        self.trials.iter().any(|trial| {
+            trial.slot_open() && trial.proof.is_none() && !trial.attempt.domain.is_empty()
+        })
+    }
+
+    fn active(&self) -> usize {
+        self.trials.iter().filter(|trial| trial.slot_open()).count()
+    }
+
+    fn latest(&self, node: &str) -> Option<&Trial> {
+        self.trials
+            .iter()
+            .rev()
+            .find(|trial| trial.attempt.node == node)
+    }
+}
+
+/// A stable topological order, breaking ties in declared order.
+fn order(tasks: &[Value]) -> Vec<&Value> {
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(task) = tasks.iter().find(|task| {
+        task["id"].as_str().is_some_and(|id| !seen.contains(id))
+            && dependencies(task).all(|dep| seen.contains(dep))
+    }) {
+        let Some(id) = task["id"].as_str() else { break };
+        seen.insert(id);
+        result.push(task);
+    }
+    result
+}
+
+fn dependencies(task: &Value) -> impl Iterator<Item = &str> {
+    task["after"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn touches(task: &Value) -> Option<Vec<String>> {
+    task.get("touches")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
+fn overlaps(first: &Value, second: &Value) -> bool {
+    let limit = |prefix: &str, path: &str| {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    };
+    touches(first).zip(touches(second)).is_some_and(|(a, b)| {
+        a.iter()
+            .any(|a| b.iter().any(|b| limit(a, b) || limit(b, a)))
+    })
+}
+
+impl Harness {
+    fn persist_mission_run(&self, task: &str, run: &Run) -> Result<(), HarnessError> {
+        self.record(task, None, STATE_EVENT, json!(run)).map(drop)
+    }
+
+    // The local coordinator lock and the file lock are held across each decision
+    // and launch. An intent is durable before preparation; the launch marker
+    // precedes the external start. Recovery only observes that marker.
+    pub(super) fn reconcile_approved_mission(
+        &self,
+        coordinator: &str,
+        plan: &Value,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+    ) -> Result<(), HarnessError> {
+        let fail = |reason: &str| HarnessError::Plan(reason.to_owned());
+        let tasks = plan["tasks"]
+            .as_array()
+            .ok_or_else(|| fail("missing approved task graph"))?;
+        let ordered = order(tasks);
+        let repo = Path::new(
+            plan["repo"]
+                .as_str()
+                .ok_or_else(|| fail("approved repository missing"))?,
+        );
+        if ordered.len() != tasks.len() {
+            return Err(fail("invalid approved task graph"));
+        }
+        let limit: MissionAmounts = serde_json::from_value(plan["budget"].clone())
+            .map_err(|error| HarnessError::Plan(error.to_string()))?;
+        if now_ms() >= run.deadline_ms
+            && (matches!(
+                run.state.as_str(),
+                "running" | "paused" | "stopped" | "budget_held"
+            ) || run.unconfirmed_stop())
+        {
+            return self.stop_mission_run(coordinator, run, backend, "deadline");
+        }
+        if run.state != "running" {
+            return Ok(());
+        }
+        for index in 0..run.trials.len() {
+            let trial = &run.trials[index];
+            let Some(task) = ordered.iter().find(|task| task["id"] == trial.attempt.node) else {
+                return Err(fail("attempt references an absent node"));
+            };
+            self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+        }
+        if plan["unattended"] == true
+            && run
+                .trials
+                .iter()
+                .any(|trial| matches!(trial.phase, Phase::Question { .. } | Phase::Held))
+        {
+            return self.stop_mission_run(coordinator, run, backend, "unattended_failed");
+        }
+        let candidate_checks: Vec<_> = plan["finalChecks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for task in &ordered {
+            let node = task["id"].as_str().ok_or_else(|| fail("missing node id"))?;
+            if run.integrated.contains_key(node) {
+                continue;
+            }
+            if !self.integrate_mission_node(
+                coordinator,
+                run,
+                backend,
+                node,
+                ordered.len(),
+                &candidate_checks,
+                repo,
+            )? {
+                break;
+            }
+        }
+        for task in &ordered {
+            let node = task["id"].as_str().ok_or_else(|| fail("missing node id"))?;
+            if run.latest(node).is_some_and(Trial::slot_open)
+                || run.integrated.contains_key(node)
+                || !dependencies(task).all(|dep| run.integrated.contains_key(dep))
+                || run.active() >= MAX_ACTIVE
+                || ordered.iter().any(|other| {
+                    other["id"]
+                        .as_str()
+                        .and_then(|id| run.latest(id))
+                        .is_some_and(Trial::slot_open)
+                        && overlaps(task, other)
+                })
+            {
+                continue;
+            }
+            let number = run.latest(node).map_or(1, |trial| trial.attempt.number + 1);
+            let max_attempts = task["max_attempts"].as_u64().unwrap_or(0);
+            let counted = run
+                .trials
+                .iter()
+                .filter(|trial| trial.attempt.node == node && trial.counted)
+                .count() as u64;
+            if counted >= max_attempts || run.trials.len() >= MAX_SESSIONS {
+                run.state = "held".into();
+                return self.persist_mission_run(coordinator, run);
+            }
+            let amount = backend.ceiling(task).map_err(HarnessError::Plan)?;
+            let id = sha(&json!({"revision":run.revision,"node":node,"number":number}));
+            let task_id = format!("mission-{}", &id[..48]);
+            if amount.active_seconds > MAX_NODE_SECONDS
+                || run.ledger.reserve(limit, &task_id, amount).is_err()
+            {
+                if run.active() == 0 {
+                    run.state = "budget_held".into();
+                    self.persist_mission_run(coordinator, run)?;
+                }
+                break;
+            }
+            if !run.warned
+                && run
+                    .ledger
+                    .committed()
+                    .is_some_and(|used| used.nearing(limit))
+            {
+                run.warned = true;
+            }
+            run.trials.push(Trial {
+                attempt: MissionAttempt {
+                    task_id,
+                    node: node.into(),
+                    number,
+                    generation: run.generation,
+                    revision: run.revision.clone(),
+                    base: run.candidate.clone(),
+                    domain: String::new(),
+                    ceiling: amount,
+                },
+                phase: Phase::Intent,
+                proof: None,
+                checkpoint: None,
+                verification: None,
+                worker_session: None,
+                worker_provider: None,
+                counted: false,
+                questions: 0,
+                reminded: false,
+                continuation: None,
+                reason: None,
+            });
+            let index = run.trials.len() - 1;
+            self.persist_mission_run(coordinator, run)?;
+            self.advance_mission_trial(coordinator, run, backend, index, task, repo)?;
+        }
+        if run.integrated.len() == ordered.len() {
+            run.state = "verified".into();
+            self.persist_mission_run(coordinator, run)?;
+        } else if run
+            .trials
+            .iter()
+            .any(|trial| matches!(trial.phase, Phase::Held))
+            && !run.trials.iter().any(|trial| {
+                matches!(
+                    trial.phase,
+                    Phase::Intent
+                        | Phase::Launched
+                        | Phase::Question { .. }
+                        | Phase::Continuation { .. }
+                        | Phase::Reported { .. }
+                        | Phase::Stopped { .. }
+                        | Phase::Frozen { .. }
+                )
+            })
+        {
+            run.state = "held".into();
+            self.persist_mission_run(coordinator, run)?;
+        }
+        Ok(())
+    }
+
+    fn advance_mission_trial(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        index: usize,
+        definition: &Value,
+        repo: &Path,
+    ) -> Result<(), HarnessError> {
+        let occupied_domains: BTreeSet<_> = run
+            .trials
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, trial)| trial.attempt.domain.clone())
+            .collect();
+        let other_review_sessions: BTreeSet<_> = run
+            .trials
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .filter_map(|(_, trial)| {
+                trial
+                    .verification
+                    .as_ref()
+                    .map(|verification| verification.review.session.clone())
+            })
+            .collect();
+        let trial = &mut run.trials[index];
+        match &trial.phase {
+            Phase::Intent => {
+                match backend.prepare(&trial.attempt) {
+                    Ok(domain) if !domain.is_empty() && !occupied_domains.contains(&domain) => {
+                        trial.attempt.domain = domain;
+                    }
+                    Ok(_) => trial.hold("executor returned a missing or reused process domain"),
+                    Err(error) => trial.hold(error),
+                }
+                if !matches!(trial.phase, Phase::Held) {
+                    trial.phase = Phase::Launched;
+                    self.persist_mission_run(coordinator, run)?;
+                    let trial = &mut run.trials[index];
+                    if let Err(error) = backend.launch(&trial.attempt, definition) {
+                        // A failed acknowledgement gives no evidence that launch had no effect.
+                        trial.reason = Some(error);
+                    }
+                }
+            }
+            Phase::Launched => match backend.poll(&trial.attempt) {
+                MissionReport::Running => return Ok(()),
+                MissionReport::Succeeded {
+                    worker_session,
+                    worker_provider,
+                } if !worker_session.is_empty() && !worker_provider.is_empty() => {
+                    trial.worker_session = Some(worker_session.clone());
+                    trial.worker_provider = Some(worker_provider);
+                    trial.phase = Phase::Reported { worker_session };
+                }
+                MissionReport::Failed { reason, retryable } => {
+                    trial.counted = true;
+                    if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                        if retryable {
+                            trial.phase = Phase::Closed;
+                            trial.reason = Some(reason);
+                        } else {
+                            trial.hold(reason);
+                        }
+                    }
+                }
+                MissionReport::Blocked { question }
+                    if trial.questions < MAX_QUESTIONS
+                        && !question.trim().is_empty()
+                        && question.len() <= MAX_QUESTION_BYTES =>
+                {
+                    trial.questions += 1;
+                    let id = sha(
+                        &json!({"attempt": trial.attempt.task_id, "question": trial.questions}),
+                    );
+                    trial.phase = Phase::Question {
+                        id,
+                        untrusted_text: question,
+                    };
+                }
+                MissionReport::NoReport if !trial.reminded => {
+                    trial.reminded = true;
+                    let id = sha(&json!({"attempt": trial.attempt.task_id, "purpose": "reminder"}));
+                    trial.phase = Phase::Continuation {
+                        request: MissionContinuation::Reminder { id },
+                    };
+                }
+                MissionReport::NoReport | MissionReport::Unknown => {
+                    trial.counted = true;
+                    if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                        trial.phase = Phase::Closed;
+                        trial.reason = Some(
+                            "worker session lost or still missing a report after its reminder"
+                                .into(),
+                        );
+                    }
+                }
+                MissionReport::Blocked { .. } | MissionReport::Succeeded { .. } => {
+                    trial.counted = true;
+                    if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                        trial.hold("question limit reached or the worker report was invalid");
+                    }
+                }
+            },
+            Phase::Continuation { request } => {
+                let request = request.clone();
+                trial.continuation = Some(request.clone());
+                trial.phase = Phase::Launched;
+                self.persist_mission_run(coordinator, run)?;
+                let trial = &mut run.trials[index];
+                if let Err(error) = backend.continue_attempt(&trial.attempt, &request) {
+                    trial.reason = Some(error);
+                }
+            }
+            Phase::Reported { worker_session } => {
+                let worker_session = worker_session.to_owned();
+                if prove_stop(trial, backend) {
+                    trial.phase = Phase::Stopped { worker_session };
+                }
+            }
+            Phase::Stopped { worker_session } => {
+                let worker_session = worker_session.to_owned();
+                match backend.freeze(&trial.attempt) {
+                    Ok(mut checkpoint) => {
+                        match complete_paths(&mut checkpoint, repo).and_then(|()| {
+                            checkpoint
+                                .validate(&trial.attempt.base, touches(definition).as_deref())
+                                .map_err(str::to_owned)
+                        }) {
+                            Ok(()) => {
+                                trial.checkpoint = Some(checkpoint);
+                                trial.phase = Phase::Frozen { worker_session };
+                            }
+                            Err(reason) => trial.hold(reason),
+                        }
+                    }
+                    Err(error) => trial.hold(error),
+                }
+            }
+            Phase::Frozen { worker_session } => {
+                let Some(checkpoint) = &trial.checkpoint else {
+                    return Err(HarnessError::Plan("frozen checkpoint missing".into()));
+                };
+                let expected: Vec<_> = definition["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                match backend.verify(&trial.attempt, definition, checkpoint) {
+                    Ok(verification) => match check_receipts(
+                        &verification.checks,
+                        &expected,
+                        &run.revision,
+                        &checkpoint.commit,
+                    )
+                    .and_then(|()| {
+                        let review = &verification.review;
+                        if trial.worker_provider.as_deref() != Some(review.provider.as_str())
+                            || other_review_sessions.contains(&review.session)
+                        {
+                            return Err("review reused a session or crossed a provider boundary");
+                        }
+                        review.validate(&run.revision, &checkpoint.commit, worker_session)
+                    }) {
+                        Ok(()) => {
+                            trial.verification = Some(verification);
+                            trial.phase = Phase::Verified;
+                        }
+                        Err(reason) => trial.hold(reason),
+                    },
+                    Err(error) => trial.hold(error),
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.persist_mission_run(coordinator, run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_mission_node(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        node: &str,
+        node_count: usize,
+        candidate_checks: &[&str],
+        repo: &Path,
+    ) -> Result<bool, HarnessError> {
+        let Some(trial) = run
+            .trials
+            .iter_mut()
+            .rev()
+            .find(|trial| trial.attempt.node == node && matches!(trial.phase, Phase::Verified))
+        else {
+            return Ok(false);
+        };
+        let Some(checkpoint) = &trial.checkpoint else {
+            return Err(HarnessError::Plan("verified checkpoint missing".into()));
+        };
+        let final_node = run.integrated.len() + 1 == node_count;
+        let merged = match orcharness_kernel_git::merge_trees(
+            repo,
+            &checkpoint.base,
+            &run.candidate,
+            &checkpoint.commit,
+        ) {
+            Ok(merged) if merged.conflicts.is_empty() => merged,
+            Ok(merged) => {
+                trial.hold(format!(
+                    "candidate conflict: {}",
+                    merged.conflicts.join(", ")
+                ));
+                self.persist_mission_run(coordinator, run)?;
+                return Ok(false);
+            }
+            Err(error) => {
+                trial.hold(error.to_string());
+                self.persist_mission_run(coordinator, run)?;
+                return Ok(false);
+            }
+        };
+        let candidate = match backend.stage_candidate(
+            &trial.attempt,
+            &run.candidate,
+            checkpoint,
+            &merged.tree,
+            final_node,
+        ) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                trial.hold(error);
+                self.persist_mission_run(coordinator, run)?;
+                return Ok(false);
+            }
+        };
+        let final_review = candidate.final_review.as_ref().is_some_and(|review| {
+            run.trials.iter().all(|trial| {
+                trial.worker_provider.as_deref() == Some(review.provider.as_str())
+                    && trial
+                        .verification
+                        .as_ref()
+                        .is_none_or(|v| v.review.session != review.session)
+                    && trial
+                        .worker_session
+                        .as_ref()
+                        .is_none_or(|session| session != &review.session)
+            }) && review
+                .validate(&run.revision, &candidate.commit, "")
+                .is_ok()
+        });
+        if candidate.parent != run.candidate
+            || !commit_id(&candidate.commit)
+            || git_object(repo, &candidate.commit, "^{tree}").as_deref()
+                != Some(merged.tree.as_str())
+            || candidate.commit != candidate.parent
+                && git_object(repo, &candidate.commit, "^1").as_deref()
+                    != Some(candidate.parent.as_str())
+            || candidate_checks.is_empty()
+            || check_receipts(
+                &candidate.checks,
+                candidate_checks,
+                &run.revision,
+                &candidate.commit,
+            )
+            .is_err()
+            || final_node && !final_review
+        {
+            let trial = run
+                .trials
+                .iter_mut()
+                .rev()
+                .find(|trial| trial.attempt.node == node)
+                .ok_or_else(|| HarnessError::Plan("candidate's trial disappeared".into()))?;
+            trial.hold("candidate conflict or missing evidence on the staged tree");
+            self.persist_mission_run(coordinator, run)?;
+            return Ok(false);
+        }
+        let trial = run
+            .trials
+            .iter_mut()
+            .rev()
+            .find(|trial| trial.attempt.node == node)
+            .ok_or_else(|| HarnessError::Plan("candidate's trial disappeared".into()))?;
+        if !settle(&mut run.ledger, trial, backend) {
+            self.persist_mission_run(coordinator, run)?;
+            return Ok(false);
+        }
+        run.candidate = candidate.commit.clone();
+        run.integrated.insert(node.to_owned(), candidate);
+        trial.phase = Phase::Integrated;
+        self.persist_mission_run(coordinator, run)?;
+        Ok(true)
+    }
+
+    pub(super) fn stop_mission_run(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        state: &str,
+    ) -> Result<(), HarnessError> {
+        for trial in &mut run.trials {
+            if !trial.slot_open() {
+                continue;
+            }
+            if matches!(trial.phase, Phase::Intent) {
+                let receipt = format!("unlaunched-{}", trial.attempt.task_id);
+                run.ledger
+                    .settle(&trial.attempt.task_id, &receipt, MissionAmounts::default())
+                    .map_err(|error| HarnessError::Plan(error.into()))?;
+                trial.phase = Phase::Closed;
+                trial.reason = Some(state.into());
+            } else if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
+                trial.phase = Phase::Closed;
+                trial.reason = Some(state.into());
+            }
+        }
+        run.state = state.into();
+        self.persist_mission_run(coordinator, run)
+    }
+}
+
+fn git_object(repo: &Path, commit: &str, suffix: &str) -> Option<String> {
+    let reference = format!("{commit}{suffix}");
+    orcharness_kernel_git::read_history(
+        repo,
+        None,
+        &["rev-parse", "--verify", "--end-of-options", &reference],
+    )
+    .ok()
+    .map(|tree| tree.trim().to_owned())
+}
+
+fn complete_paths(checkpoint: &mut MissionCheckpoint, repo: &Path) -> Result<(), String> {
+    if !commit_id(&checkpoint.base) || !commit_id(&checkpoint.commit) {
+        return Err("checkpoint does not contain full Git identifiers".into());
+    }
+    let raw = orcharness_kernel_git::read_history(
+        repo,
+        None,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            &checkpoint.base,
+            &checkpoint.commit,
+            "--",
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    if raw.contains('�') {
+        return Err("checkpoint contains a path that cannot be read safely".into());
+    }
+    checkpoint.changed_paths = raw.split_terminator('\0').map(str::to_owned).collect();
+    Ok(())
+}
+
+fn prove_stop(trial: &mut Trial, backend: &dyn MissionExecutor) -> bool {
+    if trial.proof.is_some() {
+        return true;
+    }
+    if trial.attempt.domain.is_empty() {
+        trial.hold("stop proof has no process domain");
+        return false;
+    }
+    match backend.stop(&trial.attempt) {
+        Ok(proof) if proof.domain == trial.attempt.domain && !proof.receipt.is_empty() => {
+            trial.proof = Some(proof);
+            true
+        }
+        Ok(_) => {
+            trial.hold("stop proof does not match the admitted domain");
+            false
+        }
+        Err(reason) => {
+            trial.hold(reason);
+            false
+        }
+    }
+}
+
+fn settle(ledger: &mut Ledger, trial: &mut Trial, backend: &dyn MissionExecutor) -> bool {
+    let Some((receipt, actual)) = backend.usage(&trial.attempt) else {
+        trial.hold("usage is unknown; reservation retained");
+        return false;
+    };
+    match ledger.settle(&trial.attempt.task_id, &receipt, actual) {
+        Ok(()) => true,
+        Err(reason) => {
+            trial.hold(reason);
+            false
+        }
+    }
+}

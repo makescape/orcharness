@@ -48,6 +48,7 @@ mod egress;
 mod filter;
 mod landlock_only;
 mod launcher;
+pub mod mission_scope;
 mod ns;
 mod plan;
 mod rules;

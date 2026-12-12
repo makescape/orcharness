@@ -187,11 +187,13 @@ pub fn plan_input_schema(engines: &[&str]) -> Value {
 fn mission_input_schema(engines: &[&str]) -> Value {
     let mut schema = plan_input_schema(engines);
     let node = &mut schema["properties"]["tasks"]["items"];
+    node["properties"]["checks"] = json!({"type": "array", "items": {"type": "string"}, "description": "Approved check identifiers only."});
     node["properties"]["done_when"] =
         json!({"type": "string", "description": "Observable completion criteria."});
     node["properties"]["touches"] = json!({"type": "array", "items": {"type": "string"}, "description": "Normalized repository-relative paths."});
     node["properties"]["max_attempts"] = json!({"type": "integer", "minimum": 1, "maximum": 3});
     node["required"] = json!(["id", "title", "prompt", "done_when"]);
+    schema["properties"]["final_checks"] = json!({"type": "array", "items": {"type": "string"}, "description": "Approved checks of the integrated candidate."});
     schema["properties"]["note"] = json!({"type": "string"});
     schema["properties"]["deadline_secs"] = json!({"type": "integer", "minimum": 1});
     schema["properties"]["unattended"] = json!({"type": "boolean"});

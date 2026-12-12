@@ -64,7 +64,11 @@ mod messages;
 #[cfg(feature = "orchestration")]
 mod mission;
 #[cfg(feature = "orchestration")]
-pub use mission::OperatorDecision as MissionOperatorDecision;
+pub use mission::{
+    MissionAmounts, MissionAttempt, MissionCandidate, MissionCheck, MissionCheckpoint,
+    MissionContinuation, MissionExecutor, MissionReport, MissionReview, MissionStopProof,
+    MissionVerification, OperatorDecision as MissionOperatorDecision,
+};
 mod outputs;
 pub mod placement;
 mod places;

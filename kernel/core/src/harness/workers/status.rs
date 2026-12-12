@@ -206,10 +206,11 @@ impl Harness {
         if self.missions_enabled() && self.mission_open(&task.id)? {
             let view = self.mission_state(&task.id)?;
             let state = view["state"].as_str().unwrap_or("held");
-            let reason = view["reason"]
-                .as_str()
-                .unwrap_or("awaiting operator approval");
-            return Ok((format!("Mission is {state}: {reason}"), Vec::new()).into());
+            let text = view["reason"].as_str().map_or_else(
+                || format!("Mission is {state}."),
+                |reason| format!("Mission is {state}: {reason}"),
+            );
+            return Ok((text, Vec::new()).into());
         }
         let wait: Wait = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("wait: invalid input: {e}")))?;

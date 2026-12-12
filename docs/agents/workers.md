@@ -55,10 +55,19 @@ reads its journaled status.
 `harness_status` advertises `missionsProtocol: 1` when the flag is on.
 `harness_mission_state {taskId}` reads the draft. The local operator sends
 `harness_mission_decide {taskId, decision: {operator, revision, idempotencyKey, action}}`
-with `approve`, `reject` or `cancel`. Reusing a decision key with the exact
-same identity, revision and action returns the original receipt.
+with `approve`, `reject` or `cancel`. An active mission can also take
+`pause`, `resume` or `stop`. An `answer` decision also includes the
+pending `questionId` and `answer` text. A response given during a pause
+waits until resume. Reusing a decision key with the exact same input returns the
+original receipt. A worker that finishes without a report receives a single
+reminder in that attempt. An unattended mission closes when a worker needs an
+operator answer.
 
-Approval currently returns a durable hold. The host cannot prove the engine,
-kernel and background processes all stopped after a supervisor failure.
-The budget is a proposed limit recorded with the revision. The flag enables
-draft review only.
+The shipped daemon puts approval on hold until it has an executor that can
+certify a whole worker's process domain and strict usage ceilings. A harness
+with a certified executor reconciles from the journal, reserves the shared
+budget before launch and verifies the stop receipt before freezing. Checks
+and independent reviews must name the exact revision and checkpoint. A
+conflict, invalid proof or unknown usage holds the affected work and preserves
+the last verified candidate. The executor does not apply the candidate to the
+project.

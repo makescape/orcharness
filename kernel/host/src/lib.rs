@@ -141,10 +141,25 @@ pub struct HarnessHost(Result<Ready, String>);
 
 impl HarnessHost {
     pub fn open(data_dir: PathBuf) -> Self {
-        Self(Self::ready(data_dir))
+        Self(Self::ready(data_dir, |_| {}))
     }
 
-    fn ready(data_dir: PathBuf) -> Result<Ready, String> {
+    /// Embedders can install an executor that supplies both full stop proof
+    /// and enforced mission budgets. The local daemon does not install one.
+    #[cfg(feature = "orchestration")]
+    pub fn open_with_mission_executor(
+        data_dir: PathBuf,
+        executor: Arc<dyn orcharness_kernel_core::harness::MissionExecutor>,
+    ) -> Self {
+        Self(Self::ready(data_dir, |config| {
+            config.mission_executor = Some(executor)
+        }))
+    }
+
+    fn ready(
+        data_dir: PathBuf,
+        configure: impl FnOnce(&mut HarnessConfig),
+    ) -> Result<Ready, String> {
         let opened_data_dir = data_dir.clone();
         // Serialize opening against reset before recreating an original path.
         if let Some(parent) = data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -229,6 +244,7 @@ impl HarnessHost {
         config.mcp_credentials = Some(Arc::new(mcp::McpVault(
             providers::vault::Vault::for_machine(&data_dir),
         )));
+        configure(&mut config);
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
         // Preseeded orcharness configuration now has its journal; claim it only after
@@ -286,6 +302,27 @@ impl HarnessHost {
             }
         }
         let harness = Arc::new(harness);
+        #[cfg(feature = "orchestration")]
+        if harness.mission_execution_enabled() {
+            let weak = Arc::downgrade(&harness);
+            let reset = Arc::clone(&reset);
+            std::thread::Builder::new()
+                .name("mission-reconciliation".into())
+                .spawn(move || {
+                    while let Some(harness) = weak.upgrade() {
+                        if let Ok(_active) = reset.enter() {
+                            if let Err(error) = harness.sweep_missions() {
+                                eprintln!(
+                                    "[orcharness] mission reconciliation could not finish: {error}"
+                                );
+                            }
+                        }
+                        drop(harness);
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+        }
         reset.register(&harness, &approver);
         let held = Arc::new(Mutex::default());
         let postman = mail::Postman::new(&harness, &reset.sessions, &reset, Arc::clone(&held));

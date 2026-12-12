@@ -46,6 +46,8 @@ pub mod appcontainer;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::launch;
+#[cfg(target_os = "linux")]
+pub use linux::mission_scope;
 
 /// A profile could not be resolved or enforced for a child process.
 #[derive(Debug, thiserror::Error)]
