@@ -25,6 +25,7 @@ orcharness-kernel-sandbox.workspace = true
 orcharness-kernel-search.workspace = true
 orcharness-kernel-store.workspace = true
 ignore.workspace = true
+image.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

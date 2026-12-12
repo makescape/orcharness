@@ -30,6 +30,10 @@ pub const MAX_USER_IMAGE_EDGE: u32 = 3000;
 /// [`MAX_IMAGE_BYTES`], a cell's, which crosses the kernel's frame: a PNG screenshot is often
 /// larger than 2 MiB.
 pub const MAX_USER_IMAGE_BYTES: usize = 3_750_000;
+/// Maximum encoded input before rescaling, independent of the model's limit.
+pub const MAX_PASTE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PASTE_EDGE: u32 = 16_384;
+const MAX_PASTE_PIXELS: u64 = 40_000_000;
 /// Longest label kept (a path, `figure 2`).
 const LABEL_LIMIT: usize = 200;
 
@@ -141,7 +145,7 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
     }
 
     /// An image the user joined to a message, from a `data:` URL, checked once at the RPC
-    /// boundary against the same limits; the error is for the user, in French, and repeats
+    /// boundary against the same limits. The error is for the user and repeats
     /// nothing the client sent (the caller names the image). The type the
     /// URL claims must be one of the four formats, and the bytes decide which.
     pub fn from_data_url(url: &str, label: &str) -> Result<Self, String> {
@@ -162,8 +166,8 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
             return Err("unsupported type (PNG, JPEG, GIF or WebP expected)".into());
         }
         // Its base64 alone, before decoding: an oversized payload is refused unread.
-        if payload.len() / 4 * 3 > MAX_USER_IMAGE_BYTES + 3 {
-            return Err(format!("more than {MAX_USER_IMAGE_BYTES} bytes"));
+        if payload.len() > MAX_PASTE_BYTES.div_ceil(3) * 4 {
+            return Err(format!("more than {MAX_PASTE_BYTES} bytes"));
         }
         let data = decode_base64(payload).map_err(|_| "unreadable, invalid base64")?;
         Self::joined(data, label)
@@ -171,8 +175,12 @@ save it smaller (matplotlib: a lower dpi or figsize; Pillow: Image.thumbnail)"
 
     /// The bytes of an image the user joined to a message, checked against the limits of a
     /// joined image ([`MAX_USER_IMAGE_EDGE`]): at the RPC boundary, and again when a message
-    /// waiting in line is read back. The error is for the user, in French.
+    /// waiting in line is read back. Fitting images keep their original bytes.
     pub fn joined(data: Vec<u8>, label: &str) -> Result<Self, String> {
+        if data.len() > MAX_PASTE_BYTES {
+            return Err(format!("more than {MAX_PASTE_BYTES} bytes"));
+        }
+        let data = fit_paste(&data).unwrap_or(data);
         Self::verified(data, label, MAX_USER_IMAGE_EDGE, MAX_USER_IMAGE_BYTES).map_err(|refused| {
             match refused {
                 Refused::Incomplete => "not a complete PNG, JPEG, GIF or WebP image".to_owned(),
@@ -234,6 +242,54 @@ pub fn sniff(data: &[u8]) -> Option<(ImageFormat, u32, u32)> {
         return None;
     };
     (width > 0 && height > 0).then_some((format, width, height))
+}
+
+/// Decode only oversized user attachments. Preserve transparency and aspect
+/// ratio. A failed or unsafe decode leaves the original for the size refusal.
+fn fit_paste(data: &[u8]) -> Option<Vec<u8>> {
+    use ::image::{ImageReader, Limits};
+    use std::io::Cursor;
+
+    let (_, width, height) = sniff(data)?;
+    let edge = width.max(height);
+    if (edge <= MAX_USER_IMAGE_EDGE && data.len() <= MAX_USER_IMAGE_BYTES)
+        || edge > MAX_PASTE_EDGE
+        || u64::from(width) * u64::from(height) > MAX_PASTE_PIXELS
+    {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut image = reader.decode().ok()?;
+    if edge > MAX_USER_IMAGE_EDGE {
+        image = image.thumbnail(MAX_USER_IMAGE_EDGE, MAX_USER_IMAGE_EDGE);
+    }
+    loop {
+        let mut encoded = Cursor::new(Vec::new());
+        if image.color().has_alpha() {
+            image
+                .write_to(&mut encoded, ::image::ImageFormat::Png)
+                .ok()?;
+        } else {
+            ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 86)
+                .encode_image(&image)
+                .ok()?;
+        }
+        if encoded.get_ref().len() <= MAX_USER_IMAGE_BYTES {
+            return Some(encoded.into_inner());
+        }
+        let next = image.width().max(image.height()) * 3 / 4;
+        if next == 0 {
+            return None;
+        }
+        image = image.thumbnail(next, next);
+    }
 }
 
 fn be32(data: &[u8], at: usize) -> Option<u32> {
@@ -406,8 +462,8 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A complete PNG of `width` x `height`, without a valid IDAT: the harness
-    /// checks structure, not pixels.
+    /// Structurally complete, without decodable pixels. An oversized
+    /// attachment like this cannot be resized and must still be refused.
     pub(crate) fn png_of(width: u32, height: u32) -> Vec<u8> {
         let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut chunk = |kind: &[u8], body: &[u8]| {
@@ -533,8 +589,49 @@ pub(crate) mod tests {
         );
         assert_eq!(
             ToolImage::from_data_url(&url, "capture.png").unwrap_err(),
-            "more than 3750000 bytes"
+            "3760000 bytes, over the limit of 3750000 bytes"
         );
+    }
+
+    #[test]
+    fn a_real_5k_paste_is_downscaled_at_admission_while_cell_limits_stay_fixed() {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgb8(5120, 2880)
+            .write_to(&mut bytes, ::image::ImageFormat::Png)
+            .unwrap();
+        let data = bytes.into_inner();
+        assert!(ToolImage::check(data.clone(), "cell").is_err());
+        let url = format!("data:image/png;base64,{}", encode_base64(&data));
+        let image = ToolImage::from_data_url(&url, "capture.png").unwrap();
+        assert_eq!((image.width, image.height), (3000, 1688));
+        assert!(image.bytes <= MAX_USER_IMAGE_BYTES);
+        assert_eq!(image.label, "capture.png");
+        assert_eq!(
+            ToolImage::joined(image.data.to_vec(), &image.label).unwrap(),
+            image
+        );
+        assert_eq!(MAX_IMAGE_EDGE, 1568);
+    }
+
+    #[test]
+    fn a_heavy_paste_gets_reencoded_even_when_the_dimensions_fit() {
+        let mut state = 0x3e9b_u32;
+        let pixels = ::image::RgbImage::from_fn(1600, 900, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let [r, g, b, _] = state.to_ne_bytes();
+            ::image::Rgb([r, g, b])
+        });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut bytes, ::image::ImageFormat::Png)
+            .unwrap();
+        assert!(bytes.get_ref().len() > MAX_USER_IMAGE_BYTES);
+        let image = ToolImage::joined(bytes.into_inner(), "photo").unwrap();
+        assert_eq!((image.width, image.height), (1600, 900));
+        assert!(image.bytes <= MAX_USER_IMAGE_BYTES);
+        assert_eq!(image.mime_type, "image/jpeg");
     }
 
     #[test]

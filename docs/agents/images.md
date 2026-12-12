@@ -12,20 +12,18 @@ and an optional `name`). The field alone needs no `PROTOCOL_VERSION` bump: a cli
 older than this field ignores it (the bump to 2 the same day is for removed methods, `rpc/src/lib.rs`). They are checked once, at the RPC boundary (`ToolImage::from_data_url` in `image.rs`, called by
 `attachments::decode_images` in `orcharness-kernel-host`): the claimed type must be one of the four formats, then the bytes
 alone decide (`ToolImage::joined`, also for a message read back from its line): complete structure and 10 per
-message (`MAX_IMAGES_PER_TURN`) as a cell's images, but 3,750,000 bytes (`MAX_USER_IMAGE_BYTES`) and 3000 px on the longest side (`MAX_USER_IMAGE_EDGE`), not 1568
-(02/12/2026). 1568 px is the size Claude reads unscaled, the one the kernel shrinks a cell's figure to; the harness has no
-image codec to shrink a joined one, and need not: Anthropic takes up to 8000x8000 px and OpenAI any size within its
-patch limits, both downscaling themselves. 3000 px because Anthropic refuses larger images once a request holds more
-than 20, earlier turns included, and names 3000 px as safe on every platform
-(https://platform.claude.com/docs/en/build-with-claude/vision, "Request limits";
-https://developers.openai.com/api/docs/guides/images-vision, "Image input requirements"). A 2880x1800 screenshot of a
-high-density screen passes. The bytes are not a cell's 2 MiB either, which a PNG screenshot often exceeds: 3,750,000,
-5 MB in base64, the per-image limit of Amazon Bedrock and Google-managed Vertex, the lowest a provider sets (the Claude
-API takes 10 MB; same page). A 3 MB PNG passes; one of 3,760,000 bytes is refused ("3760000 bytes, over the limit
-of 3750000 bytes"). A message that fails is refused whole, in English, before anything is admitted, its error naming the element and never
-repeating what the client sent ("images[0] refused: 4000x10 px, over 3000 px on its longest side"; a
-malformed element: "images[1].content: a string is expected"). Every RPC parameter error follows the same rule
-(`invalid_params` in `rpc.rs`): the kind of error and what was expected, never the value. A message may hold only images: its text is then
+message (`MAX_IMAGES_PER_TURN`). A user attachment must fit 3,750,000 bytes
+(`MAX_USER_IMAGE_BYTES`) and 3000 px on its longest side (`MAX_USER_IMAGE_EDGE`).
+Smaller images keep their exact bytes. Larger pastes are decoded with a 256 MiB
+allocation limit and resized proportionally. Alpha images stay PNG, others use JPEG.
+For animated images that require resizing, only the first frame is sent.
+The input is capped at 32 MiB before decoding. Resizing stops at 40 million
+source pixels or 16,384 px per side. Unreadable or unsafe oversized images
+fail admission for the whole message. Kernel figures keep their 1568 px and
+2 MiB limits. A 5120 x 2880 screenshot becomes at most 3000 x 1688.
+The indexed refusal names the failing field and omits the input. All RPC
+errors additionally pass through `public_error` to suppress echoed data.
+A message may hold only images. Its text is then
 empty. Unlike `attachments`, they are never written to the task folder. A keyed admission (`message-queue.md`) stages
 their bytes beside its files (`queued-turns/<id>/image-<n>`, reference marked `image: true` with its size and sha256)
 and recovers them as images.
