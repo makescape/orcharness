@@ -37,7 +37,7 @@ fn request(event: &Event) -> Option<Request<'_>> {
             &event.payload,
             event.payload["model"].as_str(),
         ),
-        "engine.openrouter.usage" | "engine.openai-compatible.usage" => {
+        "engine.openrouter.usage" | "engine.grok.usage" | "engine.openai-compatible.usage" => {
             (&Value::Null, &event.payload["usage"], None)
         }
         _ => return None,
@@ -287,6 +287,19 @@ mod tests {
     fn misses(events: &[Event]) -> Vec<CacheMiss> {
         let mut watch = CacheWatch::default();
         events.iter().filter_map(|e| watch.observe(e)).collect()
+    }
+
+    #[test]
+    fn grok_and_other_direct_drivers_have_distinct_prompt_histories() {
+        let usage =
+            |input, cached| json!({"usage":{"inputTokens":input, "cachedInputTokens":cached}});
+        let trace = cache_trace(&[
+            event(0, "engine.grok.usage", usage(4000, 0)),
+            event(1, "engine.openrouter.usage", usage(11000, 0)),
+            event(2, "engine.grok.usage", usage(5000, 3500)),
+        ])
+        .unwrap();
+        assert_eq!((trace.resent, trace.reused), (4000, 3500));
     }
 
     #[test]
