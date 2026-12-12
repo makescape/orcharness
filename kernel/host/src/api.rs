@@ -105,7 +105,7 @@ pub fn task_id(value: &str) -> Result<String, String> {
     if valid {
         Ok(value.to_string())
     } else {
-        Err(format!("invalid task id: {value:?}"))
+        Err("invalid task id".into())
     }
 }
 

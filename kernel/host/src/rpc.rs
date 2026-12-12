@@ -94,8 +94,10 @@ fn refuse_plan(mode: Option<PermissionMode>) -> Result<(), String> {
 /// localhost and its terminals are not the window's.
 const REMOTE: bool = orcharness_kernel_sandbox::HOST_BUILD;
 
-fn args<T: DeserializeOwned>(params: Value) -> Result<T, String> {
-    serde_json::from_value(params).map_err(invalid_params)
+fn args<'de, T: DeserializeOwned>(
+    params: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<T, String> {
+    T::deserialize(params).map_err(invalid_params)
 }
 
 /// What a client is told of parameters that do not parse: the kind of error and what was
@@ -334,7 +336,7 @@ fn send_engine(
 }
 
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
-fn turn_edit(host: &HarnessHost, params: Value, redo: bool) -> Result<Value, String> {
+fn turn_edit(host: &HarnessHost, params: &Value, redo: bool) -> Result<Value, String> {
     use orcharness_rpc::session::{TurnEdit, TurnTask};
     let call: TurnTask = args(params)?;
     let edited = host.edit_turn(&task_id(&call.task_id)?, redo)?;
@@ -344,7 +346,7 @@ fn turn_edit(host: &HarnessHost, params: Value, redo: bool) -> Result<Value, Str
     })
 }
 
-fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "harness_start" => {
             #[derive(Deserialize)]
@@ -487,7 +489,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 #[serde(flatten)]
                 turn: TurnFields,
             }
-            let identity = request_identity(method, &params)?;
+            let identity = request_identity(method, params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
             // Before a replay: a stored success of an engine absent from this build is stale.
@@ -552,7 +554,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 #[serde(flatten)]
                 turn: TurnFields,
             }
-            let identity = request_identity(method, &params)?;
+            let identity = request_identity(method, params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
             let target = send_engine(host, call.engine)?;
@@ -691,7 +693,7 @@ fn sessions(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
                 answer(&call.decision, &call.scope, call.note.as_deref())?,
             )?)
         }
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
@@ -706,7 +708,7 @@ fn project_rule_view(
 }
 
 /// What a window reads: status, folders, journal, transcript, changes, models.
-fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "harness_status" => json(host.status()),
         "harness_project_rules" => {
@@ -908,13 +910,13 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             let call: Call = args(params)?;
             if let Some(kind) = &call.kind {
                 if kind.is_empty() || kind.len() > 64 {
-                    return Err(format!("invalid event type: {kind:?}"));
+                    return Err("invalid event type".into());
                 }
             }
             // Any task of the journal may be read here (CLI, bench), not only desktop ones.
             if let Some(task) = &call.task_id {
                 if task.is_empty() || task.len() > 200 {
-                    return Err(format!("invalid task id: {task:?}"));
+                    return Err("invalid task id".into());
                 }
             }
             let events = match (&call.task_id, &call.kinds) {
@@ -935,12 +937,12 @@ fn reads(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
                     .collect::<Vec<_>>(),
             )
         }
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
 /// Project trust: what a project declares and the user's decision, kept per project.
-fn trust(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn trust(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Folder {
         folder: String,
@@ -968,7 +970,7 @@ fn trust(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
             json(host.distrust_project(&project_path(&call.project)?)?)
         }
         "harness_trusted_projects" => json(host.trusted_projects()?),
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
@@ -976,7 +978,7 @@ fn trust(host: &HarnessHost, method: &str, params: Value) -> Result<Value, Strin
 fn mcp(
     host: &HarnessHost,
     method: &str,
-    params: Value,
+    params: &Value,
     disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
     #[derive(Deserialize)]
@@ -1048,7 +1050,7 @@ fn mcp(
 fn mcp_task(
     host: &HarnessHost,
     method: &str,
-    params: Value,
+    params: &Value,
     disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
     use orcharness_rpc::mcp::{
@@ -1125,7 +1127,7 @@ fn mcp_task(
             let text = host.mcp_prompt(&task_id(&call.task_id)?, ask)?;
             json(orcharness_rpc::mcp::McpPromptText { text })
         }
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
@@ -1149,7 +1151,7 @@ impl Provider {
 }
 
 /// Engine accounts, and the pinned Codex a machine may lack.
-fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "harness_account" => {
             #[derive(Deserialize)]
@@ -1227,17 +1229,17 @@ fn accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, St
             let call: Provider = args(params)?;
             json(host.logout(&call.provider, &call.account()?)?)
         }
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
 /// The accounts of an engine that has several (`has_accounts`), named by its id.
-fn engine_accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn engine_accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Engine {
         engine: String,
     }
-    let Engine { engine } = args(params.clone())?;
+    let Engine { engine } = args(params)?;
     let engine = EngineChoice::parse(&engine)?;
     match method {
         "harness_engine_accounts" => json(host.engine_accounts(engine)?),
@@ -1267,19 +1269,19 @@ fn engine_accounts(host: &HarnessHost, method: &str, params: Value) -> Result<Va
             let call: Call = args(params)?;
             json(host.remove_engine_account(engine, &account_id(Some(&call.account))?)?)
         }
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
 /// Installing an engine, and the providers of an ACP agent (`engine_setup`). On an SSH
 /// machine too, but its login opens no terminal there: the machine only writes its
 /// script, which the window runs through the user's `ssh -t` in a terminal of the PC.
-fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn engine_setup(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Engine {
         engine: String,
     }
-    let Engine { engine } = args(params.clone())?;
+    let Engine { engine } = args(params)?;
     let engine = EngineChoice::parse(&engine)?;
     match method {
         // The program this machine runs for the engine, its compatibility and orcharness's
@@ -1321,14 +1323,14 @@ fn engine_setup(host: &HarnessHost, method: &str, params: Value) -> Result<Value
             let call: Call = args(params)?;
             json(host.engine_sign_out(engine, &call.provider, &call.credential)?)
         }
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
-fn factory_reset(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn factory_reset(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "harness_factory_reset" => json(host.factory_reset(args(params)?)?),
-        other => Err(format!("unknown method: {other}")),
+        _ => Err("unknown method".into()),
     }
 }
 
@@ -1345,7 +1347,7 @@ pub(crate) fn dispatch_client(
     }
 }
 
-fn systems(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
+fn systems(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "harness_system_import" => {
             let call: orcharness_rpc::systems::SystemImport = args(params)?;
@@ -1372,6 +1374,46 @@ pub(crate) fn dispatch_on_connection(
     host: &HarnessHost,
     method: &str,
     params: Value,
+    disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Value, String> {
+    route(host, method, &params, disconnected).map_err(|error| public_error(&params, error))
+}
+
+/// Bound the index by the error, never a multi-megabyte attachment. Only errors
+/// pay for this comparison. A 31-byte overlap contains at least one aligned
+/// 16-byte block of the input, even when a validator truncated it on both ends.
+fn public_error(params: &Value, error: String) -> String {
+    use std::collections::HashSet;
+    const BLOCK: usize = 16;
+    const HIDDEN: &str = "request refused: the diagnostic contained client data";
+    fn echoes(value: &Value, blocks: &HashSet<&[u8]>) -> bool {
+        let matches = |s: &str| {
+            s.as_bytes()
+                .as_chunks::<BLOCK>()
+                .0
+                .iter()
+                .any(|b| blocks.contains(b.as_slice()))
+        };
+        match value {
+            Value::String(value) => matches(value),
+            Value::Array(values) => values.iter().any(|v| echoes(v, blocks)),
+            Value::Object(fields) => fields.iter().any(|(k, v)| matches(k) || echoes(v, blocks)),
+            _ => false,
+        }
+    }
+    if error.len() > 4096 {
+        return "request refused: diagnostic too long".into();
+    }
+    if error.len() >= BLOCK && echoes(params, &error.as_bytes().windows(BLOCK).collect()) {
+        return HIDDEN.into();
+    }
+    error
+}
+
+fn route(
+    host: &HarnessHost,
+    method: &str,
+    params: &Value,
     disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
     // Reads may own SQLite statements or start account helpers too: drain them
@@ -1508,10 +1550,10 @@ pub(crate) fn dispatch_on_connection(
         | "harness_mcp_prompt" => mcp(host, method, params, disconnected),
         // Updates an engine's program with the tool that installed it (DEV-ESC-82): on an
         // SSH machine and in `orcharness-kerneld` too, so that a window or a phone triggers it remotely.
-        "harness_engine_update" => crate::maintenance::rpc(host, method, params),
+        "harness_engine_update" => crate::maintenance::rpc(host, method, params.clone()),
         // Places of the machine's engines, for « Exécution et file » (DEV-ESC-45).
         "harness_engine_places" | "harness_set_engine_limit" => {
-            crate::places::rpc(host, method, params)
+            crate::places::rpc(host, method, params.clone())
         }
         // The experimental modules: their flags, their settings files, and a task's
         // change published or replayed on its project (`modules`).
@@ -1523,8 +1565,8 @@ pub(crate) fn dispatch_on_connection(
         | "harness_secret_value_remove"
         | "harness_provider_endpoint_add"
         | "harness_publish_changes"
-        | "harness_rebase_task" => crate::modules::rpc(host, method, params),
-        other => Err(format!("unknown method: {other}")),
+        | "harness_rebase_task" => crate::modules::rpc(host, method, params.clone()),
+        _ => Err("unknown method".into()),
     }
 }
 
@@ -1787,6 +1829,8 @@ mod tests {
             ),
             ("model", json!(payload)),
             ("effort", json!(format!("{secret} high"))),
+            ("fast", json!(payload)),
+            ("taskId", json!(payload)),
         ] {
             let error = with(field, value);
             assert!(!error.contains("SECRET"), "{field}: {error}");
@@ -2691,7 +2735,10 @@ mod tests {
             "turned off for this task"
         ));
         let statuses = dispatch(&host, "harness_mcp_statuses", json!({ "taskId": task }));
-        let disabled = json!([{ "name": "docs", "status": { "status": "disabled" } }]);
+        let disabled = json!([{
+            "id": "mcp:46b42b4229cd7a39c564e780bb665a8bde4fdf72",
+            "name": "docs", "status": { "status": "disabled" }
+        }]);
         assert_eq!(statuses.unwrap(), disabled);
         // The disconnect's change, journaled once, though its hub went before its next use.
         assert_eq!(mcp_statuses_journaled(&host, task, "disabled"), 1);
@@ -3292,7 +3339,7 @@ Body.
         let host = HarnessHost::open(dir.path().join("data"));
         let journal = |params: Value| dispatch(&host, "harness_journal", params);
         let kind = journal(json!({ "limit": 5, "kind": "" })).unwrap_err();
-        assert_eq!(kind, "invalid event type: \"\"");
+        assert_eq!(kind, "invalid event type");
         let long = "t".repeat(201);
         let task = journal(json!({ "limit": 5, "taskId": long })).unwrap_err();
         assert!(task.starts_with("invalid task id"), "{task}");
@@ -3418,6 +3465,62 @@ Body.
         );
     }
 
+    #[test]
+    fn no_rpc_method_echoes_long_client_fields_in_errors() {
+        let host = HarnessHost::unavailable("offline");
+        let marker = "client-payload-that-must-never-be-echoed";
+        let mut params = json!({"attachments": [], "images": []});
+        for field in [
+            "taskId",
+            "engine",
+            "model",
+            "effort",
+            "fast",
+            "consigne",
+            "repo",
+            "folder",
+            "account",
+            "provider",
+            "instance",
+            "name",
+            "id",
+            "url",
+            "path",
+            "code",
+            "apiKey",
+            "label",
+            "value",
+            "key",
+            "title",
+            "kind",
+            "placement",
+            "permissionMode",
+            "mode",
+            "system",
+            "systemDigest",
+            "reason",
+            "message",
+            "driver",
+            "checkpoint",
+        ] {
+            params[field] = json!(marker);
+        }
+        for method in orcharness_rpc::METHODS {
+            if let Err(error) = dispatch(&host, method.name, params.clone()) {
+                assert!(!error.contains(marker), "{}", method.name);
+            }
+        }
+        let error = dispatch(&host, marker, Value::Null).unwrap_err();
+        assert!(!error.contains(marker));
+        let params = json!({"nested":[{"name": format!("start-{marker}-end")}]});
+        assert!(!public_error(&params, format!("invalid {marker}")).contains(marker));
+        assert!(!public_error(&json!({ marker: 1 }), marker.into()).contains(marker));
+        assert_eq!(
+            public_error(&params, "missing field: account".into()),
+            "missing field: account"
+        );
+    }
+
     /// The method table (`orcharness_rpc::METHODS`) is what `dispatch` serves, both ways: a
     /// method routed here but absent from the table fails, and so does one of the table
     /// that nothing routes, or that its handler has no arm for. Read from the sources, as
@@ -3428,7 +3531,7 @@ Body.
         use std::collections::BTreeSet;
         let source = include_str!("rpc.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
-        let (before, after) = source.split_once("pub fn dispatch(").unwrap();
+        let (before, after) = source.split_once("fn route(").unwrap();
         let end = after.find("\n}\n").unwrap();
         let body = &after[..end];
         let routed: BTreeSet<&str> = body

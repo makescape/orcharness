@@ -879,9 +879,9 @@ impl HarnessHost {
     /// A prepared task has no turn to add to: its first message is `start`'s.
     fn refuse_prepared(&self, task_id: &str) -> Result<(), String> {
         if self.ready_ref()?.prepared.hides(task_id) {
-            return Err(format!(
-                "task {task_id} is prepared, not started: its first message goes through harness_start"
-            ));
+            return Err(
+                "this task is prepared: send its first message through harness_start".into(),
+            );
         }
         Ok(())
     }

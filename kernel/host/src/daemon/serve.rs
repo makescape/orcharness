@@ -243,8 +243,7 @@ impl Daemon {
                 let params = if request.params.is_null() {
                     Ok(orcharness_rpc::session::SessionList::default())
                 } else {
-                    serde_json::from_value(request.params)
-                        .map_err(|e| format!("invalid subscription parameters: {e}"))
+                    serde_json::from_value(request.params).map_err(crate::rpc::invalid_params)
                 };
                 params.and_then(|params| {
                     self.host

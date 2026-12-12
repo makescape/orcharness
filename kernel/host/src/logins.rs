@@ -53,7 +53,7 @@ pub fn email(value: Option<&str>) -> Result<Option<String>, String> {
     if valid {
         Ok(Some(value.to_owned()))
     } else {
-        Err(format!("invalid email address: {value}"))
+        Err("invalid email address".into())
     }
 }
 
