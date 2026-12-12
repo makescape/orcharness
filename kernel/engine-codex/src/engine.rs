@@ -419,6 +419,7 @@ impl CodexEngine {
         )
     }
 
+    /// Connect a tool-free ephemeral thread in its own sandbox, with tracing off.
     pub fn connect_side_question(
         config: CodexConfig,
         worktree: &Path,

@@ -7,6 +7,7 @@ use orcharness_kernel_core::harness::{side_question_identity, AgentDeadline};
 use std::path::Path;
 
 impl HarnessHost {
+    /// Answer against a read-only snapshot without admitting a turn or changing the task.
     pub fn side_question(&self, task_id: &str, question: &str) -> Result<String, String> {
         let ready = self.ready_ref()?;
         self.side_question_with(

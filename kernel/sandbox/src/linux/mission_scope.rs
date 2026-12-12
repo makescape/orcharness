@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 /// Kept in the durable attempt intent. A reused path is a different domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissionScopeId {
+    /// Device of the cgroup filesystem that owns the directory.
     pub device: u64,
+    /// Directory inode captured before any attempt is launched.
     pub inode: u64,
 }
 
+/// Open descriptors to one delegated cgroup and its parent, held by the host.
 pub struct MissionScope {
     parent: File,
     dir: File,
@@ -48,6 +51,7 @@ impl MissionScope {
         Ok(Self { parent, dir, name })
     }
 
+    /// Read the identity from the open directory, independent of path replacement.
     pub fn id(&self) -> io::Result<MissionScopeId> {
         let meta = self.dir.metadata()?;
         Ok(MissionScopeId {
