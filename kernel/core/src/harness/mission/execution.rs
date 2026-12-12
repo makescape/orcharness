@@ -488,7 +488,8 @@ pub(super) struct Run {
     pub(super) admission_holds: BTreeMap<String, String>,
     #[serde(default)]
     decisions: decisions::Decisions,
-    pub(super) warned: bool,
+    budget_limit: MissionAmounts,
+    warned: bool,
 }
 
 impl Run {
@@ -525,8 +526,32 @@ impl Run {
             abandoned: BTreeSet::new(),
             admission_holds: BTreeMap::new(),
             decisions: decisions::Decisions::default(),
+            budget_limit: serde_json::from_value(plan["budget"].clone())
+                .map_err(|_| "invalid approved budget")?,
             warned: false,
         })
+    }
+
+    pub(super) fn set_budget(&mut self, limit: MissionAmounts) {
+        if self.budget_limit != limit {
+            self.budget_limit = limit;
+            self.warned = false;
+        }
+    }
+
+    /// Commit the crossing with the state that caused it. An interrupted
+    /// publication is replayable without publishing a warning on every sweep.
+    pub(super) fn journal_payload(&mut self) -> Value {
+        let crossing = self
+            .ledger
+            .committed()
+            .filter(|used| !self.warned && used.nearing(self.budget_limit));
+        self.warned |= crossing.is_some();
+        let mut payload = json!(self);
+        if let Some(committed) = crossing {
+            payload["budgetWarning"] = json!({"committed":committed,"limit":self.budget_limit});
+        }
+        payload
     }
 
     pub(super) fn change_state(&mut self, state: &str) -> Result<(), HarnessError> {
@@ -742,10 +767,7 @@ impl Run {
             .ledger
             .committed()
             .is_some_and(|usage| usage.fits(limit));
-        self.warned = self
-            .ledger
-            .committed()
-            .is_some_and(|usage| usage.nearing(limit));
+        self.set_budget(limit);
         for trial in &mut self.trials {
             if !obsolete.contains(trial.attempt.node.as_str()) {
                 if over_limit && trial.slot_open() {
@@ -1049,8 +1071,13 @@ fn overlaps(first: &Value, second: &Value) -> bool {
 }
 
 impl Harness {
-    pub(super) fn persist_mission_run(&self, task: &str, run: &Run) -> Result<(), HarnessError> {
-        self.record(task, None, STATE_EVENT, json!(run)).map(drop)
+    pub(super) fn persist_mission_run(
+        &self,
+        task: &str,
+        run: &mut Run,
+    ) -> Result<(), HarnessError> {
+        self.record(task, None, STATE_EVENT, run.journal_payload())
+            .map(drop)
     }
 
     pub(super) fn reconcile_mission_revision(
@@ -1323,14 +1350,6 @@ impl Harness {
                     self.persist_mission_run(coordinator, run)?;
                 }
                 break;
-            }
-            if !run.warned
-                && run
-                    .ledger
-                    .committed()
-                    .is_some_and(|used| used.nearing(limit))
-            {
-                run.warned = true;
             }
             run.trials.push(Trial {
                 attempt: MissionAttempt {

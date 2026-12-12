@@ -44,7 +44,7 @@ impl Harness {
         }
         let run: Run = serde_json::from_value(view["execution"].clone())
             .map_err(|error| HarnessError::Plan(error.to_string()))?;
-        let Ok(run) = self.prepare_mission_revision(task_id, events, view, draft, run) else {
+        let Ok(mut run) = self.prepare_mission_revision(task_id, events, view, draft, run) else {
             return Ok(false);
         };
         self.record(
@@ -54,7 +54,7 @@ impl Harness {
             json!({
                 "revision":draft["revision"],"operator":operator,
                 "policyDecision":policy["idempotencyKey"],
-                "updatedRevision":draft,"state":"replanning","execution":run,
+                "updatedRevision":draft,"state":"replanning","execution":run.journal_payload(),
             }),
         )?;
         Ok(true)

@@ -296,6 +296,10 @@ impl Turn {
                 vec![emit.notice(format!("permission mode: {}{tail}", str_of(p, "to")))]
             }
             "task.engine_changed" => vec![emit.notice(engine_change(p))],
+            "mission.execution" | "mission.operator_decided" | "mission.restriction_applied"
+                if p["budgetWarning"].is_object() || p["execution"]["budgetWarning"].is_object() => {
+                    vec![emit.notice("Mission budget reached 80% of a limit, including open reservations.".into())]
+                }
             // Its engine's process ended, then a new one started from a recap, within a
             // bounded number of restarts (DEV-ESC-100).
             "task.engine_exited" if p["code"].is_null() && p["signal"].is_null()

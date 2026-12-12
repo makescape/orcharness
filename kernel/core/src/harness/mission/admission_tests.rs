@@ -193,3 +193,40 @@ fn exhausting_session_slots_does_not_strand_the_already_launched_worker() {
     );
     assert_eq!(view["execution"]["ledger"]["reservations"], json!({}));
 }
+
+#[test]
+fn committed_budget_warns_once_at_eighty_percent_including_reservations_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), true),
+        conflict: true,
+        budget_limit: Some(100),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    drop(harness);
+    let restarted = open(directory.path(), &executor);
+    restarted.sweep_ready_missions().unwrap();
+    let events = restarted.mission_events("mission-test").unwrap();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter_map(|event| event.payload.get("budgetWarning"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["committed"], json!(amounts(80)));
+    assert_eq!(warnings[0]["limit"], json!(amounts(100)));
+    let first = events
+        .iter()
+        .find(|event| event.payload.get("budgetWarning").is_some())
+        .unwrap();
+    assert_eq!(first.payload["ledger"]["spent"], json!(amounts(0)));
+    assert_eq!(
+        first.payload["ledger"]["reservations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+}

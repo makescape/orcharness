@@ -390,10 +390,6 @@ impl Harness {
         run.decisions.pending.drain(..count);
         run.decisions.recent_starts_ms.push(at_ms);
         run.decisions.hold = None;
-        run.warned |= run
-            .ledger
-            .committed()
-            .is_some_and(|used| used.nearing(limits));
         run.decisions.active = Some(Active {
             turn: MissionDecisionTurn {
                 id,

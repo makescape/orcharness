@@ -345,6 +345,26 @@ mod tests {
     }
 
     #[test]
+    fn a_mission_budget_warning_is_visible_only_on_its_crossing() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let warning = json!({"committed":{"tokens":80}, "limit":{"tokens":100}});
+        for payload in [
+            json!({"warned":false}),
+            json!({"warned":true, "budgetWarning":warning}),
+            json!({"warned":true}),
+        ] {
+            journal
+                .append("mission", None, "mission.execution", payload)
+                .unwrap();
+        }
+        let entries = project(&journal.task_events("mission").unwrap());
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&entries[0].content[0],Block::Notice{kind,text}
+            if kind=="mission.execution" && text.contains("80%") && text.contains("reservations")));
+    }
+
+    #[test]
     fn a_cache_miss_is_a_notice() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

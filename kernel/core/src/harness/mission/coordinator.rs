@@ -67,7 +67,7 @@ impl Harness {
                 self.mission_authority_current(task_id, &events, &view["plan"])?
                     .map_err(HarnessError::Plan)?;
                 if self.settle_mission_coordinator(&mut run, backend) {
-                    self.persist_mission_run(task_id, &run)?;
+                    self.persist_mission_run(task_id, &mut run)?;
                 }
                 if run.decision_in_flight() {
                     return Err(HarnessError::Budget(
@@ -100,22 +100,15 @@ impl Harness {
                     started_ms: now_ms(),
                     ceiling,
                 };
-                if run
-                    .ledger
-                    .committed()
-                    .is_some_and(|used| used.nearing(limit))
-                {
-                    run.warned = true;
-                }
                 run.coordinator = Some(reservation.clone());
-                self.persist_mission_run(task_id, &run)?;
+                self.persist_mission_run(task_id, &mut run)?;
                 if let Err(reason) = backend.bind_coordinator(&reservation, engine) {
                     let receipt = format!("unlaunched-{}", reservation.id);
                     run.ledger
                         .settle(&reservation.id, &receipt, MissionAmounts::default())
                         .map_err(|error| HarnessError::Plan(error.into()))?;
                     run.coordinator = None;
-                    self.persist_mission_run(task_id, &run)?;
+                    self.persist_mission_run(task_id, &mut run)?;
                     return Err(HarnessError::Plan(reason));
                 }
             }
@@ -146,7 +139,7 @@ impl Harness {
                 .is_some_and(|active| active.turn == turn)
             {
                 self.settle_mission_coordinator(&mut run, backend);
-                self.persist_mission_run(task_id, &run)?;
+                self.persist_mission_run(task_id, &mut run)?;
                 // turn.finished is published while the coordinator is still busy.
                 // Let the next decision see both the receipt and an idle turn.
                 drop(turn_lock);

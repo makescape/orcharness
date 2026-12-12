@@ -1078,7 +1078,7 @@ impl Harness {
                 let revision =
                     sha(&json!({"task":task_id,"number":number,"planDigest":plan_digest}));
                 run.revision = revision.clone();
-                run.warned = run.ledger.spent.nearing(raised);
+                run.set_budget(raised);
                 run.admission_holds.clear();
                 run.budget_stop_deadline_ms = None;
                 run.change_state("paused")?;
@@ -1212,8 +1212,8 @@ impl Harness {
             "confirmation":call.confirmation, "application":action_receipt, "budget":budget,
             "restrictionPolicy":restriction_policy, "attemptId":attempt_id,
         });
-        if let Some(run) = &next {
-            payload["execution"] = json!(run);
+        if let Some(run) = &mut next {
+            payload["execution"] = run.journal_payload();
         }
         if let Some(revision) = updated_revision {
             payload["updatedRevision"] = revision;
@@ -1373,7 +1373,7 @@ impl Harness {
                 .map_err(|error| HarnessError::Plan(error.to_string()))?;
             self.reconcile_node_stops(task_id, &mut run, backend.as_ref())?;
             if self.settle_mission_coordinator(&mut run, backend.as_ref()) {
-                self.persist_mission_run(task_id, &run)?;
+                self.persist_mission_run(task_id, &mut run)?;
             }
             if view["state"] == "cancelling"
                 || (view["state"] == "cancelled" && run.unreconciled_work())
