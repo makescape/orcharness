@@ -1,5 +1,6 @@
 //! Operator-reviewed revisions. No backend currently proves that a mission's engine,
 //! kernel and commands all stopped, including after a supervisor crash.
+mod application;
 mod budget;
 mod evidence;
 mod execution;
@@ -8,7 +9,8 @@ pub use evidence::{
     MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof, MissionVerification,
 };
 pub use execution::{
-    MissionAttempt, MissionCandidate, MissionContinuation, MissionExecutor, MissionReport,
+    MissionAttempt, MissionCandidate, MissionContinuation, MissionExecutor, MissionOutcome,
+    MissionReport, MissionWorkerReport,
 };
 
 use super::plan::{self, PlanNode};
@@ -26,6 +28,9 @@ const EVENT_KINDS: &[&str] = &[
     "mission.revision_proposed",
     "mission.operator_decided",
     execution::STATE_EVENT,
+    application::UNCERTAIN,
+    "task.apply_intent",
+    "task.changes_applied",
 ];
 const STOP_UNAVAILABLE: &str =
     "No engine and sandbox combination proves that every process stops after a supervisor failure.";
@@ -63,6 +68,8 @@ enum Action {
     Answer,
     Stop,
     Cancel,
+    PrepareApply,
+    Apply,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +82,7 @@ pub struct OperatorDecision {
     action: Action,
     question_id: Option<String>,
     answer: Option<String>,
+    confirmation: Option<String>,
 }
 
 fn now_ms() -> i64 {
@@ -180,13 +188,57 @@ fn checked_tasks(entries: Vec<Map<String, Value>>, max_nodes: usize) -> Result<V
         .collect())
 }
 
+fn revision_changes(previous: &Value, current: &Value) -> Value {
+    let instructions = |plan: &Value| {
+        plan["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|task| task["id"].as_str().map(|id| (id.to_owned(), task.clone())))
+            .collect::<Map<String, Value>>()
+    };
+    let before = instructions(previous);
+    let after = instructions(current);
+    let nodes: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let tasks = nodes
+        .into_iter()
+        .filter_map(|id| {
+            let old = before.get(id);
+            let new = after.get(id);
+            (old != new).then(|| (id.to_owned(), json!({"before":old,"after":new})))
+        })
+        .collect::<Map<String, Value>>();
+    let keys: std::collections::BTreeSet<_> = [previous, current]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(Map::keys)
+        .collect();
+    let fields = keys
+        .into_iter()
+        .filter(|name| name.as_str() != "tasks" && previous.get(*name) != current.get(*name))
+        .map(|name| {
+            (
+                name.to_owned(),
+                json!({"before":previous.get(name),"after":current.get(name)}),
+            )
+        })
+        .collect::<Map<String, Value>>();
+    json!({"tasks":tasks,"fields":fields})
+}
+
 /// Reads the latest draft and its decisions from the journal only.
 fn project(events: &[Event]) -> Value {
     let mut view = Value::Null;
     for event in events {
         match event.kind.as_str() {
             "mission.revision_proposed" => {
+                let changes = (view["revision"].is_string()
+                    && view["revision"] == event.payload["previous"])
+                    .then(|| revision_changes(&view["plan"], &event.payload["plan"]));
                 view = event.payload.clone();
+                if let Some(changes) = changes {
+                    view["changes"] = changes;
+                }
                 view["state"] = json!("awaiting_approval");
                 view["executionAvailable"] = json!(false);
             }
@@ -200,6 +252,25 @@ fn project(events: &[Event]) -> Value {
                 if let Some(reason) = event.payload.get("reason") {
                     view["reason"] = reason.clone();
                 }
+            }
+            "task.apply_intent"
+                if view["revision"].is_string()
+                    && view["revision"] == event.payload["missionRevision"] =>
+            {
+                view["state"] = json!("applying");
+            }
+            "task.changes_applied"
+                if view["revision"].is_string()
+                    && view["revision"] == event.payload["missionRevision"] =>
+            {
+                view["state"] = json!("applied");
+            }
+            application::UNCERTAIN
+                if view["revision"].is_string()
+                    && view["revision"] == event.payload["missionRevision"] =>
+            {
+                view["state"] = json!("application_uncertain");
+                view["reason"] = event.payload["reason"].clone();
             }
             execution::STATE_EVENT if view["revision"] == event.payload["revision"] => {
                 view["execution"] = event.payload.clone();
@@ -223,6 +294,8 @@ fn opened(view: &Value) -> bool {
                 | "stopped"
                 | "budget_held"
                 | "cancelling"
+                | "applying"
+                | "application_uncertain"
         )
     ) || view["execution"].as_object().is_some_and(|_| {
         serde_json::from_value::<execution::Run>(view["execution"].clone())
@@ -297,10 +370,14 @@ impl Harness {
                 "cancel this approved mission before proposing another revision",
             ));
         }
+        let common = task.worktree.common_dir().map_err(HarnessError::from)?;
+        let repo_identity =
+            orcharness_kernel_platform::directory_identity(&common).map_err(HarnessError::from)?;
         let mut plan = json!({
             "tasks": tasks, "note": input.note, "unattended": input.unattended,
             "deadlineSecs": input.deadline_secs, "budget": input.budget, "finalChecks": input.final_checks,
-            "repo": task.worktree.repo, "base": task.worktree.base, "permissionMode": task.mode(),
+            "repo": task.worktree.repo, "repoIdentity": repo_identity,
+            "base": task.worktree.base, "permissionMode": task.mode(),
             "tainted": !task.taint.sources().is_empty()
         });
         let hash = sha(&plan);
@@ -385,6 +462,19 @@ impl Harness {
             _ => return Err(invalid("question data requires an answer decision")),
         };
         let answer_digest = answer.map(|(_, text)| sha(&json!(text)));
+        match (call.action, call.confirmation.as_deref()) {
+            (Action::Apply, Some(value))
+                if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
+            (Action::Apply, _) => {
+                return Err(invalid("mission application needs an exact confirmation"))
+            }
+            (_, None) => {}
+            _ => {
+                return Err(invalid(
+                    "confirmation is only accepted for mission application",
+                ))
+            }
+        }
         if !valid_id(&call.operator) || !valid_id(&call.idempotency_key) {
             return Err(invalid("invalid operator or idempotency key"));
         }
@@ -402,6 +492,7 @@ impl Harness {
                 && previous.payload["action"] == json!(call.action)
                 && previous.payload["questionId"] == json!(call.question_id)
                 && previous.payload["answerDigest"] == json!(answer_digest)
+                && previous.payload["confirmation"] == json!(call.confirmation)
             {
                 return Ok(previous.payload.clone());
             }
@@ -410,11 +501,24 @@ impl Harness {
             ));
         }
         let current = project(&events);
-        if !opened(&current) || current["revision"] != call.revision {
+        let application = matches!(call.action, Action::PrepareApply | Action::Apply);
+        if current["revision"] != call.revision || (!application && !opened(&current)) {
             return Err(invalid("mission revision is missing, closed or stale"));
+        }
+        if application {
+            self.mission_authority_current(task_id, &events, &current["plan"])?
+                .map_err(HarnessError::Plan)?;
+        } else if matches!(
+            current["state"].as_str(),
+            Some("applying" | "application_uncertain")
+        ) {
+            return Err(invalid(
+                "reconcile the current application before another mission decision",
+            ));
         }
         let mut next = None;
         let mut stop = None;
+        let mut action_receipt = Value::Null;
         let backend = self.config.mission_executor.as_deref();
         let existing_run = || {
             serde_json::from_value::<execution::Run>(current["execution"].clone())
@@ -494,6 +598,46 @@ impl Harness {
                 (state, None)
             }
             (Action::Cancel, _) if current["execution"].is_null() => ("cancelled", None),
+            (Action::PrepareApply, _) if current["state"] == "verified" => {
+                let preview = self.preview_mission_apply(task_id, &current)?;
+                action_receipt = json!({"preview":preview,"previewDigest":preview.confirmation()});
+                ("verified", None)
+            }
+            (Action::Apply, _)
+                if matches!(
+                    current["state"].as_str(),
+                    Some("verified" | "applying" | "applied" | "application_uncertain")
+                ) =>
+            {
+                let confirmation = call
+                    .confirmation
+                    .as_deref()
+                    .ok_or_else(|| invalid("mission application needs an exact confirmation"))?;
+                let prepared = events
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.kind == "mission.operator_decided"
+                            && event.payload["action"] == "prepare_apply"
+                            && event.payload["revision"] == call.revision
+                            && event.payload["operator"] == call.operator
+                            && event.payload["application"]["previewDigest"] == confirmation
+                    })
+                    .ok_or_else(|| invalid("no exact application preview for this operator"))?;
+                let preview: application::Preview =
+                    serde_json::from_value(prepared.payload["application"]["preview"].clone())
+                        .map_err(|error| invalid(&error.to_string()))?;
+                if preview.confirmation() != confirmation {
+                    return Err(invalid("application preview was modified"));
+                }
+                action_receipt = self.confirmed_mission_apply(
+                    task_id,
+                    &current,
+                    &preview,
+                    &call.idempotency_key,
+                )?;
+                ("applied", None)
+            }
             _ => {
                 return Err(invalid(
                     "this mission state does not allow that operator decision",
@@ -505,6 +649,7 @@ impl Harness {
             "revision":call.revision,"operator":call.operator,"idempotencyKey":call.idempotency_key,
             "action":call.action,"state":state,"approved":approved,"reason":reason,
             "questionId":call.question_id, "answerDigest":answer_digest,
+            "confirmation":call.confirmation, "application":action_receipt,
         });
         if let Some(run) = &next {
             payload["execution"] = json!(run);

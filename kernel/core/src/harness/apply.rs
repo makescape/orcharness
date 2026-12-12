@@ -261,6 +261,12 @@ impl Harness {
         // Re-read after acquiring the project lock: a prior application may
         // have advanced the journal while this request was waiting.
         let events = self.journal.task_events(task_id)?;
+        #[cfg(feature = "orchestration")]
+        if self.mission_state(task_id)?["execution"].is_object() {
+            return Err(refused(
+                "a mission candidate requires its own confirmed application",
+            ));
+        }
         super::assembly_recovery::ensure_resolved(&events)?;
         let created = events
             .iter()

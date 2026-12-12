@@ -92,30 +92,82 @@ pub struct MissionAttempt {
 pub enum MissionReport {
     /// The worker is still active.
     Running,
-    /// The tool returned a success declaration. The coordinator must still prove
-    /// stop and verify the actual checkpoint.
-    Succeeded {
-        /// Unique session that produced this output.
-        worker_session: String,
-        /// Worker provider used to check reviewer independence.
-        worker_provider: String,
-    },
-    /// The worker reported a failure.
+    /// A declaration that still needs a verified stop and independent checks.
+    Reported(MissionWorkerReport),
+    /// A runtime failure distinguished from a worker's own failure declaration.
     Failed {
         /// Reported cause of the failure.
         reason: String,
         /// Whether a fresh attempt may be considered after a proven stop.
         retryable: bool,
     },
-    /// The worker needs an operator decision.
-    Blocked {
-        /// Untrusted question to present to the operator.
-        question: String,
-    },
     /// The worker returned without an outcome.
     NoReport,
     /// The executor cannot establish the state of the worker.
     Unknown,
+}
+
+/// The worker's declaration is untrusted data. Only a separate stop, frozen
+/// Git delta and independent verification can turn it into an accepted result.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MissionWorkerReport {
+    /// Attempt task identifier supplied to this worker.
+    pub attempt_id: String,
+    /// Worker session to exclude from independent review.
+    pub worker_session: String,
+    /// Provider that ran the worker session.
+    pub worker_provider: String,
+    /// Worker declaration before verification by the coordinator.
+    pub outcome: MissionOutcome,
+    /// Short description of the result for the operator.
+    pub summary: String,
+    /// Claimed repository paths, compared against the frozen Git delta.
+    pub changed_files: Vec<String>,
+    /// Issues observed during this attempt.
+    pub problems: Vec<String>,
+    /// The one operator question required for a blocked attempt.
+    pub question: Option<String>,
+}
+
+/// Possible worker declarations, separate from runtime errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionOutcome {
+    /// The worker considers its assignment complete.
+    Succeeded,
+    /// The worker could not complete its assignment.
+    Failed,
+    /// The worker needs an operator answer to continue.
+    Blocked,
+}
+
+impl MissionWorkerReport {
+    fn valid(&self, attempt: &MissionAttempt) -> bool {
+        let identity = |id: &str| {
+            !id.is_empty() && id.len() <= 128 && !id.chars().any(|character| character.is_control())
+        };
+        let question_ok = match (self.outcome, &self.question) {
+            (MissionOutcome::Blocked, Some(text)) => {
+                !text.trim().is_empty() && text.len() <= MAX_QUESTION_BYTES
+            }
+            (MissionOutcome::Blocked, None) | (_, Some(_)) => false,
+            (_, None) => true,
+        };
+        self.attempt_id == attempt.task_id
+            && identity(&self.worker_session)
+            && identity(&self.worker_provider)
+            && !self.summary.trim().is_empty()
+            && self.summary.chars().count() <= 1200
+            && self.changed_files.len() <= 64
+            && self
+                .changed_files
+                .iter()
+                .all(|path| super::valid_scope(path))
+            && self.problems.len() <= 16
+            && question_ok
+            && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= 6 * 1024)
+    }
 }
 
 /// Structured data sent to the same worker's next turn.
@@ -175,10 +227,14 @@ struct Trial {
     verification: Option<MissionVerification>,
     worker_session: Option<String>,
     worker_provider: Option<String>,
+    #[serde(default)]
     counted: bool,
+    #[serde(default)]
     questions: u8,
+    #[serde(default)]
     reminded: bool,
     continuation: Option<MissionContinuation>,
+    untrusted_report: Option<MissionWorkerReport>,
     reason: Option<String>,
 }
 
@@ -459,6 +515,7 @@ impl Harness {
                 questions: 0,
                 reminded: false,
                 continuation: None,
+                untrusted_report: None,
                 reason: None,
             });
             let index = run.trials.len() - 1;
@@ -541,13 +598,8 @@ impl Harness {
             }
             Phase::Launched => match backend.poll(&trial.attempt) {
                 MissionReport::Running => return Ok(()),
-                MissionReport::Succeeded {
-                    worker_session,
-                    worker_provider,
-                } if !worker_session.is_empty() && !worker_provider.is_empty() => {
-                    trial.worker_session = Some(worker_session.clone());
-                    trial.worker_provider = Some(worker_provider);
-                    trial.phase = Phase::Reported { worker_session };
+                MissionReport::Reported(report) => {
+                    observe_report(trial, &mut run.ledger, backend, report);
                 }
                 MissionReport::Failed { reason, retryable } => {
                     trial.counted = true;
@@ -559,20 +611,6 @@ impl Harness {
                             trial.hold(reason);
                         }
                     }
-                }
-                MissionReport::Blocked { question }
-                    if trial.questions < MAX_QUESTIONS
-                        && !question.trim().is_empty()
-                        && question.len() <= MAX_QUESTION_BYTES =>
-                {
-                    trial.questions += 1;
-                    let id = sha(
-                        &json!({"attempt": trial.attempt.task_id, "question": trial.questions}),
-                    );
-                    trial.phase = Phase::Question {
-                        id,
-                        untrusted_text: question,
-                    };
                 }
                 MissionReport::NoReport if !trial.reminded => {
                     trial.reminded = true;
@@ -589,12 +627,6 @@ impl Harness {
                             "worker session lost or still missing a report after its reminder"
                                 .into(),
                         );
-                    }
-                }
-                MissionReport::Blocked { .. } | MissionReport::Succeeded { .. } => {
-                    trial.counted = true;
-                    if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
-                        trial.hold("question limit reached or the worker report was invalid");
                     }
                 }
             },
@@ -815,6 +847,52 @@ impl Harness {
         }
         run.state = state.into();
         self.persist_mission_run(coordinator, run)
+    }
+}
+
+fn observe_report(
+    trial: &mut Trial,
+    ledger: &mut Ledger,
+    backend: &dyn MissionExecutor,
+    report: MissionWorkerReport,
+) {
+    if !report.valid(&trial.attempt) {
+        trial.counted = true;
+        if prove_stop(trial, backend) && settle(ledger, trial, backend) {
+            trial.hold("worker report was invalid or addressed another attempt");
+        }
+        return;
+    }
+    trial.worker_session = Some(report.worker_session.clone());
+    trial.worker_provider = Some(report.worker_provider.clone());
+    trial.untrusted_report = Some(report.clone());
+    match report.outcome {
+        MissionOutcome::Succeeded => {
+            trial.phase = Phase::Reported {
+                worker_session: report.worker_session,
+            };
+        }
+        MissionOutcome::Blocked if trial.questions < MAX_QUESTIONS => {
+            if let Some(question) = report.question {
+                trial.questions += 1;
+                let id =
+                    sha(&json!({"attempt": trial.attempt.task_id, "question": trial.questions}));
+                trial.phase = Phase::Question {
+                    id,
+                    untrusted_text: question,
+                };
+            }
+        }
+        MissionOutcome::Blocked | MissionOutcome::Failed => {
+            trial.counted = true;
+            if prove_stop(trial, backend) && settle(ledger, trial, backend) {
+                trial.hold(if report.outcome == MissionOutcome::Failed {
+                    "worker declared failure"
+                } else {
+                    "worker question limit reached"
+                });
+            }
+        }
     }
 }
 

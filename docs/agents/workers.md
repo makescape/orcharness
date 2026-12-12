@@ -50,7 +50,8 @@ launching a plan. The revision covers the repository, base, permission mode,
 dependency graph, tasks, common note, deadline and proposed token, dollar
 and active-time limits. Each task gives `done_when` and may give `touches`
 and `max_attempts`. The open revision blocks `spawn_task`, while `wait`
-reads its journaled status.
+reads its journaled status. A replacement draft reports the changed task
+definitions and plan fields with their earlier and proposed values.
 
 `harness_status` advertises `missionsProtocol: 1` when the flag is on.
 `harness_mission_state {taskId}` reads the draft. The local operator sends
@@ -66,8 +67,17 @@ operator answer.
 The shipped daemon puts approval on hold until it has an executor that can
 certify a whole worker's process domain and strict usage ceilings. A harness
 with a certified executor reconciles from the journal, reserves the shared
-budget before launch and verifies the stop receipt before freezing. Checks
-and independent reviews must name the exact revision and checkpoint. A
+budget before launch and verifies the stop receipt before freezing. It
+recognizes structured reports tied to the current attempt and derives the
+changed paths from the frozen Git delta. Checks and independent reviews must
+name the exact revision and checkpoint. A
 conflict, invalid proof or unknown usage holds the affected work and preserves
-the last verified candidate. The executor does not apply the candidate to the
-project.
+the last verified candidate.
+
+To apply a fully verified candidate, the operator requests `prepare_apply`
+and then sends `apply` with the returned `previewDigest` as `confirmation`.
+The confirmation covers the revision, checked commit, target HEAD and the files
+the patch would touch. The harness applies the change to the working tree and
+records the receipt. An interrupted application is accepted only when the target
+matches the recorded result. If it matches neither recorded image, the harness
+holds the mission until the operator reconciles the target.

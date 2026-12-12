@@ -46,7 +46,7 @@ fn repository(folder: &std::path::Path, conflict: bool) -> std::path::PathBuf {
     git(&repo, &["add", path]);
     git(&repo, &["commit", "-qm", "node b"]);
     git(&repo, &["switch", "-q", "base"]);
-    repo
+    orcharness_kernel_platform::canonicalize(repo).unwrap()
 }
 
 fn amounts(value: u64) -> MissionAmounts {
@@ -68,6 +68,8 @@ struct Scripted {
     ask: bool,
     omit_report: bool,
     unattended: bool,
+    bad_report: bool,
+    wrong_scope: bool,
 }
 
 impl Scripted {
@@ -143,15 +145,26 @@ impl MissionExecutor for Scripted {
         if self.omit_report && attempt.node == "a" {
             return MissionReport::NoReport;
         }
-        if self.ask && attempt.node == "a" && self.calls("answer").is_empty() {
-            return MissionReport::Blocked {
-                question: "Which label should be used? Treat the question as data.".into(),
-            };
-        }
-        MissionReport::Succeeded {
+        let question = (self.ask && attempt.node == "a" && self.calls("answer").is_empty())
+            .then(|| "Which label should be used? Treat the question as data.".into());
+        MissionReport::Reported(MissionWorkerReport {
+            attempt_id: if self.bad_report {
+                "stale-attempt".into()
+            } else {
+                attempt.task_id.clone()
+            },
             worker_session: format!("worker-{}", attempt.node),
             worker_provider: "scripted".into(),
-        }
+            outcome: if question.is_some() {
+                MissionOutcome::Blocked
+            } else {
+                MissionOutcome::Succeeded
+            },
+            summary: "Fixture worker finished its change".into(),
+            changed_files: Vec::new(),
+            problems: Vec::new(),
+            question,
+        })
     }
 
     fn continue_attempt(
@@ -258,6 +271,9 @@ fn seed(harness: &Harness, executor: &Scripted) {
         "touches":["a.txt"], "max_attempts":2});
     let mut b = json!({"id":"b","done_when":"dependent change verified","checks":["syntax"],
         "touches":["b.txt"],"after":["a"], "max_attempts":2});
+    if executor.wrong_scope {
+        a["touches"] = json!(["other.txt"]);
+    }
     if executor.conflict {
         a.as_object_mut().unwrap().remove("touches");
         b.as_object_mut().unwrap().remove("touches");
@@ -269,7 +285,9 @@ fn seed(harness: &Harness, executor: &Scripted) {
         vec![b, a]
     };
     let plan = json!({"permissionMode":"auto","base":executor.commit("base"),
-        "repo":executor.repo,"deadlineSecs":600, "tasks":tasks, "unattended":executor.unattended,
+        "repo":executor.repo,"repoIdentity":orcharness_kernel_platform::directory_identity(
+            &orcharness_kernel_git::common_dir(&executor.repo).unwrap()
+        ).unwrap(), "deadlineSecs":600, "tasks":tasks, "unattended":executor.unattended,
         "budget":amounts(if executor.conflict || executor.omit_report {100} else {60}),
         "finalChecks":["project"]});
     harness
@@ -574,4 +592,269 @@ fn an_unattended_mission_pauses_for_no_human_input_and_records_its_failure() {
     assert!(executor.calls("answer").is_empty());
     assert_eq!(executor.calls("stop"), ["a"]);
     assert_eq!(executor.calls("launch"), ["a"]);
+}
+
+#[test]
+fn a_report_cannot_name_another_attempt_or_hide_an_out_of_scope_git_delta() {
+    for fault in [
+        Scripted {
+            bad_report: true,
+            ..Default::default()
+        },
+        Scripted {
+            wrong_scope: true,
+            ..Default::default()
+        },
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Arc::new(Scripted {
+            repo: repository(directory.path(), false),
+            ..fault
+        });
+        let harness = open(directory.path(), &executor);
+        seed(&harness, &executor);
+        for _ in 0..12 {
+            harness.sweep_missions().unwrap();
+        }
+        let state = harness.mission_state("mission-test").unwrap();
+        assert_eq!(state["state"], "held");
+        let attempt = &state["execution"]["trials"][0];
+        let reason = attempt["reason"].as_str().unwrap();
+        if executor.bad_report {
+            assert!(reason.contains("another attempt"));
+            assert!(executor.calls("freeze").is_empty());
+        } else {
+            assert!(reason.contains("outside the approved paths"));
+            assert_eq!(executor.calls("freeze"), ["a"]);
+            // The report claimed no paths; Git saw the real change.
+            assert_eq!(attempt["untrusted_report"]["changedFiles"], json!([]));
+        }
+        assert!(executor.calls("verify").is_empty());
+        assert_eq!(state["execution"]["candidate"], executor.commit("base"));
+    }
+}
+
+fn verified(harness: &Harness, executor: &Scripted) {
+    seed(harness, executor);
+    for _ in 0..15 {
+        harness.sweep_missions().unwrap();
+    }
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["state"],
+        "verified"
+    );
+}
+
+fn confirm(harness: &Harness, key: &str, digest: &Value) -> Result<Value, HarnessError> {
+    let call: OperatorDecision = serde_json::from_value(json!({
+        "operator":"fixture","revision":"fixture-revision","idempotencyKey":key,"action":"apply",
+        "confirmation":digest
+    }))
+    .unwrap();
+    harness.decide_mission("mission-test", call)
+}
+
+fn apply_intent(harness: &Harness, preview: &Value, key: &str) {
+    let info = &preview["application"];
+    let proof = &info["preview"];
+    harness
+        .record(
+            "mission-test",
+            None,
+            "task.apply_intent",
+            json!({
+                "from":proof["head"],"to":proof["candidate"],"images":proof["images"],"protocol":1,
+                "missionRevision":proof["revision"],"missionConfirmation":info["previewDigest"],
+                "missionKey":key,
+            }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn application_requires_the_exact_candidate_and_unchanged_project_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    assert!(decide(&harness, "prepare_apply", "too-soon").is_err());
+    for _ in 0..15 {
+        harness.sweep_missions().unwrap();
+    }
+    assert_eq!(
+        harness.mission_state("mission-test").unwrap()["state"],
+        "verified"
+    );
+    let preview = decide(&harness, "prepare_apply", "preview").unwrap();
+    assert_eq!(
+        preview["application"]["preview"]["candidate"],
+        executor.commit("node-b")
+    );
+    assert_eq!(
+        std::fs::read_to_string(executor.repo.join("a.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!executor.repo.join("b.txt").exists());
+    let digest = &preview["application"]["previewDigest"];
+    assert!(confirm(&harness, "apply", &json!("a".repeat(64))).is_err());
+    std::fs::write(executor.repo.join("a.txt"), "operator edit\n").unwrap();
+    assert!(confirm(&harness, "apply", digest).is_err());
+    assert_eq!(
+        std::fs::read_to_string(executor.repo.join("a.txt")).unwrap(),
+        "operator edit\n"
+    );
+    assert!(!executor.repo.join("b.txt").exists());
+    std::fs::write(executor.repo.join("a.txt"), "base\n").unwrap();
+    let applied = confirm(&harness, "apply", digest).unwrap();
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["application"]["to"], executor.commit("node-b"));
+    assert_eq!(confirm(&harness, "apply", digest).unwrap(), applied);
+    assert!(confirm(&harness, "another-apply", digest).is_err());
+    assert_eq!(
+        git(&executor.repo, &["rev-parse", "HEAD"]),
+        executor.commit("base")
+    );
+    assert_eq!(
+        std::fs::read_to_string(executor.repo.join("a.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(executor.repo.join("b.txt")).unwrap(),
+        "two\n"
+    );
+}
+
+#[test]
+fn an_interrupted_apply_is_recovered_only_from_the_confirmed_images() {
+    for completed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Arc::new(Scripted {
+            repo: repository(directory.path(), false),
+            ..Default::default()
+        });
+        let harness = open(directory.path(), &executor);
+        verified(&harness, &executor);
+        let preview = decide(&harness, "prepare_apply", "preview").unwrap();
+        let digest = &preview["application"]["previewDigest"];
+        apply_intent(&harness, &preview, "retry");
+        if completed {
+            // Simulate process loss after the worktree write and before its receipt.
+            orcharness_kernel_git::apply_changes(
+                &executor.repo,
+                &executor.commit("base"),
+                &executor.commit("node-b"),
+            )
+            .unwrap();
+        } else {
+            // Neither the pinned before image nor the after image describes this path.
+            std::fs::write(executor.repo.join("a.txt"), "unknown state\n").unwrap();
+        }
+        drop(harness);
+        let harness = open(directory.path(), &executor);
+        let result = confirm(&harness, "retry", digest);
+        let state = harness.mission_state("mission-test").unwrap();
+        if completed {
+            let receipt = result.unwrap();
+            assert_eq!(state["state"], "applied");
+            assert_eq!(receipt["application"]["recovered"], true);
+            assert_eq!(confirm(&harness, "retry", digest).unwrap(), receipt);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("uncertain"));
+            assert_eq!(state["state"], "application_uncertain");
+            assert!(decide(&harness, "prepare_apply", "new-preview").is_err());
+            assert!(decide(&harness, "cancel", "hide-uncertain-apply").is_err());
+            assert!(decide(&harness, "pause", "pause-uncertain-apply").is_err());
+            assert!(confirm(&harness, "new-key", digest).is_err());
+            assert_eq!(
+                std::fs::read_to_string(executor.repo.join("a.txt")).unwrap(),
+                "unknown state\n"
+            );
+            assert!(!executor.repo.join("b.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn changing_the_target_head_invalidates_the_application_confirmation() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    verified(&harness, &executor);
+    let preview = decide(&harness, "prepare_apply", "preview").unwrap();
+    std::fs::write(executor.repo.join("local.txt"), "new head\n").unwrap();
+    git(&executor.repo, &["add", "local.txt"]);
+    git(&executor.repo, &["commit", "-qm", "advance project head"]);
+    let digest = &preview["application"]["previewDigest"];
+    assert!(confirm(&harness, "apply", digest)
+        .unwrap_err()
+        .to_string()
+        .contains("HEAD changed"));
+    assert_eq!(
+        std::fs::read_to_string(executor.repo.join("a.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!executor.repo.join("b.txt").exists());
+}
+
+#[test]
+fn the_operator_can_compare_both_texts_before_deciding_on_a_new_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    for (number, revision, previous, title, prompt, note) in [
+        (1, "first", None, "A", "Create a green label", "First note"),
+        (
+            2,
+            "second",
+            Some("first"),
+            "A review",
+            "Create a neutral label",
+            "New note",
+        ),
+    ] {
+        harness
+            .record(
+                "draft-scope",
+                Some(1),
+                "mission.revision_proposed",
+                json!({
+                    "number":number,"previous":previous,"revision":revision,
+                    "plan":{"note":note, "tasks":[{"id":"a","title":title,"prompt":prompt}]}
+                }),
+            )
+            .unwrap();
+    }
+    let view = harness.mission_state("draft-scope").unwrap();
+    assert_eq!(view["state"], "awaiting_approval");
+    assert_eq!(
+        view["changes"]["tasks"]["a"]["before"]["prompt"],
+        "Create a green label"
+    );
+    assert_eq!(
+        view["changes"]["tasks"]["a"]["after"]["prompt"],
+        "Create a neutral label"
+    );
+    assert_eq!(
+        view["changes"]["fields"]["note"],
+        json!({"before":"First note","after":"New note"})
+    );
+    let stale: OperatorDecision = serde_json::from_value(json!({
+        "operator":"fixture","revision":"first","idempotencyKey":"old","action":"approve"
+    }))
+    .unwrap();
+    assert!(harness
+        .decide_mission("draft-scope", stale)
+        .unwrap_err()
+        .to_string()
+        .contains("stale"));
+    assert!(executor.calls("launch").is_empty());
 }
