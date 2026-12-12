@@ -173,6 +173,8 @@ impl Harness {
                         }
                     }
                     #[cfg(feature = "orchestration")]
+                    ("report", _) => self.submit_worker_report(task, id, input, engine)?,
+                    #[cfg(feature = "orchestration")]
                     (tool, _)
                         if task.workers.is_some()
                             && matches!(

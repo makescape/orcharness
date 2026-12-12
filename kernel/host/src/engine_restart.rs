@@ -182,6 +182,16 @@ impl Launch {
         let context = task.project_context(rules_for);
         // Servers with `codemode: false` are reached now: their tools are the engine's own.
         let mcp_tools = harness.native_mcp_tools(task).map_err(|e| e.to_string())?;
+        #[cfg(feature = "orchestration")]
+        let mcp_tools = {
+            let mut tools = mcp_tools;
+            tools.extend(
+                harness
+                    .mission_report_tool(&task.id)
+                    .map_err(|e| e.to_string())?,
+            );
+            tools
+        };
         let mut engine = engines::connect_ahead(
             self.engine,
             &identity,

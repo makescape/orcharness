@@ -286,7 +286,7 @@ pub enum MissionOutcome {
 }
 
 impl MissionWorkerReport {
-    fn valid(&self, attempt: &MissionAttempt) -> bool {
+    pub(super) fn valid(&self, task_id: &str) -> bool {
         let identity = |id: &str| {
             !id.is_empty() && id.len() <= 128 && !id.chars().any(|character| character.is_control())
         };
@@ -297,7 +297,7 @@ impl MissionWorkerReport {
             (MissionOutcome::Blocked, None) | (_, Some(_)) => false,
             (_, None) => true,
         };
-        self.attempt_id == attempt.task_id
+        self.attempt_id == task_id
             && identity(&self.worker_session)
             && identity(&self.worker_provider)
             && !self.summary.trim().is_empty()
@@ -422,6 +422,8 @@ struct Trial {
     #[serde(default)]
     reminded: bool,
     untrusted_report: Option<MissionWorkerReport>,
+    #[serde(default)]
+    report_seq: i64,
     reason: Option<String>,
     #[serde(default)]
     active_ms: Option<u64>,
@@ -1385,6 +1387,7 @@ impl Harness {
                 questions: 0,
                 reminded: false,
                 untrusted_report: None,
+                report_seq: 0,
                 reason: None,
                 active_ms: None,
                 activity_observed_at_ms: None,
@@ -1469,7 +1472,16 @@ impl Harness {
                 }
             }
             Phase::Launched => {
-                let report = backend.poll(&trial.attempt);
+                // A report may be durable even if the worker has disappeared
+                // by the time the daemon recovers. Consume it with this state.
+                let report = if let Some((seq, report)) =
+                    self.next_worker_report(&trial.attempt.task_id, trial.report_seq)?
+                {
+                    trial.report_seq = seq;
+                    MissionReport::Reported(report)
+                } else {
+                    backend.poll(&trial.attempt)
+                };
                 let card = match &report {
                     MissionReport::AwaitingAuthorization { card_id } if *card_id > 0 => {
                         Some(*card_id)
@@ -2154,7 +2166,7 @@ fn observe_report(
         }
         return;
     }
-    if !report.valid(&trial.attempt) {
+    if !report.valid(&trial.attempt.task_id) {
         trial.counted = true;
         if prove_stop(trial, backend) && settle(ledger, trial, backend) {
             trial.hold("worker report was invalid or addressed another attempt");

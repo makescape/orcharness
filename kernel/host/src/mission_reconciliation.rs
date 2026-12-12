@@ -53,6 +53,7 @@ pub(crate) fn is_trigger(event: &Event) -> bool {
         | "worker.stopped"
         | "task.closed"
         | "mission.revision_proposed"
+        | "mission.worker_report"
         | "mission.operator_decided"
         | "mission.restriction_applied"
         | "mission.coordinator_turn_finished"
@@ -212,6 +213,7 @@ mod tests {
             "worker.stopped",
             "task.closed",
             "mission.revision_proposed",
+            "mission.worker_report",
             "mission.operator_decided",
             "mission.restriction_applied",
             "mission.coordinator_turn_finished",

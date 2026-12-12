@@ -6,6 +6,7 @@ mod coordinator;
 mod evidence;
 mod execution;
 mod limits;
+mod report;
 mod restriction;
 mod verification;
 pub use budget::{MissionAmounts, MissionBudgetPolicy};
