@@ -147,6 +147,42 @@ fn window(data: &Path) -> (Connection, Receiver<Value>) {
     (connection, updates)
 }
 
+#[test]
+fn two_resets_on_one_connection_receive_a_report_and_an_explicit_refusal() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let mut daemon = spawn(&data, &dir.path().join("codex"));
+    let mut socket = UnixStream::connect(local::socket(&data)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let reset = |id| json!({"method":"harness_factory_reset","id":id,"params":{"dataDir":data}});
+    socket
+        .write_all(format!("{}\n{}\n", reset(1), reset(2)).as_bytes())
+        .unwrap();
+    let replies = BufReader::new(socket)
+        .lines()
+        .take(2)
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    let reply = |id| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert!(reply(1)["result"]["phasesDone"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("purge")));
+    assert!(
+        reply(2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("already running"),
+        "{replies:?}"
+    );
+    until("daemon did not exit after reset", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {

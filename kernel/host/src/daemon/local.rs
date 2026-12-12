@@ -252,7 +252,9 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
     );
     let host = crate::HarnessHost::open(data.to_path_buf());
     host.prepare_python_env_in_background();
-    super::Daemon::without_socket(host, build_id()).serve_stdio(input, output)
+    let result = super::Daemon::without_socket(host, build_id()).serve_stdio(input, output);
+    crate::reset::gate::release_on_exit();
+    result
 }
 
 #[cfg(unix)]

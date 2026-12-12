@@ -97,6 +97,8 @@ impl<W: Write> Write for Watched<W> {
 pub struct Daemon {
     host: HarnessHost,
     gate: Gate,
+    /// Claimed in wire order, before a reset can be passed to another thread.
+    resetting: std::sync::Mutex<bool>,
     /// Answered to `server_version`: the build, so a newer window may replace it.
     version: String,
     /// Removed at shutdown, so the next start does not find a dead socket. `None`
@@ -110,6 +112,7 @@ pub struct Daemon {
 pub(crate) fn exit_after_cleanups() -> ! {
     use orcharness_kernel_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
     finish_cleanups(EXIT_CLEANUP_LIMIT);
+    crate::reset::gate::release_on_exit();
     std::process::exit(0);
 }
 
@@ -140,6 +143,7 @@ impl Daemon {
         Arc::new(Self {
             host,
             gate: Gate::default(),
+            resetting: std::sync::Mutex::default(),
             version,
             socket: Some(socket),
         })
@@ -150,6 +154,7 @@ impl Daemon {
         Arc::new(Self {
             host,
             gate: Gate::default(),
+            resetting: std::sync::Mutex::default(),
             version,
             socket: None,
         })
@@ -174,7 +179,11 @@ impl Daemon {
         let output = Watched::spawn(output, WRITE_TIMEOUT, || std::process::exit(1));
         let out = Outbox::spawn(output, STDIO_QUEUE, || std::process::exit(1));
         self.read(input, &out, &Arc::new(client));
-        Ok(())
+        // EOF stops this dedicated daemon, including the Python installer.
+        self.host
+            .ready_ref()?
+            .reset
+            .stop_python(Instant::now() + PYTHON_STOP_WAIT)
     }
 
     /// Serves every client until the process ends.
@@ -211,6 +220,19 @@ impl Daemon {
             let Ok(request) = serde_json::from_str::<Request>(&line) else {
                 continue;
             };
+            if request.method == "harness_factory_reset" {
+                let mut busy = self.resetting.lock().unwrap_or_else(|p| p.into_inner());
+                if *busy {
+                    // Queue the refusal here, before the successful reset can
+                    // flush this connection and terminate all worker threads.
+                    out.send(&Response::of(
+                        request.id,
+                        Err("a reset is already running".into()),
+                    ));
+                    continue;
+                }
+                *busy = true;
+            }
             // A call may wait on an engine: it never blocks the next one.
             let (daemon, out) = (Arc::clone(self), out.clone());
             let client = Arc::clone(client);
@@ -277,6 +299,7 @@ impl Daemon {
         let outcome = self
             .reset(request.params, client)
             .and_then(|(report, _reservation)| {
+                let _reset = self.resetting.lock().unwrap_or_else(|p| p.into_inner());
                 if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
                     return Err(
                         "reset done but answer not sent: restart orcharness to go on".into(),
@@ -286,6 +309,7 @@ impl Daemon {
                 exit_after_cleanups();
             });
         out.send(&Response::of(request.id, outcome));
+        *self.resetting.lock().unwrap_or_else(|p| p.into_inner()) = false;
     }
 
     fn reset(

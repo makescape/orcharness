@@ -7,7 +7,7 @@
 //! way, then set aside and removed once the new one is in its place.
 
 use super::fonts::{self, Fonts};
-use super::process::{check_stop, clean_command, lock, run};
+use super::process::{check_stop, clean_command, lock, run_installer};
 use super::{
     check_base, find, fingerprint, integrity, interpreter, lock_sha256, probe, read_manifest, root,
     seal, EnvError, Index, Lookup, ManagedEnv, Manifest, Package, Recipe,
@@ -70,7 +70,14 @@ pub fn prepare(data_dir: &Path, base: &Path, recipe: &Recipe) -> Result<Prepared
     };
     let work = Staging::new(&root, "work")?;
     let part = Staging::new(&root, "part")?;
-    let (manifest, fonts) = build(&part.dir, &work.dir, &probe, &fingerprint, recipe)?;
+    let (manifest, fonts) = build(
+        &part.dir,
+        &work.dir,
+        &probe,
+        &fingerprint,
+        recipe,
+        &install_lock,
+    )?;
     check_stop()?;
     let dir = root.join(&fingerprint);
     // The altered one goes aside only now: until here, the tasks running on it
@@ -137,12 +144,13 @@ fn build(
     probe: &super::Probe,
     fingerprint: &str,
     recipe: &Recipe,
+    install_lock: &std::fs::File,
 ) -> Result<(Manifest, Fonts), EnvError> {
     let deadline = Instant::now() + recipe.timeout;
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut venv = clean_command(&probe.base, Some(work));
     venv.args(["-I", "-m", "venv"]).arg(part);
-    run(venv, left().min(Duration::from_secs(120))).map_err(|error| {
+    run_installer(venv, left().min(Duration::from_secs(120)), install_lock).map_err(|error| {
         // Debian and Ubuntu ship venv's pip apart (python3-venv).
         let hint = match error.contains("ensurepip") {
             true => " (install the distribution's python3-venv package)",
@@ -167,13 +175,13 @@ fn build(
         Index::Wheels(dir) => pip.args(["--no-index", "--find-links"]).arg(dir),
     };
     pip.arg("-r").arg(&requirements);
-    run(pip, left()).map_err(EnvError::Install)?;
+    run_installer(pip, left(), install_lock).map_err(EnvError::Install)?;
     let wanted: Vec<[&str; 2]> = recipe.packages.iter().map(|r| [r.dist, r.module]).collect();
     let mut verify = clean_command(&python, Some(work));
     verify
         .args(["-I", "-c", VERIFY])
         .arg(serde_json::to_string(&wanted).unwrap_or_default());
-    let said = run(verify, left()).map_err(EnvError::Verify)?;
+    let said = run_installer(verify, left(), install_lock).map_err(EnvError::Verify)?;
     let packages: Vec<Package> =
         serde_json::from_str(said.trim()).map_err(|e| EnvError::Verify(e.to_string()))?;
     keep_only_interpreters(part)?;

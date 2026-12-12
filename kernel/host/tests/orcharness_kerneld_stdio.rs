@@ -183,6 +183,11 @@ fn the_daemon_ends_with_its_standard_input() {
     let status = daemon.exit();
     assert!(status.success(), "{status}");
     daemon.ended.recv_timeout(WAIT).unwrap();
+    #[cfg(unix)]
+    assert!(!dir
+        .path()
+        .join(format!("data.reset-host-{}.lock", daemon.child.id()))
+        .exists());
     // The data are free again for a window's own harness.
     let deadline = Instant::now() + WAIT;
     while local::hold_in_process(&data).unwrap().is_none() {
@@ -199,6 +204,11 @@ fn an_idle_daemon_stops_when_asked_after_answering() {
     assert_eq!(daemon.call("server_shutdown", Value::Null), Ok(Value::Null));
     let status = daemon.exit();
     assert!(status.success(), "{status}");
+    #[cfg(unix)]
+    assert!(!dir
+        .path()
+        .join(format!("data.reset-host-{}.lock", daemon.child.id()))
+        .exists());
 }
 
 #[test]
@@ -223,6 +233,80 @@ fn a_second_daemon_on_the_same_data_is_refused() {
     assert!(error.contains("already open"), "{error}");
     // The first one never noticed.
     assert!(first.call("harness_status", Value::Null).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn losing_the_daemon_stops_pip_and_allows_the_next_preparation() {
+    use orcharness_kernel_core::flags::{write_file, Flag};
+    use orcharness_kernel_python::python_env::{prepare, Index, Recipe};
+    use std::fs;
+
+    for killed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = offline_data(dir.path());
+        write_file(&data, Flag::PythonEnv, Some(true)).unwrap();
+        let base = dir.path().join("python3.14");
+        let pid_file = dir.path().join("installer.pid");
+        let slow = dir.path().join("slow");
+        fs::write(&slow, "").unwrap();
+        executable_fixture::write(
+            &base,
+            r#"#!/bin/sh
+set -eu
+case "$3" in
+    -c) printf '%s\n' '{"implementation":"cpython","version":"3.14.0","minor":"3.14","machine":"test","inVenv":false}' ;;
+    venv) mkdir -p "$4/bin"; ln -s "$0" "$4/bin/python3" ;;
+    pip)
+        control=$(dirname "$(readlink "$0")")
+        if [ -e "$control/slow" ]; then
+            echo "$$" > "$control/pid.tmp"
+            mv "$control/pid.tmp" "$control/installer.pid"
+            exec sleep 15
+        fi
+        ;;
+    *) printf '[]\n' ;;
+esac
+"#,
+            0o700,
+        );
+        let mut command = Command::new(ORCHARNESS_KERNELD);
+        command
+            .env_remove("ORCHARNESS_KERNEL_PYTHON")
+            .env("PATH", dir.path())
+            .env("HOME", dir.path());
+        let mut daemon = Daemon::spawn(&data, command);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "fake installer was not started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = fs::read_to_string(pid_file).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let running = || fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z "));
+        assert!(running());
+        if killed {
+            daemon.child.kill().unwrap();
+        } else {
+            drop(daemon.input.0.lock().unwrap().take());
+        }
+        daemon.exit();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running(), "pip survived daemon exit (killed={killed})");
+        fs::remove_file(slow).unwrap();
+        let recipe = Recipe {
+            lock: "",
+            packages: &[],
+            index: Index::Wheels(dir.path().into()),
+            timeout: Duration::from_secs(10),
+        };
+        let prepared = prepare(&data, &base, &recipe).unwrap();
+        assert!(prepared.installed && prepared.env.python.is_file());
+        orcharness_kernel_python::python_env::remove(&prepared.env.dir).unwrap();
+    }
 }
 
 #[cfg(unix)]

@@ -136,6 +136,47 @@ fn null_device() -> &'static str {
     }
 }
 
+/// Keep the install lock until the last writer has exited, even if the daemon
+/// dies before it can cancel the job. The descriptor stays private to this
+/// child at exec, never made inheritable in the multi-threaded parent.
+pub(super) fn run_installer(
+    command: Command,
+    timeout: Duration,
+    _lock: &std::fs::File,
+) -> Result<String, String> {
+    #[cfg(unix)]
+    let command = {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let mut command = command;
+        let fd = _lock.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: the lock stays open through spawn. No allocation or locks
+        // between fork and exec. Check the parent after setting PDEATHSIG to
+        // close the race where it died before the child set its signal.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                }
+                Ok(())
+            });
+        }
+        command
+    };
+    run(command, timeout)
+}
+
 /// Runs `command` to its end or for `timeout` at most, then kills it (its
 /// process group on Unix). Its standard output, or why it failed.
 pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, String> {
@@ -164,7 +205,22 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> Result<String, Str
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    {
+        // A leader automatically reaped by the OS no longer reserves the
+        // process group ID. Never start a job we cannot safely stop.
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: read the disposition, without changing any signal.
+        let action = unsafe {
+            if libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            action.assume_init()
+        };
+        if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
+            return Err("Python preparation requires waitable child processes".into());
+        }
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
     let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
     let read = |stream: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
