@@ -215,6 +215,16 @@ impl Harness {
     }
 }
 
+/// Bind the whole proof at completion, before a preview may be requested.
+/// A later coordinator decision may have usage of its own, but cannot change
+/// any worker's stop, checkpoint, correction, check or review receipt.
+pub(super) fn evidence_digest(plan: &Value, run: &Value) -> String {
+    sha(&json!({
+        "revision":run["revision"], "plan":plan, "candidate":run["candidate"],
+        "trials":run["trials"], "integrated":run["integrated"],
+    }))
+}
+
 fn approved_candidate(view: &Value) -> Result<(String, String, String), HarnessError> {
     let plan = &view["plan"];
     let run = &view["execution"];
@@ -228,16 +238,20 @@ fn approved_candidate(view: &Value) -> Result<(String, String, String), HarnessE
     let candidate = run["candidate"]
         .as_str()
         .ok_or_else(|| refused("mission candidate missing"))?;
+    let evidence = evidence_digest(plan, run);
     if run["state"] != "verified"
+        || run["revision"] != revision
+        || run["verifiedEvidence"] != evidence
+        || view["planDigest"] != sha(plan)
         || integrated.is_empty()
         || integrated.len() != task_count
         || !integrated
             .values()
-            .any(|entry| entry["commit"] == candidate && entry["finalReview"].is_object())
+            .any(|entry| entry["commit"] == candidate && entry["finalReview"]["verdict"] == "pass")
     {
         return Err(refused(
             "mission has no complete independently verified candidate",
         ));
     }
-    Ok((revision.into(), candidate.into(), sha(&json!(integrated))))
+    Ok((revision.into(), candidate.into(), evidence))
 }

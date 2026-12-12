@@ -1265,6 +1265,69 @@ fn apply_intent(harness: &Harness, preview: &Value, key: &str) {
 }
 
 #[test]
+fn a_changed_worker_receipt_invalidates_a_preview_of_the_same_candidate() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    verified(&harness, &executor);
+    let preview = decide(&harness, "prepare_apply", "preview").unwrap();
+    let digest = &preview["application"]["previewDigest"];
+    let mut run = harness.mission_state("mission-test").unwrap()["execution"].clone();
+    assert!(run["trials"][0]["proof"]["receipt"].is_string());
+    run["trials"][0]["proof"]["receipt"] = json!("different-stop-receipt");
+    harness
+        .record("mission-test", None, "mission.execution", run)
+        .unwrap();
+    assert!(confirm(&harness, "apply", digest).is_err());
+    assert!(!executor.repo.join("b.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(executor.repo.join("a.txt")).unwrap(),
+        "base\n"
+    );
+    // A changed receipt cannot be approved by simply requesting a new preview.
+    assert!(decide(&harness, "prepare_apply", "recheck").is_err());
+}
+
+#[test]
+fn incomplete_worker_evidence_never_receives_an_application_preview() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    verified(&harness, &executor);
+    let original = harness.mission_state("mission-test").unwrap()["execution"].clone();
+    for (key, pointer, value) in [
+        ("lost-verification", "/trials/0/verification", Value::Null),
+        ("lost-stop", "/trials/0/proof", Value::Null),
+        ("wrong-domain", "/trials/0/proof/domain", json!("foreign")),
+        (
+            "changed-check",
+            "/trials/0/verification/checks/0/passed",
+            json!(false),
+        ),
+        ("lost-check", "/trials/0/verification/checks", json!([])),
+        ("lost-review", "/trials/0/verification/review", Value::Null),
+        (
+            "rejected-final",
+            "/integrated/b/finalReview/verdict",
+            json!("fail"),
+        ),
+    ] {
+        let mut run = original.clone();
+        *run.pointer_mut(pointer).unwrap() = value;
+        harness
+            .record("mission-test", None, "mission.execution", run)
+            .unwrap();
+        assert!(decide(&harness, "prepare_apply", key).is_err(), "{key}");
+    }
+}
+
+#[test]
 fn application_requires_the_exact_candidate_and_unchanged_project_paths() {
     let directory = tempfile::tempdir().unwrap();
     let executor = Arc::new(Scripted {

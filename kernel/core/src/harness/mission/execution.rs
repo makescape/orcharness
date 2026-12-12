@@ -478,6 +478,7 @@ pub(super) struct Run {
     #[serde(default)]
     pub(super) certification_reason: Option<String>,
     integrated: BTreeMap<String, MissionCandidate>,
+    verified_evidence: Option<String>,
     #[serde(default)]
     review_sessions: BTreeSet<String>,
     #[serde(default)]
@@ -521,6 +522,7 @@ impl Run {
             coordinator_hold: None,
             certification_reason: None,
             integrated: BTreeMap::new(),
+            verified_evidence: None,
             review_sessions: BTreeSet::new(),
             retained: BTreeSet::new(),
             abandoned: BTreeSet::new(),
@@ -756,6 +758,7 @@ impl Run {
         self.retained
             .retain(|node| !obsolete.contains(node.as_str()));
         self.integrated.clear();
+        self.verified_evidence = None;
         self.candidate = base.into();
         self.revision = revision.into();
         self.admission_holds.clear();
@@ -1389,6 +1392,8 @@ impl Harness {
         }
         if run.integrated.len() == ordered.len() && run.coordinator.is_none() {
             run.state = if run.abandoned.is_empty() {
+                run.verified_evidence =
+                    Some(super::application::evidence_digest(plan, &json!(run)));
                 "verified"
             } else {
                 "abandoned"
