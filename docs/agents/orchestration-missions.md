@@ -67,9 +67,10 @@ reopens the exact cgroup device and inode. Graceful shutdown closes admission
 and lets the current tool finish. The executor must arm an independent watchdog
 for the recorded deadline, at most 60 seconds after budget exhaustion. Where
 that behavior cannot be guaranteed, the default is an immediate stop. Forced
-stop uses `cgroup.kill`. Only successful removal after the kernel reports the
-domain empty can produce the stop proof. An empty but still usable domain, a
-process-group exit and a missing cgroup are insufficient.
+stop checks that the original cgroup is still at its recorded name before writing
+to `cgroup.kill` through the open descriptor. Only successful removal after the
+kernel reports the domain empty can produce the stop proof. An empty but still
+usable domain, a process-group exit and a missing cgroup are insufficient.
 
 A verified candidate can be applied only with `prepare_apply`, followed by
 `apply` with the returned `previewDigest` as `confirmation`. The receipt binds
@@ -84,8 +85,20 @@ checkpoint from a retained journal and Git object database, leaving the project
 untouched. `--report` checks the registration digest before applying H3 to
 retained measurements. Both real execution gates remain separate.
 
-The Linux atomic-launch probe can run only with a dedicated cgroup v2 directory
-already delegated by the machine operator. Its child runs no provider or
-program. See the ignored `native_atomic_probe_reopens_and_seals_the_domain`
-sandbox test. Passing that probe alone leaves the engine and sandbox
-combination uncertified.
+The Linux probes require a dedicated cgroup v2 directory already delegated by
+the machine operator, with `clone3(CLONE_INTO_CGROUP)` and `cgroup.kill`
+available. To run both probes, set `ORCHARNESS_TEST_MISSION_CGROUP` to that
+directory and run:
+
+```sh
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=3 cargo test --locked \
+  -p orcharness-kernel-sandbox --lib linux::mission_scope::tests::native_ -- --ignored
+```
+
+Each probe creates and removes its own empty child cgroup under the supplied
+directory. The force-stop probe confirms its child entered a new session via
+`setsid`, reopens the cgroup by its captured identity, then checks the stop
+receipt, the child's reaped `SIGKILL` status and the removal of the cgroup. The
+child runs no external program or provider. These probes test the Linux process
+domain. A full daemon-crash test and certification of each engine and sandbox
+combination remain separate.
