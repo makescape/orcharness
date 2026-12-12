@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 /// A terminal and the arguments that make it run a script, which comes last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launcher {
+    /// Emulator program name or the path supplied in `TERMINAL`.
     pub program: OsString,
+    /// Arguments before the script path, including any separator the emulator requires.
     pub args: Vec<&'static str>,
 }
 

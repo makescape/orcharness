@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Function name announced to Codex for running a Python cell.
 pub const TOOL_NAME: &str = "run_code";
 
 pub use orcharness_kernel_core::engine::{
@@ -27,6 +28,7 @@ pub use orcharness_kernel_core::engine::{
     TOOL_DESCRIPTION,
 };
 
+/// Builds the dynamic tool declaration for the enabled kernel helpers.
 pub fn tool_spec(capabilities: &Capabilities) -> Value {
     json!({
         "type": "function",
@@ -199,6 +201,7 @@ pub(crate) fn web_search_config(
     Ok(config)
 }
 
+/// Codex engine that drives app-server threads and dispatches their dynamic tool calls.
 pub struct CodexEngine {
     runtime: bool,
     runtime_path: Option<PathBuf>,
@@ -252,6 +255,7 @@ pub struct CodexEngine {
     images: Vec<ToolImage>,
     output_schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
     structured_reply: Option<String>,
+    /// Authentication metadata read when connecting the app-server.
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
     pub version: Option<String>,
@@ -269,6 +273,7 @@ impl CodexEngine {
         Self::connect_until(config, turn_timeout, None)
     }
 
+    /// Connects and initializes app-server, optionally bounded by the overall agent deadline.
     pub fn connect_until(
         config: CodexConfig,
         turn_timeout: Duration,
@@ -388,6 +393,7 @@ impl CodexEngine {
         })
     }
 
+    /// Connects a dedicated, sandboxed web-search session under the provided deadline.
     pub fn connect_web_search(
         config: CodexConfig,
         worktree: &Path,
@@ -418,6 +424,7 @@ impl CodexEngine {
         }
     }
 
+    /// Previously loaded or started app-server thread ID, if any.
     pub fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }

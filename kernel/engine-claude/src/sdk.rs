@@ -58,6 +58,7 @@ fn bridge_name() -> String {
     )
 }
 
+/// Resolves the SDK bridge from the explicit override, managed runtime or shipped executable.
 pub fn program(data: &Path) -> std::io::Result<PathBuf> {
     let explicit = std::env::var_os("ORCHARNESS_KERNEL_CLAUDE_SDK").map(PathBuf::from);
     let candidates = match explicit {

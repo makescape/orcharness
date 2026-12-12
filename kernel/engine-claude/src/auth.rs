@@ -13,16 +13,21 @@ use std::time::{Duration, Instant};
 /// How long a window-driven sign-in may wait for the browser.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// Account metadata from Claude Code's JSON status command.
 #[derive(Debug, Clone, Default)]
 pub struct Status {
+    /// Whether Claude Code reports an authenticated account.
     pub logged_in: bool,
     /// `claude.ai`, `console`, `none`… as reported by Claude Code.
     pub auth_method: Option<String>,
+    /// Account address reported by Claude Code, when present.
     pub email: Option<String>,
+    /// Plan or subscription type reported by Claude Code.
     pub subscription: Option<String>,
     /// The organization of the subscription (`orgName`, else `orgId`): one address
     /// can belong to a personal plan and to a team.
     pub organization: Option<String>,
+    /// Configuration directory reported by Claude Code, if present.
     pub config_dir: Option<String>,
 }
 
@@ -34,21 +39,37 @@ pub fn installed_version(config: &ClaudeConfig) -> Result<Option<String>, AuthEr
     Ok(stdout.split_whitespace().next().map(str::to_owned))
 }
 
+/// Failure to launch or complete a Claude Code authentication command.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error(
         "claude not found or not executable ({0}): install Claude Code or set ORCHARNESS_KERNEL_CLAUDE"
     )]
+    /// The configured Claude Code command could not be started.
     Spawn(std::io::Error),
+    /// The authentication command reached its deadline.
     #[error("claude auth {command}: timed out after {seconds} s")]
-    Timeout { command: String, seconds: u64 },
+    Timeout {
+        /// Authentication subcommand being executed.
+        command: String,
+        /// Time allowed for the command, in seconds.
+        seconds: u64,
+    },
+    /// Claude Code reported a failure or returned a malformed reply.
     #[error("claude auth {command}: {detail}")]
-    Failed { command: String, detail: String },
+    Failed {
+        /// Authentication subcommand that failed.
+        command: String,
+        /// Diagnostic from the command or its response decoder.
+        detail: String,
+    },
+    /// The user cancelled the pending sign-in.
     #[error("Claude sign-in cancelled")]
     Cancelled,
     #[error(
         "the CLI account signs in and out in a terminal (`claude auth login`), not from orcharness"
     )]
+    /// The account is borrowed from the CLI, which owns its sign-in and sign-out.
     Borrowed,
 }
 
@@ -59,6 +80,7 @@ fn text(value: &Value, keys: &[&str]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Decodes account metadata from the CLI status object, accepting its nested and flat forms.
 pub fn parse_status(value: &Value) -> Status {
     let account = value.get("account").unwrap_or(value);
     Status {
@@ -119,6 +141,7 @@ fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, A
     Ok(stdout)
 }
 
+/// Runs the selected account's `claude auth status --json` command.
 pub fn status(config: &ClaudeConfig) -> Result<Status, AuthError> {
     let mut command = config.base_command().map_err(AuthError::Spawn)?;
     command.args(["auth", "status", "--json"]);
@@ -304,6 +327,7 @@ pub fn login_detached_as(
     status(config)
 }
 
+/// Signs out the selected managed account through Claude Code.
 pub fn logout(config: &ClaudeConfig) -> Result<(), AuthError> {
     if config.account.is_cli() {
         return Err(AuthError::Borrowed);

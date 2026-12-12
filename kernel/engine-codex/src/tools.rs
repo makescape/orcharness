@@ -61,6 +61,7 @@ const SEARCH_INPUT_TOOLS: &[&str] = &[
     "request_user_input_async",
 ];
 
+/// Tool names exposed to the current Codex model, grouped by how it can call them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSet {

@@ -2,6 +2,8 @@
 //! secrets out of the environment by re-executing itself with them on a pipe, starts the
 //! egress proxy and the sandbox, then hands the task to the chosen backend (`claude` or `api`).
 //! The `sandbox-init` entry is the same binary running inside bubblewrap.
+#![deny(missing_docs)]
+
 mod agent;
 #[cfg(feature = "api")]
 mod api;

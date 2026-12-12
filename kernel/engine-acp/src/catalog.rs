@@ -17,6 +17,7 @@ pub enum ModelSlot {
     Option(String),
     /// `session/set_model` (the protocol's older, unstable method).
     Model,
+    /// The session advertised no way to change models.
     None,
 }
 

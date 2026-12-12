@@ -10,8 +10,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// An application refused before the task's patch could land in the project.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
+    /// Git could not inspect the project or apply the patch.
     #[error(transparent)]
     Git(#[from] GitError),
     /// Files of the diff that already differ in the user's working tree.
@@ -20,6 +22,7 @@ pub enum ApplyError {
     /// The repository moved on since the task started.
     #[error("the project changed since the task started: {0}")]
     Conflict(String),
+    /// The patch touches paths reserved for task attachments.
     #[error("the change holds attachments reserved for the harness")]
     Attachments,
 }
@@ -90,8 +93,11 @@ fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyImages {
+    /// Git tree ID for the compared paths before applying the patch.
     pub before: String,
+    /// Git tree ID for the compared paths after applying the patch.
     pub after: String,
+    /// Project-relative paths participating in the comparison.
     pub paths: Vec<String>,
 }
 

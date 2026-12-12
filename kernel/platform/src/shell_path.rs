@@ -23,6 +23,7 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const NO_LOGIN_SHELL: &str = "ORCHARNESS_KERNEL_NO_LOGIN_SHELL";
 
 /// Whether [`NO_LOGIN_SHELL`]'s value lets a login shell start.
+#[cfg(any(not(windows), test))]
 fn login_shell_allowed(value: Option<&OsStr>) -> bool {
     value != Some(OsStr::new("1"))
 }

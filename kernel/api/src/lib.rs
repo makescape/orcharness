@@ -23,6 +23,8 @@
 //! - [`routes`]: what each route reads from the journal (application)
 //! - [`query`] and [`reply`]: query strings in, JSON and NDJSON out
 //! - [`client`]: one GET over the socket, for the CLI and the tests
+#![deny(missing_docs)]
+
 mod client;
 mod query;
 mod reply;
@@ -37,27 +39,39 @@ use orcharness_kernel_store::journal::JournalError;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// API version returned by the health route, matching the route prefix.
 pub const VERSION: &str = "v1";
 /// Socket file, inside the data directory.
 pub const SOCKET_FILE: &str = "api.sock";
+/// Page size used by journal routes when the request omits `limit`.
 pub const DEFAULT_LIMIT: u32 = 200;
+/// Largest journal page a single request can ask for.
 pub const MAX_LIMIT: u32 = 1000;
+/// Maximum time the events route waits for an event beyond the cursor.
 pub const MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// Failures while opening the journal, serving its socket or reading an API response.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
+    /// The journal could not be opened in read-only mode or queried.
     #[error(transparent)]
     Journal(#[from] JournalError),
+    /// Socket, peer or runtime I/O failed.
     #[error("API socket: {0}")]
     Io(#[from] std::io::Error),
+    /// The Unix socket path exceeds the transport's byte limit.
     #[error("socket path too long ({0} bytes, 103 at most): choose a shorter --socket")]
     PathTooLong(usize),
+    /// A process already accepts connections on this endpoint.
     #[error("an API already listens on {0}")]
     AlreadyRunning(PathBuf),
+    /// The requested socket path is occupied by a different kind of file.
     #[error("{0} exists and is not a socket: nothing is deleted")]
     NotASocket(PathBuf),
+    /// The HTTP exchange on an established connection failed.
     #[error("HTTP request: {0}")]
     Http(#[from] hyper::Error),
+    /// The client could not construct the request or decode its response.
     #[error("API answer: {0}")]
     Response(String),
 }

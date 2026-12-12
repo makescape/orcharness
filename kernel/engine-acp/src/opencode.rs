@@ -314,6 +314,7 @@ pub fn permissions() -> Value {
 /// OpenCode's own agents a session could switch to, or that its `subagent` tool starts:
 /// removed. Its hidden agents stay, which name and compact the session.
 pub const REMOVED_AGENTS: &[&str] = &["build", "plan", "general", "explore"];
+/// OpenCode's internal agents retained for titles, summaries and compaction.
 pub const HIDDEN_AGENTS: &[&str] = &["title", "summary", "compaction"];
 
 /// `OPENCODE_CONFIG_CONTENT`: orcharness's agent by default, nothing of OpenCode's own

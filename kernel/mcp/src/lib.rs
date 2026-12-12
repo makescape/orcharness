@@ -15,6 +15,8 @@
 //! next call after its backoff ([`lifecycle`]), a `notifications/tools/list_changed`
 //! makes the next catalog list the tools again, and each `tools/call` names the task in
 //! its `_meta` ([`SESSION_META_KEY`]).
+#![deny(missing_docs)]
+
 mod http;
 mod lifecycle;
 mod oauth;
@@ -71,8 +73,11 @@ const CONNECT_RETRIES: [Duration; 2] = [Duration::from_millis(250), Duration::fr
 /// and every read of its phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
+    /// Time allowed to connect and finish the initial protocol handshake.
     pub startup: Duration,
+    /// Time allowed to fetch one page of the tool catalog.
     pub catalog: Duration,
+    /// Time allowed to execute one tool call, including its response stream.
     pub execution: Duration,
 }
 
@@ -643,6 +648,7 @@ fn answer(
         .ok_or_else(|| transport("answer without the request id"))
 }
 
+/// An initialized MCP connection, including its negotiated protocol, tool catalog and optional OAuth state.
 pub struct Client {
     transport: Box<dyn Transport>,
     next_id: u64,
@@ -1035,6 +1041,7 @@ pub struct Hub {
 }
 
 impl Hub {
+    /// Creates a task's server catalog and controls. Connections open lazily on demand.
     pub fn new(servers: Vec<ServerSpec>, timeouts: Timeouts) -> Self {
         let masks = servers
             .iter()
@@ -1093,6 +1100,7 @@ impl Hub {
         self
     }
 
+    /// Configured server declarations, in their original catalog order.
     pub fn servers(&self) -> &[ServerSpec] {
         &self.servers
     }

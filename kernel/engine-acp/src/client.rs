@@ -24,25 +24,35 @@ const COMMAND_SECONDS: u64 = 50;
 
 /// JSON-RPC error codes of the answers.
 pub const INVALID_PARAMS: i64 = -32602;
+/// JSON-RPC error code for a client operation that could not be completed.
 pub const FAILED: i64 = -32000;
 
 /// What a request needs.
 pub enum Plan {
     /// A cell to run, then [`finish`] with its result.
     Cell {
+        /// Python source for the task kernel to execute.
         code: String,
+        /// Operation used to decode the resulting cell output.
         op: Op,
     },
     /// Answered at once.
     Answer(Value),
+    /// Answer with a JSON-RPC error code and diagnostic.
     Refuse(i64, String),
 }
 
 /// What a cell was for.
 pub enum Op {
+    /// Read a text file and return its contents.
     Read,
+    /// Write a text file and acknowledge completion.
     Write,
-    Terminal { limit: usize },
+    /// Capture a terminal command's output and status as an ACP terminal.
+    Terminal {
+        /// Maximum bytes retained for the terminal's output.
+        limit: usize,
+    },
 }
 
 /// The terminals of a session: their command is over, their output kept until released.

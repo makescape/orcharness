@@ -43,6 +43,7 @@ pub struct JobUsage(HANDLE);
 unsafe impl Send for JobUsage {}
 
 impl JobUsage {
+    /// Opens the launcher's job by the same name passed to [`limit_job`].
     pub fn open(name: &str) -> io::Result<Self> {
         let name = wide_str(&format!("Local\\{name}"));
         // SAFETY: a valid, nul-terminated name.

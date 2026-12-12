@@ -170,6 +170,7 @@ struct Session {
     model: Option<String>,
 }
 
+/// An ACP session using the agent's native tools under the task's permission policy.
 pub struct NativeAcpEngine {
     config: AcpConfig,
     withheld_env: Vec<String>,
@@ -270,6 +271,7 @@ impl NativeAcpEngine {
         }
     }
 
+    /// Session identifier reported by the agent once the session opens.
     pub fn session_id(&self) -> Option<&str> {
         self.session.as_ref().map(|s| s.id.as_str())
     }

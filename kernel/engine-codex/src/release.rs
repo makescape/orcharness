@@ -49,7 +49,9 @@ const PACKAGES: [(&str, &str); 6] = [
 pub struct Release {
     /// `<version>-<target>`, the layout of Codex's own standalone installer.
     pub name: String,
+    /// Download URL of the pinned platform artifact.
     pub url: String,
+    /// Published SHA-256 digest verified before installing the artifact.
     pub sha256: &'static str,
 }
 
@@ -60,6 +62,7 @@ impl Release {
     }
 }
 
+/// Returns the pinned package for this platform when an official target is available.
 pub fn release() -> Option<Release> {
     let system = if cfg!(windows) {
         "pc-windows-msvc"

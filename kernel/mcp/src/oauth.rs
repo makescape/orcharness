@@ -36,7 +36,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Where the credentials of remote servers live: given by the host (the machine's vault).
 /// Implementations never put a value in an error or in `Debug`.
 pub trait CredentialStore: Send + Sync + std::fmt::Debug {
+    /// Reads the stored credential by reference; absence is distinct from a vault error.
     fn get(&self, reference: &str) -> Result<Option<String>, String>;
+    /// Stores the complete serialized credential at its reference, replacing any previous value.
     fn put(&self, reference: &str, value: &str) -> Result<(), String>;
     /// Whether there was one.
     fn remove(&self, reference: &str) -> Result<bool, String>;
@@ -1201,8 +1203,11 @@ fn random_token() -> Result<String, String> {
 pub enum LoginState {
     /// The URL is to open; the callback or a pasted return URL ends it.
     Waiting,
+    /// The credential exchange completed and the vault saved the resulting credential.
     Done,
+    /// The login ended without saving a credential.
     Failed {
+        /// Redacted reason the login ended.
         error: String,
     },
 }
@@ -1251,9 +1256,13 @@ impl std::fmt::Debug for Login {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Registration {
+    /// Uses the client ID from the server declaration.
     Static,
+    /// Uses the published client metadata document as the client ID.
     Document,
+    /// Uses a previous registration whose redirect URIs still match.
     Reused,
+    /// Registered a new client with the authorization server.
     Registered,
 }
 
@@ -1629,6 +1638,7 @@ impl Login {
         &self.redirect
     }
 
+    /// Takes a snapshot of the outcome shared with the callback thread.
     pub fn state(&self) -> LoginState {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1660,6 +1670,7 @@ impl Login {
         }
     }
 
+    /// Signals this login's callback thread to stop waiting.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }

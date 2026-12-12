@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Name announced for the Python cell tool on the harness MCP server.
 pub const TOOL_NAME: &str = "run_code";
 /// Name Claude Code gives the tool of orcharness's MCP server.
 pub const TOOL_ID: &str = "mcp__kernel__run_code";
@@ -175,6 +176,7 @@ struct NativeResume {
     said: Vec<EngineStep>,
 }
 
+/// Claude Code engine that drives turns over the CLI stream or the Agent SDK bridge.
 pub struct ClaudeEngine {
     config: ClaudeConfig,
     native: NativeResume,
@@ -266,6 +268,7 @@ pub struct ClaudeEngine {
     stop_probe: orcharness_kernel_core::engine::StopProbe,
     /// Joined by the user to the next prompt.
     input: input::UserInput,
+    /// Latest Claude Code account status read for this engine.
     pub account: auth::Status,
 }
 
@@ -632,6 +635,7 @@ impl ClaudeEngine {
         Ok(config)
     }
 
+    /// Starts a dedicated, sandboxed web-search session under the provided deadline.
     pub fn connect_web_search(
         config: ClaudeConfig,
         worktree: &Path,
@@ -672,6 +676,7 @@ impl ClaudeEngine {
         }
     }
 
+    /// Reserved or restored Claude Code session ID, when session persistence is enabled.
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }

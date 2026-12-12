@@ -90,19 +90,26 @@ fn unreadable_paths(stderr: &str) -> Vec<String> {
         .collect()
 }
 
+/// The commit and file summary captured for one checkpoint.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkpoint {
+    /// Full object ID of the checkpoint commit.
     pub commit: String,
+    /// Full object ID of the previous commit in the task's checkpoint chain.
     pub parent: String,
+    /// Whether the attempted checkpoint reused the preceding commit's tree.
     pub unchanged: bool,
     /// `git diff --name-status` between the task base and this checkpoint.
     pub changes: Vec<FileChange>,
 }
 
+/// One changed path from Git's name-status output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileChange {
+    /// Git's change status, such as `A`, `M` or `D`.
     pub status: String,
+    /// Changed path relative to the repository root.
     pub path: String,
 }
 

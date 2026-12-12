@@ -6,6 +6,7 @@
 //! - `restore`, `fork`: back to a checkpoint, or a new task started from one
 //! - `rebase`: the work of a task replayed on the project's current commit
 //! - [`publish`]: a task's change as one commit on a new branch pushed to `origin`
+#![deny(missing_docs)]
 
 mod apply;
 mod checkpoint;
@@ -66,16 +67,27 @@ pub fn is_attachment_path(path: &str) -> bool {
     })
 }
 
+/// Failure of a local Git operation on a project or task checkout.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
+    /// Git could not be started.
     #[error("git not found: {0}")]
     Spawn(std::io::Error),
+    /// Git exited unsuccessfully or its result violated the operation's requirements.
     #[error("git {command}: {stderr}")]
-    Failed { command: String, stderr: String },
+    Failed {
+        /// Git operation or command that failed.
+        command: String,
+        /// Diagnostic from Git or the caller's validation.
+        stderr: String,
+    },
+    /// The task identifier cannot safely name a checkout or ref.
     #[error("invalid task id: {0}")]
     InvalidTaskId(String),
+    /// The task's starting tree already tracks paths reserved for attachments.
     #[error("the start commit tracks .orcharness-attachments: remove these files from the project's index before creating a checkpoint")]
     TrackedAttachments,
+    /// The named task file or directory could not be removed.
     #[error("removing {0}: {1}")]
     Remove(PathBuf, std::io::Error),
 }

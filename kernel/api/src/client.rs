@@ -12,12 +12,16 @@ use std::path::Path;
 /// Answer of the API, as read by [`get`].
 #[derive(Debug, Clone)]
 pub struct ApiResponse {
+    /// HTTP status code, including error statuses sent by the server.
     pub status: u16,
+    /// The response media type, empty if the header is absent or invalid.
     pub content_type: String,
+    /// Complete response body, decoded as UTF-8 with replacement for invalid bytes.
     pub body: String,
 }
 
 impl ApiResponse {
+    /// Parses a single JSON value, independently of the HTTP status code.
     pub fn json(&self) -> Result<Value, ApiError> {
         serde_json::from_str(&self.body).map_err(|e| ApiError::Response(e.to_string()))
     }

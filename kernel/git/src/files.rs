@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+/// A listing of Git paths usable by the search index.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Listing {
     /// Sorted, without duplicates.
@@ -35,11 +36,15 @@ fn finish(mut listing: Listing) -> Listing {
 /// indexes are keyed) and the commit it stands on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkout {
+    /// Absolute root path of the checkout.
     pub root: PathBuf,
+    /// Absolute Git common directory shared by linked worktrees.
     pub common_dir: PathBuf,
+    /// Full object ID of the commit currently checked out.
     pub head: String,
 }
 
+/// Resolves the checkout containing `dir`, requiring a committed HEAD.
 pub fn checkout(dir: &Path) -> Result<Checkout, GitError> {
     let absolute = |args: &[&str]| git(dir, args, &[]).map(crate::resolved);
     Ok(Checkout {
@@ -96,9 +101,12 @@ pub fn changed_since(worktree: &Path, commit: &str) -> Result<Listing, GitError>
     Ok(finish(listing))
 }
 
+/// A regular file stored in a Git commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeFile {
+    /// UTF-8 path relative to the root of the tree.
     pub path: String,
+    /// Full object ID of the blob containing the file bytes.
     pub oid: String,
 }
 

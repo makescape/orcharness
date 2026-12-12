@@ -19,6 +19,8 @@
 //! In orcharness mode Claude Code gets no built-in tool (`--tools ""`) and one MCP
 //! server hosted by orcharness on the same stdio (`type: sdk`), so the model's
 //! only tool is `run_code`, run in orcharness's kernel.
+#![deny(missing_docs)]
+
 pub mod accounts;
 pub mod auth;
 mod context;
@@ -127,10 +129,12 @@ pub enum CacheTtl {
     /// Cheaper while requests follow within 5 minutes (unattended runs); a
     /// longer pause, a card left waiting for instance, writes the context again.
     FiveMinutes,
+    /// Keeps cache entries for an hour when the selected transport supports that duration.
     OneHour,
 }
 
 impl CacheTtl {
+    /// Parses the two durations accepted by the cache TTL setting.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "5m" => Ok(Self::FiveMinutes),
@@ -139,6 +143,7 @@ impl CacheTtl {
         }
     }
 
+    /// Spelling supplied to Claude Code for this cache duration.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FiveMinutes => "5m",
@@ -162,6 +167,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Engine identifier used by configuration and the session journal.
     pub fn name(self) -> &'static str {
         match self {
             Mode::Orcharness => "orcharness-claude",
@@ -178,6 +184,7 @@ pub fn native_settings() -> serde_json::Value {
     json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true } })
 }
 
+/// Launch, authentication and session settings shared by the CLI and SDK transports.
 #[derive(Debug, Clone)]
 pub struct ClaudeConfig {
     /// The public Agent SDK bridge; absent keeps the historical CLI transport.
@@ -205,6 +212,7 @@ pub struct ClaudeConfig {
     /// Working and temporary folder of a sandboxed Claude Code: `config_dir`,
     /// except for the CLI's login, whose folder orcharness does not write.
     pub work_dir: PathBuf,
+    /// Selects the external tool and approval policy for this session.
     pub mode: Mode,
     /// Operator note appended to the harness instructions (use-case specific).
     pub extra_instructions: Option<String>,
@@ -213,6 +221,7 @@ pub struct ClaudeConfig {
     pub rules: Option<String>,
     /// Kernel helpers announced to the model (orcharness mode), from the flags.
     pub capabilities: orcharness_kernel_core::engine::Capabilities,
+    /// Explicit model identifier; absent uses Claude Code's default.
     pub model: Option<String>,
     /// `--effort` (low … max); `None` keeps Claude Code's choice.
     pub effort: Option<String>,

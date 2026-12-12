@@ -35,22 +35,36 @@ const MAX_LABEL: usize = 60;
 /// Generated ids tried before giving up: another window may create at the same time.
 const CREATE_ATTEMPTS: usize = 16;
 
+/// Invalid account metadata or an account operation that could not be completed.
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
+    /// The account identifier cannot safely name a managed directory.
     #[error("invalid ChatGPT account id: {0:?}")]
     InvalidId(String),
+    /// The trimmed label is empty, too long or contains a control character.
     #[error("invalid account name: 1 to {MAX_LABEL} characters, no line break")]
     InvalidLabel,
+    /// No managed account exists under the supplied identifier.
     #[error("ChatGPT account \"{0}\" does not exist on this machine: pick another account in the model picker")]
     Unknown(String),
+    /// The default managed account can be signed out but keeps its directory entry.
     #[error("the main ChatGPT account cannot be removed: it can only sign out")]
     DefaultIsPermanent,
+    /// The requested operation belongs to the Codex CLI's own login.
     #[error("the CLI account belongs to Codex: orcharness does not rename, sign in, sign out or remove it (`codex logout` in a terminal)")]
     Borrowed,
+    /// The CLI login could not be borrowed from its local file-backed credential.
     #[error("the Codex CLI login is not found (`codex login` in a terminal, with file storage): pick another account in the model picker")]
     CliSignedOut,
+    /// Signing out failed, so removal leaves the account registered.
     #[error("ChatGPT account \"{id}\": cannot sign out ({source}); the account is not removed")]
-    Logout { id: String, source: ClientError },
+    Logout {
+        /// Managed account that remains registered.
+        id: String,
+        /// App-server error that prevented sign-out.
+        source: ClientError,
+    },
+    /// The account directory or its metadata could not be read or written.
     #[error("ChatGPT account: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -125,9 +139,11 @@ struct Meta {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
+    /// Identifier used by the session picker and account actions.
     pub id: String,
     /// `None` for the default account until it is renamed: the window names it.
     pub label: Option<String>,
+    /// Creation time in Unix milliseconds, when recorded.
     pub created_at_ms: Option<i64>,
     /// `account.json` unreadable: the account still works, under its id.
     pub error: Option<String>,
@@ -216,6 +232,7 @@ pub fn cli_account() -> Option<Account> {
     })
 }
 
+/// Trims and validates an account's display label.
 pub fn label(value: &str) -> Result<String, AccountError> {
     let value = value.trim();
     if value.is_empty() || value.chars().count() > MAX_LABEL || value.chars().any(char::is_control)

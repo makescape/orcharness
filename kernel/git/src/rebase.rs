@@ -21,7 +21,9 @@ pub const MERGE_TREE_MIN: (u32, u32) = MERGE_TREE_MIN_GIT;
 /// conflicting text files, and the paths in conflict (empty when clean).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Merged {
+    /// Object ID of the resulting Git tree.
     pub tree: String,
+    /// Repository-relative paths requiring conflict resolution.
     pub conflicts: Vec<String>,
 }
 

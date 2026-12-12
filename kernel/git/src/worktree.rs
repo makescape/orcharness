@@ -205,12 +205,17 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>, GitError> {
     }
 }
 
+/// A task's checkout together with the Git references used to track its work.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Worktree {
+    /// Root of the repository that owns the objects and refs.
     pub repo: PathBuf,
+    /// Path where the task runs, either a linked checkout or the project itself.
     pub path: PathBuf,
+    /// Full ID of the start commit used as the baseline for task changes.
     pub base: String,
+    /// Fully qualified ref pointing at the latest checkpoint.
     pub checkpoint_ref: String,
 }
 

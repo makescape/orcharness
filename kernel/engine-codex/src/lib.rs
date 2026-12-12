@@ -6,6 +6,7 @@
 //! keychain. Every built-in Codex tool is disabled: the model only gets the
 //! harness `run_code` tool, so every effect goes through orcharness's policy,
 //! sandbox and journal.
+#![deny(missing_docs)]
 
 mod catalog;
 mod config;

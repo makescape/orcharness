@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Default time allowed for a user to complete the ChatGPT sign-in flow.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// The Linux CLI signs in inside a profile with no listening ports. The local
@@ -13,22 +14,28 @@ pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
 const SHORT: Duration = Duration::from_secs(30);
 
+/// Authentication metadata returned by the app-server, without tokens.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     /// `chatgpt`, `apiKey`, … ; `None` when signed out.
     pub kind: Option<String>,
+    /// Account address reported by the server, if present.
     pub email: Option<String>,
+    /// Plan type reported by the server, if present.
     pub plan: Option<String>,
+    /// Whether the app-server requires OpenAI authentication, defaulting to true.
     pub requires_openai_auth: bool,
 }
 
 impl Account {
+    /// Whether the current account uses a ChatGPT login.
     pub fn is_chatgpt(&self) -> bool {
         self.kind.as_deref() == Some("chatgpt")
     }
 }
 
+/// Reads the current account without asking Codex to refresh its credential.
 pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
     let result = server.request("account/read", json!({ "refreshToken": false }), SHORT)?;
     let account = result.get("account").filter(|a| !a.is_null());
@@ -53,7 +60,9 @@ pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
 /// the refresh token is single-use and stays with the CLI, its only user.
 #[derive(Clone, PartialEq)]
 pub struct CliLogin {
+    /// Borrowed access token passed to app-server for the session.
     pub access_token: String,
+    /// Codex account identifier that accompanies the borrowed token.
     pub account_id: String,
 }
 
@@ -177,21 +186,35 @@ pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginPrompt {
     /// Open this URL; Codex listens on localhost for the OAuth callback.
-    Browser { url: String },
+    Browser {
+        /// Authorization URL to open on the machine running app-server.
+        url: String,
+    },
     /// Open `url` on any device and enter `code`.
-    DeviceCode { url: String, code: String },
+    DeviceCode {
+        /// Verification URL where the user enters the code.
+        url: String,
+        /// Device code to enter on the verification page.
+        code: String,
+    },
 }
 
+/// Sign-in failed before an authenticated account could be returned.
 #[derive(Debug, thiserror::Error)]
 pub enum LoginError {
+    /// The app-server exchange could not be completed.
     #[error(transparent)]
     Client(#[from] ClientError),
+    /// The app-server response did not contain the expected sign-in details.
     #[error("unexpected login answer: {0}")]
     Unexpected(String),
+    /// The server reported that sign-in could not finish.
     #[error("ChatGPT sign-in refused or interrupted: {0}")]
     Failed(String),
+    /// The user did not complete sign-in within the stated number of minutes.
     #[error("sign-in not finished after {0} min: cancelled")]
     TimedOut(u64),
+    /// Sign-in was cancelled by the caller.
     #[error("ChatGPT sign-in cancelled")]
     Cancelled,
 }
@@ -319,6 +342,7 @@ pub fn login_cancellable(
     }
 }
 
+/// Signs out the account managed by this app-server.
 pub fn logout(server: &mut AppServer) -> Result<(), ClientError> {
     server.request("account/logout", json!({}), SHORT)?;
     Ok(())

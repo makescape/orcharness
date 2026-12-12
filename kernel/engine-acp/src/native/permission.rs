@@ -23,7 +23,9 @@ pub fn may_leave(kind: &str) -> bool {
 pub struct Pending {
     /// The JSON-RPC id of the agent's request.
     pub rpc: Value,
+    /// Tool-call identifier whose permission is being requested.
     pub call: String,
+    /// ACP tool kind used to classify the operation for approval.
     pub kind: String,
     allow: Value,
     reject: Value,
@@ -34,6 +36,7 @@ pub struct Pending {
 pub struct Refused {
     /// The reject option to select, or `None` to answer with a JSON-RPC error.
     pub answer: Option<Value>,
+    /// Reason the request could not be shown for approval.
     pub reason: &'static str,
 }
 
@@ -169,6 +172,7 @@ pub struct Calls {
 }
 
 impl Calls {
+    /// Discards tool calls and approvals recorded for the preceding turn.
     pub fn clear(&mut self) {
         self.open.clear();
     }

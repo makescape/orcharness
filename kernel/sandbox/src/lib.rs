@@ -17,6 +17,7 @@
 //! Callers check [`require`] before spawning any process, engines included:
 //! a refused sandbox starts nothing. `ORCHARNESS_KERNEL_SANDBOX=none` refuses on every
 //! platform, to check exactly that.
+#![deny(missing_docs)]
 
 mod backend;
 mod seatbelt;
@@ -46,14 +47,19 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::launch;
 
+/// A profile could not be resolved or enforced for a child process.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
+    /// The backend or a feature required by this profile is unavailable.
     #[error("sandbox unavailable on this platform: {0}")]
     Unsupported(&'static str),
+    /// The path does not satisfy the profile's confinement rules.
     #[error("path refused for the sandbox profile: {0}")]
     InvalidPath(String),
+    /// A requested path could not be resolved to an existing entry.
     #[error("path not found: {0}")]
     Missing(PathBuf),
+    /// A permission change or check failed for the given path.
     #[error("sandbox rights on {0}: {1}")]
     Grant(PathBuf, String),
 }
@@ -98,6 +104,7 @@ pub struct SandboxProfile {
     pub readable: Vec<PathBuf>,
     /// Never readable (the user's home: keys, tokens, shell history).
     pub denied: Vec<PathBuf>,
+    /// Network and other system services the process may reach.
     pub services: Services,
     /// Under [`Services::EngineLoopback`] on Linux: the machine's local TCP ports the
     /// child reaches at the same port of its own 127.0.0.1 (a model server of the
@@ -145,7 +152,9 @@ pub const GIT_SETTINGS: [&str; 4] = ["config", "config.worktree", "commondir", "
 /// binary, account directory and keychain (added by the engine crate).
 #[derive(Debug, Clone, Default)]
 pub struct EngineSandbox {
+    /// Extra paths the engine can read and write, in addition to its task's writable paths.
     pub writable: Vec<PathBuf>,
+    /// Extra paths the engine can read, in addition to its installation and home grants.
     pub readable: Vec<PathBuf>,
     /// Never readable, on top of [`default_denied_roots`]: orcharness's data
     /// directory, where the accounts keep their logins, wherever it lies.

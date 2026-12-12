@@ -18,24 +18,41 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const STDERR_SETTLE: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Failure to launch Claude Code or exchange a stream message.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
     #[error(
         "claude not found or not executable ({0}): install Claude Code or set ORCHARNESS_KERNEL_CLAUDE"
     )]
+    /// The configured Claude Code executable could not be started.
     Spawn(std::io::Error),
     #[error(
         "Claude Agent SDK bridge not found or not executable ({0}): reinstall orcharness or set \
          ORCHARNESS_KERNEL_CLAUDE_SDK; to go back to `claude -p`, turn off the claude.sdk flag (claude.sdk=off){hint}",
         hint = bridge_loader_hint(.0)
     )]
+    /// The Agent SDK bridge executable could not be started.
     SpawnBridge(std::io::Error),
+    /// The stream ended before the requested exchange completed.
     #[error("Claude Code stopped: {0}")]
     Closed(String),
+    /// The operation did not complete within its allowed duration.
     #[error("{what}: timed out after {seconds} s")]
-    Timeout { what: String, seconds: u64 },
+    Timeout {
+        /// Operation waiting for Claude Code.
+        what: String,
+        /// Time allowed for that operation, in seconds.
+        seconds: u64,
+    },
+    /// The control request returned an error response.
     #[error("{what}: {message}")]
-    Control { what: String, message: String },
+    Control {
+        /// Name of the control operation.
+        what: String,
+        /// Error message from the reply.
+        message: String,
+    },
+    /// Writing or flushing the child process's input failed.
     #[error("writing to Claude Code: {0}")]
     Write(std::io::Error),
     /// The wait was given up on: the running turn was stopped (`control_watched`).
@@ -71,6 +88,7 @@ fn keep_diagnostic(tail: &Mutex<String>, text: &str) {
 
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 
+/// A running Claude stream with its child process and queued messages.
 pub struct ClaudeProcess {
     tree: bool,
     child: Child,
@@ -173,6 +191,7 @@ impl Masker {
 }
 
 impl ClaudeProcess {
+    /// Starts the supplied command with piped streams and collects a redacted diagnostic tail.
     pub fn spawn(mut command: Command) -> Result<Self, StreamError> {
         let secrets = crate::secret_values(&command);
         let tree = command.get_envs().any(|(k, v)| {
@@ -381,6 +400,7 @@ impl ClaudeProcess {
         })
     }
 
+    /// Writes and flushes one JSON line to the child.
     pub fn send(&mut self, message: &Value) -> Result<(), StreamError> {
         self.send_before(message, Instant::now() + WRITE_TIMEOUT)
     }
@@ -431,6 +451,7 @@ impl ClaudeProcess {
         }
     }
 
+    /// Answers a control request with a successful response body.
     pub fn respond(&mut self, request_id: &Value, response: Value) -> Result<(), StreamError> {
         self.respond_before(request_id, response, Instant::now() + WRITE_TIMEOUT)
     }
@@ -449,6 +470,7 @@ impl ClaudeProcess {
         )
     }
 
+    /// Answers a control request with an error message.
     pub fn respond_error(&mut self, request_id: &Value, error: &str) -> Result<(), StreamError> {
         self.respond_error_before(request_id, error, Instant::now() + WRITE_TIMEOUT)
     }

@@ -58,6 +58,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Engine identifier used by configuration and the session journal.
     pub fn name(self) -> &'static str {
         match self {
             Mode::Orcharness => "orcharness",
@@ -66,10 +67,12 @@ impl Mode {
     }
 }
 
+/// Launch, authentication and runtime settings for a Codex app-server.
 #[derive(Debug, Clone)]
 pub struct CodexConfig {
     /// Program and leading args; `["codex"]` normally, a fake server in tests.
     pub program: Vec<OsString>,
+    /// Directory used as `CODEX_HOME` for the managed account and runtime configuration.
     pub codex_home: PathBuf,
     /// `keyring` (default on macOS), `file` (Linux, Windows), `auto` or `ephemeral`; `None` keeps Codex's setting.
     pub credentials_store: Option<String>,
@@ -84,9 +87,11 @@ pub struct CodexConfig {
     pub rules: Option<String>,
     /// Kernel helpers announced to the model (orcharness mode), from the flags.
     pub capabilities: orcharness_kernel_core::engine::Capabilities,
+    /// Explicit model identifier; absent uses the provider's default.
     pub model: Option<String>,
     /// `model_reasoning_effort` (low … max); `None` keeps the model's default.
     pub reasoning_effort: Option<String>,
+    /// Time budget for startup and app-server requests outside the main turn.
     pub request_timeout: Duration,
     /// Flag `engine.sandbox`: app-server itself runs under Seatbelt (orcharness mode
     /// only; native Codex starts its own sandbox, which cannot be nested).
@@ -555,6 +560,7 @@ impl CodexConfig {
         Ok(command)
     }
 
+    /// Builds the configured app-server command, applying the engine sandbox when enabled.
     pub fn command(&self) -> std::io::Result<Command> {
         self.app_server_command(None)
     }

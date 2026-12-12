@@ -72,6 +72,7 @@ enum Waiting {
     Client { id: Value, op: client::Op },
 }
 
+/// An ACP session that routes model tool calls through the orcharness kernel bridge.
 pub struct AcpEngine {
     config: AcpConfig,
     withheld_env: Vec<String>,
@@ -223,6 +224,7 @@ impl AcpEngine {
         }
     }
 
+    /// Session identifier reported by the agent once the session opens.
     pub fn session_id(&self) -> Option<&str> {
         self.session.as_ref().map(|s| s.id.as_str())
     }

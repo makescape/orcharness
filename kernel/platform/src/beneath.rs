@@ -54,7 +54,9 @@ pub struct Dir(OwnedHandle);
 /// An entry of a directory, as its listing says it, without opening it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
+    /// Name relative to the directory that was listed.
     pub name: String,
+    /// The listing marked the entry as a directory; consult `reparse` before opening.
     pub directory: bool,
     /// A symbolic link, a junction or any other reparse point.
     pub reparse: bool,
@@ -135,6 +137,7 @@ impl Dir {
         self.0.as_raw_handle() as HANDLE
     }
 
+    /// Opens a named child directory, creating it when requested and absent; refuses reparse points.
     pub fn child(&self, name: &str, create: bool) -> io::Result<Self> {
         let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
         open_at(
@@ -147,6 +150,7 @@ impl Dir {
         .map(Self)
     }
 
+    /// Opens one existing file for reading beneath this handle, without following reparse points.
     pub fn open_read(&self, name: &str) -> io::Result<File> {
         open_at(
             self.raw(),

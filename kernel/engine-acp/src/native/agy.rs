@@ -77,6 +77,7 @@ fn profile_env(_: &Path) -> std::io::Result<AgentEnv> {
     .collect())
 }
 
+/// Registry entry for the Antigravity CLI in native ACP mode.
 pub static AGY: AcpAgent = AcpAgent {
     id: "agy",
     name: "Antigravity",

@@ -28,6 +28,7 @@ pub struct AgentSetup {
     pub release: fn() -> Option<Release>,
     /// Prints its version, the last word of the output (`opencode v2.2.6`).
     pub version_args: &'static [&'static str],
+    /// Provider sign-in, listing and sign-out commands supported by the agent.
     pub auth: AgentAuth,
 }
 
@@ -36,6 +37,7 @@ pub struct AgentSetup {
 pub struct AgentAuth {
     /// Lists the connections, without any secret, in the shape [`AgentAuth::parse`] reads.
     pub list: &'static [&'static str],
+    /// Parses the agent's connection listing as provider and credential metadata.
     pub parse: fn(&[u8]) -> Result<Vec<AuthProvider>, String>,
     /// Signs a provider in, interactively: it runs in a terminal, never under orcharness.
     pub login: &'static [&'static str],
@@ -60,7 +62,9 @@ pub struct ConfiguredProviders {
 /// How a release is packed: a single entry, its program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Archive {
+    /// Gzip-compressed tar archive.
     TarGz,
+    /// ZIP archive.
     Zip,
 }
 
@@ -71,9 +75,11 @@ pub struct Release {
     pub agent: &'static str,
     /// `<version>-<target>`, like Codex's copy.
     pub name: String,
+    /// Download URL of the pinned release artifact.
     pub url: String,
     /// As the release publishes it (`SHA256SUMS`).
     pub sha256: &'static str,
+    /// Archive format used by the package extractor.
     pub archive: Archive,
     /// The archive's only entry, its program, kept under this name.
     pub binary: &'static str,
@@ -85,6 +91,7 @@ impl Release {
         data_dir.join("runtime").join(self.agent).join(&self.name)
     }
 
+    /// Expected path of the executable in the managed runtime directory.
     pub fn program(&self, data_dir: &Path) -> PathBuf {
         self.dir(data_dir).join(self.binary)
     }
@@ -113,17 +120,23 @@ pub fn resolve(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthProvider {
+    /// Provider identifier accepted by the agent's authentication commands.
     pub id: String,
+    /// Display label reported by the agent, empty when absent.
     #[serde(default)]
     pub name: String,
+    /// Saved connections listed by the agent for this provider.
     #[serde(default)]
     pub connections: Vec<AuthConnection>,
 }
 
+/// Connection metadata reported by the agent, without the credential itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthConnection {
+    /// Connection identifier accepted by the agent's sign-out command.
     pub id: String,
+    /// Optional display label for this connection.
     #[serde(default)]
     pub label: Option<String>,
     /// How it was made: a key, a device code…
@@ -147,7 +160,9 @@ pub fn valid_id(value: &str) -> bool {
 /// The script a terminal runs to sign a provider in, and the command that runs it by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginScript {
+    /// Path to the generated sign-in script.
     pub path: PathBuf,
+    /// Shell command for running the script in the user's terminal.
     pub command: String,
 }
 
@@ -323,6 +338,7 @@ fn failure(name: &str, output: &Output) -> String {
 pub enum VersionError {
     /// The program is not on this machine.
     Missing,
+    /// The program ran unsuccessfully, returned an invalid version or timed out.
     Failed(String),
 }
 

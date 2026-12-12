@@ -28,23 +28,28 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Status {
+    /// The transport and protocol handshake are complete.
     Connected,
     /// Not connected yet, or its connection was stopped by its caller: the next call
     /// connects it.
     Pending,
     /// Turned off for this task (`harness_mcp_disconnect`).
     Disabled,
+    /// The last attempt to connect or call a server failed.
     Failed {
+        /// Redacted diagnostic from the latest failure.
         error: String,
     },
     /// Its server wants a login that no stored credential answers: only an explicit
     /// login (`harness_mcp_login`) helps, never a connection.
     NeedsAuth {
+        /// Redacted reason a login is required.
         error: String,
     },
 }
 
 impl Status {
+    /// Serializes the status for the journal and protocol responses.
     pub fn view(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -55,6 +60,7 @@ impl Status {
 pub struct Backoff {
     /// After a drop: this, doubled at each failure, up to [`Backoff::reconnect_max`].
     pub reconnect: Duration,
+    /// Longest delay between attempts to restore an established connection.
     pub reconnect_max: Duration,
     /// A server that never answered: one wait per failure, then given up.
     pub cold_start: Vec<Duration>,
@@ -101,7 +107,9 @@ pub(crate) enum Outcome {
 /// Something the harness journals for the task: `mcp.status`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HubEvent {
+    /// Journal event name, `mcp.status`.
     pub kind: &'static str,
+    /// Server identity and its serialized, redacted status.
     pub payload: Value,
 }
 
@@ -174,6 +182,7 @@ pub(crate) fn off_error(server: &str) -> String {
 pub struct WeakControls(Weak<Mutex<Board>>);
 
 impl WeakControls {
+    /// Gets the controls while the hub still owns them.
     pub fn upgrade(&self) -> Option<Controls> {
         self.0.upgrade().map(Controls)
     }
@@ -229,6 +238,7 @@ impl Controls {
             .collect()
     }
 
+    /// Looks up the current status by configured server name.
     pub fn status(&self, server: &str) -> Option<Status> {
         self.board().health.get(server).map(|h| h.status.clone())
     }

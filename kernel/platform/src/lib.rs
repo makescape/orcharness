@@ -4,6 +4,8 @@
 //! without following a link ([`beneath`]), the PATH of the user's login
 //! shell, which an app started from the desktop lacks ([`shell_path`]), and a
 //! terminal window for a script that needs a TTY ([`terminal`]).
+#![deny(missing_docs)]
+
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -226,12 +228,19 @@ pub fn physical_memory() -> Option<u64> {
 /// Broken-down local time, with its offset from UTC in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalTime {
+    /// Full calendar year in the local time zone.
     pub year: i32,
+    /// Calendar month numbered from January as 1.
     pub month: u32,
+    /// Day of the month, starting at 1.
     pub day: u32,
+    /// Hour on the local 24-hour clock.
     pub hour: u32,
+    /// Minute within the local hour.
     pub minute: u32,
+    /// Second within the local minute.
     pub second: u32,
+    /// Offset added to UTC to obtain this local time, including daylight saving.
     pub offset_seconds: i32,
 }
 

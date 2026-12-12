@@ -16,16 +16,32 @@ const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
 const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
+/// Failure to launch the ACP process or exchange a JSON-RPC message.
 #[derive(Debug, thiserror::Error)]
 pub enum RpcError {
+    /// The configured agent executable could not be started.
     #[error("ACP agent not found or not executable: {0}")]
     Spawn(std::io::Error),
+    /// The agent's stream closed, with its last diagnostic when available.
     #[error("ACP agent stopped: {0}")]
     Closed(String),
+    /// The agent did not answer the outstanding request within its time budget.
     #[error("{what}: timed out after {seconds} s")]
-    Timeout { what: String, seconds: u64 },
+    Timeout {
+        /// Requested operation.
+        what: String,
+        /// Length of the waiting period in seconds.
+        seconds: u64,
+    },
+    /// The agent answered with a JSON-RPC error.
     #[error("{what}: {message}")]
-    Remote { what: String, message: String },
+    Remote {
+        /// Operation whose response carried the error.
+        what: String,
+        /// Diagnostic from the JSON-RPC error.
+        message: String,
+    },
+    /// Writing or flushing the agent's request stream failed.
     #[error("writing to the ACP agent: {0}")]
     Write(std::io::Error),
 }
@@ -34,11 +50,13 @@ pub enum RpcError {
 pub enum Incoming {
     /// A message of the agent: request, notification or response.
     Line(Value),
+    /// The agent's input stream closed, with a reason when known.
     Closed(String),
     /// A `tools/call` of orcharness's MCP server.
     Call(McpCall),
 }
 
+/// Owns the ACP child and queues its RPC messages alongside MCP bridge calls.
 pub struct AgentProcess {
     child: Child,
     stdin: ChildStdin,
@@ -142,14 +160,17 @@ impl AgentProcess {
             .map_err(RpcError::Write)
     }
 
+    /// Sends a notification without allocating a request ID.
     pub fn notify(&mut self, method: &str, params: Value) -> Result<(), RpcError> {
         self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
+    /// Sends the result for an incoming request using the agent's original ID.
     pub fn respond(&mut self, id: &Value, result: Value) -> Result<(), RpcError> {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
     }
 
+    /// Rejects an incoming request with a JSON-RPC code and message.
     pub fn respond_error(&mut self, id: &Value, code: i64, message: &str) -> Result<(), RpcError> {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "error": {
             "code": code, "message": message,

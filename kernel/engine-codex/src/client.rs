@@ -16,40 +16,63 @@ const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
 const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
+/// Failure to prepare or run app-server, or to complete an RPC exchange.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error(
         "codex not found or not executable ({0}): install Codex CLI or set ORCHARNESS_KERNEL_CODEX"
     )]
+    /// The configured Codex executable could not be started.
     Spawn(std::io::Error),
+    /// The app-server command or its local setup could not be prepared.
     #[error("preparing codex: {0}")]
     Setup(std::io::Error),
+    /// The server stream ended before the pending exchange completed.
     #[error("app-server stopped: {0}")]
     Closed(String),
+    /// No response arrived before the request's timeout.
     #[error("{method}: timed out after {seconds} s")]
-    Timeout { method: String, seconds: u64 },
+    Timeout {
+        /// Method whose request did not receive a response.
+        method: String,
+        /// Time allowed for the response, in seconds.
+        seconds: u64,
+    },
+    /// The app-server returned an error response to the request.
     #[error("{method}: error {code}: {message}")]
     Rpc {
+        /// Method whose request failed.
         method: String,
+        /// Numeric error code returned by app-server.
         code: i64,
+        /// Diagnostic from the app-server response.
         message: String,
     },
+    /// Writing or flushing the app-server's input stream failed.
     #[error("writing to app-server: {0}")]
     Write(std::io::Error),
+    /// The operator stopped the exchange or its overall deadline elapsed.
     #[error("{0}")]
     Control(String),
 }
 
+/// Unsolicited traffic arriving from Codex while the client waits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
+    /// A server update that requires no reply.
     Notification {
+        /// Notification method name.
         method: String,
+        /// Parameters supplied with the notification.
         params: Value,
     },
     /// The server waits for `respond` / `respond_error` with this id.
     Request {
+        /// Server-supplied ID echoed in the response.
         id: Value,
+        /// Method the app-server is asking the harness to perform.
         method: String,
+        /// Arguments supplied with the request.
         params: Value,
     },
 }
@@ -63,6 +86,7 @@ enum Incoming {
     Closed(String),
 }
 
+/// Running Codex child with its JSON-RPC stream, reply queue and account state.
 pub struct AppServer {
     child: Child,
     stdin: Input,
@@ -260,10 +284,12 @@ impl AppServer {
         }
     }
 
+    /// Whether this server session was initialized with the borrowed CLI login.
     pub fn borrows_cli_login(&self) -> bool {
         self.borrowed_login.is_some()
     }
 
+    /// Returns the retained diagnostic tail from app-server's standard error.
     pub fn stderr_tail(&self) -> String {
         self.stderr
             .lock()
@@ -329,6 +355,7 @@ impl AppServer {
         }
     }
 
+    /// Sends a notification without allocating a request ID.
     pub fn notify(&mut self, method: &str, params: Value) -> Result<(), ClientError> {
         let mut message = json!({ "method": method });
         if !params.is_null() {
@@ -337,10 +364,12 @@ impl AppServer {
         self.write(&message)
     }
 
+    /// Answers a server request with a successful result.
     pub fn respond(&mut self, id: &Value, result: Value) -> Result<(), ClientError> {
         self.write(&json!({ "id": id, "result": result }))
     }
 
+    /// Rejects a server request with an RPC error code and message.
     pub fn respond_error(
         &mut self,
         id: &Value,

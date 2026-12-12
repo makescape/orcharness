@@ -16,6 +16,8 @@
 //! entry ([`check::check_initialize`]), launched with the arguments and environment
 //! that keep it on orcharness's tools ([`opencode`]); during a turn, one of its tools that edits, runs or reads without
 //! going through orcharness stops the session ([`check::Tracker`]).
+#![deny(missing_docs)]
+
 pub mod bridge;
 pub mod catalog;
 pub mod check;
@@ -59,6 +61,7 @@ pub struct AcpAgent {
     /// Its id in the registry, the journal (`engine.<id>.…` events), the commands and
     /// `delegate`: never renamed once shipped.
     pub id: &'static str,
+    /// Display name offered to users choosing an agent.
     pub name: &'static str,
     /// Key of the logo the window draws; an unknown key gets the generic one.
     pub logo: &'static str,
@@ -143,8 +146,10 @@ pub fn program_on_path(name: &str) -> OsString {
         .map_or_else(|| name.into(), PathBuf::into_os_string)
 }
 
+/// Launch settings and protocol expectations for one ACP agent.
 #[derive(Debug, Clone)]
 pub struct AcpConfig {
+    /// Registry entry that controls command discovery and protocol validation.
     pub agent: &'static AcpAgent,
     /// Program and its arguments: the agent's, or a scripted agent in tests.
     pub program: Vec<OsString>,
@@ -179,6 +184,7 @@ pub struct AcpConfig {
 }
 
 impl AcpConfig {
+    /// Resolves the agent's default launch command and validated protocol identity.
     pub fn new(agent: &'static AcpAgent, data_dir: &Path) -> Self {
         let mut program = vec![(agent.program)(data_dir)];
         program.extend(agent.args.iter().map(OsString::from));
