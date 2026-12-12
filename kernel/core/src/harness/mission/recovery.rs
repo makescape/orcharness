@@ -86,8 +86,12 @@ impl MissionExecutor for RecoveryExecutor {
         self.scripted.certify(plan)
     }
 
-    fn ceiling(&self, task: &Value) -> Result<MissionAmounts, String> {
-        self.scripted.ceiling(task)
+    fn verification_policy(&self, repo: &Path) -> Result<MissionVerificationPolicy, String> {
+        self.scripted.verification_policy(repo)
+    }
+
+    fn ceiling(&self, task: &Value, plan: &Value) -> Result<MissionAmounts, String> {
+        self.scripted.ceiling(task, plan)
     }
 
     fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String> {
@@ -180,13 +184,20 @@ impl MissionExecutor for RecoveryExecutor {
         self.scripted.freeze(attempt)
     }
 
-    fn verify(
+    fn run_checks(
         &self,
         attempt: &MissionAttempt,
-        definition: &Value,
-        checkpoint: &MissionCheckpoint,
-    ) -> Result<MissionVerification, String> {
-        self.scripted.verify(attempt, definition, checkpoint)
+        request: &MissionCheckRequest,
+    ) -> Result<Vec<MissionCheck>, String> {
+        self.scripted.run_checks(attempt, request)
+    }
+
+    fn review(
+        &self,
+        attempt: &MissionAttempt,
+        request: &MissionReviewRequest,
+    ) -> Result<MissionReview, String> {
+        self.scripted.review(attempt, request)
     }
 
     fn stage_candidate(
@@ -195,10 +206,9 @@ impl MissionExecutor for RecoveryExecutor {
         parent: &str,
         checkpoint: &MissionCheckpoint,
         tree: &str,
-        final_node: bool,
-    ) -> Result<MissionCandidate, String> {
+    ) -> Result<String, String> {
         self.scripted
-            .stage_candidate(attempt, parent, checkpoint, tree, final_node)
+            .stage_candidate(attempt, parent, checkpoint, tree)
     }
 
     fn usage(&self, attempt: &MissionAttempt) -> Option<(String, MissionAmounts)> {

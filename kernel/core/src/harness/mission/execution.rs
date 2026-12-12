@@ -2,7 +2,11 @@ use super::budget::{Ledger, MissionAmounts, MissionBudgetPolicy};
 use super::coordinator::MissionCoordinatorTurn;
 use super::evidence::{
     check_receipts, commit_id, MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof,
-    MissionVerification,
+    MissionVerdict, MissionVerification,
+};
+use super::verification::{
+    MissionCheckRequest, MissionEvidenceBinding, MissionReviewObjective, MissionReviewRequest,
+    MissionReviewTarget, MissionVerificationPolicy, VerificationMode,
 };
 use super::{now_ms, sha, Harness, HarnessError};
 use serde::{Deserialize, Serialize};
@@ -31,6 +35,12 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     /// Check the exact plan's current stop guarantee and budget policy.
     /// This capability check starts no processes and changes no state.
     fn certify(&self, plan: &Value) -> Result<MissionBudgetPolicy, String>;
+
+    /// Read the operator-approved policy for the exact local project. No model,
+    /// worker checkout or worker-controlled file may supply its authority.
+    fn verification_policy(&self, _repo: &Path) -> Result<MissionVerificationPolicy, String> {
+        Err("this executor has no approved project verification policy".into())
+    }
 
     /// Quote the entire coordinator turn, including auxiliary inference and tools.
     fn coordinator_ceiling(
@@ -89,7 +99,7 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
 
     /// Reserve ceilings for the attempt, its continuation turns, checks,
     /// review and staged integration.
-    fn ceiling(&self, task: &Value) -> Result<MissionAmounts, String>;
+    fn ceiling(&self, task: &Value, plan: &Value) -> Result<MissionAmounts, String>;
     /// Create an empty, durable and uniquely identified process domain. Idempotent.
     fn prepare(&self, attempt: &MissionAttempt) -> Result<String, String>;
     /// Start once in the reserved, confined domain and enforce its ceiling.
@@ -98,6 +108,8 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
     /// from a reference and present it to the worker only as untrusted data.
     fn launch(&self, attempt: &MissionAttempt, definition: &Value) -> Result<(), String>;
     /// Read progress from the existing attempt without launching another one.
+    /// Stamp a report with the actual worker session and provider from the
+    /// executor's launch record. Never use model-supplied identity for this.
     fn poll(&self, attempt: &MissionAttempt) -> MissionReport;
     /// Open a bounded turn in the existing attempt. The same continuation can be
     /// requested again after an interrupted dispatch. Return success only when
@@ -139,29 +151,37 @@ pub trait MissionExecutor: std::fmt::Debug + Send + Sync {
 
     /// Stage a checkpoint in the stopped worktree. Idempotent for this attempt.
     fn freeze(&self, attempt: &MissionAttempt) -> Result<MissionCheckpoint, String>;
-    /// Run approved checks on the frozen tree in a disposable, offline sandbox.
-    /// Then send that checkpoint and its evidence to a fresh read-only reviewer.
-    /// On retry, reconstruct the same receipts by attempt and checkpoint without
-    /// consuming a second reservation.
-    fn verify(
+    /// Run only the supplied literal definitions on the bound commit. A disposable
+    /// scope must deny network access and keep host secrets inaccessible. Enforce
+    /// the specified time, process, memory and output limits. Isolation refusal,
+    /// timeout or unproved stop is an error. Reuse receipts by operation identity.
+    fn run_checks(
         &self,
-        attempt: &MissionAttempt,
-        definition: &Value,
-        checkpoint: &MissionCheckpoint,
-    ) -> Result<MissionVerification, String>;
-    /// Stage the delta in an isolated candidate and test that exact tree. Do not
-    /// alter the previous candidate or apply anything to the project. Replaying a
-    /// staged candidate must also reuse its bounded checks and review receipts.
-    /// A retained checkpoint can use a separate reserved identity with no worker
-    /// process domain. Its candidate checks must be isolated under that identity.
+        _attempt: &MissionAttempt,
+        _request: &MissionCheckRequest,
+    ) -> Result<Vec<MissionCheck>, String> {
+        Err("isolated mission checks are unavailable".into())
+    }
+    /// Give only the approved context and untrusted frozen diff to a fresh,
+    /// read-only session at the exact approved provider and model. Accept only the
+    /// structured verdict tool, enforce all watchdog limits, and prove that the
+    /// review process domain has stopped. Reuse receipts by operation identity.
+    fn review(
+        &self,
+        _attempt: &MissionAttempt,
+        _request: &MissionReviewRequest,
+    ) -> Result<MissionReview, String> {
+        Err("isolated independent review is unavailable".into())
+    }
+    /// Stage the delta in an isolated candidate. Return the commit, keeping the
+    /// previous candidate and project untouched. Retries reuse the staged commit.
     fn stage_candidate(
         &self,
         attempt: &MissionAttempt,
         parent: &str,
         checkpoint: &MissionCheckpoint,
         expected_tree: &str,
-        final_node: bool,
-    ) -> Result<MissionCandidate, String>;
+    ) -> Result<String, String>;
     /// Complete usage across the attempt and its verification/integration.
     /// A check-only staging identity returns a receipt only after its scope is closed.
     fn usage(&self, attempt: &MissionAttempt) -> Option<(String, MissionAmounts)>;
@@ -375,6 +395,8 @@ struct Trial {
     #[serde(default)]
     stage_attempt: Option<MissionAttempt>,
     #[serde(default)]
+    staged_candidate: Option<MissionCandidate>,
+    #[serde(default)]
     definition: Option<Value>,
     #[serde(default)]
     requested_stop: Option<RequestedStop>,
@@ -420,6 +442,8 @@ pub(super) struct Run {
     pub(super) certification_reason: Option<String>,
     integrated: BTreeMap<String, MissionCandidate>,
     #[serde(default)]
+    review_sessions: BTreeSet<String>,
+    #[serde(default)]
     retained: BTreeSet<String>,
     #[serde(default)]
     abandoned: BTreeSet<String>,
@@ -457,6 +481,7 @@ impl Run {
             coordinator_hold: None,
             certification_reason: None,
             integrated: BTreeMap::new(),
+            review_sessions: BTreeSet::new(),
             retained: BTreeSet::new(),
             abandoned: BTreeSet::new(),
             decisions: decisions::Decisions::default(),
@@ -653,7 +678,12 @@ impl Run {
             .and_then(|(old, new)| self.deadline_ms.checked_sub(old)?.checked_add(new))
             .ok_or_else(|| refuse("invalid revised deadline"))?;
 
-        let obsolete = invalidated_nodes(old, new, revised["base"] != previous["base"]);
+        let obsolete = invalidated_nodes(
+            old,
+            new,
+            revised["base"] != previous["base"]
+                || revised["verificationPolicy"] != previous["verificationPolicy"],
+        );
         self.retained.extend(self.integrated.keys().cloned());
         self.retained
             .retain(|node| !obsolete.contains(node.as_str()));
@@ -860,7 +890,7 @@ fn scope_retained(previous: &Value, revised: &Value) -> bool {
 pub(super) fn invalidated_nodes<'a>(
     old: &'a [Value],
     new: &'a [Value],
-    base_changed: bool,
+    invalidate_all: bool,
 ) -> BTreeSet<&'a str> {
     let ids = |tasks: &'a [Value]| {
         tasks
@@ -868,7 +898,7 @@ pub(super) fn invalidated_nodes<'a>(
             .filter_map(|task| task["id"].as_str())
             .collect::<BTreeSet<_>>()
     };
-    if base_changed {
+    if invalidate_all {
         return ids(old).union(&ids(new)).copied().collect();
     }
     let previous: BTreeMap<_, _> = old
@@ -894,6 +924,7 @@ pub(super) fn invalidated_nodes<'a>(
                 ]
                 .iter()
                 .any(|field| prior[*field] != next[*field])
+                    || VerificationMode::from_task(prior) != VerificationMode::from_task(next)
                     || dependencies(prior).collect::<BTreeSet<_>>()
                         != dependencies(next).collect::<BTreeSet<_>>()
                     || !scope_retained(prior, next)
@@ -1042,6 +1073,8 @@ impl Harness {
             self.persist_mission_run(coordinator, run)?;
             return self.stop_mission_run(coordinator, run, backend, "executor_unavailable");
         }
+        let verification_policy =
+            MissionVerificationPolicy::from_plan(plan).map_err(HarnessError::Plan)?;
         if run.ledger.violated || run.ledger.spent.exhausted(limit) {
             return self.stop_budget_mission(coordinator, run, backend, now_ms());
         }
@@ -1072,7 +1105,25 @@ impl Harness {
             let stopped =
                 self.observe_mission_activity(coordinator, run, backend, index, now_ms())?;
             if !stopped && run.state == "running" {
-                self.advance_mission_trial(coordinator, run, backend, index, &definition, repo)?;
+                if matches!(run.trials[index].phase, Phase::Frozen { .. }) {
+                    self.verify_frozen_mission_trial(
+                        coordinator,
+                        run,
+                        backend,
+                        index,
+                        &definition,
+                        &verification_policy,
+                    )?;
+                } else {
+                    self.advance_mission_trial(
+                        coordinator,
+                        run,
+                        backend,
+                        index,
+                        &definition,
+                        repo,
+                    )?;
+                }
             }
         }
         if run.ledger.violated || run.ledger.spent.exhausted(limit) {
@@ -1089,12 +1140,6 @@ impl Harness {
         {
             return self.stop_mission_run(coordinator, run, backend, "unattended_failed");
         }
-        let candidate_checks: Vec<_> = plan["finalChecks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
         for task in &ordered {
             let node = task["id"].as_str().ok_or_else(|| fail("missing node id"))?;
             if run.integrated.contains_key(node) {
@@ -1105,7 +1150,8 @@ impl Harness {
                 run,
                 backend,
                 task,
-                &candidate_checks,
+                plan,
+                &verification_policy,
                 repo,
                 ordered.len(),
                 limit,
@@ -1148,7 +1194,7 @@ impl Harness {
                 return self.persist_mission_run(coordinator, run);
             }
             let definition = run.launch_definition(task)?;
-            let amount = backend.ceiling(task).map_err(HarnessError::Plan)?;
+            let amount = backend.ceiling(task, plan).map_err(HarnessError::Plan)?;
             let id = sha(&json!({"revision":run.revision,"node":node,"number":number}));
             let task_id = format!("mission-{}", &id[..48]);
             if amount.active_seconds > MAX_NODE_SECONDS
@@ -1194,6 +1240,7 @@ impl Harness {
                 activity_observed_at_ms: None,
                 retiring: None,
                 stage_attempt: None,
+                staged_candidate: None,
                 definition: Some(definition.clone()),
                 requested_stop: None,
                 authorization_card: None,
@@ -1248,18 +1295,6 @@ impl Harness {
             .enumerate()
             .filter(|(other, _)| *other != index)
             .map(|(_, trial)| trial.attempt.domain.clone())
-            .collect();
-        let other_review_sessions: BTreeSet<_> = run
-            .trials
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .filter_map(|(_, trial)| {
-                trial
-                    .verification
-                    .as_ref()
-                    .map(|verification| verification.review.session.clone())
-            })
             .collect();
         let trial = &mut run.trials[index];
         match &trial.phase {
@@ -1369,42 +1404,96 @@ impl Harness {
                     Err(error) => trial.hold(error),
                 }
             }
-            Phase::Frozen { worker_session } => {
-                let Some(checkpoint) = &trial.checkpoint else {
-                    return Err(HarnessError::Plan("frozen checkpoint missing".into()));
-                };
-                let expected: Vec<_> = definition["checks"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                match backend.verify(&trial.attempt, definition, checkpoint) {
-                    Ok(verification) => match check_receipts(
-                        &verification.checks,
-                        &expected,
-                        &trial.attempt.revision,
-                        &checkpoint.commit,
-                    )
-                    .and_then(|()| {
-                        let review = &verification.review;
-                        if trial.worker_provider.as_deref() != Some(review.provider.as_str())
-                            || other_review_sessions.contains(&review.session)
-                        {
-                            return Err("review reused a session or crossed a provider boundary");
-                        }
-                        review.validate(&trial.attempt.revision, &checkpoint.commit, worker_session)
-                    }) {
-                        Ok(()) => {
-                            trial.verification = Some(verification);
-                            trial.phase = Phase::Verified;
-                        }
-                        Err(reason) => trial.hold(reason),
-                    },
-                    Err(error) => trial.hold(error),
-                }
-            }
             _ => return Ok(()),
+        }
+        self.persist_mission_run(coordinator, run)
+    }
+
+    fn verify_frozen_mission_trial(
+        &self,
+        coordinator: &str,
+        run: &mut Run,
+        backend: &dyn MissionExecutor,
+        index: usize,
+        definition: &Value,
+        policy: &MissionVerificationPolicy,
+    ) -> Result<(), HarnessError> {
+        let trial = &run.trials[index];
+        let attempt = trial.attempt.clone();
+        let checkpoint = trial
+            .checkpoint
+            .clone()
+            .ok_or_else(|| HarnessError::Plan("frozen checkpoint missing".into()))?;
+        let request = MissionCheckRequest {
+            binding: MissionEvidenceBinding::checks(
+                &attempt.task_id,
+                &attempt.revision,
+                &checkpoint.commit,
+                policy,
+                "node",
+            ),
+            definitions: policy
+                .check_definitions(&definition["checks"])
+                .map_err(HarnessError::Plan)?,
+        };
+        let receipts = trial
+            .verification
+            .as_ref()
+            .map(|proof| proof.checks.clone());
+        let checked = receipts.map_or_else(|| run_approved_checks(backend, &attempt, &request), Ok);
+        let bound = checked.and_then(|checks| {
+            let green = check_receipts(&checks, &request).map_err(str::to_owned)?;
+            Ok((checks, green))
+        });
+        let (checks, green) = match bound {
+            Ok(bound) => bound,
+            Err(reason) => {
+                run.trials[index].hold(reason);
+                return self.persist_mission_run(coordinator, run);
+            }
+        };
+        if run.trials[index].verification.is_none() {
+            run.trials[index].verification = Some(MissionVerification {
+                checks: checks.clone(),
+                review: None,
+            });
+            self.persist_mission_run(coordinator, run)?;
+        }
+        if !green {
+            run.trials[index].hold("approved node checks failed");
+            return self.persist_mission_run(coordinator, run);
+        }
+        let accepted = (|| {
+            if VerificationMode::from_task(definition)? == VerificationMode::Checks {
+                return Ok(());
+            }
+            let provider = run.trials[index]
+                .worker_provider
+                .as_deref()
+                .ok_or("worker provider is unavailable")?;
+            let request = MissionReviewRequest {
+                binding: request.binding.for_review(),
+                reviewer: policy.reviewer([provider])?,
+                limits: policy.review_limits,
+                target: MissionReviewTarget::Node,
+                mission_objective: None,
+                objectives: vec![MissionReviewObjective::from_task(definition)?],
+                diff: checkpoint,
+                checks,
+            };
+            let (review, verdict) =
+                run_independent_review(backend, &attempt, &request, run, coordinator)?;
+            if let Some(proof) = &mut run.trials[index].verification {
+                proof.review = Some(review);
+            }
+            match verdict {
+                MissionVerdict::Pass => Ok(()),
+                MissionVerdict::Fail => Err("independent node review failed".to_owned()),
+            }
+        })();
+        match accepted {
+            Ok(()) => run.trials[index].phase = Phase::Verified,
+            Err(reason) => run.trials[index].hold(reason),
         }
         self.persist_mission_run(coordinator, run)
     }
@@ -1416,7 +1505,8 @@ impl Harness {
         run: &mut Run,
         backend: &dyn MissionExecutor,
         task: &Value,
-        candidate_checks: &[&str],
+        plan: &Value,
+        policy: &MissionVerificationPolicy,
         repo: &Path,
         node_count: usize,
         limit: MissionAmounts,
@@ -1436,7 +1526,7 @@ impl Harness {
             .checkpoint
             .clone()
             .ok_or_else(|| HarnessError::Plan("verified checkpoint missing".into()))?;
-        let final_node = run.integrated.len() + 1 == node_count;
+        let final_node = run.abandoned.is_empty() && run.integrated.len() + 1 == node_count;
         let merged = match orcharness_kernel_git::merge_trees(
             repo,
             &checkpoint.base,
@@ -1453,7 +1543,7 @@ impl Harness {
             }
         };
         if retained && run.trials[index].stage_attempt.is_none() {
-            let ceiling = backend.ceiling(task).map_err(HarnessError::Plan)?;
+            let ceiling = backend.ceiling(task, plan).map_err(HarnessError::Plan)?;
             let id = sha(&json!({"revision":run.revision,"node":node,"purpose":"restage"}));
             let id = format!("mission-stage-{}", &id[..48]);
             if run.ledger.reserve(limit, &id, ceiling).is_err() {
@@ -1487,59 +1577,126 @@ impl Harness {
             .stage_attempt
             .clone()
             .ok_or_else(|| HarnessError::Plan("candidate check intent disappeared".into()))?;
-        let candidate = match backend.stage_candidate(
-            &staging,
-            &run.candidate,
-            &checkpoint,
-            &merged.tree,
-            final_node,
-        ) {
-            Ok(candidate) => candidate,
+        let prior_candidate = run.trials[index].staged_candidate.clone();
+        let staged_commit = prior_candidate.as_ref().map_or_else(
+            || backend.stage_candidate(&staging, &run.candidate, &checkpoint, &merged.tree),
+            |candidate| Ok(candidate.commit.clone()),
+        );
+        let commit = match staged_commit {
+            Ok(commit) => commit,
             Err(error) => {
                 return self.hold_mission_candidate(coordinator, run, index, retained, error)
             }
         };
-        let final_review = candidate.final_review.as_ref().is_some_and(|review| {
-            run.trials.iter().all(|trial| {
-                trial
-                    .worker_provider
-                    .as_deref()
-                    .is_none_or(|provider| provider == review.provider)
-                    && trial
-                        .verification
-                        .as_ref()
-                        .is_none_or(|v| v.review.session != review.session)
-                    && trial
-                        .worker_session
-                        .as_ref()
-                        .is_none_or(|session| session != &review.session)
-            }) && review
-                .validate(&run.revision, &candidate.commit, "")
-                .is_ok()
-        });
-        if candidate.parent != run.candidate
-            || !commit_id(&candidate.commit)
-            || git_object(repo, &candidate.commit, "^{tree}").as_deref()
-                != Some(merged.tree.as_str())
-            || candidate.commit != candidate.parent
-                && git_object(repo, &candidate.commit, "^1").as_deref()
-                    != Some(candidate.parent.as_str())
-            || candidate_checks.is_empty()
-            || check_receipts(
-                &candidate.checks,
-                candidate_checks,
-                &run.revision,
-                &candidate.commit,
-            )
-            .is_err()
-            || final_node && !final_review
+        if !commit_id(&commit)
+            || git_object(repo, &commit, "^{tree}").as_deref() != Some(merged.tree.as_str())
+            || commit != run.candidate
+                && git_object(repo, &commit, "^1").as_deref() != Some(run.candidate.as_str())
+            || prior_candidate
+                .as_ref()
+                .is_some_and(|candidate| candidate.parent != run.candidate)
         {
             return self.hold_mission_candidate(
                 coordinator,
                 run,
                 index,
                 retained,
-                "candidate conflict or missing evidence on the staged tree".into(),
+                "the staged candidate does not match the approved merge tree".into(),
+            );
+        }
+        let request = MissionCheckRequest {
+            binding: MissionEvidenceBinding::checks(
+                &staging.task_id,
+                &run.revision,
+                &commit,
+                policy,
+                "candidate",
+            ),
+            definitions: policy
+                .check_definitions(&plan["finalChecks"])
+                .map_err(HarnessError::Plan)?,
+        };
+        let mut candidate = if let Some(candidate) = prior_candidate {
+            candidate
+        } else {
+            let checks = match run_approved_checks(backend, &staging, &request) {
+                Ok(checks) => checks,
+                Err(reason) => {
+                    return self.hold_mission_candidate(coordinator, run, index, retained, reason)
+                }
+            };
+            MissionCandidate {
+                parent: run.candidate.clone(),
+                commit,
+                checks,
+                final_review: None,
+            }
+        };
+        let green = match check_receipts(&candidate.checks, &request) {
+            Ok(green) => green,
+            Err(reason) => {
+                return self.hold_mission_candidate(
+                    coordinator,
+                    run,
+                    index,
+                    retained,
+                    reason.into(),
+                )
+            }
+        };
+        if run.trials[index].staged_candidate.is_none() {
+            run.trials[index].staged_candidate = Some(candidate.clone());
+            self.persist_mission_run(coordinator, run)?;
+        }
+        if !green {
+            return self.hold_mission_candidate(
+                coordinator,
+                run,
+                index,
+                retained,
+                "approved candidate checks failed".into(),
+            );
+        }
+        if final_node && candidate.final_review.is_none() {
+            let review_request =
+                final_review_request(run, plan, repo, policy, &request, &candidate);
+            let verdict = review_request.and_then(|request| {
+                run_independent_review(backend, &staging, &request, run, coordinator)
+            });
+            match verdict {
+                Ok((review, verdict)) => {
+                    candidate.final_review = Some(review);
+                    run.trials[index].staged_candidate = Some(candidate.clone());
+                    self.persist_mission_run(coordinator, run)?;
+                    if verdict == MissionVerdict::Fail {
+                        return self.hold_mission_candidate(
+                            coordinator,
+                            run,
+                            index,
+                            retained,
+                            "independent final review failed".into(),
+                        );
+                    }
+                }
+                Err(reason) => {
+                    return self.hold_mission_candidate(coordinator, run, index, retained, reason)
+                }
+            }
+        }
+        // A failure receipt can have been journaled just before a host interruption.
+        if final_node
+            && candidate
+                .final_review
+                .as_ref()
+                .and_then(|review| review.verdict)
+                != Some(MissionVerdict::Pass)
+        {
+            return self.hold_mission_candidate(
+                coordinator,
+                run,
+                index,
+                retained,
+                "independent final review failed".into(),
             );
         }
         let trial = &mut run.trials[index];
@@ -1559,6 +1716,7 @@ impl Harness {
             return Ok(false);
         }
         trial.stage_attempt = None;
+        trial.staged_candidate = None;
         run.candidate = candidate.commit.clone();
         run.integrated.insert(node.to_owned(), candidate);
         trial.phase = Phase::Integrated;
@@ -1714,6 +1872,90 @@ impl Harness {
         run.state = state.into();
         self.persist_mission_run(coordinator, run)
     }
+}
+
+fn run_approved_checks(
+    backend: &dyn MissionExecutor,
+    attempt: &MissionAttempt,
+    request: &MissionCheckRequest,
+) -> Result<Vec<MissionCheck>, String> {
+    if request.definitions.is_empty() {
+        return Ok(Vec::new());
+    }
+    backend.run_checks(attempt, request).map_err(|_| {
+        "approved checks unavailable: the executor did not provide isolated, bounded evidence"
+            .into()
+    })
+}
+
+fn run_independent_review(
+    backend: &dyn MissionExecutor,
+    attempt: &MissionAttempt,
+    request: &MissionReviewRequest,
+    run: &mut Run,
+    coordinator: &str,
+) -> Result<(MissionReview, MissionVerdict), String> {
+    let mut used_sessions = run.review_sessions.clone();
+    used_sessions.insert(coordinator.to_owned());
+    used_sessions.extend(
+        run.trials
+            .iter()
+            .filter_map(|trial| trial.worker_session.clone()),
+    );
+    let review = backend.review(attempt, request).map_err(|_| {
+        "independent review unavailable: the executor did not provide bounded verdict evidence"
+            .to_owned()
+    })?;
+    let verdict = review.validate(request, &used_sessions)?;
+    run.review_sessions.insert(review.session.clone());
+    Ok((review, verdict))
+}
+
+fn final_review_request(
+    run: &Run,
+    plan: &Value,
+    repo: &Path,
+    policy: &MissionVerificationPolicy,
+    checks: &MissionCheckRequest,
+    candidate: &MissionCandidate,
+) -> Result<MissionReviewRequest, String> {
+    let tasks = plan["tasks"]
+        .as_array()
+        .ok_or("missing approved task graph")?;
+    let objectives = tasks
+        .iter()
+        .map(MissionReviewObjective::from_task)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut providers = BTreeSet::new();
+    for objective in &objectives {
+        let provider = run
+            .latest(&objective.node)
+            .and_then(|trial| trial.worker_provider.as_deref())
+            .ok_or("an integrated node's worker provider is unavailable")?;
+        providers.insert(provider);
+    }
+    let mut diff = MissionCheckpoint {
+        base: plan["base"]
+            .as_str()
+            .ok_or("approved base is missing")?
+            .to_owned(),
+        commit: candidate.commit.clone(),
+        changed_paths: Vec::new(),
+    };
+    complete_paths(&mut diff, repo)?;
+    Ok(MissionReviewRequest {
+        binding: checks.binding.for_review(),
+        reviewer: policy.reviewer(providers)?,
+        limits: policy.review_limits,
+        target: MissionReviewTarget::Final,
+        mission_objective: plan["note"]
+            .as_str()
+            .filter(|note| !note.is_empty())
+            .map(str::to_owned),
+        objectives,
+        diff,
+        checks: candidate.checks.clone(),
+    })
 }
 
 fn observe_report(

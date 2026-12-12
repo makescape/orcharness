@@ -194,6 +194,10 @@ fn mission_input_schema(engines: &[&str]) -> Value {
     let mut schema = plan_input_schema(engines);
     let node = &mut schema["properties"]["tasks"]["items"];
     node["properties"]["checks"] = json!({"type": "array", "items": {"type": "string"}, "description": "Approved check identifiers only."});
+    node["properties"]["verify"] = json!({
+        "type": "string", "enum": ["checks", "review"],
+        "description": "Use checks with at least one approved check. By default, review also requires an independent verdict on done_when."
+    });
     node["properties"]["done_when"] =
         json!({"type": "string", "description": "Observable completion criteria."});
     node["properties"]["touches"] = json!({"type": "array", "items": {"type": "string"}, "description": "Normalized repository-relative paths."});
@@ -310,6 +314,32 @@ mod tests {
         assert!(!delegates.offers("spawn_task") && !delegates.offers("wait"));
         assert!(both.offers("result") && both.offers("plan_tasks") && !both.offers("rm"));
         assert!(!delegates.offers("plan_tasks"));
+    }
+
+    #[test]
+    fn only_a_mission_plan_offers_checks_or_independent_review() {
+        for missions in [false, true] {
+            let plan = Capabilities {
+                workers: true,
+                missions,
+                ..Capabilities::default()
+            }
+            .tools()
+            .into_iter()
+            .find(|tool| tool.name == PLAN_TOOL)
+            .unwrap();
+            let node = &plan.input_schema["properties"]["tasks"]["items"];
+            let mode = node["properties"].get("verify");
+            if missions {
+                assert_eq!(mode.unwrap()["enum"], json!(["checks", "review"]));
+                assert!(!node["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("verify")));
+            } else {
+                assert!(mode.is_none());
+            }
+        }
     }
 
     #[test]

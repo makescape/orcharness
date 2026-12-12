@@ -6,15 +6,22 @@ mod coordinator;
 mod evidence;
 mod execution;
 mod restriction;
+mod verification;
 pub use budget::{MissionAmounts, MissionBudgetPolicy};
 pub use coordinator::MissionCoordinatorTurn;
 pub use evidence::{
-    MissionCheck, MissionCheckpoint, MissionReview, MissionStopProof, MissionVerification,
+    MissionCheck, MissionCheckpoint, MissionFinding, MissionFindingSeverity, MissionReview,
+    MissionStopProof, MissionVerdict, MissionVerification,
 };
 pub use execution::{
     MissionAttempt, MissionCandidate, MissionContinuation, MissionDecisionAnswer,
     MissionDecisionReceipt, MissionDecisionResult, MissionDecisionTopic, MissionDecisionTurn,
     MissionExecutor, MissionOutcome, MissionQuestionContext, MissionReport, MissionWorkerReport,
+};
+pub use verification::{
+    MissionCheckDefinition, MissionCheckRequest, MissionEvidenceBinding, MissionReviewLimits,
+    MissionReviewObjective, MissionReviewRequest, MissionReviewTarget, MissionReviewer,
+    MissionVerificationPolicy,
 };
 
 use super::plan::{self, PlanNode};
@@ -27,6 +34,8 @@ use orcharness_kernel_store::journal::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::path::Path;
+use verification::VerificationMode;
 
 const EVENT_KINDS: &[&str] = &[
     "mission.revision_proposed",
@@ -180,6 +189,15 @@ fn checked_tasks(entries: Vec<Map<String, Value>>, max_nodes: usize) -> Result<V
         if !valid_checks(&checks) {
             return Err("mission checks must name distinct approved identifiers".into());
         }
+        let verify = entry
+            .remove("verify")
+            .map(serde_json::from_value::<VerificationMode>)
+            .transpose()
+            .map_err(|_| "mission verify must be checks or review")?
+            .unwrap_or_default();
+        if verify == VerificationMode::Checks && checks.is_empty() {
+            return Err("checks verification must name a check for done_when".into());
+        }
         let max_attempts = match entry.remove("max_attempts") {
             None => 2,
             Some(value) => value
@@ -188,22 +206,25 @@ fn checked_tasks(entries: Vec<Map<String, Value>>, max_nodes: usize) -> Result<V
                 .ok_or("a model may propose 1 to 3 attempts")?,
         };
         nodes.push(serde_json::from_value(Value::Object(entry)).map_err(|e| e.to_string())?);
-        extras.push((done_when, touches, checks, max_attempts));
+        extras.push((done_when, touches, checks, max_attempts, verify));
     }
     let nodes = plan::graph::check(nodes, max_nodes)?;
     Ok(nodes
         .into_iter()
         .zip(extras)
-        .map(|(node, (done_when, touches, checks, max_attempts))| {
-            let mut value = serde_json::to_value(node).expect("plan node is serializable");
-            value["done_when"] = json!(done_when);
-            value["max_attempts"] = json!(max_attempts);
-            value["checks"] = json!(checks);
-            if let Some(paths) = touches {
-                value["touches"] = json!(paths);
-            }
-            value
-        })
+        .map(
+            |(node, (done_when, touches, checks, max_attempts, verify))| {
+                let mut value = serde_json::to_value(node).expect("plan node is serializable");
+                value["done_when"] = json!(done_when);
+                value["max_attempts"] = json!(max_attempts);
+                value["checks"] = json!(checks);
+                value["verify"] = json!(verify);
+                if let Some(paths) = touches {
+                    value["touches"] = json!(paths);
+                }
+                value
+            },
+        )
         .collect())
 }
 
@@ -299,7 +320,9 @@ fn project(events: &[Event]) -> Value {
                         draft["invalidatedNodes"] = json!(execution::invalidated_nodes(
                             prior,
                             proposed,
-                            view["plan"]["base"] != draft["plan"]["base"],
+                            view["plan"]["base"] != draft["plan"]["base"]
+                                || view["plan"]["verificationPolicy"]
+                                    != draft["plan"]["verificationPolicy"],
                         ));
                     }
                     view["pendingRevision"] = draft;
@@ -588,8 +611,21 @@ impl Harness {
             .as_deref()
             .filter(|_| self.missions_enabled())
             .ok_or_else(|| STOP_UNAVAILABLE.to_owned())?;
+        Self::ensure_mission_verification(backend, plan)?;
         if backend.certify(plan)? != policy {
             return Err("the executor no longer certifies the approved budget guarantee".into());
+        }
+        Ok(())
+    }
+
+    fn ensure_mission_verification(
+        backend: &dyn MissionExecutor,
+        plan: &Value,
+    ) -> Result<(), String> {
+        let pinned = MissionVerificationPolicy::from_plan(plan)?;
+        let repo = plan["repo"].as_str().ok_or("approved repository missing")?;
+        if backend.verification_policy(Path::new(repo))? != pinned {
+            return Err("the project no longer approves the pinned verification policy".into());
         }
         Ok(())
     }
@@ -613,6 +649,11 @@ impl Harness {
         if input.note.len() > MAX_NOTE || input.deadline_secs == 0 || !input.budget.all_positive() {
             return Err(reject(
                 "mission note is too long or a budget or deadline is zero",
+            ));
+        }
+        if !valid_checks(&input.final_checks) {
+            return Err(reject(
+                "candidate checks must name distinct approved identifiers",
             ));
         }
         let room = task
@@ -650,13 +691,23 @@ impl Harness {
         let common = task.worktree.common_dir().map_err(HarnessError::from)?;
         let repo_identity =
             orcharness_kernel_platform::directory_identity(&common).map_err(HarnessError::from)?;
+        let verification_policy = self
+            .config
+            .mission_executor
+            .as_deref()
+            .map(|executor| executor.verification_policy(&task.worktree.repo))
+            .transpose()
+            .map_err(Refusal::Model)?
+            .unwrap_or_default();
         let mut plan = json!({
             "tasks": tasks, "note": input.note, "unattended": input.unattended,
             "deadlineSecs": input.deadline_secs, "budget": input.budget, "finalChecks": input.final_checks,
             "repo": task.worktree.repo, "repoIdentity": repo_identity,
             "base": task.worktree.base, "permissionMode": task.mode(),
+            "verificationPolicy": verification_policy,
             "tainted": !task.taint.sources().is_empty()
         });
+        MissionVerificationPolicy::from_plan(&plan).map_err(Refusal::Model)?;
         let hash = sha(&plan);
         orcharness_kernel_store::redact::strip_images(&mut plan);
         orcharness_kernel_store::redact::redact_value(&mut plan);
@@ -930,6 +981,7 @@ impl Harness {
                         if plan["finalChecks"].as_array().is_none_or(Vec::is_empty) {
                             return Err("the revision names no approved candidate check".into());
                         }
+                        Self::ensure_mission_verification(backend, plan)?;
                         backend.certify(plan)
                     }) {
                     Ok(policy) => {
@@ -1084,6 +1136,8 @@ impl Harness {
             }
             (Action::Cancel, _) if current["execution"].is_null() => ("cancelled", None),
             (Action::PrepareApply, _) if current["state"] == "verified" => {
+                self.ensure_mission_executor(&current["plan"], existing_run()?.ledger.policy)
+                    .map_err(HarnessError::Plan)?;
                 let preview = self.preview_mission_apply(task_id, &current)?;
                 action_receipt = json!({"preview":preview,"previewDigest":preview.confirmation()});
                 ("verified", None)
@@ -1094,6 +1148,10 @@ impl Harness {
                     Some("verified" | "applying" | "applied" | "application_uncertain")
                 ) =>
             {
+                if current["state"] == "verified" {
+                    self.ensure_mission_executor(&current["plan"], existing_run()?.ledger.policy)
+                        .map_err(HarnessError::Plan)?;
+                }
                 let confirmation = call
                     .confirmation
                     .as_deref()

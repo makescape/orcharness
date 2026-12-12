@@ -82,6 +82,14 @@ struct DecisionFixture {
     worker_answer_taint: Mutex<Vec<crate::taint::TaintSource>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum VerificationFault {
+    CheckUnavailable,
+    CheckWrongPolicy,
+    CheckFailed,
+    FinalReviewFailed,
+}
+
 #[derive(Debug, Default)]
 struct Scripted {
     calls: Mutex<Vec<(String, String)>>,
@@ -116,6 +124,9 @@ struct Scripted {
     recoverable_stop_failure: AtomicBool,
     wrong_stop_domain: AtomicBool,
     decision: DecisionFixture,
+    verification_fault: Option<VerificationFault>,
+    checks_only: bool,
+    policy_revoked: AtomicBool,
 }
 
 impl Scripted {
@@ -140,23 +151,18 @@ impl Scripted {
     }
 }
 
-fn review(attempt: &MissionAttempt, checkpoint: &str, session: &str) -> MissionReview {
-    MissionReview {
-        revision: attempt.revision.clone(),
-        checkpoint: checkpoint.into(),
-        session: session.into(),
-        provider: "scripted".into(),
-        model: "fixture".into(),
-        passed: true,
-    }
-}
-
-fn check(attempt: &MissionAttempt, checkpoint: &str, id: &str) -> MissionCheck {
-    MissionCheck {
-        id: id.into(),
-        revision: attempt.revision.clone(),
-        checkpoint: checkpoint.into(),
-        passed: true,
+fn fixture_verification_policy() -> MissionVerificationPolicy {
+    let check = MissionCheckDefinition {
+        argv: vec!["fixture-check".into()],
+        timeout_seconds: 10,
+        memory_bytes: 4096,
+        max_processes: 1,
+        output_bytes: 1024,
+    };
+    MissionVerificationPolicy {
+        checks: [("syntax".into(), check.clone()), ("project".into(), check)].into(),
+        review_models: [("scripted".into(), "fixture".into())].into(),
+        ..Default::default()
     }
 }
 
@@ -173,6 +179,17 @@ impl MissionExecutor for Scripted {
         } else {
             MissionBudgetPolicy::Strict
         })
+    }
+
+    fn verification_policy(
+        &self,
+        repo: &std::path::Path,
+    ) -> Result<MissionVerificationPolicy, String> {
+        assert_eq!(repo, self.repo);
+        if self.policy_revoked.load(Ordering::Acquire) {
+            return Ok(MissionVerificationPolicy::default());
+        }
+        Ok(fixture_verification_policy())
     }
 
     fn coordinator_ceiling(
@@ -275,7 +292,7 @@ impl MissionExecutor for Scripted {
         self.poll_decision(turn).map(|result| result.receipt)
     }
 
-    fn ceiling(&self, _: &Value) -> Result<MissionAmounts, String> {
+    fn ceiling(&self, _: &Value, _: &Value) -> Result<MissionAmounts, String> {
         Ok(amounts(40))
     }
 
@@ -459,22 +476,99 @@ impl MissionExecutor for Scripted {
         Ok(checkpoint)
     }
 
-    fn verify(
+    fn run_checks(
         &self,
         attempt: &MissionAttempt,
-        definition: &Value,
-        checkpoint: &MissionCheckpoint,
-    ) -> Result<MissionVerification, String> {
-        self.record("verify", attempt);
-        assert!(definition["done_when"].is_string());
+        request: &MissionCheckRequest,
+    ) -> Result<Vec<MissionCheck>, String> {
+        self.record("check", attempt);
+        assert!(request
+            .definitions
+            .values()
+            .all(|definition| definition.argv == ["fixture-check"]));
+        let node_check = request.definitions.contains_key("syntax");
+        if node_check
+            && matches!(
+                self.verification_fault,
+                Some(VerificationFault::CheckUnavailable)
+            )
+        {
+            return Err("scripted isolation unavailable".into());
+        }
+        let mut binding = request.binding.clone();
+        if node_check
+            && matches!(
+                self.verification_fault,
+                Some(VerificationFault::CheckWrongPolicy)
+            )
+        {
+            binding.policy_digest = "different-approved-policy".into();
+        }
+        Ok(request
+            .definitions
+            .keys()
+            .map(|id| MissionCheck {
+                id: id.clone(),
+                binding: binding.clone(),
+                passed: !node_check
+                    || !matches!(
+                        self.verification_fault,
+                        Some(VerificationFault::CheckFailed)
+                    ),
+                stop_receipt: format!("check-stopped-{id}"),
+            })
+            .collect())
+    }
+
+    fn review(
+        &self,
+        attempt: &MissionAttempt,
+        request: &MissionReviewRequest,
+    ) -> Result<MissionReview, String> {
+        let final_review = request.target == MissionReviewTarget::Final;
+        self.record(
+            if final_review {
+                "final-review"
+            } else {
+                "verify"
+            },
+            attempt,
+        );
+        assert_eq!(request.binding.checkpoint, request.diff.commit);
+        assert!(request
+            .objectives
+            .iter()
+            .all(|criterion| !criterion.done_when.is_empty()));
         let identity = if self.bad_review {
             "worker-a".into()
         } else {
-            format!("independent-{}", attempt.node)
+            format!("independent-{}", request.binding.operation_id)
         };
-        Ok(MissionVerification {
-            checks: vec![check(attempt, &checkpoint.commit, "syntax")],
-            review: review(attempt, &checkpoint.commit, &identity),
+        let failed = final_review
+            && matches!(
+                self.verification_fault,
+                Some(VerificationFault::FinalReviewFailed)
+            );
+        Ok(MissionReview {
+            binding: request.binding.clone(),
+            session: identity,
+            provider: request.reviewer.provider.clone(),
+            model: request.reviewer.model.clone(),
+            verdict: Some(if failed {
+                MissionVerdict::Fail
+            } else {
+                MissionVerdict::Pass
+            }),
+            findings: if failed {
+                vec![MissionFinding {
+                    file: "b.txt".into(),
+                    line: 1,
+                    severity: MissionFindingSeverity::High,
+                }]
+            } else {
+                Vec::new()
+            },
+            stop_receipt: "reviewer-stopped".into(),
         })
     }
 
@@ -484,8 +578,7 @@ impl MissionExecutor for Scripted {
         parent: &str,
         checkpoint: &MissionCheckpoint,
         expected_tree: &str,
-        last: bool,
-    ) -> Result<MissionCandidate, String> {
+    ) -> Result<String, String> {
         self.record("stage", attempt);
         let mut commit = checkpoint.commit.clone();
         let tree = git(
@@ -507,12 +600,7 @@ impl MissionExecutor for Scripted {
         } else {
             assert_eq!(tree, expected_tree);
         }
-        Ok(MissionCandidate {
-            parent: parent.into(),
-            checks: vec![check(attempt, &commit, "project")],
-            final_review: last.then(|| review(attempt, &commit, "final-independent")),
-            commit,
-        })
+        Ok(commit)
     }
 
     fn usage(&self, attempt: &MissionAttempt) -> Option<(String, MissionAmounts)> {
@@ -553,12 +641,147 @@ fn seed(harness: &Harness, executor: &Scripted) {
     );
 }
 
+#[test]
+fn a_proposal_cannot_name_an_unapproved_check() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(&directory.path().join("harness-data"), &executor);
+    let task = start_scripted_task(&harness, &executor, "mission-test");
+    let mut proposal = revisions_fixture(&executor, true);
+    proposal["tasks"][0]["checks"] = json!(["not-approved"]);
+    assert!(matches!(
+        harness.propose_mission(&task, 1, "plan", &proposal),
+        Err(Refusal::Model(reason)) if reason.contains("unapproved verification check")
+    ));
+    assert!(harness.mission_state("mission-test").unwrap().is_null());
+}
+
+#[test]
+fn a_revoked_project_policy_refuses_approval_of_the_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    draft(&harness, &executor);
+    executor.policy_revoked.store(true, Ordering::Release);
+    let receipt = decide(&harness, "approve", "fixture").unwrap();
+    assert_eq!(receipt["approved"], false);
+    assert_eq!(receipt["state"], "held");
+    assert_eq!(
+        receipt["reason"],
+        "the project no longer approves the pinned verification policy"
+    );
+    assert!(executor.calls("launch").is_empty());
+}
+
+#[test]
+fn a_check_without_green_bound_evidence_holds_before_any_review() {
+    for (fault, reason) in [
+        (
+            VerificationFault::CheckUnavailable,
+            "approved checks unavailable",
+        ),
+        (
+            VerificationFault::CheckWrongPolicy,
+            "approved check evidence is missing, unbound or lacks stop proof",
+        ),
+        (
+            VerificationFault::CheckFailed,
+            "approved node checks failed",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Arc::new(Scripted {
+            repo: repository(directory.path(), false),
+            verification_fault: Some(fault),
+            ..Default::default()
+        });
+        let harness = open(directory.path(), &executor);
+        seed(&harness, &executor);
+        for _ in 0..7 {
+            harness.reconcile_mission("mission-test").unwrap();
+        }
+        let state = harness.mission_state("mission-test").unwrap();
+        let execution = &state["execution"];
+        let trial = &execution["trials"][0];
+        assert_eq!(state["state"], "held");
+        assert!(trial["reason"].as_str().unwrap().starts_with(reason));
+        assert_eq!(trial["checkpoint"]["commit"], executor.commit("node-a"));
+        assert_eq!(execution["candidate"], executor.commit("base"));
+        assert_eq!(
+            execution["ledger"]["reservations"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(executor.calls("check"), ["a"]);
+        assert!(executor.calls("verify").is_empty());
+        assert!(executor.calls("stage").is_empty());
+        if matches!(fault, VerificationFault::CheckFailed) {
+            assert_eq!(trial["verification"]["checks"][0]["passed"], false);
+        } else {
+            assert!(trial["verification"].is_null());
+        }
+    }
+}
+
+#[test]
+fn checks_only_nodes_still_require_the_single_final_independent_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(directory.path(), false),
+        verification_fault: Some(VerificationFault::FinalReviewFailed),
+        checks_only: true,
+        ..Default::default()
+    });
+    let harness = open(directory.path(), &executor);
+    seed(&harness, &executor);
+    drop(harness);
+    for _ in 0..15 {
+        open(directory.path(), &executor).sweep_missions().unwrap();
+    }
+    let harness = open(directory.path(), &executor);
+    let state = harness.mission_state("mission-test").unwrap();
+    let execution = &state["execution"];
+    let trial = &execution["trials"][1];
+    let staged = &trial["staged_candidate"];
+    assert_eq!(state["state"], "held");
+    assert_eq!(execution["candidate"], executor.commit("node-a"));
+    assert_eq!(staged["commit"], executor.commit("node-b"));
+    assert_eq!(staged["finalReview"]["verdict"], "fail");
+    assert_eq!(
+        staged["finalReview"]["findings"],
+        json!([{"file":"b.txt","line":1,"severity":"high"}])
+    );
+    assert_eq!(
+        staged["finalReview"]["policyDigest"],
+        staged["checks"][0]["policyDigest"]
+    );
+    assert_eq!(staged["finalReview"]["revision"], "fixture-revision");
+    assert_eq!(staged["finalReview"]["checkpoint"], staged["commit"]);
+    assert_eq!(trial["reason"], "independent final review failed");
+    assert!(executor.calls("verify").is_empty());
+    assert_eq!(executor.calls("final-review"), ["b"]);
+    assert_eq!(executor.calls("launch"), ["a", "b"]);
+    assert!(decide(&harness, "prepare_apply", "refuse-unverified").is_err());
+}
+
 fn draft(harness: &Harness, executor: &Scripted) {
     // Declared order puts the dependent first. The pinned graph requires a to precede b.
-    let mut a = json!({"id":"a","done_when":"first change verified","checks":["syntax"],
+    let mut a = json!({"id":"a","prompt":"Change the first file","done_when":"first change verified","checks":["syntax"],
         "touches":["a.txt"], "max_attempts":2});
-    let mut b = json!({"id":"b","done_when":"dependent change verified","checks":["syntax"],
+    let mut b = json!({"id":"b","prompt":"Change the second file","done_when":"dependent change verified","checks":["syntax"],
         "touches":["b.txt"],"after":["a"], "max_attempts":2});
+    if executor.checks_only {
+        a["verify"] = json!("checks");
+        b["verify"] = json!("checks");
+    }
     if executor.wrong_scope {
         a["touches"] = json!(["other.txt"]);
     }
@@ -579,7 +802,7 @@ fn draft(harness: &Harness, executor: &Scripted) {
         "budget":amounts(executor.budget_limit.unwrap_or(
             if executor.conflict || executor.omit_report {100} else {60}
         )),
-        "finalChecks":["project"]});
+        "finalChecks":["project"], "verificationPolicy":fixture_verification_policy()});
     harness
         .record(
             "mission-test",
