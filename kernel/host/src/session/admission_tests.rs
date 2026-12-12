@@ -682,6 +682,7 @@ fn a_keyed_request_survives_a_crash_with_attachments_and_stable_admission() {
     .unwrap();
     turn.permission_mode = Some(PermissionMode::Plan);
     turn.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
         model: Some("model".into()),
         effort: Some("high".into()),
         fast: None,

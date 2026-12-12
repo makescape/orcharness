@@ -15,6 +15,7 @@ pub struct Model {
 impl Model {
     pub fn info(&self) -> ModelInfo {
         ModelInfo {
+            context_options: Default::default(),
             context_window: Some(self.context).filter(|window| *window > 0),
             id: format!("openrouter/{}", self.id),
             name: self.name.clone(),

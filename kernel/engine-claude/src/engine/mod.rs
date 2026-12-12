@@ -33,6 +33,7 @@ use crate::stream::{ClaudeProcess, StreamError};
 use crate::{accounts, auth, context, ClaudeConfig, Mode, CLI_ACCOUNT_CHANGED, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
+use orcharness_kernel_core::engine::AutoCompact;
 use orcharness_kernel_core::engine::{
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, SteeringPoll, SteeringResult,
     StoppedUsage, TokenUsage, ToolResult,
@@ -461,6 +462,25 @@ fn ended_before_answer(error: &StreamError) -> bool {
 /// Heads the error of an SDK bridge whose output closed before it answered `initialize`.
 const BRIDGE_ENDED: &str = "the Claude SDK bridge stopped before answering initialize";
 
+/// applyFlagSettings merges into the running session. Null removes an override,
+/// including an earlier Off choice, without writing the user's settings file.
+fn compact_settings(policy: AutoCompact) -> Result<Value, EngineError> {
+    let disabled = (policy == AutoCompact::Off).then_some(false);
+    let window = match policy {
+        AutoCompact::Auto | AutoCompact::Off => None,
+        AutoCompact::Tokens(n @ 100_000..=1_000_000) => Some(n),
+        _ => {
+            return Err(EngineError(
+                "Claude auto-compaction expects auto, off or 100000 to 1000000 tokens".into(),
+            ))
+        }
+    };
+    Ok(json!({"subtype":"apply_flag_settings", "settings":{
+        "autoCompactWindow": window, "autoCompactEnabled": disabled,
+        "precomputeCompactionEnabled": disabled, "idleCompaction": disabled
+    }}))
+}
+
 fn launch_with(
     config: &ClaudeConfig,
     cwd: &Path,
@@ -515,6 +535,20 @@ fn launch_with(
             || initialized["sdkVersion"] != crate::sdk::version().map_err(LaunchFailure::setup)?)
     {
         return Err(LaunchFailure::setup(crate::sdk::MISMATCH));
+    }
+    if config.sdk_bridge.is_some()
+        && web_search.is_none()
+        && !config.harness_compaction
+        && config.auto_compact != AutoCompact::Auto
+    {
+        process
+            .control_watched(
+                compact_settings(config.auto_compact).map_err(LaunchFailure::setup)?,
+                config.request_timeout,
+                &mut answer_outside_turn(config.capabilities.clone()),
+                &mut || stop.check().map_err(|error| error.0),
+            )
+            .map_err(LaunchFailure::setup)?;
     }
     Ok((process, initialized))
 }
@@ -1375,6 +1409,9 @@ impl Engine for ClaudeEngine {
     fn supports_runtime(&self) -> bool {
         self.config.sdk_bridge.is_some()
     }
+    fn auto_compact(&self) -> AutoCompact {
+        self.config.auto_compact
+    }
     fn runtime_identity(&self) -> String {
         format!(
             "claude:{:?}:{:?}",
@@ -1499,6 +1536,16 @@ impl Engine for ClaudeEngine {
     /// each part the process accepts is kept even when a later one is refused, so a
     /// choice set next changes what the process really runs on.
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+        let context = choice.model_context;
+        if context.window.is_some() || (!context.is_default() && self.config.sdk_bridge.is_none()) {
+            return Err(EngineError(
+                "this Claude session does not offer that context setting".into(),
+            ));
+        }
+        let compact = (context.auto_compact != self.config.auto_compact
+            && !self.config.harness_compaction)
+            .then(|| compact_settings(context.auto_compact))
+            .transpose()?;
         let model = choice.model.clone().filter(|name| name != DEFAULT_MODEL);
         let fast = choice.fast.is_some();
         let (timeout, capabilities) = (
@@ -1534,6 +1581,16 @@ impl Engine for ClaudeEngine {
                     .map_err(err)?;
                 self.config.effort = choice.effort.clone();
             }
+            if let Some(request) = compact {
+                process
+                    .control(
+                        request,
+                        timeout,
+                        &mut answer_outside_turn(capabilities.clone()),
+                    )
+                    .map_err(err)?;
+                self.config.auto_compact = context.auto_compact;
+            }
             if fast != self.config.fast {
                 let settings = json!({ "fastMode": fast.then_some(true) });
                 let request = json!({ "subtype": "apply_flag_settings", "settings": settings });
@@ -1548,6 +1605,7 @@ impl Engine for ClaudeEngine {
         }
         self.config.model = model;
         self.config.effort = choice.effort.clone();
+        self.config.auto_compact = context.auto_compact;
         self.config.fast = fast;
         Ok(())
     }
@@ -1638,6 +1696,10 @@ impl Engine for ClaudeEngine {
             .or_else(|| initialized?.model.as_deref())?;
         let settings = initialized.filter(|choice| choice.model.as_deref() == Some(model));
         Some(ModelChoice {
+            model_context: orcharness_kernel_core::engine::ModelContext {
+                auto_compact: self.config.auto_compact,
+                window: None,
+            },
             model: Some(model.to_owned()),
             effort: settings.and_then(|choice| choice.effort.clone()),
             fast: settings.and_then(|choice| choice.fast.clone()),

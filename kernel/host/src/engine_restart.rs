@@ -250,15 +250,9 @@ pub(crate) fn journaled_model(
     if event.kind == refused {
         return Ok(None);
     }
-    let field = |name: &str| {
-        serde_json::from_value(event.payload[name].clone())
-            .map_err(|e| format!("journaled model unreadable: {e}"))
-    };
-    Ok(Some(ModelChoice {
-        model: field("model")?,
-        effort: field("effort")?,
-        fast: field("fast")?,
-    }))
+    serde_json::from_value(event.payload.clone())
+        .map(Some)
+        .map_err(|e| format!("journaled model unreadable: {e}"))
 }
 
 /// The model a session's turns run on, decided in [`LiveEngine::run_turn`] or on a restart.
@@ -277,6 +271,9 @@ struct Models {
 impl Models {
     /// Sets `engine` to `choice`; what it runs on is unknown until that succeeds.
     fn apply(&mut self, engine: &mut dyn Engine, choice: &ModelChoice) -> Result<(), String> {
+        if !choice.model_context.is_default() && !matches!(self.id, "codex" | "claude" | "grok") {
+            return Err("this engine has no configurable context".into());
+        }
         self.applied = None;
         engine.set_model(choice).map_err(|e| e.to_string())?;
         self.applied = Some(choice.clone());
@@ -326,8 +323,7 @@ impl Models {
                 &task.id,
                 None,
                 "task.model_selected",
-                serde_json::json!({"engine": self.id, "model": choice.model,
-                    "effort": choice.effort, "fast": choice.fast}),
+                choice.selection(self.id),
             )
             .map(drop)
             .map_err(|e| e.to_string())
@@ -556,13 +552,22 @@ impl LiveEngine {
         // `runtime.context` sets the engine up in its first turn: nothing started before it.
         let warm = !task.runtime_options().context;
         let mut next = launch.connect(harness, task, Some(recap), false)?;
+        // Codex sets these limits at thread creation. Other engines must be
+        // running to validate a requested effort before committing the switch.
+        let early = engine.id() == "codex" && model.is_some_and(|c| !c.model_context.is_default());
+        if let Some(choice) = model.filter(|_| early) {
+            next.set_model(choice).map_err(|error| error.to_string())?;
+        }
         if warm {
             next.warm().map_err(|e| e.to_string())?;
             if let Err(error) = harness.record_engine_session(&task.id, next.as_ref()) {
                 eprintln!("[orcharness] session not journaled: {error}");
             }
         }
-        if let Some(choice) = model {
+        if let Some(choice) = model.filter(|_| !early) {
+            if !choice.model_context.is_default() && !matches!(engine.id(), "claude" | "grok") {
+                return Err("this engine has no configurable context".into());
+            }
             next.set_model(choice).map_err(|error| {
                 format!(
                     "{} refuses the chosen model or effort ({error}): choose one of this \
@@ -645,6 +650,48 @@ impl LiveEngine {
         }
     }
 
+    /// A Codex thread's limits are immutable. Keep the task, kernel and journal.
+    /// Open its replacement before dropping the old engine. A rejected limit
+    /// must leave the working conversation available for a corrected choice.
+    fn prepare_context(
+        &mut self,
+        harness: &Harness,
+        task: &mut Task,
+        choice: &ModelChoice,
+    ) -> Result<(), String> {
+        if !self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.needs_context_restart(choice))
+        {
+            return Ok(());
+        }
+        let events = harness
+            .journal()
+            .task_events(&task.id)
+            .map_err(|e| e.to_string())?;
+        let recap =
+            (task.turn() > 0).then(|| orcharness_kernel_core::harness::restart_recap(&events));
+        self.launch.wait_for_update()?;
+        let mut next = self.launch.connect(harness, task, recap, false)?;
+        require_original_account(&events, next.as_ref())?;
+        next.set_model(choice).map_err(|e| e.to_string())?;
+        if !task.runtime_options().context {
+            next.warm().map_err(|e| e.to_string())?;
+        }
+        harness
+            .record_engine_fact(
+                &task.id,
+                self.models.id,
+                "context_changed",
+                serde_json::json!({"recap":task.turn()>0, "modelContext":choice.model_context}),
+            )
+            .map_err(|e| e.to_string())?;
+        self.engine = Some(next);
+        self.models.applied = Some(choice.clone());
+        Ok(())
+    }
+
     /// Runs the next turn, sent once, with the images the user joined to it
     /// (given to the engine and taken back when the turn fails, [`crate::session::run_with_images`]).
     /// When the engine refused its model as the turn started ([`HarnessError::ModelRefused`]), the
@@ -659,6 +706,14 @@ impl LiveEngine {
         automatic: bool,
     ) -> Result<(), String> {
         self.ready(harness, task)?;
+        if let Some(choice) = turn
+            .model
+            .as_ref()
+            .or(self.models.session.as_ref())
+            .cloned()
+        {
+            self.prepare_context(harness, task, &choice)?;
+        }
         let engine = self.engine.as_deref_mut().expect("ready above");
         self.models
             .choose(harness, task, engine, turn.model.take())?;

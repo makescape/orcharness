@@ -202,6 +202,8 @@ pub struct ClaudeConfig {
     /// orcharness compacts the context itself (`runtime.context`): Claude Code's own
     /// automatic compaction is off. Never only because the session is kept.
     pub harness_compaction: bool,
+    /// Session-scoped preference for the native SDK or the runtime compactor.
+    pub auto_compact: orcharness_kernel_core::engine::AutoCompact,
     /// Program and leading args; the Claude Code binary normally, a fake in tests.
     pub program: Vec<OsString>,
     /// Where Claude Code keeps this account: `CLAUDE_CONFIG_DIR`, or `~/.claude`
@@ -497,6 +499,7 @@ impl ClaudeConfig {
             resume_session: None,
             requested_session: None,
             harness_compaction: false,
+            auto_compact: Default::default(),
             program: vec![default_program()],
             work_dir: config_dir.clone(),
             config_dir,

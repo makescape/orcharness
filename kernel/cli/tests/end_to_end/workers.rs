@@ -854,6 +854,7 @@ fn a_worker_inherits_the_coordinator_model_on_its_engine_only() {
     let Some(at) = setup() else { return };
     let mut task = coordinator(&at, "coord-m");
     task.set_model(&ModelChoice {
+        model_context: Default::default(),
         model: Some("claude-fable-5-2".into()),
         effort: Some("medium".into()),
         fast: Some("fast".into()),

@@ -456,6 +456,7 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     };
     let mut chosen = turn("On m2");
     chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -501,6 +502,7 @@ fn only_the_model_the_acp_agent_confirms_is_journaled() {
     };
     let mut chosen = turn("With a renamed model");
     chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: Some("fast".into()),
@@ -534,6 +536,7 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     };
     let mut chosen = turn("On m2");
     chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -613,6 +616,7 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
     };
     let m = |model: &str| {
         Some(orcharness_kernel_core::engine::ModelChoice {
+            model_context: Default::default(),
             model: Some(model.into()),
             effort: None,
             fast: None,
@@ -747,6 +751,7 @@ fn a_model_the_engine_refuses_never_blocks_the_next_message() {
     let (harness, repo) = picky_harness(dir.path());
     let mut task = harness.create_task(&repo, "picky", "HEAD").unwrap();
     let choice = |model: &str| ModelChoice {
+        model_context: Default::default(),
         model: Some(model.into()),
         effort: Some("high".into()),
         fast: None,
@@ -847,6 +852,7 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
     let mut models = super::Models {
         id: "claude",
         session: Some(ModelChoice {
+            model_context: Default::default(),
             model: Some("claude-opus-5-5".into()),
             effort: Some("max".into()),
             fast: None,
@@ -945,6 +951,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
         .unwrap();
     let (images, set) = (Arc::default(), Arc::default());
     let m2 = ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,

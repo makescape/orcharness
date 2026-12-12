@@ -425,6 +425,11 @@ impl Harness {
         task: &mut Task,
         engine: &mut dyn Engine,
     ) -> Result<(), HarnessError> {
+        self.check_task_system(task)?;
+        let _place = self.take_place(task, task.turn, engine.id())?;
+        if let Some(report) = engine.compact_history()? {
+            return self.record_engine_fact(&task.id, engine.id(), "context_compacted", report);
+        }
         if !cfg!(feature = "orchestration") {
             return Err(not_built().into());
         }
@@ -440,8 +445,6 @@ impl Harness {
             )
             .into());
         }
-        self.check_task_system(task)?;
-        let _place = self.take_place(task, task.turn, engine.id())?;
         let events = self.journal.task_events(&task.id)?;
         self.compact_runtime(task, engine, true, &events)?;
         Ok(())
@@ -471,7 +474,14 @@ impl Harness {
                 })
                 .is_some_and(|e| e.kind == "runtime.compaction_requested");
         let usage = context::context_usage(events);
-        if !forced && !usage.is_some_and(|(used, max)| used >= max.saturating_mul(70) / 100) {
+        if !forced
+            && !usage.is_some_and(|(used, max)| {
+                engine
+                    .auto_compact()
+                    .threshold(max, 70)
+                    .is_some_and(|limit| used >= limit)
+            })
+        {
             return Ok(None);
         }
         let (used, max) = usage.unwrap_or((0, 0));

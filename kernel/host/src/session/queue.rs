@@ -119,7 +119,7 @@ impl Queue {
             "admissionId": id, "consigne": turn.consigne, "attachments": attachments,
             "runtime": turn.runtime, "review": turn.review, "requestReview": turn.request_review,
             "permissionMode": turn.permission_mode,
-            "model": turn.model.as_ref().map(|m| json!({"model":m.model,"effort":m.effort,"fast":m.fast})),
+            "model": turn.model,
         });
         if let Some(digest) = schema_digest {
             request["outputSchemaDigest"] = json!(digest);
@@ -294,11 +294,7 @@ impl Queue {
             decode(&p["permissionMode"])?
         };
         if !p["model"].is_null() && !newer_model {
-            turn.model = Some(orcharness_kernel_core::engine::ModelChoice {
-                model: decode(&p["model"]["model"])?,
-                effort: decode(&p["model"]["effort"])?,
-                fast: decode(&p["model"]["fast"])?,
-            });
+            turn.model = Some(decode(&p["model"])?);
         }
         Ok(turn)
     }

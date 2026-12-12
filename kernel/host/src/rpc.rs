@@ -55,7 +55,21 @@ struct TurnFields {
     model: Option<String>,
     effort: Option<String>,
     fast: Option<String>,
+    model_context: Option<Value>,
     permission_mode: Option<PermissionMode>,
+}
+
+fn with_context(
+    mut choice: Option<orcharness_kernel_core::engine::ModelChoice>,
+    value: Option<Value>,
+) -> Result<Option<orcharness_kernel_core::engine::ModelChoice>, String> {
+    if let Some(value) = value {
+        let context: orcharness_kernel_core::engine::ModelContext =
+            serde_json::from_value(value).map_err(invalid_params)?;
+        context.validate().map_err(|error| error.to_string())?;
+        choice.get_or_insert_with(Default::default).model_context = context;
+    }
+    Ok(choice)
 }
 
 impl TurnFields {
@@ -78,6 +92,7 @@ impl TurnFields {
         )
         .map(|turn| turn.with_runtime(self.runtime))
         .and_then(|turn| turn.with_review(self.review, self.request_review))?;
+        turn.model = with_context(turn.model, self.model_context)?;
         turn.output_schema = output_schema.map(Box::new);
         turn.limits = limits;
         Ok(turn)
@@ -445,7 +460,10 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 call.system.as_deref(),
                 call.system_digest.as_deref(),
                 runtime,
-                crate::api::model_choice(call.model, call.effort, call.fast)?,
+                with_context(
+                    crate::api::model_choice(call.model, call.effort, call.fast)?,
+                    call.model_context,
+                )?,
             )?)
         }
         "harness_apply_changes" => {
@@ -885,10 +903,22 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
             // Both checked, as the window names both: a bad account is refused even
             // beside an instance.
             let account = account_id(call.account.as_deref())?;
-            match instance_id(call.instance.as_deref())? {
-                Some(instance) => json(host.instance_models(engine, &instance)?),
-                None => json(host.models(engine, &account)?),
+            let mut models = match instance_id(call.instance.as_deref())? {
+                Some(instance) => host.instance_models(engine, &instance)?,
+                None => host.models(engine, &account)?,
+            };
+            if engine.id() == "claude"
+                && host
+                    .ready_ref()?
+                    .flags
+                    .on(orcharness_kernel_core::flags::Flag::ClaudeSdk)
+            {
+                for model in &mut models {
+                    model.context_options.auto_compact =
+                        Some(orcharness_kernel_core::engine::CompactionControl::Sdk);
+                }
             }
+            json(models)
         }
         "harness_session_folder" => {
             let call: TaskCall = args(params)?;
@@ -2090,6 +2120,36 @@ mod tests {
                 error, "Additional directories can only be granted at session start",
                 "{method}"
             );
+        }
+    }
+
+    #[test]
+    fn model_context_survives_turn_selection_and_rejects_invalid_overrides() {
+        let read = |context: Value| {
+            args::<TurnFields>(json!({"consigne":"Hello", "attachments":[],
+                "modelContext":context
+            }))
+            .and_then(TurnFields::into_turn)
+        };
+        assert!(read(Value::Null).unwrap().model.is_none());
+        let settings = json!({"window":500000,"autoCompact":{"percent":80}});
+        let choice = read(settings.clone()).unwrap().model.unwrap();
+        let selected = choice.selection("grok");
+        assert_eq!(selected["modelContext"], settings);
+        assert_eq!(
+            serde_json::from_value::<orcharness_kernel_core::engine::ModelChoice>(selected)
+                .unwrap(),
+            choice
+        );
+        for invalid in [
+            json!({"window":0}),
+            json!({"autoCompact":{"percent":101}}),
+            json!({"autoCompact":{"percent":0}}),
+            json!({"autoCompact":{"tokens":0}}),
+            json!({"window":256000,"autoCompact":{"tokens":500000}}),
+            json!({"unknown":1}),
+        ] {
+            assert!(read(invalid).is_err());
         }
     }
 

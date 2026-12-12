@@ -183,6 +183,7 @@ impl ClaudeEngine {
                     self.session_id = reported.map(str::to_owned);
                 }
                 self.init_choice = Some(ModelChoice {
+                    model_context: Default::default(),
                     model: message["model"]
                         .as_str()
                         .filter(|model| !model.is_empty() && *model != "<synthetic>")

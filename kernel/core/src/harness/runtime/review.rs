@@ -229,6 +229,7 @@ pub(super) fn connect(
             (
                 agent.runs_on.engine.clone(),
                 ModelChoice {
+                    model_context: Default::default(),
                     model: agent.runs_on.model.clone(),
                     effort: agent.runs_on.effort.clone(),
                     fast: None,
@@ -248,6 +249,7 @@ pub(super) fn connect(
             (
                 engine.clone(),
                 ModelChoice {
+                    model_context: Default::default(),
                     model: model.clone(),
                     effort: effort.clone(),
                     fast: None,

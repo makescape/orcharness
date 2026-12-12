@@ -92,6 +92,41 @@ fn harness(fake: &Fake) -> Harness {
 }
 
 #[test]
+fn codex_context_limits_are_thread_scoped_and_effort_only_keeps_the_thread() {
+    use orcharness_kernel_core::engine::{AutoCompact, Engine, ModelChoice, ModelContext};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1")]) else {
+        return;
+    };
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(fake.dir.path().to_owned());
+    let mut choice = ModelChoice {
+        model: Some("gpt-test".into()),
+        model_context: ModelContext {
+            window: Some(872000),
+            auto_compact: AutoCompact::Percent(80),
+        },
+        ..Default::default()
+    };
+    engine.set_model(&choice).unwrap();
+    engine.warm().unwrap();
+    let start = fake.received("thread/start");
+    let params = &start["params"];
+    assert_eq!(params["config"]["model_context_window"], 872000);
+    assert_eq!(params["config"]["model_auto_compact_token_limit"], 662720);
+    assert_eq!(params["model"], "gpt-test");
+    assert_eq!(params["experimentalRawEvents"], true);
+    choice.effort = Some("low".into());
+    assert!(!engine.needs_context_restart(&choice));
+    engine.set_model(&choice).unwrap();
+    choice.model_context.window = Some(272000);
+    assert!(engine.needs_context_restart(&choice));
+    assert!(engine.set_model(&choice).is_err());
+    assert_eq!(sent(&fake, "thread/start").len(), 1);
+    assert!(sent(&fake, "turn/start").is_empty());
+}
+
+#[test]
 fn a_named_codex_model_is_journaled_with_the_settings_reported_by_the_app_server() {
     use orcharness_kernel_core::engine::{Engine, ModelChoice};
     use serde_json::json;
@@ -112,6 +147,7 @@ fn a_named_codex_model_is_journaled_with_the_settings_reported_by_the_app_server
     engine.set_cwd(task.worktree.path.clone());
     engine
         .set_model(&ModelChoice {
+            model_context: Default::default(),
             model: Some("requested-alias".into()),
             effort: Some("xhigh".into()),
             fast: Some("priority".into()),
