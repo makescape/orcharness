@@ -358,6 +358,8 @@ def run_turn(thread_id, turn_id, prompt):
             log({"tool_answers": [item.get("text") for item in tool["result"]["contentItems"]]})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
               "item": {"type": "agentMessage", "id": f"m{turns_started}", "text": f"{calls} calls made."}}})
+        if os.environ.get("FAKE_TOOL_USAGE") == "1":
+            send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
@@ -493,6 +495,8 @@ def main():
             threads_started += 1
             current_thread = f"T{threads_started}"
             result = {"thread": {"id": current_thread}}
+            if model := os.environ.get("FAKE_THREAD_MODEL"):
+                result["model"] = model
             if os.environ.get("FAKE_TURN") == "plan":
                 result["model"] = "codex-fake"
             send({"id": request_id, "result": result})

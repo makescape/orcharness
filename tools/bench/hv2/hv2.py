@@ -584,10 +584,7 @@ def make_fakes(scratch, name, refusal=False):
     open(os.path.join(fakes, "claude"), "w").write(prelude + "os.environ.setdefault('FAKE_CLAUDE_VERSION', %r)\nif sys.argv[1:] == ['--version']:\n    print(%r); sys.exit(0)\n" % (claude_version, claude_version + " (Claude Code)") + src)
     codex_model = json.dumps("gpt-6.2-sol")
     src = open(os.path.join(TC_REPO, "kernel/engine-codex/tests/fake_app_server.py")).read().replace('"gpt-test"', codex_model)
-    anchor = '"text": f"{calls} appels faits."}}})'
-    src = patch(src, anchor, anchor + "\n        send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)")
-    src = patch(src, 'result = {"thread": {"id": current_thread}}',
-                'result = {"thread": {"id": current_thread}, "model": %s}' % codex_model)
+    src = 'os.environ["FAKE_TOOL_USAGE"] = "1"\nos.environ["FAKE_THREAD_MODEL"] = %s\n' % codex_model + src
     open(os.path.join(fakes, "codex"), "w").write(prelude + "os.environ.setdefault('FAKE_VERSION', %r)\nif sys.argv[1:] == ['--version']:\n    print(%r); sys.exit(0)\nif sys.argv[1:3] == ['login', 'status']:\n    print('Logged in using ChatGPT'); sys.exit(0)\n" % (codex_version, "codex-cli " + codex_version) + src)
     for f in ("claude", "codex"):
         os.chmod(os.path.join(fakes, f), 0o700)

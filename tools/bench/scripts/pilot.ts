@@ -832,10 +832,8 @@ async function dryRunSetup(staging: string, references: string): Promise<{ setup
             time.sleep(0.5)
             send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION, "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": call, "is_error": False, "content": "a.txt"}]}})`)
-  const codexAnchor = `"text": f"{calls} appels faits."}}})`
   let codexSource = (await readFile(join(root, 'kernel/engine-codex/tests/fake_app_server.py'), 'utf8')).replaceAll('"gpt-test"', JSON.stringify(protocol.openai.model))
-  codexSource = patch(codexSource, codexAnchor, `${codexAnchor}\n        send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)`)
-  codexSource = patch(codexSource, '"result": {"thread": {"id": current_thread}}}', `"result": {"thread": {"id": current_thread}, "model": ${JSON.stringify(protocol.openai.model)}}}`)
+  codexSource = `os.environ["FAKE_TOOL_USAGE"] = "1"\nos.environ["FAKE_THREAD_MODEL"] = ${JSON.stringify(protocol.openai.model)}\n${codexSource}`
   codexSource = patch(codexSource, '        elif method == "account/read":', `        elif method == "account/rateLimits/read":
             send({"id": request_id, "result": {"rateLimits": {"primary": {"usedPercent": 12, "windowDurationMins": 300}, "secondary": {"usedPercent": 30, "windowDurationMins": 10080}}}})
         elif method == "account/read":`)
