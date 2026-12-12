@@ -274,9 +274,9 @@ test('a steering frame reaches Claude Code as the next verbatim user message', a
   })
 }, 15_000)
 
-test('Stop cancels a queued prompt before it can run', async () => {
+async function stopQueuedPrompt(turn: string) {
   const fake = fakeCli()
-  const { child, send, initialized, done } = await bridge(fake, { FAKE_TURN: 'queue_prompt' })
+  const { child, send, initialized, done } = await bridge(fake, { FAKE_TURN: turn })
   expect(initialized).toBe('success')
   const uuid = crypto.randomUUID()
   send({ type: 'user', uuid, message: { role: 'user', content: 'Do not run' } },
@@ -299,6 +299,18 @@ test('Stop cancels a queued prompt before it can run', async () => {
   done()
   const frames = seen.split('\n').filter(Boolean).map(line => JSON.parse(line))
   const reply = frames.find(frame => frame.response?.request_id === 'stop')
-  expect(reply?.response.response).toMatchObject({ still_queued: [], cancelled: [uuid] })
+  expect(frames.some(frame => frame.type === 'system' && frame.subtype === 'init')).toBe(false)
   expect(frames.some(frame => frame.type === 'result' && frame.user_message_uuid === uuid)).toBe(false)
+  return { receipt: reply?.response.response, uuid }
+}
+
+test('Stop cancels a queued prompt before it can run', async () => {
+  const { receipt, uuid } = await stopQueuedPrompt('queue_prompt')
+  expect(receipt).toMatchObject({ still_queued: [], cancelled: [uuid] })
+}, 15_000)
+
+test('a surviving queued UUID reaches the host before shutdown without starting its turn', async () => {
+  const { receipt, uuid } = await stopQueuedPrompt('queue_survives')
+  expect(receipt).toMatchObject({ still_queued: [uuid] })
+  expect(receipt.cancelled ?? []).not.toContain(uuid)
 }, 15_000)

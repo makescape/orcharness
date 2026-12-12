@@ -2918,6 +2918,46 @@ fn a_cancelled_queued_prompt_needs_no_result_before_the_next_turn() {
     );
 }
 
+/// An older CLI reports the prompt as still queued despite the cancellation request.
+/// A fresh engine must take the next message without waiting for a terminal result.
+#[test]
+fn a_surviving_queue_retires_the_process_before_the_next_message() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "queue_survives")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-queue-survives", "HEAD")
+        .unwrap();
+    let timeout = Duration::from_secs(20);
+    fake.config.request_timeout = timeout;
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), timeout).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine.start_turn("Do not run").unwrap();
+    let at = std::time::Instant::now();
+    assert!(!engine.stop_with_usage("Stop").complete);
+    assert_eq!(fake.entry("queued_interrupt")["cancel"], true);
+    assert!(engine.exited().expect("surviving queue retired").cap);
+    assert!(engine.start_turn("Must not reuse").is_err());
+    std::env::set_var("FAKE_TURN", "tool");
+    let mut fresh = ClaudeEngine::connect(fake.config.clone(), timeout).unwrap();
+    fresh.set_cwd(task.worktree.path.clone());
+    let turn = harness.run_turn(&mut task, "Now run", &mut fresh).unwrap();
+    assert_eq!(turn.executed, 1);
+    assert!(at.elapsed() < timeout, "{:?}", at.elapsed());
+    assert_eq!(prompts(&fake), ["Do not run", "Now run"]);
+    assert!(!fake.log().iter().any(|e| e.get("released_queue").is_some()));
+}
+
 /// A stopped turn whose result never comes is not waited for past the request timeout:
 /// Claude Code is then stopped as a cap, as before sessions were kept, and the host starts
 /// a new one at the next message.

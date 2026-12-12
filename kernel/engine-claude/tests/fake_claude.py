@@ -5,6 +5,7 @@ Every client message is logged to FAKE_LOG.
 FAKE_SIGNED_IN=1   auth status reports a Claude subscription
 FAKE_TOOLS=a,b     tools listed in system/init (default: mcp__kernel__run_code)
 FAKE_TURN=tool     turn: a permission request, one run_code call, a reply
+FAKE_TURN=queue_survives  an older CLI keeps a stopped prompt until the next input
 FAKE_TURN=web_search  WebSearch and a JSON list
 FAKE_TURN=auto_prompt  ask the host about run_code before invoking MCP
 FAKE_TURN=sdk_auto_prompt  as auto_prompt, with a text-only turn in Plan
@@ -315,7 +316,7 @@ def interrupt(cancel_queued=False):
     if queued_prompt is not None:
         uuid = queued_prompt["uuid"]
         log({"queued_interrupt": {"uuid": uuid, "cancel": cancel_queued}})
-        if cancel_queued:
+        if cancel_queued and os.environ.get("FAKE_TURN") != "queue_survives":
             queued_prompt = None
             return {"still_queued": [], "cancelled": [uuid]}, stopped
         # A non-cancelling interrupt leaves the command queued for dispatch.
@@ -837,7 +838,7 @@ def stream():
                                         "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}]
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                                "response": reply}})
-                if request["subtype"] == "interrupt" and reply.get("still_queued"):
+                if request["subtype"] == "interrupt" and reply.get("still_queued") and mode != "queue_survives":
                     pending, queued_prompt = queued_prompt, None
                     start_turn(pending["message"]["content"], pending["uuid"])
                 if stopped:
@@ -862,11 +863,16 @@ def stream():
         elif kind == "user":
             log({"prompt_at": time.monotonic()})
             mode = os.environ.get("FAKE_TURN", "tool")
-            if mode == "queue_prompt" and not queued_once:
+            if mode in ("queue_prompt", "queue_survives") and not queued_once:
                 queued_once = True
                 queued_prompt = message
                 log({"queued_prompt": message["uuid"]})
                 continue
+            if mode == "queue_survives" and queued_prompt is not None:
+                # Reusing this process releases the surviving prompt before the next one.
+                pending, queued_prompt = queued_prompt, None
+                log({"released_queue": pending["uuid"]})
+                start_turn(pending["message"]["content"], pending["uuid"])
             if mode in ("steer_queued", "steer_overloaded"):
                 scripted_steering(message, mode)
                 continue
