@@ -242,6 +242,7 @@ impl Daemon {
             std::thread::spawn(move || daemon.handle(&out, request, &client, disconnected));
         }
         disconnected.store(true, Ordering::SeqCst);
+        self.host.cancel_disconnected_logins(&disconnected);
         if let Ok(ready) = self.host.ready_ref() {
             ready
                 .hub
@@ -392,6 +393,79 @@ impl Daemon {
 mod shutdown_tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_closing_the_client_that_started_a_provider_login_cancels_it() {
+        let root = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(root.path().join("data"));
+        *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|_, login| {
+            login.set_device_code("https://accounts.x.ai/device", "TEST-123");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !login.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(login.is_cancelled());
+            login.set_url("https://accounts.x.ai/late");
+            assert!(login.url().is_none());
+            Ok(crate::accounts::LoginEnd::Cancelled)
+        });
+        let daemon = Daemon::new(host, "test".into(), root.path().join("test.sock"));
+        let open = || {
+            let (server, window) = UnixStream::pair().unwrap();
+            let client = daemon.host.ready_ref().unwrap().reset.client().unwrap();
+            let server_daemon = daemon.clone();
+            let reading = std::thread::spawn(move || server_daemon.serve(server, Arc::new(client)));
+            (window, reading)
+        };
+        let (mut owner, reading) = open();
+        let params = json!({"provider":"grok","loginMethod":"device"});
+        writeln!(
+            owner,
+            "{}",
+            json!({"id":1, "method":"harness_login", "params":params})
+        )
+        .unwrap();
+        let code = || {
+            daemon
+                .host
+                .login_device_code("grok", &Default::default())
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while code().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "login never published the device code"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (other, second) = open();
+        drop(other);
+        second.join().unwrap();
+        assert!(code().is_some());
+        drop(owner);
+        reading.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while daemon.host.provider_busy("grok").unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "orphan login kept its reservation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(code().is_none());
+        // A request thread may run only after the connection already closed.
+        let result = dispatch_on_connection(
+            &daemon.host,
+            "harness_login",
+            params,
+            Some(Arc::new(AtomicBool::new(true))),
+        )
+        .unwrap();
+        assert_eq!(result, json!("cancelled"));
+        assert!(!daemon.host.provider_busy("grok").unwrap());
+    }
 
     #[cfg(unix)]
     #[test]

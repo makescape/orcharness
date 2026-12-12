@@ -37,6 +37,7 @@ const ENTRIES: &[&str] = &[
     "runs",
     "codex-home",
     "codex-accounts",
+    "grok-home",
     "instances",
     "acp",
     "secrets",

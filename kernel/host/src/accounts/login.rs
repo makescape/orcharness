@@ -1,11 +1,12 @@
 //! A sign-in started from the window, and how it ended.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A sign-in in progress, reachable from the window while its thread waits.
 pub struct Login {
     pub(super) cancelled: AtomicBool,
+    pub(crate) connection_closed: Option<Arc<AtomicBool>>,
     pub(crate) method: Option<orcharness_rpc::accounts::LoginMethod>,
     code: Mutex<Sender<String>>,
     prompt: Mutex<Option<Prompt>>,
@@ -23,6 +24,7 @@ impl Login {
         let (code, codes) = channel();
         let login = Self {
             cancelled: AtomicBool::new(false),
+            connection_closed: None,
             method: None,
             code: Mutex::new(code),
             prompt: Mutex::default(),

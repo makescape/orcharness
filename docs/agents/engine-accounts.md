@@ -143,6 +143,50 @@ on their own login, by design, as Codex's renewal always was:
 Everything else stays in the sandbox: from the CLI binary, the status reads of orcharness's own accounts and Codex's
 app-server for its own home, its sign-in included (Linux and macOS); and every engine.
 
+**Grok subscription** (DEV-TOAUTH-2 to 5, 12/12/2026)
+
+Kernel runs the existing direct chat-completions driver against the fixed Grok CLI
+proxy. It reuses the provider-instance model of
+[T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-grok.md)
+and the device flow and proxy contract in
+[Hermes](https://github.com/NousResearch/hermes-agent/blob/main/hermes_cli/auth_xai.py).
+T3 uses the Cursor SDK for Grok Build. Here the task still runs through the
+Kernel tool and permission boundary. Bash retains its own Grok CLI driver.
+
+| Route considered | Isolation and RPC | Maintenance and account support |
+|---|---|---|
+| OpenCode ACP | Uses the existing agent profile and provider terminal. OpenCode owns the connection. | Low driver cost. No mapping between a Grok CLI subscription and the managed or borrowed accounts of Kernel. |
+| Grok CLI as a new Kernel engine | Would require a tested engine profile and a tool protocol that delegates every action to Kernel. Compatibility with that profile is unproven. | A second subprocess contract for login, tools, streaming and cancellation. The Bash adapter has a different tool contract. |
+| Direct driver (selected) | Only the host sees the credential. The daemon offers `harness_account`, `harness_login`, device-code reads and cancellation alongside Codex and Claude. | Reuses the tool loop, streaming and reporting. Maintains the device flow, proxy headers and a versioned model list. No key field, custom endpoint or optional API billing. |
+
+With CLI 1.0.106 the developer model listing succeeded, but the older
+`grok-build` model returned HTTP 404 on the proxy. The default reported by
+`grok models`, `grok-4.7-build-fast`, completed a short signed-in stream on
+`https://cli-chat-proxy.grok.com/v1/chat/completions`. The catalog in
+`kernel/host/src/engines/openrouter/grok.rs` uses that CLI's four names.
+This result establishes the default model only. Recheck the list and headers
+when the CLI changes.
+
+- `grok-cli` borrows the current valid OIDC credential in `~/.grok/auth.json`.
+  The official CLI owns renewal. The host checks the issuer, client, expiry
+  and file permissions and reads only the access value into the request.
+  If it expires, reconnect the CLI or explicitly sign in with a device code.
+- `grok` uses its managed login first. Only the absence of that login permits
+  CLI fallback. A broken or quarantined grant stops there. A named account
+  always uses its own directory. Removing an account removes its metadata and
+  credentials while retaining its lock inode.
+- Choose `loginMethod: "device"` for provider `grok`. The daemon discovers
+  the token endpoint from the pinned issuer, publishes a verification page
+  and a one-time code together, and polls until success, cancellation or expiry.
+  It stores each grant atomically under `grok-home/<account>/` (0700 directory,
+  0600 file on Unix). The data directory is excluded from task access. A reset
+  clears these accounts and leaves the borrowed CLI account untouched.
+- The host serializes managed renewal across processes, re-reads the grant
+  after locking and renews before expiry. A 401 before streaming permits
+  one additional attempt with a replacement credential. An invalid grant
+  discards the refresh credential and requires sign-in. Redirects and custom
+  proxies are disabled. The host never sends a refresh token to the model.
+
 **ChatGPT sign-in** (DEV-TOAUTH-6, 11/12/2026)
 
 Orcharness uses the [Codex CLI path in T3 Code](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/CodexCliAuth.ts).
@@ -167,6 +211,10 @@ Claude Code likewise handles its own login, with a final `auth status` check.
   included. Both reads project one prompt. Cancellation clears it immediately.
   A successful notification must carry the active login ID. A final `account/read`
   must confirm a ChatGPT account before the client sees a successful sign-in.
+- The daemon binds a pending provider sign-in to the connection that started it.
+  When that client disconnects, it cancels that attempt and clears its prompt.
+  A second client closing has no effect on the first. The account stays reserved
+  while the provider finishes cancellation.
 
 **Where Codex keeps an Orcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
 on Linux and Windows, `auth.json` in the account's `CODEX_HOME` (a folder private to the user); `keyring` on macOS. The

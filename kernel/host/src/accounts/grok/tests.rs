@@ -1,0 +1,483 @@
+use super::*;
+use chrono::TimeDelta;
+use reqwest::Url;
+use serde_json::json;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ACCESS: &str = "fixture.access.first";
+const ROTATED: &str = "fixture.access.rotated";
+const REFRESH: &str = "fixture.refresh.first";
+const NEW_REFRESH: &str = "fixture.refresh.rotated";
+const PRIVATE_ERROR: &str = "fixture.private.error";
+
+struct Stub {
+    listener: TcpListener,
+    origin: String,
+}
+
+impl Stub {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        Self { listener, origin }
+    }
+
+    fn client(&self) -> oidc::Client {
+        oidc::Client::new(Url::parse(&self.origin).unwrap()).unwrap()
+    }
+
+    fn accept(&self) -> Request {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => return Request::read(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => panic!("test OAuth listener failed"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out listening for fixture request"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn discovery(&self) {
+        let request = self.accept();
+        assert_eq!(
+            request.line,
+            "GET /.well-known/openid-configuration HTTP/1.1"
+        );
+        request.reply(
+            200,
+            json!({
+                "issuer": self.origin,
+                "token_endpoint": format!("{}/oauth2/token", self.origin),
+            }),
+        );
+    }
+
+    fn device(&self, page: &str) {
+        let request = self.accept();
+        assert_eq!(request.line, "POST /oauth2/device/code HTTP/1.1");
+        assert!(request.form.contains("client_id"));
+        assert!(request.form.contains("grok-cli%3Aaccess"));
+        request.reply(
+            200,
+            json!({
+                "device_code": "fixture.device.code",
+                "user_code": "TEST-123",
+                "verification_uri": page,
+                "expires_in": 45,
+                "interval": 1,
+            }),
+        );
+    }
+}
+
+struct Request {
+    stream: TcpStream,
+    line: String,
+    form: String,
+}
+
+impl Request {
+    fn read(mut stream: TcpStream) -> Self {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.is_empty() || header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        Self {
+            stream,
+            line: line.trim_end().into(),
+            form: String::from_utf8(bytes).unwrap(),
+        }
+    }
+
+    fn reply(mut self, code: u16, json: serde_json::Value) {
+        let body = json.to_string();
+        write!(self.stream, "HTTP/1.1 {code} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+}
+
+fn grant(access: &str, refresh: &str) -> serde_json::Value {
+    json!({
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": 10_000,
+        "token_type": "Bearer",
+    })
+}
+
+#[test]
+fn managed_device_login_refresh_and_quarantine_use_one_grant_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let created = book().create(dir.path(), "Fixture named").unwrap();
+    let account_id = AccountId::parse(&created.id).unwrap();
+    let (login, _) = Login::new();
+    let stub = Stub::new();
+    let client = stub.client();
+    let server = thread::spawn(move || {
+        stub.discovery();
+        stub.device("https://accounts.x.ai/device");
+        let poll = stub.accept();
+        assert_eq!(poll.line, "POST /oauth2/token HTTP/1.1");
+        assert!(poll.form.contains("device_code=fixture.device.code"));
+        poll.reply(400, json!({ "error": "authorization_pending" }));
+        stub.accept().reply(200, grant(ACCESS, REFRESH));
+
+        stub.discovery();
+        let refresh = stub.accept();
+        assert!(
+            refresh.form.contains("grant_type=refresh_token") && refresh.form.contains(REFRESH)
+        );
+        refresh.reply(200, grant(ROTATED, NEW_REFRESH));
+
+        stub.discovery();
+        let refresh = stub.accept();
+        assert!(refresh.form.contains(NEW_REFRESH) && !refresh.form.contains(REFRESH));
+        refresh.reply(
+            400,
+            json!({"error":"invalid_grant","error_description":PRIVATE_ERROR}),
+        );
+    });
+
+    assert!(!account(dir.path(), &account_id).connected);
+    assert!(account(dir.path(), &AccountId::default()).error.is_none());
+    sign_in(dir.path(), &account_id, &login, &client).unwrap();
+    assert!(login.device_code().is_none());
+    let first = access(dir.path(), &account_id, None).unwrap();
+    assert!(first.expose() == ACCESS);
+    let managed = |rejected| {
+        managed_access(dir.path(), &account_id, Some(rejected), |token| {
+            client.refresh(token)
+        })
+    };
+    let rotated = managed(&first).unwrap();
+    assert!(rotated.expose() == ROTATED);
+    let current = managed_access(dir.path(), &account_id, Some(&first), |_| {
+        panic!("a replaced access token cannot spend the current refresh token")
+    })
+    .unwrap();
+    assert!(current == rotated);
+    let error = managed(&rotated).unwrap_err();
+    assert_eq!(error, SIGN_IN);
+    assert!(!error.contains(PRIVATE_ERROR));
+    assert_eq!(
+        managed_access(dir.path(), &account_id, Some(&rotated), |_| panic!(
+            "a quarantined grant cannot be refreshed"
+        ))
+        .unwrap_err(),
+        SIGN_IN,
+    );
+    server.join().unwrap();
+
+    let view = account(dir.path(), &account_id);
+    assert!(!view.connected && !view.borrowed);
+    assert!(view.email.is_none() && view.organization.is_none());
+    let account_dir = dir.path().join("grok-home").join(&created.id);
+    let stored = std::fs::read_to_string(account_dir.join("credentials.json")).unwrap();
+    assert!(![ACCESS, ROTATED, REFRESH, NEW_REFRESH, PRIVATE_ERROR]
+        .iter()
+        .any(|value| stored.contains(value)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&account_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(account_dir.join("credentials.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    logout(dir.path(), &account_id).unwrap();
+    assert!(!account_dir.join("credentials.json").exists());
+    assert!(account_dir.join("credentials.lock").exists());
+}
+
+#[test]
+fn cancelled_device_login_clears_the_ui_and_does_not_save_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = AccountId::default();
+    let (login, _) = Login::new();
+    let login = Arc::new(login);
+    let stub = Stub::new();
+    let client = stub.client();
+    let cancelling = Arc::clone(&login);
+    let server = thread::spawn(move || {
+        stub.discovery();
+        stub.device("https://accounts.x.ai/device");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(code) = cancelling.device_code() {
+                assert_eq!(code.url, "https://accounts.x.ai/device");
+                assert_eq!(code.code, "TEST-123");
+                cancelling.cancel();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let started = Instant::now();
+    assert_eq!(
+        sign_in(dir.path(), &id, &login, &client).unwrap_err(),
+        CANCELLED
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(login.device_code().is_none());
+    assert!(!account(dir.path(), &id).connected);
+    server.join().unwrap();
+}
+
+#[test]
+fn discovery_rejects_another_origin_and_filters_a_server_error() {
+    let stub = Stub::new();
+    let client = stub.client();
+    let server = thread::spawn(move || {
+        stub.accept().reply(
+            200,
+            json!({
+                "issuer": stub.origin,
+                "token_endpoint": format!("https://example.test/{PRIVATE_ERROR}"),
+            }),
+        );
+        stub.discovery();
+        stub.accept()
+            .reply(503, json!({"error_description":PRIVATE_ERROR}));
+    });
+    let error = |failure| match failure {
+        oidc::Failure::Other(error) => error,
+        oidc::Failure::InvalidGrant => panic!("unexpected grant failure"),
+    };
+    let token = SecretValue::new(REFRESH.into());
+    let first = match client.refresh(&token) {
+        Err(failure) => error(failure),
+        Ok(_) => panic!("an untrusted endpoint was accepted"),
+    };
+    assert!(first.contains("unexpected token host") && !first.contains(PRIVATE_ERROR));
+    let second = match client.refresh(&token) {
+        Err(failure) => error(failure),
+        Ok(_) => panic!("server error was accepted"),
+    };
+    assert!(second.contains("HTTP 503") && !second.contains(PRIVATE_ERROR));
+    server.join().unwrap();
+}
+
+#[test]
+fn an_untrusted_device_verification_page_is_not_published() {
+    let stub = Stub::new();
+    let client = stub.client();
+    let server = thread::spawn(move || {
+        stub.discovery();
+        stub.device("https://accounts.x.ai.example.test/device");
+    });
+    let (login, _) = Login::new();
+    match client.device_login(&login) {
+        Err(error) => assert!(error.contains("unexpected device verification address")),
+        Ok(_) => panic!("an untrusted page was accepted"),
+    }
+    assert!(login.device_code().is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn the_cli_reader_selects_only_the_expected_oidc_grant() {
+    let home = tempfile::tempdir().unwrap();
+    let grok = home.path().join(".grok");
+    std::fs::create_dir(&grok).unwrap();
+    let file = grok.join("auth.json");
+    let expires = Utc::now() + TimeDelta::hours(2);
+    let entry = format!("{}::{}", oidc::ISSUER, oidc::CLIENT_ID);
+    let write =
+        |key| {
+            let mut out = orcharness_kernel_platform::private_file(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .create(true),
+            )
+            .open(&file)
+            .unwrap();
+            serde_json::to_writer(&mut out, &json!({
+            "another-entry": {"key":"fixture-paid-key","email":PRIVATE_ERROR},
+            (entry.as_str()): {
+                "auth_mode":"oidc", "key":key, "create_time":Utc::now(), "expires_at":expires,
+                "oidc_client_id":oidc::CLIENT_ID,"oidc_issuer":oidc::ISSUER,
+                "refresh_token":REFRESH,"email":PRIVATE_ERROR
+            }
+        })).unwrap();
+        };
+    write(ACCESS);
+    let (chosen, until) = storage::read_cli(home.path()).unwrap().unwrap();
+    assert!(chosen.expose() == ACCESS && until == expires);
+    let debug = format!("{chosen:?}");
+    assert!(![ACCESS, REFRESH, PRIVATE_ERROR]
+        .iter()
+        .any(|value| debug.contains(value)));
+    write("xai-fixture-paid-key");
+    assert!(storage::read_cli(home.path()).unwrap().is_none());
+    let (login_state, _) = Login::new();
+    assert!(login(home.path(), &AccountId::cli(), &login_state).is_err());
+    assert!(logout(home.path(), &AccountId::cli()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_credential_file_and_linked_managed_directory_are_refused() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join(".grok");
+    std::fs::create_dir(&fake_home).unwrap();
+    let unrelated = target.path().join("fixture");
+    std::fs::write(&unrelated, PRIVATE_ERROR).unwrap();
+    symlink(&unrelated, fake_home.join("auth.json")).unwrap();
+    assert!(storage::read_cli(dir.path()).is_err());
+    symlink(target.path(), dir.path().join("grok-home")).unwrap();
+    let id = AccountId::default();
+    assert!(account(dir.path(), &id).error.is_some());
+    assert!(logout(dir.path(), &id).is_err());
+    assert_eq!(std::fs::read_to_string(unrelated).unwrap(), PRIVATE_ERROR);
+}
+
+#[test]
+fn the_token_endpoint_does_not_follow_redirects() {
+    let stub = Stub::new();
+    let client = stub.client();
+    let destination = Stub::new();
+    let url = format!("{}/capture", destination.origin);
+    let server = thread::spawn(move || {
+        stub.discovery();
+        let mut request = stub.accept();
+        assert!(request.form.contains(REFRESH));
+        write!(request.stream, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let result = client.refresh(&SecretValue::new(REFRESH.into()));
+    match result {
+        Err(oidc::Failure::Other(error)) => assert!(error.contains("HTTP 302")),
+        _ => panic!("a redirect was accepted"),
+    }
+    assert!(
+        matches!(destination.listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn account_locks_are_stable_across_independent_file_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = AccountId::default();
+    let store = storage::managed(dir.path(), &id);
+    let lock = store.lock(None).unwrap();
+    let path = dir
+        .path()
+        .join("grok-home")
+        .join(id.as_str())
+        .join("credentials.lock");
+    let other = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(lock);
+    other.try_lock().unwrap();
+}
+
+#[test]
+fn the_named_book_renames_and_removes_only_the_selected_account() {
+    use crate::engines::Listing;
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path();
+    let book = book();
+    let original = book.create(at, "Fixture").unwrap();
+    let neighbor = book.create(at, "Fixture").unwrap();
+    let original_id = AccountId::parse(&original.id).unwrap();
+    let neighbor_id = AccountId::parse(&neighbor.id).unwrap();
+    assert_ne!(original_id, neighbor_id);
+    for (id, value) in [(&original_id, ACCESS), (&neighbor_id, ROTATED)] {
+        let store = storage::managed(at, id);
+        let _held = store.lock_existing().unwrap().unwrap();
+        let now = Utc::now();
+        store
+            .save(&Stored::Credentials(Credentials {
+                access: SecretValue::new(value.into()),
+                refresh: SecretValue::new(REFRESH.into()),
+                issued: now,
+                expires: now + TimeDelta::hours(2),
+            }))
+            .unwrap();
+    }
+    let renamed = book.rename(at, &original_id, "New fixture").unwrap();
+    assert_eq!(renamed.id, original.id);
+    assert_eq!(renamed.created_at_ms, original.created_at_ms);
+    assert!(access(at, &original_id, None).unwrap().expose() == ACCESS);
+    book.remove(at, &original_id).unwrap();
+    assert!((book.require)(at, &original_id).is_err());
+    assert!(access(at, &original_id, None).is_err());
+    let (login_state, _) = Login::new();
+    assert!(login(at, &original_id, &login_state).is_err());
+    assert!(access(at, &neighbor_id, None).unwrap().expose() == ROTATED);
+    assert!(book.remove(at, &AccountId::default()).is_err());
+    assert!(book.remove(at, &AccountId::cli()).is_err());
+    assert!(book.rename(at, &AccountId::cli(), "No").is_err());
+    assert!(account(at, &AccountId::default()).error.is_none());
+    let listed = book
+        .list(&Listing {
+            data_dir: at,
+            signing_in: &|_| false,
+        })
+        .unwrap();
+    let owned: Vec<_> = listed.iter().filter(|v| !v.borrowed).collect();
+    assert_eq!(owned.len(), 2);
+    assert_eq!(owned[0].id, AccountId::default().as_str());
+    assert_eq!(owned[1], &neighbor);
+    assert!(listed.iter().skip(1).all(|item| !item.borrowed));
+    assert!(at
+        .join("grok-home")
+        .join(&original.id)
+        .join("credentials.lock")
+        .exists());
+    assert!(!at
+        .join("grok-home")
+        .join(&original.id)
+        .join("credentials.json")
+        .exists());
+}

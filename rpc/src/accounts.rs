@@ -41,7 +41,7 @@ pub enum LoginEnd {
     Cancelled,
 }
 
-/// An explicit ChatGPT sign-in method from the engine's `loginMethods` list.
+/// An explicit sign-in method from the engine's `loginMethods` list.
 /// Omit `loginMethod` on `harness_login` for the daemon's platform default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -53,7 +53,7 @@ pub enum LoginMethod {
     Device,
 }
 
-/// A ChatGPT sign-in by device code: open `url` on any device and type `code`.
+/// A ChatGPT or Grok device sign-in: open `url` on any device and type `code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DeviceCode {

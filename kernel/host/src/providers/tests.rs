@@ -22,12 +22,20 @@ fn every_driver_has_its_default_instance_and_its_borrowed_login() {
     let (_dir, host) = host();
     let views = host.provider_instances().unwrap();
     let listed = ids(&views);
-    for id in ["codex-cli", "codex", "claude-cli", "claude"] {
+    for id in [
+        "codex-cli",
+        "codex",
+        "claude-cli",
+        "claude",
+        "grok-cli",
+        "grok",
+    ] {
         assert!(listed.contains(&id), "{id} missing from {listed:?}");
     }
     // The borrowed login first, then the default one, per driver.
     let at = |id| listed.iter().position(|l| *l == id).unwrap();
     assert!(at("claude-cli") < at("claude"));
+    assert!(at("grok-cli") < at("grok"));
     let claude = views.iter().find(|v| v.id.as_str() == "claude").unwrap();
     assert!(claude.default && !claude.borrowed);
     assert_eq!(claude.availability, Availability::Ready);
@@ -108,18 +116,18 @@ fn a_rename_or_a_removal_by_the_old_calls_reaches_the_book() {
 #[test]
 fn an_entry_of_an_unknown_driver_is_listed_unavailable_and_kept() {
     let (dir, host) = host();
-    let text = r#"{"version":1,"instances":{"grok-perso":{"driver":"grok","home":{"managed":"grok"},"auth":"api-key","future":42}},"removed":[]}"#;
+    let text = r#"{"version":1,"instances":{"future-perso":{"driver":"future","home":{"managed":"future"},"auth":"api-key","future":42}},"removed":[]}"#;
     std::fs::write(store::path(dir.path()), text).unwrap();
     claude_accounts::create(dir.path(), "Travail").unwrap();
     let views = host.provider_instances().unwrap();
-    let grok = views
+    let future = views
         .iter()
-        .find(|v| v.id.as_str() == "grok-perso")
+        .find(|v| v.id.as_str() == "future-perso")
         .unwrap();
-    assert!(matches!(&grok.availability, Availability::Unavailable(r) if r.contains("grok")));
+    assert!(matches!(&future.availability, Availability::Unavailable(r) if r.contains("future")));
     // Written again for the import, the unknown entry keeps every field.
     let book = store::load(dir.path()).unwrap();
-    assert_eq!(book.instances["grok-perso"]["future"], 42);
+    assert_eq!(book.instances["future-perso"]["future"], 42);
 }
 
 #[test]

@@ -1604,6 +1604,8 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "url",
+ "zeroize",
  "zip",
 ]
 

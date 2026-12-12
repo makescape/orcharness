@@ -348,7 +348,7 @@ fn a_declarative_session_offers_its_own_driver_to_its_agents() {
     let agents = crate::engines::Agents::new(dir.path().to_path_buf(), flags, identity, engine);
     assert_eq!(
         agents.engines(),
-        ["codex", "claude", "openrouter", "opencode", DRIVER],
+        ["codex", "claude", "openrouter", "grok", "opencode", DRIVER],
         "its own driver, never a native engine"
     );
     let withheld: &[&str] = if cfg!(feature = "agy") { &["agy"] } else { &[] };

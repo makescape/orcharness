@@ -188,13 +188,14 @@ const KERNEL_STATE_DIR: &str = orcharness_kernel_python::STATE_DIR;
 /// rest of the data (worktrees, histories, Python environments) is not walked: git and
 /// uv make hard links there of what is not secret, which would keep the home hidden for
 /// nothing; its own aliases stay readable, as any copy of them would.
-const DATA_SECRETS: [&str; 10] = [
+const DATA_SECRETS: [&str; 11] = [
     "claude-home",
     "claude-accounts",
     "claude-cli",
     "codex-home",
     "codex-accounts",
     "codex-cli",
+    "grok-home",
     "acp",
     "instances",
     "secrets",
@@ -1999,6 +2000,25 @@ mod tests {
             false,
         )
         .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_grok_credential_locations_stay_out_of_home_grants() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".local/share/orcharness");
+        let account = data.join("grok-home/default");
+        std::fs::create_dir_all(&account).unwrap();
+        let borrowed = home.path().join(".grok/auth.json");
+        std::fs::create_dir_all(borrowed.parent().unwrap()).unwrap();
+        std::fs::write(&borrowed, "fixture").unwrap();
+        let target = home.path().join("elsewhere.json");
+        std::fs::write(&target, "fixture").unwrap();
+        std::os::unix::fs::symlink(&target, account.join("credentials.json")).unwrap();
+        let access = kernel_home(Some(home.path().into()), &data, &[]).unwrap();
+        assert!(access.hidden.contains(&borrowed));
+        assert!(access.hidden.contains(&data.join("grok-home")));
+        assert!(access.check().unwrap().contains(&target));
     }
 
     #[cfg(unix)]

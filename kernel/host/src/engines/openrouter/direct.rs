@@ -3,7 +3,7 @@
 use super::{
     openrouter::Model,
     response::Response,
-    transport::{Request, Target, Wire},
+    transport::{Authorization, Request, Target, Wire},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use orcharness_kernel_core::engine::{
@@ -11,6 +11,7 @@ use orcharness_kernel_core::engine::{
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, TokenUsage, ToolResult,
     TOOL_DESCRIPTION,
 };
+#[cfg(test)]
 use orcharness_kernel_core::engine_env::SecretValue;
 use orcharness_kernel_core::image::ToolImage;
 use orcharness_kernel_core::permissions::PermissionMode;
@@ -56,7 +57,7 @@ impl Service {
 
 pub struct Direct {
     service: Service,
-    key: SecretValue,
+    key: Authorization,
     models: Vec<Model>,
     selected: usize,
     capabilities: Capabilities,
@@ -95,7 +96,7 @@ fn session_id() -> Result<String, String> {
 impl Direct {
     pub fn new(
         service: Service,
-        key: SecretValue,
+        key: impl Into<Authorization>,
         models: Vec<Model>,
         capabilities: Capabilities,
         rules: Option<&str>,
@@ -120,7 +121,7 @@ impl Direct {
         );
         Ok(Self {
             service,
-            key,
+            key: key.into(),
             models,
             selected: 0,
             capabilities,
@@ -178,9 +179,12 @@ impl Direct {
                 payload: json!({"session":self.session,"frame":frame,"keep":previous,"append":self.history[previous..]}),
             }
         });
+        // A missing login or a rejected refresh must leave a durable
+        // admission unsent. Resolve the token before marking dispatch.
+        let authorization = self.key.resolve(&self.service.target)?;
         before_send()?;
         self.request = Some(
-            Request::start(&self.service.target, self.key.clone(), body, recovery)
+            Request::start(&self.service.target, authorization, body, recovery)
                 .map_err(EngineError)?,
         );
         if let Some(trace) = trace {

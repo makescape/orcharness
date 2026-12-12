@@ -1,6 +1,7 @@
 //! Cancelable direct HTTPS streaming. No process, plugin, account cache.
-//! The same transport serves OpenRouter and the declarative OpenAI-compatible
-//! endpoints (`providers::declarative`): only the address and the name in errors differ.
+//! OpenRouter and declarative endpoints use fixed keys. Grok can renew a
+//! subscription on a rejection, exclusively at its own proxy.
+use super::grok;
 use orcharness_kernel_core::engine_env::SecretValue;
 use serde_json::Value;
 use std::sync::{
@@ -12,6 +13,48 @@ use std::time::Duration;
 const URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const CONTEXT_OVERFLOW: &str = "context length exceeded";
+
+#[derive(Clone)]
+pub(super) enum Authorization {
+    Fixed(SecretValue),
+    Grok(grok::Subscription),
+}
+
+impl From<SecretValue> for Authorization {
+    fn from(value: SecretValue) -> Self {
+        Self::Fixed(value)
+    }
+}
+
+pub(super) struct Bearer {
+    key: SecretValue,
+    renew: Option<grok::Subscription>,
+}
+
+impl From<SecretValue> for Bearer {
+    fn from(key: SecretValue) -> Self {
+        Self { key, renew: None }
+    }
+}
+
+impl Authorization {
+    pub(super) fn resolve(
+        &self,
+        target: &Target,
+    ) -> Result<Bearer, orcharness_kernel_core::engine::EngineError> {
+        use orcharness_kernel_core::engine::EngineError;
+        match self {
+            Self::Fixed(value) => Ok(value.clone().into()),
+            Self::Grok(sub) if target.https && target.url == grok::URL => Ok(Bearer {
+                key: sub.access(None).map_err(EngineError)?,
+                renew: Some(sub.clone()),
+            }),
+            Self::Grok(_) => Err(EngineError(
+                "Grok credentials require the official HTTPS proxy".into(),
+            )),
+        }
+    }
+}
 
 pub enum Wire {
     Chunk(Value),
@@ -94,7 +137,7 @@ pub struct Request {
 impl Request {
     pub fn start(
         target: &Target,
-        key: SecretValue,
+        key: impl Into<Bearer>,
         body: Value,
         recovery: bool,
     ) -> Result<Self, String> {
@@ -112,6 +155,7 @@ impl Request {
             return Ok(request);
         }
         let target = target.clone();
+        let key = key.into();
         let (sender, receiver) = mpsc::sync_channel(64);
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancel);
@@ -124,7 +168,7 @@ impl Request {
                 match run {
                     Ok(runtime) => runtime.block_on(async {
                         let result = tokio::select! {
-                            result = stream(&target, &key, body, recovery, &sender, &stopped) => result,
+                            result = stream(&target, key, body, recovery, &sender, &stopped) => result,
                             _ = cancelled(&stopped) => Ok(()),
                         };
                         if let Err(error) = result {
@@ -248,7 +292,7 @@ fn classify_error(error: &Value, bad_request: bool) -> Option<&'static str> {
 
 async fn stream(
     target: &Target,
-    key: &SecretValue,
+    mut auth: Bearer,
     body: Value,
     recovery: bool,
     sender: &mpsc::SyncSender<Wire>,
@@ -261,7 +305,9 @@ async fn stream(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .user_agent("orcharness-desktop");
-    let client = if recovery {
+    let grok = auth.renew.is_some();
+    let client = if grok { client.no_proxy() } else { client };
+    let client = if recovery || grok {
         client.retry(reqwest::retry::never())
     } else {
         client
@@ -273,17 +319,32 @@ async fn stream(
     // Retry only before a successful response starts. A stream already accepted
     // by the provider may have delivered usage or an action to the harness.
     let mut response = loop {
-        let reply = client
+        let request = client
             .post(&target.url)
-            .bearer_auth(key.expose())
+            .bearer_auth(auth.key.expose())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(encoded.clone())
-            .send()
-            .await;
+            .body(encoded.clone());
+        let request = if grok {
+            grok::headers(request, body["model"].as_str().unwrap_or_default())?
+        } else {
+            request
+        };
+        let reply = request.send().await;
         let (detail, wait, transient) = match reply {
             Ok(reply) if reply.status().is_success() => break reply,
             Ok(reply) => {
                 let status = reply.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    if let Some(sub) = auth.renew.take() {
+                        // Only a rejection before any streamed output can trigger one
+                        // refresh. Re-read under the same cross-process lock as login.
+                        let rejected = auth.key;
+                        auth.key = tokio::task::spawn_blocking(move || sub.access(Some(&rejected)))
+                            .await
+                            .map_err(|_| "Grok sign-in helper stopped")??;
+                        continue;
+                    }
+                }
                 let wait = reply
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -338,12 +399,25 @@ async fn stream(
         tokio::time::sleep(Duration::from_secs(delay)).await;
     };
     let mut decoder = Decoder::new(name);
+    let mut guard = grok.then(|| grok::EchoGuard::new(&auth.key));
+    let mut pending = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| format!("{name} stream interrupted"))?
     {
         for wire in decoder.feed(&chunk)? {
+            if let (Some(guard), Wire::Chunk(value)) = (&mut guard, &wire) {
+                if guard.hold(value)? {
+                    pending.push(wire);
+                    continue;
+                }
+            }
+            for safe in pending.drain(..) {
+                if !send(sender, safe, cancel).await {
+                    return Ok(());
+                }
+            }
             let done = matches!(wire, Wire::Done | Wire::ContextOverflow(_));
             if !send(sender, wire, cancel).await || done {
                 return Ok(());
@@ -419,6 +493,127 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_reloads_a_rotated_grant_once_and_never_forwards_it_to_another_service() {
+        use crate::engines::AccountId;
+        use chrono::{TimeDelta, Utc};
+        use orcharness_kernel_platform::{private_dir, private_file};
+        use serde_json::json;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let data = tempfile::tempdir().unwrap();
+        let subscription = grok::Subscription {
+            data: data.path().to_owned(),
+            account: AccountId::default(),
+        };
+        let authorization = Authorization::Grok(subscription.clone());
+        let dir = data.path().join("grok-home/default");
+        private_dir(&dir).unwrap();
+        let mut file = private_file(std::fs::OpenOptions::new().create_new(true).write(true))
+            .open(dir.join("credentials.json"))
+            .unwrap();
+        let now = Utc::now();
+        serde_json::to_writer(
+            &mut file,
+            &json!({
+                "state":"credentials","access":"fixture.current","refresh":"fixture.renew",
+                "issued":now,"expires":now+TimeDelta::hours(6)
+            }),
+        )
+        .unwrap();
+        drop(file);
+        assert!(authorization.resolve(&Target::openrouter()).is_err());
+        assert!(authorization
+            .resolve(&Target::loopback(grok::URL.into(), "Grok"))
+            .is_err());
+        let proxy = Target::https(grok::URL.into(), "Grok".into());
+        assert!(authorization.resolve(&proxy).unwrap().key.expose() == "fixture.current");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target::loopback(format!("http://{}", listener.local_addr().unwrap()), "Grok");
+        let server = std::thread::spawn(move || {
+            let denied = ("rejected", "401 Unauthorized", "fixture.private");
+            let accepted = (
+                "current",
+                "200 OK",
+                "data: {\"usage\":{\"total_tokens\":9}}\n\ndata: [DONE]\n\n",
+            );
+            let twice = ("current", "401 Unauthorized", "fixture.current");
+            let echo = ("current", "200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"fixture.current\"}}]}\n\ndata: [DONE]\n\n");
+            let split = ("current", "200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"fixture.\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"current\"}}]}\n\ndata: [DONE]\n\n");
+            let clean = ("current", "200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"fixture.\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"legitimate\"}}]}\n\ndata: [DONE]\n\n");
+            for (key, status, response) in [denied, accepted, denied, twice, echo, split, clean] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).unwrap() > 0);
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains(&format!("authorization: bearer fixture.{key}\r\n")));
+                assert!(headers.contains("x-xai-token-auth: xai-grok-cli\r\n"));
+                assert!(headers.contains("x-grok-model-override: grok-4.7-build-fast\r\n"));
+                assert!(!headers.contains("fixture.renew"));
+                let length: usize = headers
+                    .lines()
+                    .find_map(|h| h.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                assert!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                        == json!({"model":"grok-4.7-build-fast"})
+                );
+                write!(socket,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let start = |key: &str| {
+            Request::start(
+                &target,
+                Bearer {
+                    key: SecretValue::new(format!("fixture.{key}")),
+                    renew: Some(subscription.clone()),
+                },
+                json!({"model":"grok-4.7-build-fast"}),
+                false,
+            )
+            .unwrap()
+        };
+        let next = |request: &Request| {
+            request
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        };
+        let success = start("rejected");
+        assert!(
+            matches!(next(&success), Wire::Chunk(value) if value["usage"]["total_tokens"] == 9)
+        );
+        assert!(matches!(next(&success), Wire::Done));
+        assert!(
+            matches!(next(&start("rejected")), Wire::Error(error) if error.contains("HTTP 401") && !error.contains("fixture."))
+        );
+        for _ in 0..2 {
+            assert!(
+                matches!(next(&start("current")), Wire::Error(error) if error.contains("discarded") && !error.contains("fixture."))
+            );
+        }
+        let safe = start("current");
+        for part in ["fixture.", "legitimate"] {
+            assert!(
+                matches!(next(&safe), Wire::Chunk(value) if value["choices"][0]["delta"]["content"] == part)
+            );
+        }
+        assert!(matches!(next(&safe), Wire::Done));
+        server.join().unwrap();
+    }
 
     #[test]
     fn classifies_only_recognized_context_length_errors() {

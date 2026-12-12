@@ -1242,7 +1242,12 @@ impl Provider {
 }
 
 /// Engine accounts, and the pinned Codex a machine may lack.
-fn accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, String> {
+fn accounts(
+    host: &HarnessHost,
+    method: &str,
+    params: &Value,
+    disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Value, String> {
     match method {
         "harness_account" => {
             #[derive(Deserialize)]
@@ -1263,7 +1268,7 @@ fn accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
         "harness_install_codex" => json(host.install_codex(|_, _| {})?),
         "harness_install_cancel" => json(host.cancel_install()?),
         // The login stays on the machine: the window relays its link and its code.
-        // A remote machine may only use ChatGPT's explicit device code flow.
+        // On a remote machine, ChatGPT and Grok need an explicit device code.
         "harness_login" => {
             #[derive(Deserialize)]
             struct Call {
@@ -1280,7 +1285,7 @@ fn accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 && call.login_method != Some(orcharness_rpc::accounts::LoginMethod::Device)
             {
                 return Err(
-                    "only Claude or ChatGPT with a device code can sign in remotely".into(),
+                    "remote sign-in requires Claude or a device code for ChatGPT or Grok".into(),
                 );
             }
             let email = email(call.email.as_deref())?;
@@ -1290,6 +1295,7 @@ fn accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 &account,
                 email.as_deref(),
                 call.login_method,
+                disconnected,
                 |_| {},
             )?)
         }
@@ -1624,7 +1630,7 @@ fn route(
         | "harness_login_device_code"
         | "harness_login_code"
         | "harness_login_cancel"
-        | "harness_logout" => accounts(host, method, params),
+        | "harness_logout" => accounts(host, method, params, disconnected),
         "harness_engine_accounts"
         | "harness_engine_account_add"
         | "harness_engine_account_rename"
@@ -4127,7 +4133,20 @@ Body.
                 json!(["browser", "device"])
             }
         );
-        for (provider, method) in [("chatgpt", "unknown"), ("claude", "device")] {
+        let grok = engines
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "grok")
+            .unwrap();
+        assert_eq!(grok["loginMethods"], json!(["device"]));
+        assert_eq!(grok["accounts"], true);
+        assert_ne!(grok["api"], true);
+        for (provider, method) in [
+            ("chatgpt", "unknown"),
+            ("claude", "device"),
+            ("grok", "browser"),
+        ] {
             assert!(dispatch(
                 &host,
                 "harness_login",
@@ -4139,6 +4158,15 @@ Body.
         }
         assert_eq!(host.provider_busy("chatgpt"), Ok(false));
         assert_eq!(host.provider_busy("claude"), Ok(false));
+        assert!(dispatch(
+            &host,
+            "harness_login",
+            json!({
+                "provider":"grok","account":"cli","loginMethod":"device"
+            })
+        )
+        .is_err());
+        assert_eq!(host.provider_busy("grok"), Ok(false));
     }
 
     /// A ChatGPT sign-in by device code: the window reads its URL
@@ -4196,7 +4224,10 @@ Body.
         let host = HarnessHost::open(dir.path().join("data"));
         let chatgpt = json!({ "provider": "chatgpt" });
         let error = dispatch(&host, "harness_login", chatgpt.clone()).unwrap_err();
-        assert!(error.contains("only Claude"), "{error}");
+        assert!(
+            error.contains("requires Claude or a device code"),
+            "{error}"
+        );
         let browser = json!({"provider":"chatgpt","loginMethod":"browser"});
         assert!(dispatch(&host, "harness_login", browser)
             .unwrap_err()

@@ -258,14 +258,14 @@ pub(crate) struct InstanceSpec {
 /// no removal while a session runs on it (`logins.rs`).
 pub struct AccountBook {
     /// The accounts of this machine, in the order the window lists them.
-    list: fn(&Listing<'_>) -> Result<Vec<EngineAccount>, String>,
+    pub(crate) list: fn(&Listing<'_>) -> Result<Vec<EngineAccount>, String>,
     /// A new, signed-out account.
-    create: fn(&Path, &str) -> Result<EngineAccount, String>,
-    rename: fn(&Path, &AccountId, &str) -> Result<EngineAccount, String>,
+    pub(crate) create: fn(&Path, &str) -> Result<EngineAccount, String>,
+    pub(crate) rename: fn(&Path, &AccountId, &str) -> Result<EngineAccount, String>,
     /// Signs the account out, then removes its folder.
-    remove: fn(&Path, &AccountId) -> Result<(), String>,
+    pub(crate) remove: fn(&Path, &AccountId) -> Result<(), String>,
     /// Refuses an account that is gone; nothing replaces it.
-    require: fn(&Path, &AccountId) -> Result<(), String>,
+    pub(crate) require: fn(&Path, &AccountId) -> Result<(), String>,
     /// Every account folder of the machine, the default one included, without the
     /// window's filtering: what `providers` imports as instances.
     pub(crate) folders: fn(&Path) -> Result<Vec<EngineAccount>, String>,
@@ -461,6 +461,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         },
     ];
     engines.push(openrouter::entry());
+    engines.push(openrouter::grok::entry());
     // Every ACP agent is a kernel engine. OpenCode, validated by its contract test
     // (`tests/opencode.rs`), is offered without dev mode; another one stays on trial.
     engines.extend(
@@ -512,9 +513,10 @@ impl Serialize for Entry {
         view.serialize_field("provider", self.provider)?;
         view.serialize_field("providerName", self.provider_name)?;
         view.serialize_field("accounts", &self.accounts.is_some())?;
-        if self.provider == "chatgpt" {
+        if matches!(self.provider, "chatgpt" | "grok") {
             use orcharness_rpc::accounts::LoginMethod::{Browser, Device};
-            let methods: &[_] = if orcharness_kernel_sandbox::HOST_BUILD {
+            let methods: &[_] = if orcharness_kernel_sandbox::HOST_BUILD || self.provider == "grok"
+            {
                 &[Device]
             } else {
                 &[Browser, Device]
@@ -531,7 +533,9 @@ impl Serialize for Entry {
         view.serialize_field("isolation", &self.isolation())?;
         // Where its instances billed to the API may send requests, and their key's variable.
         view.serialize_field("apiEndpoints", self.instances.endpoints)?;
-        if matches!(self.driver, Driver::Api { .. }) {
+        // The wire flag routes the client to the API key form. A direct
+        // subscription transport still uses the provider account picker.
+        if matches!(self.driver, Driver::Api { .. }) && self.accounts.is_none() {
             view.serialize_field("api", &true)?;
         }
         // Its providers are connected in its own terminal (`harness_engine_login_terminal`).
@@ -652,7 +656,7 @@ impl EngineChoice {
         self.0.name
     }
 
-    /// A provider called directly over HTTPS, with no local executable.
+    /// Whether this engine executes its own tools outside the Kernel.
     pub fn is_native(self) -> bool {
         self.0.native
     }
@@ -1450,10 +1454,11 @@ mod tests {
     fn only_the_engines_of_the_registry_are_accepted() {
         assert_eq!(EngineChoice::parse("codex").unwrap().id(), "codex");
         assert_eq!(EngineChoice::parse("claude").unwrap().id(), "claude");
+        assert_eq!(EngineChoice::parse("grok").unwrap().id(), "grok");
         let refused = EngineChoice::parse("api").unwrap_err();
         let known = match cfg!(feature = "agy") {
-            true => "codex or claude or openrouter or opencode or agy",
-            false => "codex or claude or openrouter or opencode",
+            true => "codex or claude or openrouter or grok or opencode or agy",
+            false => "codex or claude or openrouter or grok or opencode",
         };
         assert_eq!(
             refused,
@@ -1578,6 +1583,34 @@ mod tests {
     }
 
     #[test]
+    fn grok_offers_device_auth_without_a_paid_key_and_never_replaces_a_named_account() {
+        let grok = EngineChoice::parse("grok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(grok.isolation(), Isolation::Kernel);
+        assert!(grok.has_accounts());
+        assert_eq!(
+            grok.instances().auth,
+            [crate::providers::AuthMethod::Subscription]
+        );
+        assert!(grok.instances().endpoints.is_empty());
+        assert!(grok.instances().env.is_empty());
+        assert!(grok.program(dir.path()).is_none());
+        let gone = AccountId::parse("deleted").unwrap();
+        assert!(grok.require_account(dir.path(), &gone).is_err());
+        let missing = EngineIdentity {
+            account: gone,
+            cli_fallback: true,
+            ..Default::default()
+        };
+        assert!(models(grok, &missing, dir.path()).is_err());
+        let home = EngineIdentity {
+            home: Some(dir.path().into()),
+            ..Default::default()
+        };
+        assert!(models(grok, &home, dir.path()).is_err());
+    }
+
+    #[test]
     fn a_codex_account_that_is_gone_is_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let gone = AccountId::parse("travail-1").unwrap();
@@ -1613,6 +1646,9 @@ mod tests {
                   "providerName": "OpenRouter", "accounts": false, "modeNames": {}, "trial": false, "isolation": "kernel",
                   "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" }],
                   "api": true },
+                { "id": "grok", "name": "Grok", "logo": "grok", "provider": "grok",
+                  "providerName": "Grok", "accounts": true, "modeNames": {}, "trial": false,
+                  "isolation": "kernel", "apiEndpoints": [], "loginMethods": ["device"] },
                 { "id": "opencode", "name": "OpenCode", "logo": "opencode", "provider": "opencode",
                   "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false,
                   "isolation": "kernel", "apiEndpoints": [], "terminalLogin": true },
@@ -1697,7 +1733,7 @@ mod tests {
     #[cfg(not(feature = "agy"))]
     #[test]
     fn a_build_without_agy_knows_no_native_engine() {
-        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        let kernel = ["codex", "claude", "openrouter", "grok", "opencode"];
         assert_eq!(ENGINE_IDS.as_slice(), kernel);
         for id in kernel {
             let engine = EngineChoice::parse(id).unwrap();
@@ -1720,9 +1756,9 @@ mod tests {
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
-            ["codex", "claude", "openrouter", "opencode", "agy"]
+            ["codex", "claude", "openrouter", "grok", "opencode", "agy"]
         );
-        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        let kernel = ["codex", "claude", "openrouter", "grok", "opencode"];
         for id in kernel {
             let engine = EngineChoice::parse(id).unwrap();
             assert_eq!(engine.agent_engines(), kernel, "{id}");

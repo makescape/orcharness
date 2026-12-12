@@ -11,6 +11,7 @@
 mod agent;
 mod chatgpt;
 mod claude;
+pub(crate) mod grok;
 mod login;
 mod runtime;
 mod windows;

@@ -48,6 +48,7 @@ fn populated(data: &Path) -> HarnessHost {
         "transcripts",
         "worktrees",
         "codex-home",
+        "grok-home/default",
         "kernel-state/task-1",
     ] {
         std::fs::create_dir_all(data.join(folder)).unwrap();

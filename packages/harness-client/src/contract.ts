@@ -1408,13 +1408,13 @@ file: string, };
 export type LoginEnd = "connected" | "cancelled";
 
 /**
- * An explicit ChatGPT sign-in method from the engine's `loginMethods` list.
+ * An explicit sign-in method from the engine's `loginMethods` list.
  * Omit `loginMethod` on `harness_login` for the daemon's platform default.
  */
 export type LoginMethod = "browser" | "device";
 
 /**
- * A ChatGPT sign-in by device code: open `url` on any device and type `code`.
+ * A ChatGPT or Grok device sign-in: open `url` on any device and type `code`.
  */
 export type DeviceCode = {
 /**
