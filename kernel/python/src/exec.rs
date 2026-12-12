@@ -54,7 +54,7 @@ impl Kernel {
             && self
                 .watch
                 .as_ref()
-                .is_none_or(|watch| watch.stopped().is_none())
+                .is_none_or(|watch| !watch.stop_observed())
     }
 
     /// Started and not killed by orcharness, whatever happened since.
@@ -322,9 +322,8 @@ impl Kernel {
                         };
                         (breach, after)
                     });
-                    let stopped = stopped
-                        .or_else(|| Some((watch?.stopped_by_system()?, After::Stopped)))
-                        .or_else(|| over_cpu.map(|breach| (breach, After::Stopped)));
+                    let stopped =
+                        stopped.or_else(|| over_cpu.map(|breach| (breach, After::Stopped)));
                     if let Some((breach, after)) = stopped {
                         return Ok(self.over(breach, after, started));
                     }
