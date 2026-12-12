@@ -655,7 +655,13 @@ impl Task {
         let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c, home));
         let python = self.python_note.as_deref();
         let rules = self.rules.block(rules::RulesFor::of(engine));
-        Self::context(&[kernel, python, rules, skills.block()])
+        // A read-only agent can also misinterpret an invisible checkout as a
+        // stale entry when it inspects the project's linked worktrees.
+        let hidden_worktrees = (cfg!(target_os = "linux")
+            && kernel_confined(PermissionMode::Plan)
+            && self.worktree.repo != self.worktree.path)
+            .then_some(WORKTREE_VISIBILITY_NOTE);
+        Self::context(&[kernel, hidden_worktrees, python, rules, skills.block()])
     }
 
     pub fn host_command_available(&self, mode: PermissionMode) -> bool {

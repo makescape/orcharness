@@ -807,12 +807,27 @@ fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
     let mut after = harness
         .create_task_with(&project, "after", "HEAD", PermissionMode::Auto, None)
         .unwrap();
-    assert!(after.kernel_config().home.is_some());
+    assert!(after
+        .kernel_config()
+        .home
+        .as_ref()
+        .unwrap()
+        .check()
+        .is_some());
     std::fs::hard_link(home.join(".ssh/id_ed25519"), home.join("lab/session")).unwrap();
     let mut before = harness
         .create_task_with(&project, "before", "HEAD", PermissionMode::Auto, None)
         .unwrap();
-    assert!(before.kernel_config().home.is_none());
+    // Keep the protected paths to check future grants, even with the home hidden.
+    for task in [&before, &after] {
+        assert!(task
+            .kernel_config()
+            .home
+            .as_ref()
+            .unwrap()
+            .check()
+            .is_none());
+    }
     let context = before
         .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap();
