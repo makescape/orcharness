@@ -313,6 +313,15 @@ fn watch_pid() {
         // SAFETY: signal 0 sends nothing, it only asks whether the process exists.
         let gone = unsafe { libc::kill(pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        // A zombie still has a PID until its parent collects the exit status.
+        // The comm field in /proc may itself contain spaces, ')' or non-UTF8.
+        #[cfg(target_os = "linux")]
+        let gone = gone
+            || std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(|&byte| byte == b')')
+                    .next()
+                    .is_some_and(|tail| matches!(tail, [b' ', b'Z' | b'X', b' ', ..]))
+            });
         if gone {
             eprintln!("orcharness-kerneld: process {pid} ended, stopping");
             super::serve::exit_after_cleanups();
