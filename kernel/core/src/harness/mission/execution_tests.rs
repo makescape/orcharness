@@ -2974,3 +2974,4 @@ fn losing_the_coordinator_session_retains_the_reservation_until_the_stop_is_prov
     assert_eq!(stopped["execution"]["ledger"]["spent"], json!(amounts(10)));
     assert_eq!(executor.decision.submissions.lock().unwrap().len(), 1);
 }
+mod recovery;
