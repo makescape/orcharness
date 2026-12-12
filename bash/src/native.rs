@@ -2,7 +2,7 @@
 
 use crate::agent::{self, Backend, Config, Harness};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -471,9 +471,11 @@ impl Backend for Codex {
                 {
                     h.write(json!({"role": "text_delta", "text": p["delta"]}))?;
                 }
-                Some("thread/tokenUsage/updated") => usage = p["tokenUsage"]["last"].clone(),
+                Some("thread/tokenUsage/updated") => usage = p["tokenUsage"].clone(),
                 Some("turn/completed") => {
                     let clean = p["turn"]["status"] == "completed";
+                    let window = usage["modelContextWindow"].as_u64();
+                    let usage = &usage["last"];
                     let read = usage["cachedInputTokens"].as_u64().unwrap_or(0);
                     let counts = json!({"input_tokens": usage["inputTokens"].as_u64().unwrap_or(0).saturating_sub(read),
                         "output_tokens": usage["outputTokens"], "cache_read_input_tokens": read});
@@ -481,7 +483,8 @@ impl Backend for Codex {
                         turn,
                         &counts,
                         &Value::Null,
-                        json!({"model": thread["model"], "message_id": id}),
+                        json!({"model": thread["model"], "message_id": id,
+                            "request_tokens": usage["totalTokens"], "context_window": window}),
                     )?;
                     h.write(json!({"role": "result", "text": answer, "is_error": !clean}))?;
                     return Ok(if clean { "end_turn" } else { "model_error" }.into());
@@ -509,6 +512,28 @@ workflow,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_ge
 image_to_video,reference_to_video,write,Agent";
 
 pub struct Grok;
+
+/// This CLI runs in its own temporary GROK_HOME. Only its selected model's
+/// numeric default is eligible, never the largest of the alternative windows.
+fn grok_window(dir: &Path, model: &str) -> Option<u64> {
+    let path = dir.join("models_cache.json");
+    let limit = 256 * 1024;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let cache: Value = serde_json::from_reader(std::fs::File::open(path).ok()?.take(limit)).ok()?;
+    let info = &cache["models"][model]["info"];
+    let window = info["context_window"].as_u64()?;
+    let choices = &info["context_windows"];
+    (info["id"] == model
+        && window > 0
+        && (choices.is_null()
+            || choices.as_array().is_some_and(|values| {
+                values.is_empty() || values.iter().any(|v| v.as_u64() == Some(window))
+            })))
+    .then_some(window)
+}
 
 impl Backend for Grok {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
@@ -665,7 +690,9 @@ impl Backend for Grok {
                 turn,
                 &result["usage"],
                 &Value::Null,
-                json!({"model": model, "message_id": result["uuid"]}),
+                json!({"model": model, "message_id": result["uuid"],
+                    "request_tokens":result["usage"]["total_tokens"],
+                    "context_window":grok_window(&grok_data, &model)}),
             )?;
             let action = &result["structured_output"];
             let answer = action["answer"]

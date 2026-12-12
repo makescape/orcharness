@@ -195,6 +195,15 @@ fn grok_auto_runs_the_harness_command_without_native_plan_mode() {
         "GROK_OK\n"
     );
     assert_eq!(answer.unwrap()["content"][0]["text"], "GROK_OK");
+    let journal = rpc.call(
+        "harness_journal",
+        json!({"taskId":"grok-auto","kinds":["engine.grok.usage"]}),
+    );
+    assert_eq!(journal.as_array().unwrap().len(), 1);
+    let usage = &journal[0]["payload"]["usage"];
+    assert_eq!(usage["model"], "grok-fixture");
+    assert_eq!(usage["totalTokens"], 7038);
+    assert_eq!(usage["contextWindow"], 256000);
 }
 
 #[test]
@@ -340,6 +349,12 @@ fn daemon_runs_resumes_and_stops_a_bash_session_over_rpc() {
         .clone()
         .find(|entry| entry["kind"] == "budget.usage")
         .unwrap();
+    let context = last_turn
+        .clone()
+        .find(|row| row["kind"] == "engine.claude.context")
+        .unwrap();
+    // The latest request, including the read and created cache. Never the sum of both.
+    assert_eq!(context["payload"]["usedTokens"], 3 + 200 + 50 + 5);
     assert_eq!(
         budget["payload"]["models"][0],
         json!({

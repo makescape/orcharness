@@ -283,14 +283,25 @@ impl Direct {
             .push_back(EngineStep::Usage(vec![self.usage.clone()]));
         // One event per request: the bench follows the prompt cache request by request.
         let prompt = delta.input + delta.cache_read + delta.cache_write + delta.cache_write_long;
+        let model = &self.models[self.selected];
+        let mut report = json!({
+            "model": format!("{}{}", self.service.prefix, model.id),
+            "totalTokens": delta.total(),
+            "inputTokens": prompt,
+            "cachedInputTokens": delta.cache_read,
+            "cacheWriteTokens": delta.cache_write + delta.cache_write_long,
+        });
+        if model.context > 0 {
+            report["contextWindow"] = json!(model.context);
+        }
+        // A provider can update the same request several times. Preserve the accounting
+        // delta above, but show the entire latest request in the context meter.
+        if self.request_usage.total() != delta.total() {
+            report["requestTokens"] = json!(self.request_usage.total());
+        }
         self.ready.push_back(EngineStep::Event {
             kind: format!("{}.usage", self.service.id),
-            payload: json!({"usage":{
-                "totalTokens": delta.total(),
-                "inputTokens": prompt,
-                "cachedInputTokens": delta.cache_read,
-                "cacheWriteTokens": delta.cache_write + delta.cache_write_long,
-            }}),
+            payload: json!({"usage":report}),
         });
     }
 
@@ -1386,9 +1397,69 @@ mod tests {
             .unwrap();
         assert_eq!(
             event["usage"],
-            json!({"totalTokens":1005,"inputTokens":1000,"cachedInputTokens":900,"cacheWriteTokens":90})
+            json!({"totalTokens":1005,"inputTokens":1000,"cachedInputTokens":900,"cacheWriteTokens":90,
+                "model":"openrouter/maker/model", "contextWindow":131072})
         );
     }
+
+    #[test]
+    fn direct_context_uses_only_the_selected_model_and_omits_unknown_windows() {
+        let mut engine = engine();
+        engine.service.id = "grok";
+        engine.service.prefix = "";
+        engine.models[0].context = 500000;
+        engine.models.push(Model {
+            id: "grok-4.7-build-fast".into(),
+            name: "Grok".into(),
+            context: 256000,
+            output: 0,
+            images: false,
+        });
+        engine.selected = 1;
+        for window in [256000, 0] {
+            engine.models[1].context = window;
+            engine.ready.clear();
+            engine.request_usage = TokenUsage::default();
+            engine.report_usage(TokenUsage {
+                model: Some("grok-4.7-build-fast".into()),
+                input: 7003,
+                output: 35,
+                ..Default::default()
+            });
+            let Some(EngineStep::Event { kind, payload }) = engine.ready.back() else {
+                panic!("no usage")
+            };
+            assert_eq!(kind, "grok.usage");
+            let usage = &payload["usage"];
+            assert_eq!(usage["totalTokens"], 7038);
+            assert_eq!(usage["model"], "grok-4.7-build-fast");
+            assert_eq!(
+                usage.get("contextWindow").and_then(Value::as_u64),
+                (window > 0).then_some(window)
+            );
+        }
+    }
+    #[test]
+    fn streaming_usage_keeps_the_request_size_separate_from_billable_deltas() {
+        let mut engine = engine();
+        engine.service.id = "openai-compatible";
+        engine.service.prefix = "";
+        for output in [10, 25] {
+            engine.report_usage(TokenUsage {
+                input: 7000,
+                output,
+                ..Default::default()
+            });
+        }
+        let Some(EngineStep::Event { kind, payload }) = engine.ready.back() else {
+            panic!("no usage")
+        };
+        assert_eq!(kind, "openai-compatible.usage");
+        assert_eq!(payload["usage"]["totalTokens"], 15);
+        assert_eq!(payload["usage"]["requestTokens"], 7025);
+        assert_eq!(payload["usage"]["contextWindow"], 131072);
+    }
+
     #[test]
     fn wrong_tool_result_fails_without_starting_another_request() {
         let mut engine = engine();

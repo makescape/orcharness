@@ -87,12 +87,14 @@ impl Subscription {
 
 fn models(identity: &EngineIdentity, data: &Path) -> Result<Vec<ModelInfo>, String> {
     Subscription::select(identity, data)?;
+    let windows = accounts::model_windows();
     Ok(IDS
         .iter()
         .map(|&id| ModelInfo {
             id: id.into(),
             name: id.into(),
             description: "Grok subscription".into(),
+            context_window: windows.get(id).copied(),
             efforts: Vec::new(),
             default_effort: None,
             fast: None,
@@ -115,12 +117,13 @@ fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
         omit_unknown_output: true,
         cache_hints: false,
     };
+    let windows = accounts::model_windows();
     let models = IDS
         .iter()
         .map(|&id| Model {
             id: id.into(),
             name: id.into(),
-            context: 0,
+            context: windows.get(id).copied().unwrap_or_default(),
             output: 0,
             images: false,
         })

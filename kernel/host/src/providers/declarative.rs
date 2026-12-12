@@ -355,6 +355,7 @@ fn info(declared: &Declared, model: &DeclaredModel) -> ModelInfo {
         None => format!("Via {}", declared.name),
     };
     ModelInfo {
+        context_window: model.context,
         id: model.id.clone(),
         name: model.name.clone().unwrap_or_else(|| model.id.clone()),
         description,
