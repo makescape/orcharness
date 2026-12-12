@@ -284,32 +284,14 @@ fn matches_image(
     let index = scratch.path().join("index");
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
     git_direct(repo, ["read-tree", tree], &env)?;
-    let mut tracked = vec!["ls-files".to_owned(), "-z".into(), "--".into()];
-    tracked.extend(paths.iter().map(|path| format!(":(literal){path}")));
-    let listed = git_direct(repo, &tracked, &env)?;
-    if !listed.is_empty() {
-        let mut refresh = vec!["update-index".to_owned(), "--refresh".into(), "--".into()];
-        for path in listed.split('\0').filter(|path| !path.is_empty()) {
-            match std::fs::symlink_metadata(repo.join(path)) {
-                Ok(_) => refresh.push(path.to_owned()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(GitError::Spawn(error).into()),
-            }
-        }
-        match run(reader(repo)?, &refresh, &env) {
-            Ok(_) => {}
-            Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let mut args = vec![
-        "diff-files".to_owned(),
-        "--name-only".into(),
-        "-z".into(),
-        "--".into(),
-    ];
-    args.extend(paths.iter().map(|path| format!(":(literal){path}")));
-    if !run(reader(repo)?, &args, &env)?.is_empty() {
+    // update-index --refresh checks the entire index even with paths after
+    // "--". Compare the recorded tree to just the selected checkout paths.
+    // Seeding the private index also tracks additions absent from HEAD.
+    let mut diff = vec!["diff".to_owned(), "--name-only".into(), "-z".into()];
+    diff.extend(DIFF_OPTIONS.map(str::to_owned));
+    diff.extend([tree.to_owned(), "--".into()]);
+    diff.extend(paths.iter().map(|path| format!(":(literal){path}")));
+    if !run(reader(repo)?, &diff, &env)?.is_empty() {
         return Ok(false);
     }
     let mut args = vec![
@@ -459,6 +441,29 @@ mod tests {
             "bonjour\n"
         );
         assert!(!repo.join("new.txt").exists());
+    }
+
+    #[test]
+    fn apply_images_compare_only_the_touched_paths_with_unrelated_tracked_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let (base, commit) = side_commit(&repo, &[("result.txt", "accepted\n")]);
+        let images = prepare_apply(&repo, &base, &commit).unwrap();
+        std::fs::write(repo.join("README.md"), "staged edit\n").unwrap();
+        git(&repo, ["add", "--", "README.md"], &[]).unwrap();
+        std::fs::write(repo.join("README.md"), "working edit\n").unwrap();
+        let staged = git(&repo, ["write-tree"], &[]).unwrap();
+        assert!(matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        apply_changes(&repo, &base, &commit).unwrap();
+        assert!(matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert!(!matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        std::fs::write(repo.join("result.txt"), "rejected\n").unwrap();
+        assert!(!matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "working edit\n"
+        );
+        assert_eq!(git(&repo, ["write-tree"], &[]).unwrap(), staged);
     }
 
     #[test]
