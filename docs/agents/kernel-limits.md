@@ -1,4 +1,4 @@
-## Kernel memory and CPU limits
+## Kernel resource limits
 
 DEV-ESC-87, 08/11/2026. Previously, nothing limited a kernel: a cell (or a process it started) could use all the machine's
 memory or all its cores.
@@ -12,6 +12,13 @@ each task, worker and sub-agent (`delegate` uses its task kernel's configuration
 - **cell CPU time**: user and system time, from all its processes and all cores, counted from the start of the cell.
   This differs from wall time (`exec_timeout`, 60 s): it stops a cell using multiple cores (threads, two subprocesses; a
   `multiprocessing.Pool` does not start in a confined cell on macOS, `kernel-python.md`) earlier, whereas wall time would let it burn the machine until the end.
+
+On Linux, a confined kernel and each background command also get a process and file-size limit. The cgroup's
+`pids.max` allows 512 processes and threads in total. If no kernel cgroup can hold it, `RLIMIT_NPROC` allows at
+most 1,024 tasks for the real user. This fallback counts the user's existing tasks and does not apply to root
+or to processes with the Linux capabilities that bypass this resource limit. `RLIMIT_FSIZE` limits each output
+file to 1 GiB. Stricter inherited limits still apply. The file-size limit does not bound the combined size of
+multiple files.
 
 Sole owner: `limits/` in `orcharness-kernel-python` (`KernelLimits`, `Watch`, one `Meter` per platform). `orcharness-kernel-core` only resolves
 the values (`Harness::kernel_limits`) and journals them; the Windows job remains in `orcharness-kernel-sandbox` (`appcontainer/usage.rs`),
@@ -92,6 +99,10 @@ they are enforced (`memoryBytes`, `cellCpuMs`, `heldBy`, `note` when a stronger 
 limit stop, `stoppedFor` (same form as `limit`). A limit stop is not a crash: it does not count toward the three restarts
 allowed in 5 min. The UI shows "Mémoire dépassée" (memory limit exceeded) and "Temps CPU dépassé" (CPU time limit exceeded);
 the backoffice (`/v1/outcomes`) counts them like any failed cell.
+
+On Linux, `kernel.started.limits` also reports the configured `processTasks`, `processHeldBy` (`cgroup` or `uid`),
+and `fileBytes`. A cell's file-size error reports the effective per-file maximum. A failure to start another task
+can report the process limit as a possible cause because Linux uses `EAGAIN` for several kinds of refusal.
 
 ### Tests
 

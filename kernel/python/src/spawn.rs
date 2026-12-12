@@ -114,7 +114,10 @@ struct Launched {
 impl Kernel {
     pub fn spawn(config: &KernelConfig) -> Result<Self, KernelError> {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut setup = Setup::prepare(config.limits);
+        let mut setup = Setup::prepare(
+            config.limits,
+            cfg!(target_os = "linux") && config.sandboxed && !sandbox::unwrapped(),
+        );
         let launched = match Self::launch(config, &setup) {
             // Moving into a cgroup created for it may still be refused (a
             // delegation without the parent's `cgroup.procs`): the caps fall
@@ -260,7 +263,7 @@ impl Kernel {
 
     /// Starts the process, with its caps (`setup`), and hands down the channel.
     fn launch(config: &KernelConfig, setup: &Setup) -> Result<Launched, KernelError> {
-        let config = &with_home_checked(config);
+        let config = &with_home_checked(config)?;
         let script = install_script(&config.runtime_dir).map_err(KernelError::Spawn)?;
         // Outside the sandbox, the task's own environment over orcharness's: what the
         // kernel installs never reaches the one every task shares.
@@ -432,11 +435,26 @@ impl Kernel {
 /// `config` as this launch runs it: its home checked now ([`crate::HomeAccess::check`]), the
 /// targets of the links in its hidden paths denied too; or, when the check fails (a
 /// hidden file has another name), the home denied whole for this launch, as before
-/// issue #179, its `HOME` the scratch directory.
-fn with_home_checked(config: &KernelConfig) -> KernelConfig {
+/// issue #179, its `HOME` the scratch directory. An explicit grant with an
+/// alias of a protected file refuses the launch.
+fn with_home_checked(config: &KernelConfig) -> Result<KernelConfig, KernelError> {
     let mut config = config.clone();
+    if !config.sandboxed {
+        return Ok(config);
+    }
     if let Some(home) = config.home.take() {
-        match home.check() {
+        let roots = [&config.worktree, &config.scratch_dir, &config.runtime_dir]
+            .into_iter()
+            .chain(&config.readable_roots)
+            .chain(&config.tool_dirs)
+            .chain(&config.retained_outputs)
+            .map(PathBuf::as_path);
+        match home.check_for_launch(roots).map_err(|error| {
+            SandboxError::Grant(
+                config.worktree.clone(),
+                format!("checking explicit grants against protected files: {error}"),
+            )
+        })? {
             Some(targets) => {
                 config.denied_roots.extend(targets);
                 config.home = Some(home);
@@ -444,7 +462,7 @@ fn with_home_checked(config: &KernelConfig) -> KernelConfig {
             None => config.denied_roots.push(home.path),
         }
     }
-    config
+    Ok(config)
 }
 
 /// Windows names a variable without regard to ASCII case (`Path` is `PATH`), as

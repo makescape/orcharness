@@ -236,6 +236,9 @@ with its readings and remedies>. Lost against the full confinement: <the list be
 (`(sandbox: landlock, <reason>)`). Measured on Linux 7.0 (Ubuntu, sysctl at 1, 02/12/2026), the cause reads
 `/proc/self/setgroups: Permission denied` with `kernel.apparmor_restrict_unprivileged_userns = 1` among the readings.
 
+A namespace probe that fails with a temporary resource or interruption error is retried
+when the backend is next checked. A successful probe is kept for the process.
+
 What still holds, as with namespaces: the Landlock file rules around the denied roots and the task's paths; Landlock
 TCP (no port for the kernel, 443 and 53 for an engine, any port out for `Services::Network`, never a listening port); the
 seccomp socket families (no socket at all for the kernel, never a Unix socket); the keyring, io_uring and `TIOCSTI`

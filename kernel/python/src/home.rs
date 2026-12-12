@@ -2,7 +2,10 @@
 //! the hidden paths in it, and only while no hidden file has another name.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::path::{Path, PathBuf};
+
+type FileIdentity = (u64, u64);
 
 /// The home a sandboxed kernel reads, and the hidden paths whose files are checked at
 /// each launch ([`HomeAccess::check`]).
@@ -22,12 +25,28 @@ impl HomeAccess {
     /// another name (a hard link, which the walk around the hidden paths cannot see
     /// and would grant), or a hidden path cannot be walked, so nothing can be told.
     pub fn check(&self) -> Option<Vec<PathBuf>> {
+        self.check_for_launch(std::iter::empty()).ok().flatten()
+    }
+
+    /// Also validate the explicit grants, which remain readable when the home is hidden.
+    pub(crate) fn check_for_launch<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Path>,
+    ) -> io::Result<Option<Vec<PathBuf>>> {
         let mut targets = BTreeSet::new();
         let mut walked = BTreeSet::new();
+        let mut aliases = BTreeSet::new();
+        let mut complete = true;
         for path in &self.hidden {
-            walk(path, &mut targets, &mut walked)?;
+            complete &= walk(path, &mut targets, &mut walked, &mut aliases).is_some();
         }
-        Some(targets.into_iter().collect())
+        if !aliases.is_empty() && explicit_grant_contains_alias(roots, &aliases)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a kernel grant contains another link to a protected file",
+            ));
+        }
+        Ok((complete && aliases.is_empty()).then(|| targets.into_iter().collect()))
     }
 }
 
@@ -36,6 +55,7 @@ fn walk(
     path: &Path,
     targets: &mut BTreeSet<PathBuf>,
     walked: &mut BTreeSet<PathBuf>,
+    aliases: &mut BTreeSet<FileIdentity>,
 ) -> Option<()> {
     use std::os::unix::fs::MetadataExt;
     if !walked.insert(path.to_path_buf()) {
@@ -60,23 +80,75 @@ fn walk(
             _ => orcharness_kernel_sandbox::resolve_existing(&hop).ok()?,
         };
         targets.insert(hop.clone());
-        return walk(&hop, targets, walked);
+        return walk(&hop, targets, walked, aliases);
     }
     if kind.is_dir() {
+        let mut complete = true;
         for entry in std::fs::read_dir(path).ok()? {
-            walk(&entry.ok()?.path(), targets, walked)?;
+            complete &= match entry {
+                Ok(entry) => walk(&entry.path(), targets, walked, aliases).is_some(),
+                Err(_) => false,
+            };
         }
-        return Some(());
+        return complete.then_some(());
     }
     // Any other name of a hidden entry, a FIFO or a socket as much as a file, keeps the
     // home hidden (#184).
-    (meta.nlink() == 1).then_some(())
+    if meta.nlink() != 1 {
+        aliases.insert((meta.dev(), meta.ino()));
+    }
+    Some(())
+}
+
+#[cfg(unix)]
+fn explicit_grant_contains_alias<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
+    aliases: &BTreeSet<FileIdentity>,
+) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let mut pending = Vec::new();
+    for root in roots {
+        match std::fs::canonicalize(root) {
+            Ok(path) => pending.push(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        let identity = (meta.dev(), meta.ino());
+        if aliases.contains(&identity) {
+            return Ok(true);
+        }
+        // A symlink's target must be granted separately. A mounted directory may
+        // appear more than once, including under itself.
+        if meta.is_dir() && visited.insert(identity) {
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Never asked: only Linux lets a kernel read the home.
 #[cfg(not(unix))]
-fn walk(_: &Path, _: &mut BTreeSet<PathBuf>, _: &mut BTreeSet<PathBuf>) -> Option<()> {
+fn walk(
+    _: &Path,
+    _: &mut BTreeSet<PathBuf>,
+    _: &mut BTreeSet<PathBuf>,
+    _: &mut BTreeSet<FileIdentity>,
+) -> Option<()> {
     None
+}
+
+#[cfg(not(unix))]
+fn explicit_grant_contains_alias<'a>(
+    _: impl IntoIterator<Item = &'a Path>,
+    _: &BTreeSet<FileIdentity>,
+) -> io::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(all(test, unix))]
@@ -121,6 +193,31 @@ mod tests {
         assert_eq!(
             access.check(),
             Some(vec![home.join("aliases/current"), home.join("vault/token")])
+        );
+    }
+
+    #[test]
+    fn a_protected_files_second_name_refuses_an_explicit_worktree_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        let protected = home.join("fixture");
+        std::fs::write(&protected, "sample").unwrap();
+        let access = HomeAccess {
+            path: home,
+            hidden: vec![protected.clone()],
+        };
+        std::fs::hard_link(&protected, dir.path().join("elsewhere")).unwrap();
+        assert_eq!(access.check_for_launch([worktree.as_path()]).unwrap(), None);
+        std::fs::hard_link(&protected, worktree.join("fixture")).unwrap();
+        assert_eq!(
+            access
+                .check_for_launch([worktree.as_path()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 

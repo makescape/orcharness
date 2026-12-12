@@ -606,7 +606,7 @@ impl Task {
     /// always some, since `REPORT_NOTE` is in every task's.
     pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
         let agents = self.declared_agents.block();
-        let home = self.kernel.config.home.is_some();
+        let home = self.kernel_home_visible();
         let kernel = Confinement::current().map(|c| self.mode.kernel_note(c, home));
         let git_read_only = (Confinement::current() == Some(Confinement::Sandbox)
             && self.mode.sandboxed()
@@ -645,7 +645,7 @@ impl Task {
     /// read-only kernel whatever the task's mode: the rules and `skills`, those it may load.
     /// `engine` is the sub-agent's.
     pub(super) fn agent_context(&self, skills: &Skills, engine: &str) -> Option<String> {
-        let home = self.kernel.config.home.is_some();
+        let home = self.kernel_home_visible();
         let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c, home));
         let python = self.python_note.as_deref();
         let rules = self.rules.block(rules::RulesFor::of(engine));
@@ -662,6 +662,14 @@ impl Task {
                 .helpers
                 .iter()
                 .any(|h| h == "host_command")
+    }
+
+    fn kernel_home_visible(&self) -> bool {
+        self.kernel
+            .config
+            .home
+            .as_ref()
+            .is_some_and(|home| home.check().is_some())
     }
 
     fn context(parts: &[Option<&str>]) -> Option<String> {
@@ -1335,7 +1343,7 @@ impl Harness {
         let restarted = mode.sandboxed() != task.mode.sandboxed()
             || mode.read_only() != task.mode.read_only()
             || was != will;
-        let mut note = mode.change_note(Confinement::current(), task.kernel.config.home.is_some());
+        let mut note = mode.change_note(Confinement::current(), task.kernel_home_visible());
         if task.host_command_available(mode) {
             note.push(' ');
             note.push_str(super::host_command::INSTRUCTIONS);
@@ -1755,7 +1763,7 @@ fn legacy_data_dirs(
 }
 
 /// The home a sandboxed kernel reads, around the secret stores and the data directory's
-/// secrets; `None` when it must stay hidden.
+/// secrets. Retain the protected paths even when a launch must hide the home.
 fn kernel_home(
     home: Option<PathBuf>,
     data_dir: &Path,
@@ -1780,9 +1788,6 @@ fn kernel_home(
         .filter(|home| {
             sandbox::resolve_existing(data_dir).is_ok_and(|data| !home.path.starts_with(data))
         })
-        // A hidden file with another name (a hard link) keeps the home hidden, and the
-        // kernel sentence says so; the kernel checks again at each launch.
-        .filter(|home| home.check().is_some())
 }
 
 #[cfg(test)]

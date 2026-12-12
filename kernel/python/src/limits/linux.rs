@@ -7,6 +7,7 @@
 
 use super::{Meter, Usage};
 use std::ffi::CString;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,16 +16,25 @@ use std::time::Duration;
 const ROOT: &str = "/sys/fs/cgroup";
 const PREFIX: &str = "orcharness-kernel-";
 
+pub(super) const CGROUP_TASKS: u64 = 512;
+pub(super) const UID_TASKS: u64 = 1024;
+pub(super) const FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// A cgroup made for one kernel, removed when dropped.
 pub(crate) struct Cgroup {
     dir: PathBuf,
+    pub(super) holds_tasks: bool,
+    holds_memory: bool,
 }
 
 impl Cgroup {
     /// Beside the caller's own cgroup, in the parent that must be the user's
     /// (delegated) and distribute the memory controller. The reason otherwise,
     /// in English.
-    pub(crate) fn create(memory: Option<u64>) -> Result<Self, String> {
+    pub(crate) fn create(
+        memory: Option<u64>,
+        cap_tasks: bool,
+    ) -> Result<(Self, Option<String>), String> {
         let root = Path::new(ROOT);
         if !root.join("cgroup.controllers").is_file() {
             return Err(
@@ -51,12 +61,7 @@ impl Cgroup {
         };
         let delegated =
             std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
-        if memory.is_some() && !delegated.split_whitespace().any(|c| c == "memory") {
-            return Err(format!(
-                "cgroup v2: the memory controller is not delegated to {}: caps held by sampling",
-                parent.display()
-            ));
-        }
+        let delegated = |name| delegated.split_whitespace().any(|c| c == name);
         sweep(&parent);
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = parent.join(format!(
@@ -70,18 +75,38 @@ impl Cgroup {
                 parent.display()
             )
         })?;
-        let cgroup = Self { dir };
-        if let Some(memory) = memory {
-            cgroup
+        let mut cgroup = Self {
+            dir,
+            holds_tasks: false,
+            holds_memory: false,
+        };
+        cgroup.holds_tasks = cap_tasks
+            && delegated("pids")
+            && cgroup.write("pids.max", &CGROUP_TASKS.to_string()).is_ok();
+        let memory_note = match memory {
+            Some(_) if !delegated("memory") => Some(format!(
+                "cgroup v2: the memory controller is not delegated to {}: memory held by sampling",
+                parent.display()
+            )),
+            Some(memory) => cgroup
                 .write("memory.max", &memory.to_string())
-                .map_err(|e| {
-                    format!("cgroup v2: memory.max refused ({e}): caps held by sampling")
-                })?;
+                .err()
+                .map(|error| {
+                    format!("cgroup v2: memory.max refused ({error}): memory held by sampling")
+                }),
+            None => None,
+        };
+        if let Some(reason) = &memory_note {
+            if !cgroup.holds_tasks {
+                return Err(reason.clone());
+            }
+        } else if memory.is_some() {
+            cgroup.holds_memory = true;
             // No swap beyond the cap, and the whole group stopped at once.
             let _ = cgroup.write("memory.swap.max", "0");
             let _ = cgroup.write("memory.oom.group", "1");
         }
-        Ok(cgroup)
+        Ok((cgroup, memory_note))
     }
 
     fn write(&self, file: &str, value: &str) -> std::io::Result<()> {
@@ -95,6 +120,35 @@ impl Cgroup {
     pub(crate) fn procs(&self) -> CString {
         CString::new(self.dir.join("cgroup.procs").as_os_str().as_bytes()).unwrap_or_default()
     }
+}
+
+/// Tighten both bounds before exec, leaving a stricter inherited limit in effect.
+pub(super) fn set_child_limits(uid_fallback: bool) -> io::Result<()> {
+    let tighten = |resource, ceiling: libc::rlim_t| {
+        let mut previous = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the resource is an RLIMIT constant and the buffer is writable.
+        if unsafe { libc::getrlimit(resource, &mut previous) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let limit = previous.rlim_cur.min(previous.rlim_max).min(ceiling);
+        let bounds = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        // SAFETY: synchronous call with a valid input buffer. It only lowers limits.
+        if unsafe { libc::setrlimit(resource, &bounds) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    tighten(libc::RLIMIT_FSIZE, FILE_BYTES as libc::rlim_t)?;
+    if uid_fallback {
+        tighten(libc::RLIMIT_NPROC, UID_TASKS as libc::rlim_t)?;
+    }
+    Ok(())
 }
 
 impl Drop for Cgroup {
@@ -138,13 +192,16 @@ fn sweep(parent: &Path) {
 pub(crate) struct CgroupMeter {
     cgroup: Cgroup,
     pgid: libc::pid_t,
+    sampled_memory: Option<TreeMeter>,
 }
 
 impl CgroupMeter {
-    pub(crate) fn new(cgroup: Cgroup, pid: u32) -> Self {
+    pub(crate) fn new(cgroup: Cgroup, pid: u32, memory: bool) -> Self {
+        let sampled_memory = (memory && !cgroup.holds_memory).then(|| TreeMeter::new(pid));
         Self {
             cgroup,
             pgid: pid as libc::pid_t,
+            sampled_memory,
         }
     }
 
@@ -159,10 +216,13 @@ impl CgroupMeter {
 impl Meter for CgroupMeter {
     fn sample(&mut self) -> Usage {
         Usage {
-            memory: self
-                .cgroup
-                .read("memory.current")
-                .and_then(|text| text.trim().parse().ok()),
+            memory: match &mut self.sampled_memory {
+                Some(meter) => meter.sample().memory,
+                None => self
+                    .cgroup
+                    .read("memory.current")
+                    .and_then(|text| text.trim().parse().ok()),
+            },
             cpu: self
                 .event("cpu.stat", "usage_usec")
                 .map(Duration::from_micros),
@@ -170,12 +230,13 @@ impl Meter for CgroupMeter {
     }
 
     fn holds_memory(&self) -> bool {
-        true
+        self.cgroup.holds_memory
     }
 
     fn stopped_for_memory(&mut self) -> bool {
-        self.event("memory.events", "oom_kill").unwrap_or(0) > 0
-            || self.event("memory.events", "oom_group_kill").unwrap_or(0) > 0
+        self.cgroup.holds_memory
+            && (self.event("memory.events", "oom_kill").unwrap_or(0) > 0
+                || self.event("memory.events", "oom_group_kill").unwrap_or(0) > 0)
     }
 
     fn peak_memory(&mut self) -> Option<u64> {
@@ -290,6 +351,96 @@ impl Meter for TreeMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    fn check_resource_note(script: &str, required_note: &str, small_process_limit: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("kernel.py"), crate::KERNEL_SOURCE).unwrap();
+        let mut command = Command::new("python3");
+        command
+            .current_dir(temp.path())
+            .args(["-I", "-B", "-c", script])
+            .env("ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE", "uid")
+            .env(
+                "ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS",
+                UID_TASKS.to_string(),
+            );
+        // SAFETY: only changes the disposable child's limits before exec.
+        unsafe {
+            command.pre_exec(move || {
+                if small_process_limit {
+                    let bounds = libc::rlimit {
+                        rlim_cur: 1,
+                        rlim_max: 1,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NPROC, &raw const bounds) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                set_child_limits(true)
+            });
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(required_note));
+    }
+
+    #[test]
+    fn a_write_past_the_file_limit_reports_the_bound() {
+        check_resource_note(
+            r#"
+import errno, os, resource, runpy
+kernel = runpy.run_path("kernel.py")
+limit, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+assert limit == hard
+with open("output", "wb", buffering=0) as file:
+    os.lseek(file.fileno(), limit, os.SEEK_SET)
+    try:
+        file.write(b"x")
+    except OSError as error:
+        assert error.errno == errno.EFBIG
+        print(kernel["_format_error"](error))
+    else:
+        raise AssertionError("write past the limit succeeded")
+assert os.stat("output").st_size == 0
+"#,
+            "File size limit:",
+            false,
+        );
+    }
+
+    #[test]
+    fn the_uid_process_fallback_reports_a_refused_child() {
+        // SAFETY: the query reads the caller's real UID.
+        if unsafe { libc::getuid() } == 0 {
+            orcharness_kernel_sandbox::testing::skip("RLIMIT_NPROC does not apply to root");
+            return;
+        }
+        check_resource_note(
+            r#"
+import errno, os, resource, runpy
+kernel = runpy.run_path("kernel.py")
+assert resource.getrlimit(resource.RLIMIT_NPROC) == (1, 1)
+try:
+    child = os.fork()
+except OSError as error:
+    assert error.errno == errno.EAGAIN
+    print(kernel["_format_error"](error))
+else:
+    if child == 0:
+        os._exit(0)
+    os.waitpid(child, 0)
+    raise AssertionError("a child started beyond RLIMIT_NPROC")
+"#,
+            "the limit of 1 tasks",
+            true,
+        );
+    }
 
     #[test]
     fn this_process_reads_its_own_stat() {

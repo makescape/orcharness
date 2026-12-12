@@ -13,6 +13,7 @@ import _thread
 import ast
 import base64
 import codecs
+import errno
 import hashlib
 import importlib
 import importlib.machinery
@@ -1563,8 +1564,13 @@ def _run_job(encoded, host):
     # HOME is the job's scratch directory, unless the sandbox shows the user's home.
     scratch = os.environ.get("ORCHARNESS_KERNEL_SCRATCH", os.environ["HOME"])
     env = dict(os.environ, ORCHARNESS_KERNEL_JOB_SCRATCH=scratch)
-    proc = subprocess.Popen(json.loads(encoded), env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        proc = subprocess.Popen(json.loads(encoded), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as error:
+        if note := _resource_limit_note(error):
+            host.call("job.output", text=note + "\n")
+        raise
     decode = codecs.getincrementaldecoder("utf-8")(errors="replace")
     # Jobs have a bounded rolling log on the host. The ordinary cell cap would
     # stop sending here before the host ever saw the last lines.
@@ -1588,7 +1594,11 @@ def _run_job(encoded, host):
                 host.call("job.output", text=decode.decode(chunk))
             if rest := decode.decode(b"", final=True):
                 host.call("job.output", text=rest)
-            return proc.wait()
+            status = proc.wait()
+            if status == -getattr(signal, "SIGXFSZ", 0) and status != 0:
+                if note := _resource_limit_note(OSError(errno.EFBIG, "")):
+                    host.call("job.output", text=note + "\n")
+            return status
         except KeyboardInterrupt:
             # Cancelled or timed out. Its pipe stays open: a command that prints while it
             # cleans up must not die of SIGPIPE.
@@ -1657,7 +1667,29 @@ def _format_error(error):
     tb = error.__traceback__
     while tb is not None and tb.tb_frame.f_code.co_filename != CELL:
         tb = tb.tb_next
-    return "".join(traceback.format_exception(type(error), error, tb)).rstrip()
+    text = "".join(traceback.format_exception(type(error), error, tb)).rstrip()
+    note = _resource_limit_note(error)
+    return text if not note else f"{text}\n{note}"
+
+
+def _resource_limit_note(error):
+    scope = os.environ.get("ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE")
+    if sys.platform != "linux" or scope not in ("cgroup", "uid"):
+        return None
+    import resource
+
+    if isinstance(error, OSError) and error.errno == errno.EFBIG:
+        limit, _ = resource.getrlimit(resource.RLIMIT_FSIZE)
+        return f"File size limit: each output file is capped at {limit} bytes."
+    if ((isinstance(error, OSError) and error.errno == errno.EAGAIN)
+            or (isinstance(error, RuntimeError) and str(error) == "can't start new thread")):
+        limit = os.environ["ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS"]
+        holder = "this kernel" if scope == "cgroup" else "the real user across all their processes"
+        if scope == "uid":
+            limit, _ = resource.getrlimit(resource.RLIMIT_NPROC)
+        return (f"If a process or thread could not start, the limit of {limit} tasks for "
+                f"{holder} may have been reached. Use fewer concurrent processes or threads.")
+    return None
 
 
 def _execute(code, namespace):

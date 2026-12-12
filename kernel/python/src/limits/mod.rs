@@ -126,6 +126,15 @@ pub struct LimitsReport {
     /// (sampled every 25 ms during a cell, the kernel stopped beyond); `None`
     /// without caps.
     pub held_by: Option<&'static str>,
+    /// Upper bound on Linux tasks (threads and processes), when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_tasks: Option<u64>,
+    /// Per-kernel cgroup or the real user's Linux process limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_held_by: Option<&'static str>,
+    /// Upper bound on the size of any file written by the kernel on Linux.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
     /// Why a stronger means was not taken, or why a cap is not held: never silent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -264,25 +273,28 @@ pub(crate) struct Setup {
     pub(crate) limits: KernelLimits,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup: Option<linux::Cgroup>,
+    #[cfg(target_os = "linux")]
+    cap_linux_resources: bool,
     #[cfg(windows)]
     pub(crate) job: String,
     pub(crate) note: Option<String>,
 }
 
 impl Setup {
-    pub(crate) fn prepare(limits: KernelLimits) -> Self {
+    pub(crate) fn prepare(limits: KernelLimits, _cap_linux_resources: bool) -> Self {
         #[cfg(target_os = "linux")]
         {
-            let (cgroup, note) = match limits.is_none() {
+            let (cgroup, note) = match limits.is_none() && !_cap_linux_resources {
                 true => (None, None),
-                false => match linux::Cgroup::create(limits.memory) {
-                    Ok(cgroup) => (Some(cgroup), None),
+                false => match linux::Cgroup::create(limits.memory, _cap_linux_resources) {
+                    Ok((cgroup, note)) => (Some(cgroup), note),
                     Err(reason) => (None, Some(reason)),
                 },
             };
             Self {
                 limits,
                 cgroup,
+                cap_linux_resources: _cap_linux_resources,
                 note,
             }
         }
@@ -312,8 +324,33 @@ impl Setup {
         self.cgroup.as_ref().map(linux::Cgroup::procs)
     }
 
+    #[cfg(target_os = "linux")]
+    fn cgroup_holds_tasks(&self) -> bool {
+        self.cgroup.as_ref().is_some_and(|group| group.holds_tasks)
+    }
+
     /// Hands what the launch needs to the command (Windows: the job's caps).
     pub(crate) fn apply(&self, command: &mut std::process::Command) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            const SCOPE: &str = "ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE";
+            if self.cap_linux_resources {
+                let uid_fallback = !self.cgroup_holds_tasks();
+                let (scope, maximum) = if uid_fallback {
+                    ("uid", linux::UID_TASKS)
+                } else {
+                    ("cgroup", linux::CGROUP_TASKS)
+                };
+                command
+                    .env(SCOPE, scope)
+                    .env("ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS", maximum.to_string());
+                // SAFETY: this callback only calls async-signal-safe libc functions.
+                unsafe { command.pre_exec(move || linux::set_child_limits(uid_fallback)) };
+            } else {
+                command.env_remove(SCOPE);
+            }
+        }
         #[cfg(windows)]
         if !self.limits.is_none() {
             orcharness_kernel_sandbox::appcontainer::limit_job(
@@ -322,7 +359,7 @@ impl Setup {
                 self.limits.memory,
             );
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = command;
     }
 
@@ -339,8 +376,24 @@ impl Setup {
             cell_cpu_ms: limits.cell_cpu.map(|cpu| cpu.as_millis() as u64),
             held_by: None,
             note: self.note.clone(),
+            ..LimitsReport::default()
         };
-        if limits.is_none() {
+        #[cfg(target_os = "linux")]
+        let owns_cgroup = self.cgroup.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let owns_cgroup = false;
+        #[cfg(target_os = "linux")]
+        if self.cap_linux_resources {
+            let (maximum, holder) = if self.cgroup_holds_tasks() {
+                (linux::CGROUP_TASKS, "cgroup")
+            } else {
+                (linux::UID_TASKS, "uid")
+            };
+            report.process_tasks = Some(maximum);
+            report.process_held_by = Some(holder);
+            report.file_bytes = Some(linux::FILE_BYTES);
+        }
+        if limits.is_none() && !owns_cgroup {
             return (None, report);
         }
         let (meter, held_by): (Box<dyn Meter>, &'static str) = match self.meter(pid) {
@@ -370,7 +423,14 @@ impl Setup {
     #[cfg(target_os = "linux")]
     fn meter(self, pid: u32) -> Result<(Box<dyn Meter>, &'static str), String> {
         Ok(match self.cgroup {
-            Some(cgroup) => (Box::new(linux::CgroupMeter::new(cgroup, pid)), "cgroup"),
+            Some(cgroup) => (
+                Box::new(linux::CgroupMeter::new(
+                    cgroup,
+                    pid,
+                    self.limits.memory.is_some(),
+                )),
+                "cgroup",
+            ),
             None => (Box::new(linux::TreeMeter::new(pid)), "watch"),
         })
     }

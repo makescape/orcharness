@@ -11,7 +11,7 @@ use crate::{SandboxError, SandboxProfile, Services};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// First argument of an executable used as its own launcher (the same flag as
 /// the Windows launcher's).
@@ -54,8 +54,8 @@ pub(super) fn launcher_command() -> Option<Command> {
     Some(command)
 }
 
-/// Whether this machine confines at all, checked once per process; otherwise what
-/// to enable, for the refusal. With namespaces when their probe passes (made by the
+/// Whether this machine confines at all. Stable results are kept for the process;
+/// a transient failure is eligible for another probe. With namespaces when their probe passes (made by the
 /// launcher, else through bwrap), else without ([`partial_reason`]).
 pub(crate) fn status() -> Result<(), &'static str> {
     mode().map(|_| ())
@@ -80,14 +80,51 @@ enum Mode {
     Partial(&'static str),
 }
 
-fn mode() -> Result<Mode, &'static str> {
-    static MODE: OnceLock<Result<Mode, &'static str>> = OnceLock::new();
+type ModeResult = Result<Mode, &'static str>;
+
+fn mode() -> ModeResult {
+    static MODE: Mutex<Option<ModeResult>> = Mutex::new(None);
+    probe_mode(&MODE, check)
+}
+
+fn probe_mode(
+    cache: &Mutex<Option<ModeResult>>,
+    check: impl FnOnce() -> Result<Result<Mode, String>, String>,
+) -> ModeResult {
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(result) = *cached {
+        return result;
+    }
     let leak = |text: String| &*Box::leak(text.into_boxed_str());
-    *MODE.get_or_init(|| match check() {
+    let result = match check() {
         Ok(Ok(full)) => Ok(full),
+        Ok(Err(partial)) if transient_probe_error(&partial) => {
+            static TRANSIENT: OnceLock<String> = OnceLock::new();
+            return Ok(Mode::Partial(TRANSIENT.get_or_init(|| {
+                landlock_only::partial("namespace probe temporarily failed; it will be retried")
+            })));
+        }
         Ok(Err(partial)) => Ok(Mode::Partial(leak(partial))),
+        Err(refusal) if transient_probe_error(&refusal) => {
+            return Err("Linux: confinement probe temporarily failed; it will be retried")
+        }
         Err(refusal) => Err(leak(refusal)),
-    })
+    };
+    *cached = Some(result);
+    result
+}
+
+/// Rust's OS errors retain their errno suffix when the launcher reports them.
+fn transient_probe_error(reason: &str) -> bool {
+    [
+        libc::EAGAIN,
+        libc::EINTR,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+    ]
+    .into_iter()
+    .any(|errno| reason.contains(&format!("(os error {errno})")))
 }
 
 /// Whether the launcher can give `Services::EngineLoopback` (`--probe-loopback`),
@@ -95,11 +132,11 @@ fn mode() -> Result<Mode, &'static str> {
 /// namespaces (`landlock_only::LOOPBACK_REFUSED`).
 pub(crate) fn loopback_status() -> Result<(), &'static str> {
     static STATUS: OnceLock<Result<(), &'static str>> = OnceLock::new();
+    let through_bwrap = match mode()? {
+        Mode::Partial(_) => return Err(landlock_only::LOOPBACK_REFUSED),
+        mode => mode == Mode::Bwrap,
+    };
     *STATUS.get_or_init(|| {
-        let through_bwrap = match mode()? {
-            Mode::Partial(_) => return Err(landlock_only::LOOPBACK_REFUSED),
-            mode => mode == Mode::Bwrap,
-        };
         found_launcher()
             .and_then(|launcher| match through_bwrap {
                 true => Ok(bwrap::wrap(bwrap::trusted()?, &launcher)),
@@ -461,6 +498,22 @@ mod tests {
         assert_eq!(plan.protected, [wt.join("config/secret")]);
         let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profiles[1]).unwrap();
         assert_eq!(plan.absent, [wt.join("config/missing")]);
+    }
+
+    #[test]
+    fn a_transient_namespace_probe_does_not_cache_partial_confinement() {
+        let cache = Mutex::new(None);
+        let reason = format!("fork: {}", std::io::Error::from_raw_os_error(libc::EAGAIN));
+        let first = probe_mode(&cache, || Ok(Err(reason))).unwrap();
+        assert!(matches!(first, Mode::Partial(_)));
+        assert!(matches!(
+            probe_mode(&cache, || Ok(Ok(Mode::Namespaces))),
+            Ok(Mode::Namespaces)
+        ));
+        assert!(matches!(
+            probe_mode(&cache, || panic!("a successful probe is reused")),
+            Ok(Mode::Namespaces)
+        ));
     }
 
     #[test]

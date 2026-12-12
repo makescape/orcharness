@@ -67,10 +67,21 @@ pub(crate) fn grant_error(path: &Path, error: impl std::fmt::Display) -> Sandbox
 
 /// FNV-1a, stable across runs and builds: names derived from it must not change.
 pub(crate) fn fingerprint(text: &str) -> String {
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+    fingerprint_bytes(text.bytes())
+}
+
+fn fingerprint_bytes(bytes: impl Iterator<Item = u8>) -> String {
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3)
     });
     format!("{hash:016x}")
+}
+
+/// Read caps use the exact canonical path, including case and every UTF-16 code
+/// unit. The version separates them from legacy caps already written to DACLs.
+pub(crate) fn read_capability(path: &Path) -> String {
+    let bytes = path.as_os_str().encode_wide().flat_map(u16::to_le_bytes);
+    format!("orcharness.read.v2.{}", fingerprint_bytes(bytes))
 }
 
 pub(crate) fn path_key(path: &Path) -> String {
