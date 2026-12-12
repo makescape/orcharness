@@ -161,8 +161,9 @@ pub const FLAGS: &[FlagSpec] = &[
         stage: Stage::Experimental,
         block: "Engines and accounts",
         summary: "When the model refuses to answer, whatever the refusal category, Claude Code \
-                  retries on another model and keeps it for the session; each switch is \
-                  journaled (claude.refusal). Off, a refusal ends the turn.",
+                  retries on another model and keeps it for the session. Each switch is \
+                  journaled (claude.refusal). If both models refuse, the harness starts a \
+                  fresh session at most twice per turn, then stops. Off, a refusal ends the turn.",
     },
     FlagSpec {
         flag: Flag::WebAccess,
