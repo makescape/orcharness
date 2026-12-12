@@ -74,6 +74,8 @@ pub mod install;
 mod mail;
 pub mod maintenance;
 pub mod mcp;
+#[cfg(all(feature = "orchestration", target_os = "linux"))]
+pub mod mission_checks;
 #[cfg(feature = "orchestration")]
 mod mission_reconciliation;
 pub mod model_catalog;
