@@ -745,7 +745,12 @@ effort?: string,
 /**
  * See `model`.
  */
-fast?: string, };
+fast?: string,
+/**
+ * Optional per-model limits, also accepted by start, resume and send.
+ * Only send controls offered by this engine in `harness_models`.
+ */
+modelContext?: { window?: number | null, autoCompact?: 'auto' | 'off' | { percent: number } | { tokens: number } }, };
 
 /**
  * Per-session coordinator wake permission, off until explicitly enabled.

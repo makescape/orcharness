@@ -458,6 +458,7 @@ fn launch(
         None if agent.runs_on.inherit => inherit(&agent.runs_on.engine),
         None => (
             ModelChoice {
+                model_context: Default::default(),
                 model: agent.runs_on.model.clone(),
                 effort: agent.runs_on.effort.clone(),
                 fast: None,

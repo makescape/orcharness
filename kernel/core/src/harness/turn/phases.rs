@@ -33,8 +33,7 @@ impl Harness {
             &task.id,
             None,
             "task.model_selected",
-            json!({"engine": engine.id(), "model": choice.model,
-                "effort": choice.effort, "fast": choice.fast}),
+            choice.selection(engine.id()),
         )?;
         task.model = choice;
         task.model_selection = ModelSelection::Confirmed;

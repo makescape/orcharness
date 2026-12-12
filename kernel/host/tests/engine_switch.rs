@@ -281,6 +281,7 @@ impl Setup {
                  if [ \"$1\" != --version ] && [ -f '{root}/codex_broken' ]; then\n\
                  echo 'codex broken' >&2; exit 3\n\
                  fi\n\
+                 if [ -f '{root}/report_model' ]; then export FAKE_CONFIGURED_MODEL=gpt-test; fi\n\
                  exec '{python}' '{FAKE_CODEX}' FAKE_VERSION={version} FAKE_TURN=tool \
                  'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' 'FAKE_PLAN_CASE={root}/plan_decisions' \"$@\"\n",
                 python = python.display(),
@@ -857,6 +858,69 @@ fn a_switch_whose_engine_cannot_start_keeps_the_session_on_its_engine() {
     assert_eq!(daemon.kinds("turn.started").len(), 3);
     assert_eq!(daemon.task()["engine"], "codex");
     assert_eq!(setup.codex_threads().len(), 1);
+}
+
+#[test]
+fn a_changed_codex_window_reuses_the_task_and_only_replaces_the_thread_once() {
+    let Some(setup) = Setup::new() else { return };
+    setup.switch("report_model", true);
+    let daemon = first_turn_with(&setup, "codex", "Remember the marker apricot.");
+    daemon.finished(1);
+    let mut next = message("Continue with the larger window.");
+    next["model"] = json!("gpt-test");
+    next["modelContext"] = json!({"window":872000,"autoCompact":{"percent":80}});
+    daemon.call("harness_send", next.clone());
+    daemon.finished(2);
+    next["consigne"] = json!("Same context, different effort.");
+    next["effort"] = json!("high");
+    daemon.call("harness_send", next.clone());
+    daemon.finished(3);
+    assert_eq!(daemon.kinds("turn.started").len(), 3);
+    assert!(daemon.kinds("task.engine_changed").is_empty());
+    assert_eq!(daemon.kinds("engine.codex.context_changed").len(), 1);
+    assert_eq!(
+        daemon.kinds("task.model_selected").last().unwrap()["modelContext"],
+        next["modelContext"]
+    );
+    let threads = setup.codex_threads();
+    assert_eq!(threads.len(), 2);
+    assert!(threads[1].contains("apricot"));
+    let starts: Vec<_> = setup
+        .log("codex.log")
+        .into_iter()
+        .filter(|event| event["received"]["method"] == "thread/start")
+        .collect();
+    assert_eq!(
+        starts[1]["received"]["params"]["config"],
+        json!({
+            "model_context_window":872000,"model_auto_compact_token_limit":662720
+        })
+    );
+    // A replacement that cannot launch never discards the original thread.
+    setup.switch("codex_broken", true);
+    let mut broken = next.clone();
+    broken["modelContext"]["window"] = json!(272000);
+    daemon.call("harness_send", broken);
+    // The failed launch precedes turn.started, so it only sets the idle
+    // task's error. It must not consume a turn number or a prompt.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let task = daemon.task();
+        if task["state"] == "idle" && task["error"].is_string() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no rejected launch on the idle task"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(daemon.kinds("turn.started").len(), 3);
+    next["consigne"] = json!("Keep using the previous thread.");
+    daemon.call("harness_send", next);
+    daemon.finished(4);
+    assert!(daemon.task()["error"].is_null());
+    assert_eq!(setup.codex_threads().len(), 2);
 }
 
 /// The model or effort a switching message names is the new engine's, handed to it before

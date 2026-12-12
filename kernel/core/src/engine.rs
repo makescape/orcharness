@@ -3,7 +3,7 @@
 //! scripted engine so that a full turn runs without a network or an account.
 use crate::image::ToolImage;
 use crate::permissions::PermissionMode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 
@@ -635,9 +635,95 @@ impl ToolResult {
 #[error("engine: {0}")]
 pub struct EngineError(pub String);
 
+/// The selected engine keeps its default policy until the user changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoCompact {
+    /// Use the normal threshold of the component that owns the history.
+    #[default]
+    Auto,
+    /// No proactive compaction. Manual compaction and overflow recovery are separate.
+    Off,
+    /// A percentage of the usable window.
+    Percent(u8),
+    /// An absolute threshold in tokens.
+    Tokens(u64),
+}
+
+impl AutoCompact {
+    /// Resolve a threshold without guessing a window or overflowing the token count.
+    pub fn threshold(self, window: u64, default_percent: u8) -> Option<u64> {
+        let percent = match self {
+            Self::Auto => default_percent,
+            Self::Off => return None,
+            Self::Tokens(count) => return Some(count),
+            Self::Percent(percent) => percent,
+        };
+        (window > 0).then(|| (window.saturating_mul(u64::from(percent)) / 100).max(1))
+    }
+}
+
+/// Overrides belong to the selected model, never a global provider configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelContext {
+    /// Catalog window requested in tokens. None keeps the provider default.
+    pub window: Option<u64>,
+    /// Applied by exactly one owner of the current context.
+    pub auto_compact: AutoCompact,
+}
+
+impl ModelContext {
+    /// An omitted override must leave old clients' choices and journals intact.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reject impossible limits before starting a turn or persisting a selection.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.window.is_some_and(|n| n == 0 || n > i64::MAX as u64)
+            || matches!(self.auto_compact, AutoCompact::Percent(0 | 101..))
+            || matches!(self.auto_compact, AutoCompact::Tokens(n) if n == 0 || n > i64::MAX as u64 || self.window.is_some_and(|max| n > max))
+        {
+            return Err(EngineError(
+                "invalid context window or auto-compaction threshold".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Controls the engine actually exposes on this account's model.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextOptions {
+    /// Selectable nominal sizes. The default alone is not a choice.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub context_windows: Vec<u64>,
+    /// Usable fraction of the nominal window, if the engine reserves space.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_context_window_percent: Option<u8>,
+    /// Who implements automatic compaction for this model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<CompactionControl>,
+}
+
+/// Available controls differ for direct chat, app-server and the Claude SDK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompactionControl {
+    /// The harness reduces the history before the next request.
+    History,
+    /// Codex sets native limits on thread/start.
+    Thread,
+    /// Claude Code handles compaction in the SDK.
+    Sdk,
+}
+
 /// Model and effort of the next turns, as the user picked them. `None` leaves
 /// the engine's own choice.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelChoice {
     /// Explicit model identifier for subsequent turns.
     pub model: Option<String>,
@@ -645,6 +731,18 @@ pub struct ModelChoice {
     pub effort: Option<String>,
     /// `FastTier::id` of the model; `None` is standard speed.
     pub fast: Option<String>,
+    /// Optional per-model window and compaction controls.
+    #[serde(default, skip_serializing_if = "ModelContext::is_default")]
+    pub model_context: ModelContext,
+}
+
+impl ModelChoice {
+    /// Shared by engines that confirm immediately and those that confirm on the wire.
+    pub fn selection(&self, engine: &str) -> Value {
+        let mut selected = json!(self);
+        selected["engine"] = json!(engine);
+        selected
+    }
 }
 
 /// A faster way to run a model, as the engine's catalog declares it.
@@ -669,6 +767,9 @@ pub struct ModelInfo {
     /// Window for this exact model in the engine's catalog, in tokens when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Optional controls, omitted entirely for engines without them.
+    #[serde(flatten)]
+    pub context_options: ContextOptions,
     /// Effort levels, lowest first; empty when the model has none.
     pub efforts: Vec<String>,
     /// Reasoning effort the catalog uses when no override is selected.
@@ -870,6 +971,20 @@ pub trait Engine: Send {
     fn set_request_trace(&mut self, _enabled: bool) {}
     /// Whether the adapter can participate in harness-managed runtime sessions.
     fn supports_runtime(&self) -> bool {
+        false
+    }
+    /// Compact an adapter's own idle in-memory chat without invoking another model.
+    /// None delegates the request to the runtime compactor.
+    fn compact_history(&mut self) -> Result<Option<Value>, EngineError> {
+        Ok(None)
+    }
+
+    /// Auto-compaction policy of the pending turn, before model confirmation.
+    fn auto_compact(&self) -> AutoCompact {
+        AutoCompact::Auto
+    }
+    /// True if applying these thread-scoped limits requires a fresh conversation.
+    fn needs_context_restart(&self, _choice: &ModelChoice) -> bool {
         false
     }
     /// Whether the adapter can continue a persisted native conversation.

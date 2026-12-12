@@ -1,7 +1,9 @@
 //! The model catalog of the account, read without any inference.
 
 use crate::config::{run_bounded, write_private, CodexConfig};
-use orcharness_kernel_core::engine::{FastTier, ModelInfo};
+use orcharness_kernel_core::engine::{
+    AutoCompact, CompactionControl, ContextOptions, EngineError, FastTier, ModelChoice, ModelInfo,
+};
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -35,8 +37,26 @@ fn listed_models(catalog: &Value) -> Vec<ModelInfo> {
             let text = |key: &str| model[key].as_str().map(str::to_owned);
             let levels = model["supported_reasoning_levels"].as_array();
             let efforts = levels.map_or(&[][..], Vec::as_slice).iter();
+            let window = model["context_window"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= i64::MAX as u64);
+            let maximum = model["max_context_window"]
+                .as_u64()
+                .filter(|n| *n <= i64::MAX as u64);
+            let percent = model["effective_context_window_percent"]
+                .as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .map(|n| n as u8);
             Some(ModelInfo {
-                context_window: None,
+                context_options: ContextOptions {
+                    context_windows: match (window, maximum) {
+                        (Some(n), Some(max)) if max > n => vec![n, max],
+                        _ => Vec::new(),
+                    },
+                    effective_context_window_percent: percent,
+                    auto_compact: window.map(|_| CompactionControl::Thread),
+                },
+                context_window: window,
                 modes: vec![
                     PermissionMode::Plan,
                     PermissionMode::Auto,
@@ -58,6 +78,58 @@ fn listed_models(catalog: &Value) -> Vec<ModelInfo> {
 }
 
 impl CodexConfig {
+    /// Validate against the same restricted catalog given to this app-server.
+    /// Reading it never starts the CLI or requests a model list over the network.
+    pub(crate) fn context_config(
+        &self,
+        choice: &ModelChoice,
+        runtime: bool,
+    ) -> Result<Value, EngineError> {
+        let context = choice.model_context;
+        let mut settings = json!({});
+        if runtime {
+            settings["model_auto_compact_token_limit"] = json!(i64::MAX);
+        }
+        if context.is_default() {
+            return Ok(settings);
+        }
+        context.validate()?;
+        let unavailable = || EngineError("context setting unavailable for this Codex model".into());
+        let bytes =
+            std::fs::read(self.codex_home.join(MODEL_CATALOG_FILE)).map_err(|_| unavailable())?;
+        let catalog: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let id = choice.model.as_ref().or(self.model.as_ref());
+        let model = listed_models(&catalog)
+            .into_iter()
+            .find(|m| id.is_none_or(|id| m.id == *id))
+            .ok_or_else(unavailable)?;
+        let mut window = model.context_window.ok_or_else(unavailable)?;
+        if let Some(selected) = context.window {
+            if !model.context_options.context_windows.contains(&selected) {
+                return Err(unavailable());
+            }
+            settings["model_context_window"] = json!(selected);
+            window = selected;
+        }
+        let usable = model
+            .context_options
+            .effective_context_window_percent
+            .map_or(window, |pct| window.saturating_mul(u64::from(pct)) / 100);
+        if !matches!(context.auto_compact, AutoCompact::Auto) {
+            let limit = context
+                .auto_compact
+                .threshold(usable, 70)
+                .ok_or_else(unavailable)?;
+            if limit > usable {
+                return Err(unavailable());
+            }
+            if !runtime {
+                settings["model_auto_compact_token_limit"] = json!(limit);
+            }
+        }
+        Ok(settings)
+    }
+
     /// The models Codex lists to a user, in its order.
     pub fn models(&self) -> std::io::Result<Vec<ModelInfo>> {
         Ok(listed_models(&self.catalog()?))
@@ -178,6 +250,50 @@ mod tests {
         write(CODEX_VERSION);
         std::fs::write(home.join("auth.json"), "{}").unwrap();
         assert!(config.cli_catalog().is_none());
+    }
+
+    #[test]
+    fn context_controls_use_the_account_catalog_and_only_one_compactor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = CodexConfig::isolated(dir.path());
+        std::fs::create_dir_all(&config.codex_home).unwrap();
+        let catalog = json!({"models":[
+            {"slug":"a","display_name":"A","visibility":"list","context_window":272000,
+                "max_context_window":872000,"effective_context_window_percent":95},
+            {"slug":"b","display_name":"B","visibility":"list","context_window":200000}
+        ]});
+        std::fs::write(
+            config.codex_home.join(MODEL_CATALOG_FILE),
+            catalog.to_string(),
+        )
+        .unwrap();
+        let models = listed_models(&catalog);
+        assert_eq!(models[0].context_options.context_windows, [272000, 872000]);
+        assert!(models[1].context_options.context_windows.is_empty());
+        let mut choice = ModelChoice {
+            model: Some("a".into()),
+            ..Default::default()
+        };
+        assert_eq!(config.context_config(&choice, false).unwrap(), json!({}));
+        choice.model_context.window = Some(872000);
+        choice.model_context.auto_compact = AutoCompact::Percent(80);
+        assert_eq!(
+            config.context_config(&choice, false).unwrap(),
+            json!({
+                "model_context_window":872000,"model_auto_compact_token_limit":662720
+            })
+        );
+        assert_eq!(
+            config.context_config(&choice, true).unwrap(),
+            json!({
+                "model_context_window":872000,"model_auto_compact_token_limit":i64::MAX
+            })
+        );
+        choice.model_context.auto_compact = AutoCompact::Tokens(860000);
+        assert!(config.context_config(&choice, false).is_err());
+        choice.model_context.auto_compact = AutoCompact::Auto;
+        choice.model = Some("b".into());
+        assert!(config.context_config(&choice, false).is_err());
     }
 
     #[test]

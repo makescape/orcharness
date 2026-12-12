@@ -75,6 +75,60 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
 }
 
 #[test]
+fn claude_reconfigures_auto_compaction_on_the_same_sdk_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "text") else {
+        return;
+    };
+    let mut choice = ModelChoice::default();
+    choice.model_context.auto_compact = AutoCompact::Off;
+    assert!(engine.set_model(&choice).is_err());
+    engine.config.sdk_bridge = Some(dir.path().join("bridge"));
+    for policy in [
+        AutoCompact::Off,
+        AutoCompact::Tokens(500000),
+        AutoCompact::Auto,
+    ] {
+        choice.model_context.auto_compact = policy;
+        engine.set_model(&choice).unwrap();
+        assert_eq!(engine.auto_compact(), policy);
+    }
+    engine.config.harness_compaction = true;
+    choice.model_context.auto_compact = AutoCompact::Off;
+    engine.set_model(&choice).unwrap();
+    let log = std::fs::read_to_string(dir.path().join("fake.log")).unwrap();
+    let changes: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["received"]["request"].clone())
+        .filter(|r| r["subtype"] == "apply_flag_settings")
+        .collect();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["settings"]["autoCompactEnabled"], false);
+    assert_eq!(changes[1]["settings"]["autoCompactWindow"], 500000);
+    assert_eq!(changes[2]["settings"]["autoCompactWindow"], Value::Null);
+}
+
+#[test]
+fn native_auto_compaction_is_session_only_and_reversible() {
+    let request = compact_settings(AutoCompact::Off).unwrap();
+    assert_eq!(request["subtype"], "apply_flag_settings");
+    for key in [
+        "autoCompactEnabled",
+        "precomputeCompactionEnabled",
+        "idleCompaction",
+    ] {
+        assert_eq!(request["settings"][key], false);
+        assert!(compact_settings(AutoCompact::Auto).unwrap()["settings"][key].is_null());
+    }
+    let limited = compact_settings(AutoCompact::Tokens(500000)).unwrap();
+    assert_eq!(limited["settings"]["autoCompactWindow"], 500000);
+    assert!(limited["settings"]["autoCompactEnabled"].is_null());
+    assert!(compact_settings(AutoCompact::Tokens(99999)).is_err());
+    assert!(compact_settings(AutoCompact::Tokens(1000001)).is_err());
+    assert!(compact_settings(AutoCompact::Percent(70)).is_err());
+}
+
+#[test]
 fn overlapping_claude_tool_calls_both_receive_answers() {
     let dir = tempfile::tempdir().unwrap();
     let Some(mut engine) = scripted(dir.path(), "parallel_tools") else {

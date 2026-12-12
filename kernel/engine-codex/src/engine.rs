@@ -485,8 +485,14 @@ impl CodexEngine {
                 json!(orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS)
             };
         }
-        if self.runtime {
-            params["config"] = json!({"model_auto_compact_token_limit":i64::MAX});
+        let context = self.config.context_config(&self.turn_model, self.runtime)?;
+        if !self.turn_model.model_context.is_default() {
+            if let Some(model) = &self.turn_model.model {
+                params["model"] = json!(model);
+            }
+        }
+        if context != json!({}) {
+            params["config"] = context;
         }
         let result = self
             .server
@@ -1310,7 +1316,25 @@ impl Engine for CodexEngine {
         StoppedUsage { report, complete }
     }
 
+    fn auto_compact(&self) -> orcharness_kernel_core::engine::AutoCompact {
+        self.turn_model.model_context.auto_compact
+    }
+
+    fn needs_context_restart(&self, choice: &ModelChoice) -> bool {
+        self.thread_id.is_some()
+            && (self.turn_model.model_context != choice.model_context
+                || (!choice.model_context.is_default() && self.turn_model.model != choice.model))
+    }
+
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+        if self.needs_context_restart(choice) {
+            return Err(EngineError(
+                "Codex context limits require a new thread with a recap".into(),
+            ));
+        }
+        if *choice != self.turn_model && !choice.model_context.is_default() {
+            self.config.context_config(choice, self.runtime)?;
+        }
         self.turn_model = choice.clone();
         self.check_model_choice = self.web_search.is_none() && *choice != ModelChoice::default();
         Ok(())
@@ -1525,6 +1549,7 @@ impl CodexEngine {
             .as_str()
             .filter(|model| !model.is_empty())?;
         Some(ModelChoice {
+            model_context: self.turn_model.model_context,
             model: Some(model.to_owned()),
             effort: current["reasoningEffort"].as_str().map(str::to_owned),
             // `serviceTier` is an explicit persistent override accepted by

@@ -697,6 +697,17 @@ pub struct Prepare {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub fast: Option<String>,
+    /// Optional per-model limits, also accepted by start, resume and send.
+    /// Only send controls offered by this engine in `harness_models`.
+    #[serde(default)]
+    #[cfg_attr(
+        test,
+        ts(
+            optional,
+            type = "{ window?: number | null, autoCompact?: 'auto' | 'off' | { percent: number } | { tokens: number } }"
+        )
+    )]
+    pub model_context: Option<serde_json::Value>,
 }
 
 /// Per-session coordinator wake permission, off until explicitly enabled.

@@ -6,7 +6,7 @@ use super::{
 use crate::accounts::grok as accounts;
 use crate::engines::AccountId;
 use crate::model_catalog::openrouter::Model;
-use orcharness_kernel_core::engine::{Engine, ModelInfo};
+use orcharness_kernel_core::engine::{CompactionControl, ContextOptions, Engine, ModelInfo};
 use orcharness_kernel_core::engine_env::SecretValue;
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::Value;
@@ -87,22 +87,30 @@ impl Subscription {
 
 fn models(identity: &EngineIdentity, data: &Path) -> Result<Vec<ModelInfo>, String> {
     Subscription::select(identity, data)?;
-    let windows = accounts::model_windows();
+    let mut options = accounts::model_options();
     Ok(IDS
         .iter()
-        .map(|&id| ModelInfo {
-            id: id.into(),
-            name: id.into(),
-            description: "Grok subscription".into(),
-            context_window: windows.get(id).copied(),
-            efforts: Vec::new(),
-            default_effort: None,
-            fast: None,
-            modes: vec![
-                PermissionMode::Plan,
-                PermissionMode::Auto,
-                PermissionMode::Full,
-            ],
+        .map(|&id| {
+            let entry = options.remove(id).unwrap_or_default();
+            ModelInfo {
+                context_options: ContextOptions {
+                    context_windows: entry.windows,
+                    auto_compact: (entry.window > 0).then_some(CompactionControl::History),
+                    ..Default::default()
+                },
+                id: id.into(),
+                name: id.into(),
+                description: "Grok subscription".into(),
+                context_window: (entry.window > 0).then_some(entry.window),
+                efforts: entry.efforts,
+                default_effort: entry.default_effort,
+                fast: None,
+                modes: vec![
+                    PermissionMode::Plan,
+                    PermissionMode::Auto,
+                    PermissionMode::Full,
+                ],
+            }
         })
         .collect())
 }
@@ -117,25 +125,28 @@ fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
         omit_unknown_output: true,
         cache_hints: false,
     };
-    let windows = accounts::model_windows();
+    let options = accounts::model_options();
     let models = IDS
         .iter()
         .map(|&id| Model {
             id: id.into(),
             name: id.into(),
-            context: windows.get(id).copied().unwrap_or_default(),
+            context: options.get(id).map_or(0, |entry| entry.window),
             output: 0,
             images: false,
         })
         .collect();
-    Ok(Box::new(direct::Direct::new(
-        service,
-        transport::Authorization::Grok(subscription),
-        models,
-        at.capabilities,
-        at.rules.as_deref(),
-        at.notes.as_deref(),
-    )?))
+    Ok(Box::new(
+        direct::Direct::new(
+            service,
+            transport::Authorization::Grok(subscription),
+            models,
+            at.capabilities,
+            at.rules.as_deref(),
+            at.notes.as_deref(),
+        )?
+        .with_grok_options(options),
+    ))
 }
 
 /// The public CLI proxy headers documented by xAI and used in Hermes'

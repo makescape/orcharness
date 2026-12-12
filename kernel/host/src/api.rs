@@ -248,6 +248,7 @@ pub(crate) fn model_choice(
     let names = [&model, &effort, &fast];
     let chosen = names.into_iter().any(Option::is_some);
     Ok(chosen.then_some(ModelChoice {
+        model_context: Default::default(),
         model,
         effort,
         fast,

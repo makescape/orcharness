@@ -16,7 +16,7 @@ use orcharness_kernel_core::engine_env::SecretValue;
 use orcharness_kernel_core::image::ToolImage;
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 /// The provider a [`Direct`] engine speaks to: where, under which engine id (its events
@@ -60,6 +60,8 @@ pub struct Direct {
     key: Authorization,
     models: Vec<Model>,
     selected: usize,
+    grok_options: BTreeMap<String, crate::accounts::grok::ModelOptions>,
+    choice: ModelChoice,
     capabilities: Capabilities,
     history: Vec<Value>,
     /// Length of the shared prefix with the preceding request trace.
@@ -125,6 +127,8 @@ impl Direct {
             key: key.into(),
             models,
             selected: 0,
+            grok_options: BTreeMap::new(),
+            choice: ModelChoice::default(),
             capabilities,
             traced_messages: None,
             turn_start: 1,
@@ -148,6 +152,21 @@ impl Direct {
             mode: PermissionMode::Auto,
             session: session_id()?,
         })
+    }
+
+    pub(super) fn with_grok_options(
+        mut self,
+        options: BTreeMap<String, crate::accounts::grok::ModelOptions>,
+    ) -> Self {
+        self.grok_options = options;
+        self
+    }
+
+    fn window(&self) -> u64 {
+        self.choice
+            .model_context
+            .window
+            .unwrap_or(self.models[self.selected].context)
     }
 
     fn begin_request(
@@ -194,6 +213,52 @@ impl Direct {
             self.traced_messages = Some(self.history.len());
         }
         Ok(())
+    }
+
+    /// Between turns only. Keep the system prefix, the user requests and the
+    /// final answers in their own roles. Omit whole tool exchanges, never one
+    /// side of a call. The journal and the accounting totals remain intact.
+    fn compact_completed(&mut self, reason: &str) -> Option<Value> {
+        const EXCERPT: usize = 4096;
+        const MAX_MESSAGES: usize = 32;
+        let before = self.history.len();
+        let mut shortened = 0;
+        let mut kept = VecDeque::new();
+        for message in self.history.iter().skip(1).rev() {
+            if !matches!(message["role"].as_str(), Some("assistant" | "user"))
+                || !message["tool_calls"].is_null()
+            {
+                continue;
+            }
+            let Some(text) = message["content"].as_str() else {
+                continue;
+            };
+            let mut item = message.clone();
+            if text.len() > EXCERPT + 64 {
+                let head = text.floor_char_boundary(EXCERPT / 2);
+                let tail = text.ceil_char_boundary(text.len() - EXCERPT / 2);
+                item["content"] = json!(format!(
+                    "{}\n[... earlier content omitted ...]\n{}",
+                    &text[..head],
+                    &text[tail..]
+                ));
+                shortened += 1;
+            }
+            kept.push_front(item);
+            if kept.len() >= MAX_MESSAGES && message["role"] == "user" {
+                break;
+            }
+        }
+        let dropped = before - 1 - kept.len();
+        if kept.is_empty() || (dropped == 0 && shortened == 0) {
+            return None;
+        }
+        self.history.truncate(1);
+        self.history.extend(kept);
+        self.turn_start = self.history.len();
+        self.traced_messages = self.traced_messages.map(|n| n.min(1));
+        self.request_usage = TokenUsage::default();
+        Some(json!({"reason":reason, "droppedMessages":dropped,"shortenedMessages":shortened}))
     }
 
     fn recover_context(&mut self, error: &str) -> Result<EngineStep, EngineError> {
@@ -255,6 +320,9 @@ impl Direct {
         let model = &self.models[self.selected];
         let mut body = json!({"model":model.id,"messages":self.history,"tools":self.tools,"tool_choice":"auto","parallel_tool_calls":false,
             "stream":true,"stream_options":{"include_usage":true}});
+        if let Some(effort) = &self.choice.effort {
+            body["reasoning_effort"] = json!(effort);
+        }
         // A declarative model without an output limit leaves it to its endpoint;
         // OpenRouter's body stays the one it always sent.
         if model.output > 0 || !self.service.omit_unknown_output {
@@ -291,8 +359,8 @@ impl Direct {
             "cachedInputTokens": delta.cache_read,
             "cacheWriteTokens": delta.cache_write + delta.cache_write_long,
         });
-        if model.context > 0 {
-            report["contextWindow"] = json!(model.context);
+        if self.window() > 0 {
+            report["contextWindow"] = json!(self.window());
         }
         // A provider can update the same request several times. Preserve the accounting
         // delta above, but show the entire latest request in the context meter.
@@ -484,12 +552,13 @@ impl Engine for Direct {
         if self.active {
             return Err(EngineError("the model cannot change during a turn".into()));
         }
-        if choice.effort.is_some() || choice.fast.is_some() {
+        let grok = self.service.id == "grok";
+        if choice.fast.is_some() || (!grok && choice.effort.is_some()) {
             return Err(EngineError(
                 "effort and fast mode not offered by this provider".into(),
             ));
         }
-        self.selected = match choice.model.as_deref().filter(|id| *id != "default") {
+        let selected = match choice.model.as_deref().filter(|id| *id != "default") {
             Some(id) => self
                 .models
                 .iter()
@@ -505,7 +574,48 @@ impl Engine for Direct {
                 })?,
             None => 0,
         };
+        let model = &self.models[selected];
+        let options = self.grok_options.get(&model.id);
+        if choice
+            .effort
+            .as_ref()
+            .is_some_and(|effort| !options.is_some_and(|o| o.efforts.contains(effort)))
+        {
+            return Err(EngineError(
+                "reasoning effort unavailable for this Grok model".into(),
+            ));
+        }
+        let context = choice.model_context;
+        context.validate()?;
+        if !context.is_default()
+            && (!grok
+                || options.is_none()
+                || context
+                    .window
+                    .is_some_and(|window| !options.is_some_and(|o| o.windows.contains(&window)))
+                || matches!(context.auto_compact, orcharness_kernel_core::engine::AutoCompact::Tokens(n)
+                if n > context.window.unwrap_or(model.context)))
+        {
+            return Err(EngineError(
+                "context setting unavailable for this model".into(),
+            ));
+        }
+        self.selected = selected;
+        self.choice = choice.clone();
         Ok(())
+    }
+    fn compact_history(&mut self) -> Result<Option<Value>, EngineError> {
+        if self.service.id != "grok" {
+            return Ok(None);
+        }
+        if self.active || self.failed.is_some() {
+            return Err(EngineError(
+                "compaction needs an idle Grok conversation".into(),
+            ));
+        }
+        self.compact_completed("manual")
+            .map(Some)
+            .ok_or_else(|| EngineError("no completed Grok history to reduce".into()))
     }
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.mode = mode;
@@ -516,6 +626,21 @@ impl Engine for Direct {
             return Err(EngineError(
                 "API session interrupted: reopen the session to resume from its journal".into(),
             ));
+        }
+        if self.service.id == "grok"
+            && self
+                .choice
+                .model_context
+                .auto_compact
+                .threshold(self.window(), 70)
+                .is_some_and(|limit| self.request_usage.total() >= limit)
+        {
+            if let Some(payload) = self.compact_completed("threshold") {
+                self.ready.push_back(EngineStep::Event {
+                    kind: "grok.context_compacted".into(),
+                    payload,
+                });
+            }
         }
         self.usage = TokenUsage::default();
         self.prompt_accepted = false;
@@ -550,7 +675,7 @@ impl Engine for Direct {
     fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
         self.reported_model.clone().map(|model| ModelChoice {
             model: Some(model),
-            ..ModelChoice::default()
+            ..self.choice.clone()
         })
     }
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
@@ -1400,6 +1525,116 @@ mod tests {
             json!({"totalTokens":1005,"inputTokens":1000,"cachedInputTokens":900,"cacheWriteTokens":90,
                 "model":"openrouter/maker/model", "contextWindow":131072})
         );
+    }
+
+    fn grok_engine() -> Direct {
+        let mut engine = engine();
+        engine.service.id = "grok";
+        engine.service.prefix = "";
+        engine.models[0].id = "grok-4.7".into();
+        engine.models[0].context = 256000;
+        engine.with_grok_options(BTreeMap::from([(
+            "grok-4.7".into(),
+            crate::accounts::grok::ModelOptions {
+                window: 256000,
+                windows: vec![256000, 500000],
+                efforts: vec!["low".into(), "high".into()],
+                default_effort: Some("high".into()),
+            },
+        )]))
+    }
+
+    #[test]
+    fn grok_effort_reaches_the_request_and_the_window_follows_the_selection() {
+        let mut engine = grok_engine();
+        let (target, fixture) = Target::fixture(
+            "Grok fixture",
+            vec![sse(json!({
+                "model":"grok-4.7","choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":4750,"completion_tokens":12}
+            }))],
+        );
+        engine.service.target = target;
+        let mut choice = ModelChoice {
+            model: Some("grok-4.7".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        choice.model_context.window = Some(500000);
+        engine.set_model(&choice).unwrap();
+        let mut wrong = choice.clone();
+        wrong.effort = Some("xhigh".into());
+        assert!(engine.set_model(&wrong).is_err());
+        wrong.effort = None;
+        wrong.model_context.window = Some(300000);
+        assert!(engine.set_model(&wrong).is_err());
+        engine.start_turn("Which effort?").unwrap();
+        let mut window = None;
+        loop {
+            match engine.next(None).unwrap() {
+                EngineStep::Event { kind, payload } if kind == "grok.usage" => {
+                    window = payload["usage"]["contextWindow"].as_u64()
+                }
+                EngineStep::Done => break,
+                _ => {}
+            }
+        }
+        let fixture = fixture.lock().unwrap();
+        assert_eq!(fixture.requests.len(), 1);
+        let body: Value = serde_json::from_slice(&fixture.requests[0]).unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(window, Some(500000));
+        assert_eq!(engine.confirmed_model_for_turn().as_ref(), Some(&choice));
+        engine.set_model(&ModelChoice::default()).unwrap();
+        assert!(engine.request_body().get("reasoning_effort").is_none());
+        assert_eq!(engine.window(), 256000);
+    }
+
+    #[test]
+    fn grok_compacts_at_the_selected_threshold_or_on_demand_without_replaying_tools() {
+        use orcharness_kernel_core::engine::AutoCompact;
+        for (policy, used, expected) in [
+            (AutoCompact::Auto, 179199, false),
+            (AutoCompact::Auto, 179200, true),
+            (AutoCompact::Percent(80), 204800, true),
+            (AutoCompact::Tokens(180000), 180000, true),
+            (AutoCompact::Off, 255999, false),
+        ] {
+            let mut engine = grok_engine();
+            engine.choice.model_context.auto_compact = policy;
+            let system = engine.history[0].clone();
+            engine.history.extend([
+                json!({"role":"user","content":"read once"}),
+                json!({"role":"assistant","tool_calls":[{"id":"one"}]}),
+                json!({"role":"tool","tool_call_id":"one","content":"large".repeat(3000)}),
+                json!({"role":"assistant","content":"completed"}),
+            ]);
+            engine.request_usage.input = used;
+            engine.start_turn("now").unwrap();
+            assert_eq!(engine.history[0], system);
+            assert_eq!(engine.history[1]["content"], "read once");
+            assert_eq!(
+                engine.history[engine.turn_start - 1]["content"],
+                "completed"
+            );
+            assert!(engine.history[engine.turn_start]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("now"));
+            assert_eq!(engine.turn_start, if expected { 3 } else { 5 });
+            assert_eq!(
+                matches!(engine.ready.front(), Some(EngineStep::Event{kind,..}) if kind=="grok.context_compacted"),
+                expected
+            );
+            assert!(engine.compact_history().is_err());
+            if policy == AutoCompact::Off {
+                engine.history.truncate(engine.turn_start);
+                engine.active = false;
+                let report = engine.compact_history().unwrap().unwrap();
+                assert_eq!(report["droppedMessages"], 2);
+                assert_eq!(engine.history.len(), 3);
+            }
+        }
     }
 
     #[test]

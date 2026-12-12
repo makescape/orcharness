@@ -11,13 +11,17 @@ use std::time::{Duration, Instant};
 #[test]
 fn grok_windows_use_only_matching_model_defaults_from_the_private_catalog() {
     let home = tempfile::tempdir().unwrap();
-    assert!(cached_windows(home.path()).is_none());
+    assert!(cached_options(home.path()).is_none());
     let dir = home.path().join(".grok");
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("models_cache.json");
     let doc = json!({"models":{
         "grok-4.7-build-fast":{"info":{"id":"grok-4.7-build-fast",
-            "context_window":256000, "context_windows":[256000,500000]}, "ignored":"fixture"},
+            "context_window":256000, "context_windows":[500000,0,256000,500000],
+            "supports_reasoning_effort":true,
+            "reasoning_efforts":[{"value":"xhigh"},{"value":"high","default":true},
+               {"value":"low"},{"value":"low"},{"value":"private-field"},{"value":"medium"}]},
+            "ignored":"fixture"},
         "grok-4.7":{"info":{"id":"grok-4.7", "context_window":500000}},
         "other":{"info":{"id":"wrong", "context_window":128000}},
         "zero":{"info":{"id":"zero", "context_window":0}},
@@ -31,12 +35,18 @@ fn grok_windows_use_only_matching_model_defaults_from_the_private_catalog() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let windows = cached_windows(home.path()).unwrap();
-    assert_eq!(windows.len(), 2);
-    assert_eq!(windows["grok-4.7-build-fast"], 256000);
-    assert_eq!(windows["grok-4.7"], 500000);
+    let models = cached_options(home.path()).unwrap();
+    assert_eq!(models.len(), 2);
+    let fast = &models["grok-4.7-build-fast"];
+    assert_eq!(fast.window, 256000);
+    assert_eq!(fast.windows, [256000, 500000]);
+    assert_eq!(fast.efforts, ["low", "medium", "high", "xhigh"]);
+    assert_eq!(fast.default_effort.as_deref(), Some("high"));
+    assert_eq!(models["grok-4.7"].window, 500000);
+    assert!(models["grok-4.7"].windows.is_empty());
+    assert!(models["grok-4.7"].efforts.is_empty());
     std::fs::write(&path, b"{").unwrap();
-    assert!(cached_windows(home.path()).is_none());
+    assert!(cached_options(home.path()).is_none());
 }
 
 const ACCESS: &str = "fixture.access.first";

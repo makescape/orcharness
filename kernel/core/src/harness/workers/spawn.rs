@@ -517,6 +517,7 @@ outside the isolated kernel of this session, so no worker of it starts from here
         None if agent.runs_on.inherit => inherit(task, &agent.runs_on.engine, source),
         None => (
             ModelChoice {
+                model_context: Default::default(),
                 model: agent.runs_on.model.clone(),
                 effort: agent.runs_on.effort.clone(),
                 fast: None,

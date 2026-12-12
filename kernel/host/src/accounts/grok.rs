@@ -159,15 +159,31 @@ fn managed_access(
     }
 }
 
-/// The CLI's model list can contain private fields. Read only the pinned model's
-/// metadata and never expose the document or a deserialization error.
-pub(crate) fn model_windows() -> std::collections::BTreeMap<String, u64> {
+/// Only public choices from a matching model entry, never arbitrary catalog strings.
+#[derive(Debug, Default)]
+pub(crate) struct ModelOptions {
+    pub window: u64,
+    pub windows: Vec<u64>,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+/// Read only model metadata. Never expose the private document or a parse error.
+pub(crate) fn model_options() -> std::collections::BTreeMap<String, ModelOptions> {
     orcharness_kernel_platform::home_dir()
-        .and_then(|home| cached_windows(&home))
+        .and_then(|home| cached_options(&home))
         .unwrap_or_default()
 }
 
-fn cached_windows(home: &Path) -> Option<std::collections::BTreeMap<String, u64>> {
+/// Old usage events may be annotated only with their exact model's default.
+pub(crate) fn model_windows() -> std::collections::BTreeMap<String, u64> {
+    model_options()
+        .into_iter()
+        .map(|(id, entry)| (id, entry.window))
+        .collect()
+}
+
+fn cached_options(home: &Path) -> Option<std::collections::BTreeMap<String, ModelOptions>> {
     use serde::Deserialize;
     use serde_json::value::RawValue;
     use std::collections::BTreeMap;
@@ -188,6 +204,17 @@ fn cached_windows(home: &Path) -> Option<std::collections::BTreeMap<String, u64>
         context_window: u64,
         #[serde(default)]
         context_windows: Vec<u64>,
+        #[serde(default)]
+        supports_reasoning_effort: bool,
+        reasoning_effort: Option<&'a str>,
+        #[serde(default, borrow)]
+        reasoning_efforts: Vec<Effort<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Effort<'a> {
+        value: &'a str,
+        #[serde(default)]
+        default: bool,
     }
     let dir = home.join(".grok");
     if !storage::directory(&dir, false).ok()? {
@@ -202,12 +229,51 @@ fn cached_windows(home: &Path) -> Option<std::collections::BTreeMap<String, u64>
             .filter_map(|(id, raw)| {
                 let entry: Entry<'_> = serde_json::from_str(raw.get()).ok()?;
                 let info = entry.info;
-                // Alternative sizes are capabilities, not the active selection.
-                (id == info.id
-                    && info.context_window > 0
-                    && (info.context_windows.is_empty()
-                        || info.context_windows.contains(&info.context_window)))
-                .then(|| (id.to_owned(), info.context_window))
+                let mut windows = info.context_windows;
+                let window = info.context_window;
+                if id != info.id
+                    || window == 0
+                    || window > i64::MAX as u64
+                    || (!windows.is_empty() && !windows.contains(&window))
+                {
+                    return None;
+                }
+                windows.retain(|n| *n > 0 && *n <= i64::MAX as u64);
+                windows.sort_unstable();
+                windows.dedup();
+                if windows.len() < 2 {
+                    windows.clear();
+                }
+                let efforts: Vec<_> = ["low", "medium", "high", "xhigh"]
+                    .into_iter()
+                    .filter(|value| {
+                        info.supports_reasoning_effort
+                            && info
+                                .reasoning_efforts
+                                .iter()
+                                .any(|entry| entry.value == *value)
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                let default_effort = info
+                    .reasoning_effort
+                    .or_else(|| {
+                        info.reasoning_efforts
+                            .iter()
+                            .find(|e| e.default)
+                            .map(|e| e.value)
+                    })
+                    .filter(|default| efforts.iter().any(|effort| effort == default))
+                    .map(str::to_owned);
+                Some((
+                    id.to_owned(),
+                    ModelOptions {
+                        window,
+                        windows,
+                        efforts,
+                        default_effort,
+                    },
+                ))
             })
             .collect(),
     )

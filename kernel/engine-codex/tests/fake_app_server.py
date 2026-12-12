@@ -452,7 +452,9 @@ def debug_models():
         sys.stderr.write("catalog unavailable\n")
         raise SystemExit(1)
     print(json.dumps({"models": [
-        {"slug": "gpt-test", "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh"},
+        {"slug": "gpt-test", "display_name": "Test", "visibility": "list",
+         "context_window": 272000, "max_context_window": 872000, "effective_context_window_percent": 95,
+         "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh"},
         {"slug": "gpt-mini", "multi_agent_version": "v1"},
     ]}))
 

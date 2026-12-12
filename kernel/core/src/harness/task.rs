@@ -843,6 +843,7 @@ impl Task {
     pub(super) fn inherited_model(&self, engine: &str, home: &str) -> crate::engine::ModelChoice {
         match engine == home {
             true => crate::engine::ModelChoice {
+                model_context: self.model.model_context,
                 model: self.model.model.clone(),
                 effort: self.model.effort.clone(),
                 fast: None,
