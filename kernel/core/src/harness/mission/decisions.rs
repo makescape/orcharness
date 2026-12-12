@@ -309,6 +309,13 @@ impl Harness {
         if run.decisions.observe(topics, at_ms) {
             self.persist_mission_run(task_id, run)?;
         }
+        if run.coordinator_closed {
+            if !run.decisions.pending.is_empty() {
+                run.decisions.notify_operator(run.decisions.pending.len());
+                self.persist_mission_run(task_id, run)?;
+            }
+            return self.stop_mission_decision(task_id, run, backend, true);
+        }
         if run.decisions.in_flight() {
             return self.poll_mission_decision(task_id, plan, run, backend, at_ms);
         }

@@ -1557,6 +1557,8 @@ fn start_bound_task(
 
 #[path = "admission_tests.rs"]
 mod admission_tests;
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 #[test]
 fn the_coordinator_uses_the_same_ledger_before_the_engine_starts() {

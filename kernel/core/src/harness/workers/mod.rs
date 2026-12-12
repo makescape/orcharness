@@ -209,6 +209,11 @@ impl Harness {
         let mut stopped = Vec::new();
         let mut journal_error = None;
         for worker in self.workers_of(coordinator)? {
+            // A mission attempt is retired only through its own stop proof.
+            #[cfg(feature = "orchestration")]
+            if self.is_mission_worker(&worker.task)? {
+                continue;
+            }
             if !matches!(
                 source.state(&worker.task),
                 WorkerState::Working | WorkerState::Idle

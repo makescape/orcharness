@@ -23,6 +23,8 @@ impl Harness {
     /// failed halfway can be asked again, and asking twice changes nothing.
     pub fn delete_task(&self, task_id: &str) -> Result<(), HarnessError> {
         git::validate_task_id(task_id)?;
+        #[cfg(feature = "orchestration")]
+        self.guard_mission_deletion(task_id)?;
         let initial = self.journal.task_events(task_id)?;
         let original = initial.iter().find(|event| event.kind == "task.created");
         // A concurrent application in another host uses this same project lock.

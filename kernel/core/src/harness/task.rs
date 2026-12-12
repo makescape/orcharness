@@ -1902,6 +1902,8 @@ impl Harness {
 
     /// Stops jobs and the kernel, saves eligible state, and records the task as closed.
     pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
+        #[cfg(feature = "orchestration")]
+        let paused = self.pause_mission_on_close(&task.id);
         let jobs = self.stop_rlm_jobs(&mut task);
         self.save_kernel_state(&mut task);
         task.kernel.shutdown();
@@ -1915,6 +1917,8 @@ impl Harness {
         // Its engine is gone: a transcript holding a secret must not outlive the session.
         let forgotten = self.forget_barred_sessions(&task.id);
         self.forget_secrets(&task.id);
+        #[cfg(feature = "orchestration")]
+        paused?;
         jobs.and(closed.map(drop)).and(forgotten)
     }
 }

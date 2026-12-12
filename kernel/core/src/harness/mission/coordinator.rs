@@ -24,6 +24,43 @@ pub struct MissionCoordinatorTurn {
 }
 
 impl Harness {
+    /// Pause a running mission when the operator closes its coordinator.
+    /// An interruption of just the turn never comes through this path.
+    pub fn pause_mission_on_close(&self, task_id: &str) -> Result<(), HarnessError> {
+        if !self.missions_enabled()
+            || self.journal.is_ephemeral(task_id)
+            || self
+                .journal
+                .task_kinds(&[task_id], &["mission.revision_proposed"])?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        let lock = plan::run::coordinator_lock(task_id);
+        let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _file = plan::run::coordinator_file_lock(&self.config.data_dir, task_id)
+            .map_err(HarnessError::Plan)?;
+        let view = project(&self.mission_events(task_id)?);
+        let Some(execution) = view.get("execution") else {
+            return Ok(());
+        };
+        let mut run: Run = serde_json::from_value(execution.clone())
+            .map_err(|error| HarnessError::Plan(error.to_string()))?;
+        if run.coordinator_closed
+            || !matches!(
+                run.state.as_str(),
+                "running" | "paused" | "held" | "verified"
+            )
+        {
+            return Ok(());
+        }
+        if run.state == "running" {
+            run.change_state("paused")?;
+        }
+        run.coordinator_closed = true;
+        self.persist_mission_run(task_id, &mut run)
+    }
+
     pub(in super::super) fn begin_mission_coordinator(
         &self,
         task_id: &str,

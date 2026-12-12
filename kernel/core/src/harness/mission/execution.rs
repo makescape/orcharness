@@ -476,6 +476,8 @@ pub(super) struct Run {
     #[serde(default)]
     pub(super) coordinator_hold: Option<String>,
     #[serde(default)]
+    pub(super) coordinator_closed: bool,
+    #[serde(default)]
     pub(super) certification_reason: Option<String>,
     integrated: BTreeMap<String, MissionCandidate>,
     verified_evidence: Option<String>,
@@ -520,6 +522,7 @@ impl Run {
             ledger: Ledger::new(policy),
             coordinator: None,
             coordinator_hold: None,
+            coordinator_closed: false,
             certification_reason: None,
             integrated: BTreeMap::new(),
             verified_evidence: None,
@@ -1223,7 +1226,13 @@ impl Harness {
             let definition = trial.definition.clone().unwrap_or_else(|| (*task).clone());
             let stopped =
                 self.observe_mission_activity(coordinator, run, backend, index, now_ms())?;
-            if !stopped && run.state == "running" {
+            // A pause admits no turns, including reviews. It still consumes a
+            // completed report, proves the stop and freezes the worker's result.
+            let finishing = matches!(
+                run.trials[index].phase,
+                Phase::Launched | Phase::Reported { .. } | Phase::Stopped { .. }
+            );
+            if !stopped && (run.state == "running" || (run.state == "paused" && finishing)) {
                 if matches!(run.trials[index].phase, Phase::Frozen { .. }) {
                     self.verify_frozen_mission_trial(
                         coordinator,
@@ -1487,7 +1496,9 @@ impl Harness {
                         trial.phase = Phase::Continuation {
                             request: MissionContinuation::ResumeProvider { id },
                         };
-                        run.change_state("paused")?;
+                        if run.state != "paused" {
+                            run.change_state("paused")?;
+                        }
                     }
                     MissionReport::Failed { reason } => {
                         trial.counted = true;

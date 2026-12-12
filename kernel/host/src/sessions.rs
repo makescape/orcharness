@@ -1532,6 +1532,14 @@ impl HarnessHost {
         if ready.harness.journal().is_ephemeral(task_id) {
             return self.close_ephemeral(task_id);
         }
+        #[cfg(feature = "orchestration")]
+        if ready.harness.missions_enabled() {
+            self.with_session(task_id, |_| ())?;
+            ready
+                .harness
+                .pause_mission_on_close(task_id)
+                .map_err(|e| e.to_string())?;
+        }
         let closed = self.with_session(task_id, |s| {
             s.interrupt();
             s.close();
@@ -1573,6 +1581,11 @@ impl HarnessHost {
         if ready.harness.journal().is_ephemeral(task_id) {
             return self.close_ephemeral(task_id);
         }
+        #[cfg(feature = "orchestration")]
+        ready
+            .harness
+            .guard_mission_deletion(task_id)
+            .map_err(|e| e.to_string())?;
         // Prepared and not used yet: its engine may still be starting, which its own
         // removal waits for. Claimed meanwhile, it is left to the deletion below.
         if ready.prepared.hides(task_id) {

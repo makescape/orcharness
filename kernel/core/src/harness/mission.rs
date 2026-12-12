@@ -534,6 +534,18 @@ impl Harness {
         Ok(self.mission_worker_owner(task_id)?.is_some())
     }
 
+    /// The coordinator journal owns worker stop receipts and outstanding
+    /// reservations. A normal task deletion must not erase those obligations.
+    pub fn guard_mission_deletion(&self, task_id: &str) -> Result<(), HarnessError> {
+        self.guard_mission_worker_mutation(task_id, false)?;
+        if self.mission_open(task_id)? {
+            return Err(HarnessError::Plan(
+                "end the mission and reconcile all worker stops and reservations before deleting its coordinator".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reject ordinary mutation of a mission worktree until its owner is final
     /// and the exact attempt has a durable proof that its scope was sealed.
     /// New operator sessions cannot claim the mission worker identifier space.
@@ -1035,6 +1047,7 @@ impl Harness {
                     .map_err(HarnessError::Plan)?;
                 run.check_deadline(now_ms())?;
                 run.certification_reason = None;
+                run.coordinator_closed = false;
                 run.change_state("running")?;
                 next = Some(run);
                 ("running", None)
@@ -1391,8 +1404,13 @@ impl Harness {
                 } else {
                     self.reconcile_mission_revision(task_id, &mut run, backend.as_ref())?;
                 }
-            } else if view["state"] == "executor_unavailable" && run.unreconciled_work() {
-                self.stop_mission_run(task_id, &mut run, backend.as_ref(), "executor_unavailable")?;
+            } else if matches!(
+                run.state.as_str(),
+                "executor_unavailable" | "unattended_failed" | "authority_changed" | "deadline"
+            ) && run.unreconciled_work()
+            {
+                let state = run.state.clone();
+                self.stop_mission_run(task_id, &mut run, backend.as_ref(), &state)?;
             } else if (run.state == "running" || run.unreconciled_work())
                 && self
                     .mission_authority_current(task_id, &events, &view["plan"])?
