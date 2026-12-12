@@ -27,8 +27,42 @@ pub struct Status {
     /// The organization of the subscription (`orgName`, else `orgId`): one address
     /// can belong to a personal plan and to a team.
     pub organization: Option<String>,
+    /// Stable account identifier when the CLI provides it.
+    pub account_id: Option<String>,
+    /// Stable organization identifier when the CLI provides it.
+    pub organization_id: Option<String>,
     /// Configuration directory reported by Claude Code, if present.
     pub config_dir: Option<String>,
+}
+
+impl Status {
+    /// A local binding for the CLI subscription, without recording its address or organization.
+    pub(crate) fn session_identity(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        if !self.logged_in {
+            return None;
+        }
+        let email = self
+            .email
+            .as_deref()
+            .map(|email| email.trim().to_lowercase());
+        let identity = self
+            .account_id
+            .as_deref()
+            .or(email.as_deref())
+            .filter(|id| !id.is_empty())?;
+        let organization = self
+            .organization_id
+            .as_deref()
+            .or(self.organization.as_deref());
+        let account =
+            serde_json::json!([identity, organization, self.subscription, self.auth_method]);
+        Some(format!(
+            "{:x}",
+            Sha256::digest(account.to_string().as_bytes())
+        ))
+    }
 }
 
 /// `claude --version`; `AuthError::Spawn` when Claude Code is not there.
@@ -98,6 +132,9 @@ pub fn parse_status(value: &Value) -> Status {
                 &["orgName", "organizationName", "orgId", "organizationId"],
             )
         }),
+        account_id: text(account, &["accountUuid", "accountId"]),
+        organization_id: text(account, &["orgId", "organizationId"])
+            .or_else(|| text(value, &["orgId", "organizationId"])),
         config_dir: text(value, &["configDirectory"]),
     }
 }

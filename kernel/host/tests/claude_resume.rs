@@ -68,7 +68,15 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(setup: &Setup) -> Self {
-        let mut child = Command::new(ORCHARNESS_KERNELD)
+        Self::start_with_home(setup, None)
+    }
+
+    fn start_with_home(setup: &Setup, home: Option<&Path>) -> Self {
+        let mut command = Command::new(ORCHARNESS_KERNELD);
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        let mut child = command
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(&setup.data)
@@ -1050,4 +1058,179 @@ fn plan_task_with_an_admitted_message(setup: &Setup) -> String {
     }
     drop(first);
     plan
+}
+
+#[cfg(target_os = "linux")]
+mod borrowed_cli {
+    use super::*;
+    use std::fs;
+
+    const FIRST: &str = "fixture-initial-credential";
+    const SECOND: &str = "fixture-renewed-credential";
+    const REFRESH: &str = "fixture-private-refresh";
+    const ORIGINAL: &str = "fixture-original@example.test";
+
+    fn credentials(token: &str, expires_in: u128) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        json!({"claudeAiOauth":{
+            "accessToken": token, "refreshToken": REFRESH, "expiresAt": (now + expires_in) as u64,
+            "subscriptionType": "max",
+        }})
+        .to_string()
+    }
+
+    fn configure(setup: &Setup) -> PathBuf {
+        write_file(&setup.data, Flag::EngineSandbox, Some(true)).unwrap();
+        let python = orcharness_kernel_python::find_python().unwrap();
+        let owned = setup.data.join("claude-cli");
+        fs::create_dir_all(&owned).unwrap();
+        // The script itself is the only program grant. Keep the stream peer in it.
+        let peer =
+            include_str!("../../engine-claude/tests/fake_claude.py").replace('\'', "'\"'\"'");
+        let home = setup.dir.path().join("isolated-user");
+        let account = home.join(".claude");
+        fs::create_dir_all(&account).unwrap();
+        fs::write(
+            account.join(".credentials.json"),
+            credentials(FIRST, 7_200_000),
+        )
+        .unwrap();
+        fs::write(account.join("identity"), ORIGINAL).unwrap();
+        fs::write(account.join("renewed"), credentials(SECOND, 7_200_000)).unwrap();
+        executable(
+            &setup.claude,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") printf '%s (Claude Code)\n' '{version}'; exit 0 ;;
+  "auth status --json")
+    if [ -n "$CLAUDE_CONFIG_DIR" ] || ! [ -r '{home}/.claude/.credentials.json' ]; then
+      echo '{{"loggedIn":false}}'
+    else
+      IFS= read -r address < '{home}/.claude/identity' || true
+      printf '{{"loggedIn":true,"email":"%s","orgId":"example-org","subscriptionType":"max"}}\n' "$address"
+    fi
+    exit 0 ;;
+  "auth status --text")
+    test -z "$CLAUDE_CONFIG_DIR" && test -w '{home}/.claude/.credentials.json' || exit 4
+    cat '{home}/.claude/renewed' > '{home}/.claude/.credentials.json' || exit 5
+    echo renewed >> '{home}/renewals'
+    echo '{refresh}' >&2
+    exit 0 ;;
+esac
+case "$CLAUDE_CONFIG_DIR" in
+  '{owned}'|'{owned}'/*) ;;
+  *) exit 6 ;;
+esac
+! test -r '{home}/.claude/.credentials.json' || exit 6
+case "$CLAUDE_CODE_OAUTH_TOKEN" in
+  '{first}') echo initial >> "$CLAUDE_CONFIG_DIR/tokens-observed" ;;
+  '{second}') echo renewed >> "$CLAUDE_CONFIG_DIR/tokens-observed" ;;
+  *) exit 7 ;;
+esac
+FAKE_LOG="$CLAUDE_CONFIG_DIR/claude.log" FAKE_SIGNED_IN=1 FAKE_TURN=tool exec '{python}' -c '{peer}' "$@"
+"#,
+                version = orcharness_kernel_engine_claude::CLAUDE_VERSION,
+                home = home.display(),
+                owned = owned.display(),
+                python = python.display(),
+                first = FIRST,
+                second = SECOND,
+                refresh = REFRESH
+            ),
+        );
+        home
+    }
+
+    #[test]
+    fn renewal_of_a_borrowed_cli_keeps_the_native_conversation_inside_the_sandbox() {
+        let Some(setup) = Setup::new() else {
+            return;
+        };
+        let home = configure(&setup);
+        let daemon = Daemon::start_with_home(&setup, Some(&home));
+        let mut start = turn("claude", "Conversation marker before renewal");
+        start["repo"] = json!(setup.repo);
+        start["placement"] = json!("worktree");
+        start["instance"] = json!("claude-cli");
+        start["permissionMode"] = json!("auto");
+        daemon.call("harness_start", start);
+        daemon.finished(1);
+        let session = journaled_session(&daemon);
+
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            credentials(FIRST, 10_000),
+        )
+        .unwrap();
+        send(&daemon, "Conversation marker after renewal");
+        daemon.finished(2);
+        let restart = &daemon.kinds("task.engine_restarted")[0];
+        assert_eq!(restart["resume"], "native");
+        assert_eq!(journaled_session(&daemon), session);
+        assert_eq!(
+            fs::read_to_string(home.join("renewals")).unwrap(),
+            "renewed\n"
+        );
+
+        let owned = setup.data.join("claude-cli");
+        let managed = fs::read_dir(owned)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join("tokens-observed").is_file())
+            .unwrap();
+        let observed = fs::read_to_string(managed.join("tokens-observed")).unwrap();
+        assert_eq!(observed, "initial\nrenewed\n");
+        let log = fs::read_to_string(managed.join("claude.log")).unwrap();
+        let resumed = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|e| e["resumed"] == session)
+            .unwrap();
+        assert_eq!(
+            resumed["history"],
+            json!(["Conversation marker before renewal"])
+        );
+        let journal = serde_json::to_string(&daemon.events()).unwrap();
+        for marker in [FIRST, SECOND, REFRESH, ORIGINAL] {
+            assert!(
+                !journal.contains(marker) && !log.contains(marker),
+                "private fixture value escaped"
+            );
+        }
+        assert!(!home.join(".claude/projects").exists());
+
+        // The provider instance is unchanged, but Claude's borrowed subscription is another.
+        let other = "fixture-other@example.test";
+        fs::write(home.join(".claude/identity"), other).unwrap();
+        fs::write(
+            home.join(".claude/.credentials.json"),
+            credentials(FIRST, 7_200_000),
+        )
+        .unwrap();
+        send(&daemon, "This message must never reach the other account");
+        let until = Instant::now() + WAIT;
+        let failure = loop {
+            let failures = daemon.kinds("task.engine_restart_failed");
+            if let Some(failure) = failures.into_iter().next() {
+                break failure;
+            }
+            assert!(Instant::now() < until, "the account change was not refused");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("CLI account changed"));
+        assert_eq!(daemon.kinds("turn.started").len(), 2);
+        assert_eq!(daemon.kinds("engine.claude.resume").len(), 1);
+        assert_eq!(fs::read_to_string(managed.join("claude.log")).unwrap(), log);
+        assert!(!serde_json::to_string(&daemon.events())
+            .unwrap()
+            .contains(other));
+    }
 }

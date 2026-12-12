@@ -192,6 +192,9 @@ pub struct ClaudeConfig {
     /// Claude Code keeps the session in `config_dir` (without `--no-session-persistence`),
     /// so that a reopened task or a restarted engine goes on in it (`--resume`).
     pub persist_session: bool,
+    /// Host-verified binding of a sandboxed CLI account to its managed session directory.
+    #[doc(hidden)]
+    pub cli_session_identity: Option<String>,
     /// The session to go on in (`--resume`, the SDK's `resume`).
     pub resume_session: Option<String>,
     /// The id of the new session (`--session-id`, the SDK's `sessionId`).
@@ -340,6 +343,8 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
 /// file at each start, never from [`ClaudeConfig::secret_env`], never kept by orcharness.
 pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+const CLI_ACCOUNT_CHANGED: &str =
+    "The Claude CLI account changed. Restore the original sign-in or explicitly choose another account.";
 /// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
 pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 /// The plan of [`CLI_TOKEN_ENV`]'s login (`max`), as Claude Code reads it.
@@ -488,6 +493,7 @@ impl ClaudeConfig {
         Self {
             sdk_bridge: None,
             persist_session: false,
+            cli_session_identity: None,
             resume_session: None,
             requested_session: None,
             harness_compaction: false,
@@ -515,10 +521,12 @@ impl ClaudeConfig {
     }
 
     /// Claude Code keeps its session on disk: asked for (`persist_session`, by the host or
-    /// `runtime.context`), and never on the CLI account, whose folder is the machine's
-    /// `~/.claude`, outside what orcharness removes.
+    /// `runtime.context`). The borrowed login keeps sessions only with token-only confinement
+    /// in an Orcharness-owned directory scoped to the verified CLI identity.
     pub fn keeps_sessions(&self) -> bool {
-        self.persist_session && !self.account.is_cli()
+        self.persist_session
+            && (!self.account.is_cli()
+                || (self.cli_token_only() && self.cli_session_identity.is_some()))
     }
 
     /// Auto always requests a sandboxed kernel. Only a sandbox backend can confine it.
@@ -654,6 +662,20 @@ impl ClaudeConfig {
                 auth::renew_cli_login(self).map_err(|e| e.to_string())
             })
             .map_err(std::io::Error::other)?;
+            if let Some(expected) = &self.cli_session_identity {
+                // A sign-in while the host is preparing this command must not launch an
+                // old transcript with the new account's token.
+                let current = auth::cli_status(self)
+                    .ok()
+                    .and_then(|status| status.session_identity());
+                let login_matches = accounts::cli_current_token(&accounts::cli_credentials_file())
+                    .is_ok_and(|(current, usable)| {
+                        usable && current.token.expose() == login.token.expose()
+                    });
+                if current.as_ref() != Some(expected) || !login_matches {
+                    return Err(std::io::Error::other(CLI_ACCOUNT_CHANGED));
+                }
+            }
             command.env(CLI_TOKEN_ENV, login.token.expose());
             // A token alone makes Claude Code assume the scope `user:inference` only, and
             // then it arms `claude-opus-4-8` rather than `claude-opus-5` as the refusal

@@ -50,9 +50,9 @@ its own, otherwise the first in the registry).
 The **CLI account** (`cli`, "Compte du CLI" (CLI account), request of 06/11/2026, based on T3 Code) replaces the rule
 "escape does not borrow the login from `~/.claude`": Claude Code runs there with its default configuration, without
 `CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every orcharness session
-(`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--no-session-persistence` (the other accounts
-keep a task's sessions, [task-runtime.md](task-runtime.md#history-and-resume)),
-`--disable-slash-commands`, `CLAUDE*` and `ANTHROPIC*` variables removed). Listed only if `claude auth status` says
+(`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--disable-slash-commands`,
+`CLAUDE*` and `ANTHROPIC*` variables removed). It uses `--no-session-persistence` whenever it runs
+in the user's own `~/.claude`. Listed only if `claude auth status` says
 it is signed in; orcharness does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
 "Actualiser" (Refresh).
 Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.claude.json` with their sibling files
@@ -83,9 +83,14 @@ expire (the restarted engine would try once more), so the two checks of one mess
 renewal at most. The check after a failed turn and the next message's first check are apart by the user: that one tries
 again. A check that finds a usable token clears the failure. A process whose token
 is no longer the current one (compared in memory with what its environment carries, never shown) is stopped as a cap
-with `CLI_TOKEN_STALE`, and the host starts a new one on the current token, with a summary of the turns
-([engine-restarts.md](engine-restarts.md)): the CLI account keeps no session on disk (`keeps_sessions`), so there is
-no `--resume` to go on in. A turn refused that way fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
+with `CLI_TOKEN_STALE`. With token-only confinement and a verified CLI identity, Orcharness keeps the
+conversation in a private account directory under `claude-cli`. The host restarts on the renewed
+token and resumes the same session ID. It verifies the CLI identity and the current token again
+before launching a native session. If the identity changed, the host withholds both native history
+and its recap until the original CLI sign-in is restored or the operator explicitly switches accounts.
+The journal keeps a local account binding derived from the status, with no address or token. The
+existing secret policy still prevents native resume after a task saw a secret. A turn refused
+because its process was already using an old token fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
 renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne"), never as signed out. That diagnostic
 promises nothing: the host's own restart notice says what follows, and the `orcharness` CLI command, which keeps
 its engine and stops at the first failure, restarts nothing. To word it, the failed turn never renews: it runs while a
@@ -94,9 +99,10 @@ different usable token there says `CLI_TOKEN_STALE`, even after a failed renewal
 clears the failure). Otherwise, after a failed renewal, it reports that renewal's error (`CLI_RENEW_FAILED` and its
 instruction), which also covers an expired token left unchanged in the file. The failed turn is not replayed. "no Claude account
 signed in" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really gone, with no renewal failure
-kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. Measured on Linux with a fake Claude
-Code (`tests/cli_token.rs`, `a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one`); not measured
-on Windows. On macOS
+kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. A Linux daemon test with
+a fake CLI verifies renewal, native resume, credential isolation and refusal when the subscription
+changes (`kernel/host/tests/claude_resume.rs`). Windows is covered by the same token-only rule.
+On macOS
 nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
 
 The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,

@@ -77,7 +77,10 @@ warns about an engine exit that is not a cap (`engine.exited`) and a refused res
 `claude -p`): a task closed then reopened on a new daemon gets `--resume` with its journaled session, the same system
 prompt and no recap, its earlier cost not charged again, and its transcript removed with it; an engine dead during a
 turn restarts with `--resume` (`resume: "native"`); a refused resume, a checkpoint restore and an engine switch start
-from the recap. `orcharness-kernel-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
+from the recap. In the Linux test with a borrowed CLI login, a token with fewer than five minutes
+remaining is renewed by the CLI on the host. The next sandboxed process loads the same session and keeps
+its history. When the CLI changes its subscription, the next turn is refused before sending that history.
+`orcharness-kernel-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
 dies at `initialize` while `<log>.broken` exists, and `FAKE_TURN=crash` dies during the first turn): agent killed between
 turns, then next turn succeeds on a restarted agent that read the summary; agent that dies on every startup, three failed
 restarts then refusal; death during a turn, error with the cause and without the stderr secret, then next turn succeeds

@@ -905,6 +905,10 @@ pub trait Engine: Send {
     fn loads_sessions(&self) -> bool {
         false
     }
+    /// Local binding of a managed conversation to the borrowed account that opened it.
+    fn native_session_identity(&self) -> Option<&str> {
+        None
+    }
     /// The cost in US dollars of the session the engine loads again, as it last reported
     /// it (journaled): its next cost counts from there, never from less.
     fn set_session_cost(&mut self, _usd: f64) {}

@@ -304,21 +304,14 @@ fn the_default_account_keeps_its_own_login_and_nothing_signed_in_is_refused() {
 
 /// A fake Claude Code that converses (`tests/fake_claude.py`): signed in as the CLI on the
 /// host; started with `fake-access-revoked`, its turn fails as Claude Code reports a revoked
-/// token (`authentication_failed`), with any other token it answers. Each start records its
-/// token in `claude-cli/tokens`. `auth status --text` is the CLI's renewal: recorded in
-/// `$HOME/renewals`, it fails when `$HOME/renew-mode` says `none`, else writes the token
-/// `fake-access-current`. The Python script sits in `claude-cli`, which the sandbox opens: it
-/// hides the repository and the rest of `dir`.
-fn conversing(dir: &Path, claude_cli: &Path, python: &Path) -> PathBuf {
+/// token (`authentication_failed`), with any other token it answers. Each start records the
+/// token generation in its config directory. `auth status --text` is the CLI's renewal,
+/// recorded in `$HOME/renewals`. The stream script is bundled in the one fixture executable
+/// that the sandbox grants.
+fn conversing(dir: &Path, python: &Path) -> PathBuf {
     let renewed = credentials("fake-access-current", Duration::from_secs(8 * 3600), false);
     let path = dir.join("claude-conversing");
-    std::fs::create_dir_all(claude_cli).unwrap();
-    let fake = claude_cli.join("fake_claude.py");
-    std::fs::copy(
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"),
-        &fake,
-    )
-    .unwrap();
+    let fake = include_str!("fake_claude.py").replace('\'', "'\"'\"'");
     let script = format!(
         r#"#!/bin/sh
 case "$1 $2 $3" in
@@ -330,15 +323,18 @@ case "$1 $2 $3" in
   [ "$mode" = none ] && exit 1
   echo '{renewed}' > "$HOME/.claude/.credentials.json" ;;
 *)
-  echo "$CLAUDE_CODE_OAUTH_TOKEN" >> "$CLAUDE_CONFIG_DIR/tokens"
-  turn=text; [ "$CLAUDE_CODE_OAUTH_TOKEN" = fake-access-revoked ] && turn=auth
+  turn=text
+  case "$CLAUDE_CODE_OAUTH_TOKEN" in
+    fake-access-revoked) turn=auth; echo revoked ;;
+    fake-access-current) echo current ;;
+    *) echo unexpected ;;
+  esac >> "$CLAUDE_CONFIG_DIR/tokens"
   FAKE_TURN=$turn FAKE_LOG="$CLAUDE_CONFIG_DIR/fake.log" FAKE_CLAUDE_VERSION={version} \
-    exec {python} {fake} "$@" ;;
+    exec '{python}' -c '{fake}' "$@" ;;
 esac
 "#,
         version = orcharness_kernel_engine_claude::CLAUDE_VERSION,
         python = python.display(),
-        fake = fake.display(),
     );
     executable_fixture::write(&path, script, 0o755);
     path
@@ -366,7 +362,7 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
         );
         return;
     };
-    setup.config.program = vec![conversing(setup.dir.path(), &setup.claude_cli(), &python).into()];
+    setup.config.program = vec![conversing(setup.dir.path(), &python).into()];
     let cwd = setup.dir.path().to_path_buf();
     let turn = |engine: &mut ClaudeEngine| -> Result<(), String> {
         use orcharness_kernel_core::engine::EngineStep;
@@ -417,8 +413,10 @@ fn a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one() {
     engine.set_cwd(cwd.clone());
     turn(&mut engine).unwrap();
     assert_eq!(engine.exited(), None);
-    let tokens = std::fs::read_to_string(setup.claude_cli().join("tokens")).unwrap();
-    assert_eq!(tokens, "fake-access-revoked\nfake-access-current\n");
+    let caches = engine.runtime_cache_paths();
+    let scope = caches[0].parent().unwrap();
+    let tokens = std::fs::read_to_string(scope.join("tokens")).unwrap();
+    assert_eq!(tokens, "revoked\ncurrent\n");
 
     // Another token, itself about to expire, that the CLI does not renew: the two checks of a
     // message try once, and nothing restarts onto it (the restart would try again).

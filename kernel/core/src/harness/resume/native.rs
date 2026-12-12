@@ -130,6 +130,9 @@ impl Harness {
             return Ok(());
         }
         let mut payload = json!({ "sessionId": session });
+        if let Some(identity) = engine.native_session_identity() {
+            payload["accountBinding"] = json!(identity);
+        }
         // Its cost baseline, so that a resume finds it even before its next usage.
         if let Some(usd) = engine.session_cost() {
             payload["sessionUsd"] = json!(usd);

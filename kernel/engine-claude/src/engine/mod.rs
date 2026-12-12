@@ -30,7 +30,7 @@ pub use catalog::models;
 pub use mcp::mcp_reply;
 
 use crate::stream::{ClaudeProcess, StreamError};
-use crate::{accounts, auth, context, ClaudeConfig, Mode, MCP_SERVER};
+use crate::{accounts, auth, context, ClaudeConfig, Mode, CLI_ACCOUNT_CHANGED, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use orcharness_kernel_core::engine::{
@@ -297,6 +297,13 @@ fn signed_in(config: &mut ClaudeConfig) -> Result<auth::Status, EngineError> {
     }
     .map_err(err)?;
     if account.logged_in {
+        if config
+            .cli_session_identity
+            .as_ref()
+            .is_some_and(|expected| account.session_identity().as_ref() != Some(expected))
+        {
+            return Err(EngineError(CLI_ACCOUNT_CHANGED.into()));
+        }
         return Ok(account);
     }
     if let Some(cli) = config.on_cli_login() {
@@ -332,6 +339,8 @@ fn account_signed_in(initialized: &Value) -> Option<auth::Status> {
         organization: text(organization)
             .or_else(|| text(&organization["name"]))
             .or_else(|| text(&organization["uuid"])),
+        account_id: text(&account["accountUuid"]).or_else(|| text(&account["accountId"])),
+        organization_id: text(&organization["uuid"]),
         config_dir: None,
     })
 }
@@ -625,6 +634,11 @@ impl ClaudeEngine {
         cwd: PathBuf,
     ) -> Result<Self, EngineError> {
         orcharness_kernel_sandbox::require().map_err(err)?;
+        if config.cli_token_only() {
+            let mut engine = Self::connect(config, turn_timeout)?;
+            engine.set_cwd(cwd);
+            return Ok(engine);
+        }
         reserve_session(&mut config);
         let started = launch(&config, &cwd, None, turn_timeout, &Default::default()).ok();
         let Some((process, initialized)) = started else {
@@ -649,6 +663,14 @@ impl ClaudeEngine {
     }
 
     fn new(mut config: ClaudeConfig, turn_timeout: Duration, account: auth::Status) -> Self {
+        let newly_bound = config.cli_token_only() && config.cli_session_identity.is_none();
+        if newly_bound {
+            let identity = account.session_identity();
+            config.work_dir = config
+                .work_dir
+                .join(identity.as_deref().unwrap_or("unverified"));
+            config.cli_session_identity = identity;
+        }
         let session_id = reserve_session(&mut config);
         Self {
             config,
@@ -1371,8 +1393,10 @@ impl Engine for ClaudeEngine {
             launch(config, cwd, None, timeout, stop)
         })
     }
-    /// Its sessions are kept ([`ClaudeConfig::keeps_sessions`]) where orcharness keeps the
-    /// account's files: never for a web search nor on the CLI account.
+    fn native_session_identity(&self) -> Option<&str> {
+        self.config.cli_session_identity.as_deref()
+    }
+    /// Web search has no persistent model session.
     fn loads_sessions(&self) -> bool {
         self.config.keeps_sessions() && self.web_search.is_none()
     }
@@ -1448,7 +1472,7 @@ impl Engine for ClaudeEngine {
     /// one. Between turns, a process on the CLI's login whose access token is no longer the
     /// CLI's current one (renewed on the machine, which revokes the former, or about to expire
     /// and renewed now) is stopped as a cap: the host starts a new one on the current token,
-    /// with a summary of the turns, since the CLI's sessions are not kept on disk
+    /// loading the same managed session when the account still matches
     /// ([`ClaudeConfig::keeps_sessions`]). A renewal that failed less than [`RENEWAL_RETRY`]
     /// ago is not tried again, and nothing is restarted on the strength of it: the restart
     /// would try once more. Its error stands until a later check finds a usable token.

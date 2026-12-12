@@ -85,6 +85,24 @@ fn resume_natively(
     true
 }
 
+/// A borrowed Claude account may change behind its provider instance without an explicit
+/// switch. In that case withhold the old conversation, native or reconstructed.
+fn require_original_account(
+    events: &[orcharness_kernel_store::journal::Event],
+    engine: &dyn Engine,
+) -> Result<(), String> {
+    let previous = events
+        .iter()
+        .rev()
+        .take_while(|event| event.kind != "task.engine_changed")
+        .find(|event| event.kind == "engine.claude.session")
+        .and_then(|event| event.payload["accountBinding"].as_str());
+    if previous.is_some() && previous != engine.native_session_identity() {
+        return Err("The Claude CLI account changed. Restore the original sign-in or explicitly choose another account.".into());
+    }
+    Ok(())
+}
+
 /// What starting the engine of a session takes, kept to start it again.
 pub(crate) struct Launch {
     pub engine: EngineChoice,
@@ -394,8 +412,11 @@ impl LiveEngine {
             .map_err(|e| e.to_string())?;
         let id = launch.engine.id();
         let session = journaled_model(&events, id)?;
-        if reopened && engine.loads_sessions() {
-            resume_natively(harness, task, id, engine.as_mut());
+        if reopened {
+            require_original_account(&events, engine.as_ref())?;
+            if engine.loads_sessions() {
+                resume_natively(harness, task, id, engine.as_mut());
+            }
         }
         let prepared_resume_mode =
             (reopened && id == "claude" && engine.loads_sessions()).then(|| task.mode());
@@ -593,6 +614,7 @@ impl LiveEngine {
                     self.launch.engine.name()
                 )
             })?;
+        require_original_account(&events, engine.as_ref())?;
         self.models.apply_session(harness, task, engine.as_mut())?;
         self.engine = Some(engine);
         self.renew = false;
@@ -726,6 +748,11 @@ impl LiveEngine {
             .launch
             .connect(harness, task, Some(recap.clone()), false)
             .and_then(|mut engine| {
+                let events = harness
+                    .journal()
+                    .task_events(&task.id)
+                    .map_err(|error| error.to_string())?;
+                require_original_account(&events, engine.as_ref())?;
                 let native =
                     engine.loads_sessions() && resume_natively(harness, task, id, engine.as_mut());
                 self.models
