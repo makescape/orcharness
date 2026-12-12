@@ -206,6 +206,25 @@ fn folders_present(task: &Task) -> Result<(), HarnessError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum TurnOrigin<'a> {
+    User(Option<&'a str>),
+    Automatic,
+}
+
+impl<'a> TurnOrigin<'a> {
+    fn operator(self) -> bool {
+        matches!(self, Self::User(_))
+    }
+
+    fn admission(self) -> Option<&'a str> {
+        match self {
+            Self::User(id) => id,
+            Self::Automatic => None,
+        }
+    }
+}
+
 impl Harness {
     /// Runs a user prompt to completion with the supplied engine and task state.
     pub fn run_turn(
@@ -217,7 +236,7 @@ impl Harness {
         self.run_admitted_turn(task, consigne, engine, None)
     }
 
-    /// Like `run_turn`, with the durable host admission consumed by this attempt.
+    /// Like `run_turn`, with a durable host admission consumed at prompt dispatch.
     pub fn run_admitted_turn(
         &self,
         task: &mut Task,
@@ -237,7 +256,13 @@ impl Harness {
         admission_id: Option<&str>,
         editor_prompt: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
-        self.run_turn_with_origin(task, consigne, engine, admission_id, editor_prompt, true)
+        self.run_turn_with_origin(
+            task,
+            consigne,
+            engine,
+            editor_prompt,
+            TurnOrigin::User(admission_id),
+        )
     }
 
     /// Runs a background wake or goal continuation admitted by the host.
@@ -247,7 +272,7 @@ impl Harness {
         consigne: &str,
         engine: &mut dyn Engine,
     ) -> Result<TurnSummary, HarnessError> {
-        self.run_turn_with_origin(task, consigne, engine, None, None, false)
+        self.run_turn_with_origin(task, consigne, engine, None, TurnOrigin::Automatic)
     }
 
     fn run_turn_with_origin(
@@ -255,9 +280,8 @@ impl Harness {
         task: &mut Task,
         consigne: &str,
         engine: &mut dyn Engine,
-        admission_id: Option<&str>,
         editor_prompt: Option<&str>,
-        operator_turn: bool,
+        origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
         super::assembly_recovery::ensure_resolved(
             &self
@@ -307,7 +331,7 @@ impl Harness {
             prompt = format!("{results}\n\n{prompt}");
         }
         // What the user's hooks add to a message they send, before it (orcharness #189).
-        let hooks = match operator_turn {
+        let hooks = match origin.operator() {
             true => self.run_hooks(task, turn, consigne),
             false => super::hooks::HookRun::default(),
         };
@@ -346,8 +370,9 @@ impl Harness {
         if !jobs.is_empty() {
             started["rlmJobs"] = json!(jobs);
         }
-        if let Some(id) = admission_id {
+        if let Some(id) = origin.admission() {
             started["admissionId"] = json!(id);
+            started["admissionPending"] = json!(true);
         }
         // Their names only, never a value (DEV-ESC-97).
         let withheld = engine.withheld_env();
@@ -387,7 +412,7 @@ impl Harness {
                 engine,
                 &mut accepted,
                 user_shell.is_some(),
-                operator_turn,
+                origin,
             )
         });
         // The kernel is idle until the next turn: its variables are kept for a reopening.
@@ -479,7 +504,7 @@ impl Harness {
         engine: &mut dyn Engine,
         accepted: &mut bool,
         user_shell: bool,
-        operator_turn: bool,
+        origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
         let turn = task.turn;
         // Stopped before it began (a worker stopped right after its spawn): the engine
@@ -491,14 +516,14 @@ impl Harness {
         let mut meter = meter::Meter::new(self.config.flags.on(crate::flags::Flag::RuntimeMeter));
         let trace =
             self.config.flags.on(crate::flags::Flag::RuntimeTrace) && !engine.uses_native_tools();
-        let editable = operator_turn && self.runtime_outputs_editable(task, engine);
+        let editable = origin.operator() && self.runtime_outputs_editable(task, engine);
         // Watched by the engine itself while it waits (`Engine::watch_stop`): once it reads
         // that the provider took the prompt, or from its start for Claude Code.
         let stop_probe = task.turn_control.stop_probe();
         engine.watch_stop(stop_probe.clone());
         // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
         // ends as one stopped before it began, its prompt never sent.
-        if let Err(error) = self.start_runtime_turn(task, consigne, engine, operator_turn) {
+        if let Err(error) = self.start_runtime_turn(task, consigne, engine, origin, &stop_probe) {
             return Err(match stop_probe.take_seen() {
                 Some(reason) => HarnessError::Stopped(reason),
                 None => error,

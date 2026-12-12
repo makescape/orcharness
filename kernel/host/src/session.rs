@@ -1603,7 +1603,7 @@ fn run(
             },
             (_, error) => error,
         };
-        // Its turn is journaled, started or failed: its staged bytes are no longer needed.
+        // Its dispatch or failure is journaled: its staged bytes are no longer needed.
         if let Some(id) = admission_id.as_deref() {
             queue::release(&spec.data_dir, &task.id, id);
         }

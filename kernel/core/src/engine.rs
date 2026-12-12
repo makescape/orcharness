@@ -1017,6 +1017,17 @@ pub trait Engine: Send {
 
     /// Starts a new provider turn with the supplied user input.
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError>;
+    /// Starts a turn and calls `before_send` once immediately before dispatching its
+    /// prompt. Engines that negotiate configuration first call it after negotiation.
+    /// If it fails, the engine must leave the prompt unsent.
+    fn dispatch_turn(
+        &mut self,
+        consigne: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        before_send()?;
+        self.start_turn(consigne)
+    }
     /// Send a follow-up prompt within the current harness turn.
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
         self.start_turn(consigne)

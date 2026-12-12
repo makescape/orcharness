@@ -1341,6 +1341,14 @@ impl Engine for CodexEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.dispatch_turn(consigne, &mut || Ok(()))
+    }
+
+    fn dispatch_turn(
+        &mut self,
+        consigne: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         if self.output_schema.is_some() && self.plan {
             return Err(EngineError(
                 "outputSchema is unavailable in Plan mode".into(),
@@ -1407,6 +1415,7 @@ impl Engine for CodexEngine {
             let mode = if self.plan { "plan" } else { "default" };
             params["collaborationMode"] = json!({ "mode": mode, "settings": settings });
         }
+        before_send()?;
         let result = self
             .server
             .request("turn/start", params, self.config.request_timeout)

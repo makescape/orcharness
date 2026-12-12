@@ -41,12 +41,15 @@ FAKE_LOAD=1             declares loadSession; `session/load` replays the session
 FAKE_NEW=silent         `session/new` is never answered
 FAKE_SESSION_ID          session identifier reported by `session/new` (default S1)
 FAKE_KILL_HOST=1         kill the test daemon on the first `session/prompt`
+FAKE_KILL_HOST_ON_MODEL=m     kill the test daemon before acknowledging model m
+FAKE_KILL_HOST_ON_PROMPT=text kill the test daemon when it receives a prompt with this text
 FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
 FAKE_BROKEN             a file which, when it exists, makes the agent die at `initialize` (code 4)
 """
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -354,6 +357,9 @@ def handle(message):
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method in ("session/set_config_option", "session/set_model"):
         model = params.get("value", params.get("modelId"))
+        if model == os.environ.get("FAKE_KILL_HOST_ON_MODEL"):
+            os.kill(os.getppid(), signal.SIGKILL)
+            os._exit(0)
         if model == os.environ.get("FAKE_REFUSE_MODEL"):
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "model not available"}})
             return
@@ -372,8 +378,9 @@ def handle(message):
     elif method == "session/prompt":
         if "model_option" in state:
             log({"prompt_model": state["model_option"]["currentValue"]})
-        if os.environ.get("FAKE_KILL_HOST") == "1":
-            import signal
+        kill_on = os.environ.get("FAKE_KILL_HOST_ON_PROMPT")
+        if os.environ.get("FAKE_KILL_HOST") == "1" or (kill_on and
+                kill_on in params["prompt"][-1].get("text", "").splitlines()):
             os.kill(os.getppid(), signal.SIGKILL)
             os._exit(0)
         def play():

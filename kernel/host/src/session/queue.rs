@@ -2,11 +2,12 @@
 //! admission; attachment bytes are flushed before their references are accepted.
 use super::*;
 use crate::attachments::RequestIdentity;
+use orcharness_kernel_core::harness::mail::consumed_admission;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-/// The staged files and images of an admission whose turn is journaled (`turn.started`, or
-/// its failure): recovery never reads them again, and they leave the disk now rather than
+/// The staged files and images of an admission whose dispatch or failure is journaled:
+/// recovery never reads them again, and they leave the disk now rather than
 /// with the task. An id that is not an admission's (hex) names nothing.
 pub(crate) fn release(data_dir: &std::path::Path, task: &str, id: &str) {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -174,11 +175,7 @@ impl Queue {
             .journal()
             .task_events(task)
             .map_err(|e| e.to_string())?;
-        let consumed: HashSet<_> = events
-            .iter()
-            .filter(|e| matches!(e.kind.as_str(), "turn.started" | "turn.admission_failed"))
-            .filter_map(|e| e.payload["admissionId"].as_str())
-            .collect();
+        let consumed: HashSet<_> = events.iter().filter_map(consumed_admission).collect();
         let applied_mode = |event: &orcharness_kernel_store::journal::Event| {
             match event.kind.as_str() {
                 "task.created" => event.payload["permissionMode"].as_str(),
@@ -238,7 +235,7 @@ impl Queue {
                 .as_str()
                 .ok_or("admission without an identifier")?;
             if consumed.contains(id) {
-                // Started or failed before a crash, its journal entry committed: what it
+                // Dispatched or failed before a crash, its journal entry committed: what it
                 // staged is never read again.
                 release(&self.dir, task, id);
                 continue;

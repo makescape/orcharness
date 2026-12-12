@@ -279,7 +279,10 @@ fn project_rows(events: &[Event], includes: impl Fn(&Event) -> bool) -> String {
     let edits = TurnEdits::read(events);
     let replacements = output_edits(events, &edits);
     let mut rows = Vec::new();
-    for event in events.iter().filter(|e| includes(e) && edits.keeps(e)) {
+    let undispatched = crate::harness::mail::undispatched_turns(events);
+    for event in events.iter().filter(|e| {
+        includes(e) && edits.keeps(e) && e.turn.is_none_or(|turn| !undispatched.contains(&turn))
+    }) {
         let p = &event.payload;
         let row = match event.kind.as_str() {
             "task.created" if p["forkedFrom"].is_object() => Some(

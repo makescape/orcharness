@@ -147,7 +147,11 @@ impl Direct {
         })
     }
 
-    fn begin_request(&mut self, recovery: bool) -> Result<(), EngineError> {
+    fn begin_request(
+        &mut self,
+        recovery: bool,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let model = &self.models[self.selected];
         if !self.images.is_empty() {
             if !model.images {
@@ -161,7 +165,7 @@ impl Direct {
         }
         self.request_usage = TokenUsage::default();
         let body = self.request_body();
-        if let Some(previous) = &mut self.traced_messages {
+        let trace = self.traced_messages.map(|previous| {
             let frame: serde_json::Map<String, Value> = body
                 .as_object()
                 .expect("request body")
@@ -169,16 +173,20 @@ impl Direct {
                 .filter(|(k, _)| k.as_str() != "messages")
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            self.ready.push_back(EngineStep::Event {
+            EngineStep::Event {
                 kind: format!("{}.request_trace", self.service.id),
-                payload: json!({"session":self.session,"frame":frame,"keep":*previous,"append":self.history[*previous..]}),
-            });
-            *previous = self.history.len();
-        }
+                payload: json!({"session":self.session,"frame":frame,"keep":previous,"append":self.history[previous..]}),
+            }
+        });
+        before_send()?;
         self.request = Some(
             Request::start(&self.service.target, self.key.clone(), body, recovery)
                 .map_err(EngineError)?,
         );
+        if let Some(trace) = trace {
+            self.ready.push_back(trace);
+            self.traced_messages = Some(self.history.len());
+        }
         Ok(())
     }
 
@@ -230,7 +238,7 @@ impl Direct {
             self.service.name(),
             self.service.id == crate::providers::declarative::DRIVER,
         );
-        self.begin_request(true)?;
+        self.begin_request(true, &mut || Ok(()))?;
         Ok(EngineStep::Event {
             kind: format!("{}.context_compacted", self.service.id),
             payload: json!({"droppedMessages":dropped,"shortenedToolResults":shortened}),
@@ -316,7 +324,7 @@ impl Direct {
             return Ok(EngineStep::Done);
         }
         if self.request.is_none() {
-            self.begin_request(false)?;
+            self.begin_request(false, &mut || Ok(()))?;
             if let Some(event) = self.ready.pop_front() {
                 return Ok(event);
             }
@@ -489,6 +497,19 @@ impl Engine for Direct {
             json!({"role":"user","content":format!("{}\n\n{}",self.mode.engine_note(),prompt)}),
         );
         self.active = true;
+        Ok(())
+    }
+    fn dispatch_turn(
+        &mut self,
+        prompt: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.start_turn(prompt)?;
+        if let Err(error) = self.begin_request(false, before_send) {
+            self.history.truncate(self.turn_start);
+            self.active = false;
+            return Err(error);
+        }
         Ok(())
     }
     fn prompt_accepted(&self) -> bool {

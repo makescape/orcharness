@@ -211,6 +211,12 @@ id and sender only; Python data saved with `rlm.state_save`): in its recap, or w
 that replace it. Its kernel is new, but the variables the last turn left in it come back when it starts, and the first
 cell's result says which and which did not (`kernel-python.md`, "Variables kept across a restart").
 
+A keyed message stays in the durable queue through turn preparation, including model and mode negotiation. The
+harness commits `turn.admission_dispatched` immediately before sending it. A crash before this marker leaves
+the request and its staged inputs available for recovery, and omits the unsent attempt from engine history. A crash
+after the marker leaves delivery uncertain, so the queue does not send the message again. A preparation failure that
+the host reports to the user consumes the admission explicitly.
+
 A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier) once the engine
 accepts it. In a session reopened on the same engine, the last one journaled is the model of every turn that names none,
 messages recovered from the durable queue included, so workers that inherit it get it too; a turn that names its own

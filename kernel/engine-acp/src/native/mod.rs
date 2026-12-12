@@ -452,6 +452,14 @@ impl Engine for NativeAcpEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.dispatch_turn(consigne, &mut || Ok(()))
+    }
+
+    fn dispatch_turn(
+        &mut self,
+        consigne: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         // Taken before anything can fail: a prompt that never left keeps none for the next.
         let images = std::mem::take(&mut self.images);
         self.prompt_accepted = false;
@@ -485,6 +493,7 @@ impl Engine for NativeAcpEngine {
         }
         prompt.push(json!({ "type": "text", "text": consigne }));
         prompt.extend(images.iter().map(crate::engine::image_block));
+        before_send()?;
         let session = self.session.as_ref().expect("opened above").id.clone();
         let id = self
             .process()?

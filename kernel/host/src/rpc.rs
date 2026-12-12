@@ -11,6 +11,7 @@ use crate::engines::EngineChoice;
 use crate::logins::{account_id, email};
 use crate::workspace::Placement;
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::mail::consumed_admission;
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -303,12 +304,9 @@ fn previous_resume(
         .journal()
         .task_events(task)
         .map_err(|error| error.to_string())?;
-    let consumed = events.iter().any(|event| {
-        matches!(
-            event.kind.as_str(),
-            "turn.started" | "turn.admission_failed"
-        ) && event.payload["admissionId"] == id
-    });
+    let consumed = events
+        .iter()
+        .any(|event| consumed_admission(event) == Some(id));
     let active = host
         .sessions()?
         .get(task)

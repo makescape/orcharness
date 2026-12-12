@@ -1,6 +1,6 @@
 //! Beginning, native permission boundary and durable finalization of a turn.
-use super::{CompletionStatus, Harness, HarnessError, Task, TurnSummary};
-use crate::engine::{Engine, ToolResult};
+use super::{CompletionStatus, Harness, HarnessError, Task, TurnOrigin, TurnSummary};
+use crate::engine::{Engine, EngineError, StopProbe, ToolResult};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
@@ -10,7 +10,8 @@ impl Harness {
         task: &mut Task,
         consigne: &str,
         engine: &mut dyn Engine,
-        operator_turn: bool,
+        origin: TurnOrigin<'_>,
+        stop: &StopProbe,
     ) -> Result<(), HarnessError> {
         // For the model only: the journal keeps the note with the event that made it.
         let noted = (!engine.uses_native_tools())
@@ -27,7 +28,7 @@ impl Harness {
         engine.set_request_trace(self.config.flags.on(crate::flags::Flag::RuntimeTrace));
         engine.set_mode(task.mode)?;
         let editable_runtime = self.runtime_outputs_editable(task, engine);
-        let editable = operator_turn && editable_runtime;
+        let editable = origin.operator() && editable_runtime;
         let mut history = if task.runtime.context {
             self.journal.task_events(&task.id)?
         } else {
@@ -43,7 +44,7 @@ impl Harness {
         let restored = self.prepare_runtime(task, engine, &history)?;
         // A compaction freezes earlier stdout into its summary and retained exchanges.
         // Let the next user turn read the draft before starting that compaction.
-        let context = if restored.is_some() || (!operator_turn && editable_runtime) {
+        let context = if restored.is_some() || (!origin.operator() && editable_runtime) {
             restored
         } else {
             self.compact_runtime(task, engine, false, &history)?
@@ -81,7 +82,22 @@ impl Harness {
             engine.warm()?;
             self.record_engine_session(&task.id, engine)?;
         }
-        let started = engine.start_turn(&prompt);
+        let started = match origin.admission() {
+            Some(id) => engine.dispatch_turn(&prompt, &mut || {
+                stop.check()?;
+                // Commit before dispatch. Once bytes can reach another process, recovery
+                // cannot tell whether that process used the prompt before a crash.
+                self.record(
+                    &task.id,
+                    Some(task.turn),
+                    "turn.admission_dispatched",
+                    json!({"admissionId": id}),
+                )
+                .map(drop)
+                .map_err(|error| EngineError(error.to_string()))
+            }),
+            None => engine.start_turn(&prompt),
+        };
         // The session it opened, journaled even when the turn fails after (a refused model).
         self.record_engine_session(&task.id, engine)?;
         if let Err(cause) = started {

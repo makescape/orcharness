@@ -332,7 +332,11 @@ fn compose(
     };
     let mut past: Vec<Part> = Vec::new();
     let mut changes = None;
-    for event in events {
+    let undispatched = crate::harness::mail::undispatched_turns(events);
+    for event in events
+        .iter()
+        .filter(|event| event.turn.is_none_or(|turn| !undispatched.contains(&turn)))
+    {
         let current = match past.last_mut() {
             Some(Part::Turn(turn)) if !turn.ended => Some(turn),
             _ => None,

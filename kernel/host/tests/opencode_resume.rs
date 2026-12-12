@@ -124,6 +124,23 @@ impl Daemon {
         }
     }
 
+    fn idle(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snapshot = self.call("subscribe", Value::Null);
+            if snapshot["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| task["taskId"] == TASK && task["state"] == "idle")
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the task never became idle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Ends by its standard input, as when its window goes away.
     fn end(mut self) {
         self.input.0.lock().unwrap().take();
@@ -373,6 +390,137 @@ fn acp_records_the_session_before_a_prompt_that_kills_the_daemon() {
         .iter()
         .any(|e| e.kind == "engine.opencode.session" && e.payload["sessionId"] == "S1"));
     assert!(!events.iter().any(|e| e.kind == "turn.finished"));
+}
+
+#[test]
+fn a_durable_admission_is_replayed_only_if_its_prompt_never_left() {
+    const KEYED: &str = "KEYED-REQUEST";
+    for (kill_agent, prompt_sent) in [
+        ("FAKE_KILL_HOST_ON_MODEL=m2", false),
+        ("FAKE_KILL_HOST_ON_PROMPT=KEYED-REQUEST", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((data, program, log)) = scripted(
+            dir.path(),
+            &format!("FAKE_MODELS=1 FAKE_LOAD=0 {kill_agent}"),
+        ) else {
+            return;
+        };
+        let mut daemon = Daemon::start(&data, &program);
+        let mut start = turn("First request");
+        start["repo"] = json!(repository(dir.path()));
+        start["placement"] = json!("worktree");
+        start["permissionMode"] = json!("full");
+        daemon.call("harness_start", start);
+        daemon.finished(1);
+        daemon.idle();
+        let mut send = turn(KEYED);
+        send.as_object_mut().unwrap().remove("engine");
+        send["idempotencyKey"] = json!("model-change-crash");
+        send["model"] = json!("m2");
+        send["attachments"] = json!([{
+            "name": "evidence.txt",
+            "content": "data:text/plain;base64,c3RhZ2Vk"
+        }]);
+        let _admission = daemon.client.call("harness_send", send, CALL_LIMIT);
+        let deadline = Instant::now() + WAIT;
+        while daemon.child.try_wait().unwrap().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "the fake did not kill the daemon"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let keyed_prompts = || {
+            // A recap can mention an earlier request. Count the actual user block.
+            received(&log, "session/prompt")
+                .into_iter()
+                .filter(|prompt| {
+                    prompt["prompt"]
+                        .as_array()
+                        .and_then(|blocks| blocks.last())
+                        .and_then(|block| block["text"].as_str())
+                        .is_some_and(|text| {
+                            text.contains("KEYED-REQUEST\n\nFiles attached by the user")
+                                && text.ends_with("/evidence.txt")
+                        })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keyed_prompts().len(), usize::from(prompt_sent));
+        let journal = orcharness_kernel_store::journal::Journal::open_query_only(
+            data.join("journal.sqlite3"),
+        )
+        .unwrap();
+        let events = journal.task_events(TASK).unwrap();
+        let admission = events
+            .iter()
+            .find(|e| e.kind == "turn.queued_by_user")
+            .unwrap();
+        let id = admission.payload["admissionId"].as_str().unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "turn.started" && e.payload["admissionId"] == id));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == "turn.admission_dispatched" && e.payload["admissionId"] == id)
+                .count(),
+            usize::from(prompt_sent)
+        );
+        let staged = data
+            .join("runtime-context")
+            .join(TASK)
+            .join("queued-turns")
+            .join(id);
+        assert!(
+            staged.exists(),
+            "a dead daemon cannot have released the bytes"
+        );
+        drop(journal);
+        drop(daemon);
+
+        scripted(dir.path(), "FAKE_MODELS=1 FAKE_LOAD=0").unwrap();
+        let reopened = Daemon::start(&data, &program);
+        reopened.call("harness_resume", turn("After the daemon crash"));
+        reopened.finished(2);
+        assert_eq!(
+            keyed_prompts().len(),
+            1,
+            "{kill_agent}: {:?}",
+            reopened
+                .kinds("turn.started")
+                .iter()
+                .map(|event| (
+                    &event["consigne"],
+                    &event["editorPrompt"],
+                    &event["admissionPending"],
+                ))
+                .collect::<Vec<_>>(),
+        );
+        assert!(keyed_prompts()[0]["prompt"]
+            .to_string()
+            .contains("evidence.txt"));
+        if !prompt_sent {
+            assert_eq!(
+                keyed_prompts()[0]["prompt"]
+                    .to_string()
+                    .matches(KEYED)
+                    .count(),
+                1
+            );
+            reopened.finished(3);
+        }
+        assert_eq!(
+            reopened.kinds("turn.admission_dispatched"),
+            [json!({"admissionId": id})]
+        );
+        reopened.idle();
+        assert!(
+            !staged.exists(),
+            "a consumed admission keeps no staged bytes"
+        );
+    }
 }
 
 #[test]

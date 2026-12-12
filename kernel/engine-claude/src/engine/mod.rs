@@ -504,6 +504,97 @@ fn launch_with(
 }
 
 impl ClaudeEngine {
+    fn send_turn(
+        &mut self,
+        consigne: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        // Taken before anything can fail: a prompt that never left keeps none for the next.
+        let images = std::mem::take(&mut self.input.images);
+        self.prompt_accepted = false;
+        self.continuable = false;
+        self.rejected_window = None;
+        self.assistant_error = None;
+        self.refusal = None;
+        self.refused_by_every_model = false;
+        self.awaiting_answer = false;
+        self.reasoning_cut = false;
+        self.output_cut_before_answer = false;
+        self.auth_failed = false;
+        if let Some(reason) = &self.stopped {
+            return Err(EngineError(format!("Claude session stopped: {reason}")));
+        }
+        let session = self.session_id.clone().unwrap_or_default();
+        let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
+        let (timeout, capabilities) = (
+            self.config.request_timeout,
+            self.config.capabilities.clone(),
+        );
+        let stop = self.stop_probe.clone();
+        let kernel_plan = self.sdk_kernel_plan();
+        let consigne = if kernel_plan {
+            std::borrow::Cow::Owned(format!("{PLAN_INSTRUCTIONS}\n\n{consigne}"))
+        } else {
+            std::borrow::Cow::Borrowed(consigne)
+        };
+        self.ensure_process()?;
+        if Some(mode) != applied {
+            // Unknown until its answer: Claude Code applies a mode before it confirms it, so
+            // a wait cut short (a stop, a timeout) leaves the next prompt to send it again.
+            self.applied_permission_mode = None;
+            let mut request = json!({ "subtype": "set_permission_mode", "mode": mode.wire() });
+            if self.config.sdk_bridge.is_some() {
+                request["kernelPlan"] = json!(kernel_plan);
+            }
+            let process = self.ensure_process()?;
+            process
+                .control_watched(
+                    request,
+                    timeout,
+                    &mut answer_outside_turn(capabilities.clone()),
+                    &mut || stop.check().map_err(|error| error.0),
+                )
+                .map_err(err)?;
+            self.applied_permission_mode = Some(mode);
+        }
+        // A stop raised while a control wait above got its answer in the same `STOP_POLL`
+        // slice: looked at once more, so the prompt is never sent after it.
+        self.stop_probe.check()?;
+        let prompt_id = client_uuid();
+        let process = self.ensure_process()?;
+        before_send()?;
+        process
+            .send(&json!({
+                "type": "user",
+                "message": { "role": "user", "content": input::content(&consigne, &images) },
+                "parent_tool_use_id": null,
+                "session_id": session,
+                "uuid": prompt_id,
+            }))
+            .map_err(err)?;
+        self.steps.clear();
+        if !images.is_empty() {
+            self.steps
+                .push_back(orcharness_kernel_core::engine::user_images(&images));
+        }
+        self.prompt_id = Some(prompt_id);
+        self.steer_prompt = None;
+        self.turn_tokens = None;
+        self.steering_usage.clear();
+        self.foreground_model = None;
+        self.request_usage.clear();
+        self.streaming_request = None;
+        self.plan_preview = None;
+        self.streamed_requests.clear();
+        self.handled_permissions.clear();
+        self.tool_errors.clear();
+        self.context_read = false;
+        self.last_progress = Instant::now();
+        self.last_activity = None;
+        self.deadline = Some(self.last_progress + self.turn_timeout);
+        Ok(())
+    }
+
     /// Account selected at connection, including the fallback to Claude Code's login.
     pub fn account_id(&self) -> &str {
         self.config.account.as_str()
@@ -1459,6 +1550,14 @@ impl Engine for ClaudeEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.dispatch_turn(consigne, &mut || Ok(()))
+    }
+
+    fn dispatch_turn(
+        &mut self,
+        consigne: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         self.thinking_resumptions = 0;
         // A session loaded again goes on with its history; only the kernel may be new.
         let resumed = std::mem::take(&mut self.native.pending_note).then(|| {
@@ -1467,95 +1566,13 @@ impl Engine for ClaudeEngine {
                 orcharness_kernel_core::engine::RESUMED_NOTE
             )
         });
-        self.continue_turn(resumed.as_deref().unwrap_or(consigne))?;
+        self.send_turn(resumed.as_deref().unwrap_or(consigne), before_send)?;
         self.steps.extend(self.native.said.drain(..));
         Ok(())
     }
 
     fn continue_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
-        // Taken before anything can fail: a prompt that never left keeps none for the next.
-        let images = std::mem::take(&mut self.input.images);
-        self.prompt_accepted = false;
-        self.continuable = false;
-        self.rejected_window = None;
-        self.assistant_error = None;
-        self.refusal = None;
-        self.refused_by_every_model = false;
-        self.awaiting_answer = false;
-        self.reasoning_cut = false;
-        self.output_cut_before_answer = false;
-        self.auth_failed = false;
-        if let Some(reason) = &self.stopped {
-            return Err(EngineError(format!("Claude session stopped: {reason}")));
-        }
-        let session = self.session_id.clone().unwrap_or_default();
-        let (mode, applied) = (self.permission_mode, self.applied_permission_mode);
-        let (timeout, capabilities) = (
-            self.config.request_timeout,
-            self.config.capabilities.clone(),
-        );
-        let stop = self.stop_probe.clone();
-        let kernel_plan = self.sdk_kernel_plan();
-        let consigne = if kernel_plan {
-            std::borrow::Cow::Owned(format!("{PLAN_INSTRUCTIONS}\n\n{consigne}"))
-        } else {
-            std::borrow::Cow::Borrowed(consigne)
-        };
-        self.ensure_process()?;
-        if Some(mode) != applied {
-            // Unknown until its answer: Claude Code applies a mode before it confirms it, so
-            // a wait cut short (a stop, a timeout) leaves the next prompt to send it again.
-            self.applied_permission_mode = None;
-            let mut request = json!({ "subtype": "set_permission_mode", "mode": mode.wire() });
-            if self.config.sdk_bridge.is_some() {
-                request["kernelPlan"] = json!(kernel_plan);
-            }
-            let process = self.ensure_process()?;
-            process
-                .control_watched(
-                    request,
-                    timeout,
-                    &mut answer_outside_turn(capabilities.clone()),
-                    &mut || stop.check().map_err(|error| error.0),
-                )
-                .map_err(err)?;
-            self.applied_permission_mode = Some(mode);
-        }
-        // A stop raised while a control wait above got its answer in the same `STOP_POLL`
-        // slice: looked at once more, so the prompt is never sent after it.
-        self.stop_probe.check()?;
-        let prompt_id = client_uuid();
-        let process = self.ensure_process()?;
-        process
-            .send(&json!({
-                "type": "user",
-                "message": { "role": "user", "content": input::content(&consigne, &images) },
-                "parent_tool_use_id": null,
-                "session_id": session,
-                "uuid": prompt_id,
-            }))
-            .map_err(err)?;
-        self.steps.clear();
-        if !images.is_empty() {
-            self.steps
-                .push_back(orcharness_kernel_core::engine::user_images(&images));
-        }
-        self.prompt_id = Some(prompt_id);
-        self.steer_prompt = None;
-        self.turn_tokens = None;
-        self.steering_usage.clear();
-        self.foreground_model = None;
-        self.request_usage.clear();
-        self.streaming_request = None;
-        self.plan_preview = None;
-        self.streamed_requests.clear();
-        self.handled_permissions.clear();
-        self.tool_errors.clear();
-        self.context_read = false;
-        self.last_progress = Instant::now();
-        self.last_activity = None;
-        self.deadline = Some(self.last_progress + self.turn_timeout);
-        Ok(())
+        self.send_turn(consigne, &mut || Ok(()))
     }
 
     fn prompt_accepted(&self) -> bool {
