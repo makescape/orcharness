@@ -376,86 +376,75 @@ fn skill_files(
     Ok(())
 }
 
-/// `[mcp_servers.<name>]` tables of a Codex configuration, each digested on its own
-/// lines (its sub-tables included). Written any other way (`mcp_servers = {…}`,
-/// dotted keys), the servers cannot be told apart without a TOML parser: the whole
-/// file is then one declaration, so nothing of it escapes the user's decision.
+/// Hash the server's own keys and scalar spellings in the parsed tree. One
+/// contiguous span is not sufficient: dotted keys can interleave servers.
 fn codex_servers(text: &str) -> Vec<Declaration> {
-    let mut servers: Vec<(String, Vec<&str>)> = Vec::new();
-    let mut current: Option<usize> = None;
-    let mut other = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            let header = trimmed.trim_start_matches('[').trim_end_matches(']').trim();
-            current = match header.strip_prefix("mcp_servers.").map(first_key) {
-                Some(Some(name)) => {
-                    let index = servers.iter().position(|(n, _)| *n == name);
-                    Some(index.unwrap_or_else(|| {
-                        servers.push((name, Vec::new()));
-                        servers.len() - 1
-                    }))
-                }
-                Some(None) => {
-                    other = true;
-                    None
-                }
-                None => {
-                    other |= header.starts_with("mcp_servers");
-                    None
-                }
-            };
-            if let Some(index) = current {
-                servers[index].1.push(trimmed);
+    use toml::de::{DeTable, DeValue};
+    use toml::Spanned;
+
+    fn digest_input(text: &str, value: &Spanned<DeValue<'_>>) -> Value {
+        match value.get_ref() {
+            DeValue::Table(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(key, value)| (key.get_ref().to_string(), digest_input(text, value)))
+                    .collect(),
+            ),
+            DeValue::Array(items) => {
+                Value::Array(items.iter().map(|v| digest_input(text, v)).collect())
             }
-            continue;
-        }
-        match current {
-            Some(index) => servers[index].1.push(line),
-            None => other |= !trimmed.starts_with('#') && trimmed.contains("mcp_servers"),
+            _ => Value::String(text[value.span()].to_owned()),
         }
     }
-    let source = CODEX_CONFIG.to_owned();
-    if other {
-        return vec![Declaration {
+
+    let whole = || {
+        vec![Declaration {
             rules: None,
             kind: DeclarationKind::Mcp,
             name: "mcp_servers".into(),
-            source,
+            source: CODEX_CONFIG.into(),
             sha256: sha256(text.as_bytes()),
             detail: "Codex MCP configuration, read whole".into(),
-        }];
-    }
-    servers
-        .into_iter()
-        .map(|(name, lines)| {
-            let body = lines.join("\n");
-            let detail = lines
-                .iter()
-                .find_map(|line| {
-                    let (key, value) = line.split_once('=')?;
-                    matches!(key.trim(), "command" | "url").then(|| value.trim().to_owned())
-                })
-                .unwrap_or_default();
-            Declaration {
-                rules: None,
-                kind: DeclarationKind::Mcp,
-                name,
-                source: source.clone(),
-                sha256: sha256(body.as_bytes()),
-                detail: cut(detail.trim_matches('"')),
-            }
-        })
-        .collect()
-}
-
-/// `name`, `"quoted name"`, then maybe `.env`: the server's name, `None` when unreadable.
-fn first_key(rest: &str) -> Option<String> {
-    let name = match rest.strip_prefix('"') {
-        Some(quoted) => quoted.split_once('"')?.0,
-        None => rest.split('.').next()?.trim(),
+        }]
     };
-    (!name.is_empty()).then(|| name.to_owned())
+    let Ok(root) = DeTable::parse(text) else {
+        return whole();
+    };
+    let Some((_, servers)) = root
+        .get_ref()
+        .iter()
+        .find(|(k, _)| *k.get_ref() == "mcp_servers")
+    else {
+        return Vec::new();
+    };
+    let DeValue::Table(servers) = servers.get_ref() else {
+        return whole();
+    };
+    let mut list = Vec::new();
+    for (name, server) in servers.iter() {
+        let DeValue::Table(fields) = server.get_ref() else {
+            return whole();
+        };
+        // Apply the same masking to the trust card as for JSON servers.
+        let mut summary = Value::Object(Default::default());
+        for (key, value) in fields.iter() {
+            let field = key.get_ref().to_string();
+            if matches!(field.as_str(), "command" | "url") {
+                if let Some(value) = value.get_ref().as_str() {
+                    summary[field] = Value::String(value.to_owned());
+                }
+            }
+        }
+        list.push(Declaration {
+            rules: None,
+            kind: DeclarationKind::Mcp,
+            name: name.get_ref().to_string(),
+            source: CODEX_CONFIG.into(),
+            sha256: mcp_server_digest(&digest_input(text, server)),
+            detail: server_detail(&summary),
+        });
+    }
+    list
 }
 
 /// `command args…` of a local server (`command` and `args`, or OpenCode's `command`
@@ -742,12 +731,23 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_configuration_written_otherwise_is_one_declaration() {
-        let whole = codex_servers("mcp_servers = { a = { command = \"a\" } }\n");
-        assert_eq!(whole.len(), 1);
-        assert_eq!(whole[0].name, "mcp_servers");
-        let dotted = codex_servers("[mcp_servers]\na.command = \"a\"\n");
-        assert_eq!(dotted[0].name, "mcp_servers");
+    fn codex_servers_are_independent_in_every_toml_spelling() {
+        for config in [
+            "mcp_servers = { a = { command = 'first' }, b = { command = 'second' } }",
+            "[mcp_servers]\na.command = 'first'\nb.command = 'second'",
+            "mcp_servers.a.command = 'first'\nmcp_servers.b.command = 'second'\nmcp_servers.a.env.A = 'x'",
+            "description = '''\n[mcp_servers.phantom]\n'''\n[mcp_servers.a]\ncommand = 'first'\n[mcp_servers.b]\ncommand = 'second'",
+        ] {
+            let servers = codex_servers(config);
+            assert_eq!(servers.len(), 2, "{config}");
+            assert_eq!((&*servers[0].name, &*servers[1].name), ("a", "b"));
+            assert_eq!(servers[0].detail, "first");
+            let changed = codex_servers(&config.replace("second", "updated"));
+            assert_eq!(servers[0].sha256, changed[0].sha256);
+            assert_ne!(servers[1].sha256, changed[1].sha256);
+        }
+        let broken = "[mcp_servers.a]\ncommand = '";
+        assert_eq!(codex_servers(broken)[0].sha256, sha256(broken.as_bytes()));
         assert!(codex_servers("# mcp_servers in a comment\nmodel = \"x\"\n").is_empty());
     }
 
