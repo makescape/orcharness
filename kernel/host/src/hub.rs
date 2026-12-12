@@ -25,48 +25,77 @@ pub enum Update {
     /// Entries of one journal event; `seq` lets the window skip what a
     /// transcript it loaded already holds.
     Entries {
+        /// Task receiving these entries.
         task_id: String,
+        /// Journal sequence that produced the entries.
         seq: i64,
+        /// Entries to append in transcript order.
         entries: Vec<Entry>,
     },
     /// Reload the transcript after a checkpoint changed which turns it contains.
     TranscriptChanged {
+        /// Task whose transcript changed.
         task_id: String,
+        /// Journal sequence of the checkpoint edit.
         seq: i64,
+        /// Turn affected by the checkpoint edit.
         turn: u32,
+        /// Whether the operation took the task back rather than replaying a turn.
         reverted: bool,
     },
+    /// The title or archive state of a session changed.
     SessionMetadataChanged {
+        /// Task whose metadata changed.
         task_id: String,
+        /// Sequence of the metadata change in the journal.
         seq: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
+        /// New title when this update sets one.
         title: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        /// New archive state when this update sets it.
         archived: Option<bool>,
     },
     /// A preview, not journaled: lost with the window, and the entry follows.
     Delta {
+        /// Task this preview belongs to.
         task_id: String,
+        /// Transcript channel the preview updates.
         kind: DeltaKind,
+        /// Preview text appended to that channel.
         text: String,
     },
+    /// An in-memory task state transition.
     Status {
+        /// Task that changed state.
         task_id: String,
+        /// State after the transition.
         state: TaskState,
+        /// Failure detail, when the transition carries one.
         error: Option<String>,
     },
+    /// A request for the user's permission is pending.
     Card {
+        /// Approval card opened for the task.
         card: Card,
     },
+    /// A pending approval card was resolved.
     CardClosed {
+        /// Task that opened the approval card.
         task_id: String,
+        /// Identifier of the card to dismiss.
         card_id: String,
     },
+    /// A task is waiting for a user answer.
     Question {
+        /// Question to display and answer.
         question: QuestionRequest,
     },
+    /// A pending question was resolved or dismissed.
     QuestionClosed {
+        /// Task that asked the question.
         task_id: String,
+        /// Identifier of the question to dismiss.
         question_id: String,
     },
     /// A journal event a client counts as the task goes, as it was committed: what a model
@@ -74,9 +103,13 @@ pub enum Update {
     /// client shows the task's context and tools live instead of reading the journal
     /// after each turn. One it does not know is ignored.
     Activity {
+        /// Task that produced this activity.
         task_id: String,
+        /// Sequence in the committed journal.
         seq: i64,
+        /// Journal event kind.
         kind: String,
+        /// Payload as committed, with the event's own schema.
         payload: serde_json::Value,
     },
 }

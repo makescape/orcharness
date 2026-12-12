@@ -29,6 +29,7 @@ use orcharness_kernel_core::image::{ToolImage, MAX_IMAGES_PER_TURN};
 pub use orcharness_rpc::session::{AttachmentInput, ImageInput};
 
 #[derive(Debug, PartialEq, Eq)]
+/// A decoded file to be written in the task folder before the message is sent.
 pub struct Attachment {
     name: String,
     bytes: Vec<u8>,
@@ -44,13 +45,19 @@ pub(crate) struct RequestIdentity {
 /// One turn as it waits for its task's thread, the only one that knows the worktree.
 #[derive(Debug)]
 pub struct Turn {
+    /// Runtime options requested for this admitted turn.
     pub runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
+    /// Validated review configuration to apply to the task, when supplied.
     pub review: Option<Box<orcharness_kernel_core::harness::ReviewConfig>>,
+    /// Whether to run a review in response to this turn.
     pub request_review: bool,
+    /// Optional output schema supplied for the engine's final response.
     pub output_schema: Option<Box<OutputSchema>>,
     /// Enforced only for this message, including its continuations.
     pub limits: orcharness_rpc::session::TurnLimitFields,
+    /// Instruction the user sent before attachment paths are added.
     pub consigne: String,
+    /// Files to stage in the worktree before prompting.
     pub attachments: Vec<Attachment>,
     /// Shown to the model with the consigne ([`Engine::attach_images`]), checked here once.
     ///
@@ -281,6 +288,7 @@ impl Turn {
         }
     }
 
+    /// Validates a review configuration before associating it with the turn.
     pub fn with_review(
         mut self,
         config: Option<orcharness_kernel_core::harness::ReviewConfig>,
@@ -293,6 +301,7 @@ impl Turn {
         self.request_review = requested;
         Ok(self)
     }
+    /// Associates requested runtime settings with the queued turn.
     pub fn with_runtime(
         mut self,
         runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
@@ -343,6 +352,7 @@ pub fn decode_images(inputs: Vec<ImageInput>) -> Result<Vec<ToolImage>, String> 
         .collect()
 }
 
+/// Decodes a bounded batch of base64 data URLs and assigns safe file names.
 pub fn decode(inputs: Vec<AttachmentInput>) -> Result<Vec<Attachment>, String> {
     if inputs.len() > MAX_FILES {
         return Err(format!("{MAX_FILES} attachments at most per message"));

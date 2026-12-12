@@ -76,6 +76,7 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 /// the machine's vault. Its `Debug` names the variables, never their values.
 #[derive(Debug, Clone, Default)]
 pub struct EngineIdentity {
+    /// Account in the engine's own book, or the default for an independent instance.
     pub account: AccountId,
     /// The instance's own home (`instances/<id>/`): the engine runs there, never on an
     /// account folder, so a subscription login never serves an instance by mistake.
@@ -104,12 +105,19 @@ impl EngineIdentity {
 
 /// What [`Entry::connect`] gets, once the parts common to every engine are done.
 pub struct Connection<'a> {
+    /// Effective feature flags for this task.
     pub flags: &'a Flags,
+    /// Provider instance and account already bound for the launch.
     pub identity: &'a EngineIdentity,
+    /// Local orcharness data directory.
     pub data_dir: &'a Path,
+    /// Actions and features offered to the engine in its instructions.
     pub capabilities: Capabilities,
+    /// Process sandbox profile, when the engine is confined.
     pub sandbox: Option<orcharness_kernel_sandbox::EngineSandbox>,
+    /// Task working directory to open its session in.
     pub worktree: &'a Path,
+    /// Extra instructions for this session, such as a resume recap.
     pub notes: Option<String>,
     /// The task's project rules (`Task::rules`), the same block for every engine.
     pub rules: Option<String>,
@@ -132,11 +140,13 @@ pub struct Entry {
     /// The engine's name in the journal (`task.created.engine`), the commands
     /// and `delegate`: never renamed, old journals and sessions name it so.
     pub id: &'static str,
+    /// Display name in the engine picker.
     pub name: &'static str,
     /// Key of the logo the window draws; an unknown key gets a generic one.
     pub logo: &'static str,
     /// The account it runs on, as `harness_account` names it.
     pub provider: &'static str,
+    /// Display name of the account provider.
     pub provider_name: &'static str,
     /// Several accounts, chosen per session (Claude, Codex), and how this machine keeps
     /// them; `None`: the engine runs on its single account, the default one.
@@ -149,6 +159,7 @@ pub struct Entry {
     /// How the journal counts the tokens of its turns (« Réglages → Activité »).
     pub(crate) usage: TokenReport,
     driver: Driver,
+    /// Whether the driver talks directly to a remote API instead of a local program.
     pub native: bool,
     /// On trial: the window offers it under dev mode only (ACP agents, native ACP agents).
     pub(crate) trial: bool,
@@ -220,6 +231,7 @@ impl Driver {
 
 /// What [`AccountBook::list`] gets from the host.
 pub struct Listing<'a> {
+    /// Directory containing this engine's local account book.
     pub data_dir: &'a Path,
     /// A sign-in of this account runs now: its card stays, with the link and the code field.
     pub signing_in: &'a dyn Fn(&AccountId) -> bool,
@@ -262,14 +274,17 @@ pub struct AccountBook {
 }
 
 impl AccountBook {
+    /// Lists accounts in the order shown by the client.
     pub fn list(&self, at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
         (self.list)(at)
     }
 
+    /// Creates a signed-out account with the given display name.
     pub fn create(&self, data_dir: &Path, name: &str) -> Result<EngineAccount, String> {
         (self.create)(data_dir, name)
     }
 
+    /// Renames an account while preserving its identifier and login.
     pub fn rename(
         &self,
         data_dir: &Path,
@@ -279,6 +294,7 @@ impl AccountBook {
         (self.rename)(data_dir, account, name)
     }
 
+    /// Signs out and removes the account's data directory.
     pub fn remove(&self, data_dir: &Path, account: &AccountId) -> Result<(), String> {
         (self.remove)(data_dir, account)
     }
@@ -467,6 +483,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
 #[cfg(not(feature = "agy"))]
 pub const STANDBY: &[(&str, &str)] = &[("agy", "Antigravity")];
 #[cfg(feature = "agy")]
+/// Engine IDs and names intentionally unavailable in this build.
 pub const STANDBY: &[(&str, &str)] = &[];
 
 /// The OpenAI-compatible driver of the declarative instances (`providers::declarative`):
@@ -611,6 +628,7 @@ pub(crate) fn mark_loopback_refusal(
 pub struct EngineChoice(&'static Entry);
 
 impl EngineChoice {
+    /// Resolves an exact registry ID, with an error naming available engines.
     pub fn parse(name: &str) -> Result<Self, String> {
         ENGINES
             .iter()
@@ -624,10 +642,12 @@ impl EngineChoice {
             })
     }
 
+    /// Stable ID used in commands, task identity and journal entries.
     pub fn id(self) -> &'static str {
         self.0.id
     }
 
+    /// Human-readable name of the engine.
     pub fn name(self) -> &'static str {
         self.0.name
     }
@@ -637,19 +657,23 @@ impl EngineChoice {
         self.0.native
     }
 
+    /// Whether the registry entry is driven by an API provider.
     pub fn is_api(self) -> bool {
         matches!(self.0.driver, Driver::Api { .. })
     }
 
+    /// Registry entry used to launch this choice's runtime.
     pub fn runtime(self) -> Self {
         self
     }
 
+    /// Whether an ID can run on the same runtime as this choice.
     pub fn uses_runtime(self, engine: &str) -> bool {
         self.id() == engine
             || Self::parse(engine).is_ok_and(|other| other.runtime() == self.runtime())
     }
 
+    /// Selects the local program with the compatibility policy, when the driver has one.
     pub fn program(self, data_dir: &Path) -> Option<Choice> {
         let runtime = self.runtime();
         let spec = runtime.0.program.as_ref()?;
@@ -1156,7 +1180,9 @@ pub(crate) fn web_search_fallback(
 /// sub-agent on the task's engine runs on the task's account, on another engine
 /// on that engine's default account.
 pub struct Agents {
+    /// Data directory containing the task's engine programs and provider accounts.
     pub data_dir: PathBuf,
+    /// Flags copied from the owning task and used when a sub-agent starts.
     pub flags: Flags,
     /// The task's identity on its own engine (its account, or its instance's home and key).
     pub identity: EngineIdentity,
@@ -1169,6 +1195,7 @@ pub struct Agents {
 }
 
 impl Agents {
+    /// Creates a sub-agent source for a task with an initially empty model catalog cache.
     pub fn new(
         data_dir: PathBuf,
         flags: Flags,

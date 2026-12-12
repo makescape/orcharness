@@ -21,7 +21,7 @@ use orcharness_kernel_core::engine_exit::{
 use orcharness_kernel_core::flags::Flags;
 use orcharness_kernel_core::harness::native_session;
 use orcharness_kernel_core::permissions::PermissionMode;
-use orcharness_kernel_core::{Harness, Task};
+use orcharness_kernel_core::{Harness, HarnessError, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -611,7 +611,7 @@ impl LiveEngine {
 
     /// Runs the next turn, sent once, with the images the user joined to it
     /// (given to the engine and taken back when the turn fails, [`crate::session::run_with_images`]).
-    /// When the engine refused its model as the turn started ([`Engine::model_refused`]), the
+    /// When the engine refused its model as the turn started ([`HarnessError::ModelRefused`]), the
     /// turn fails saying so, and the session goes back to the engine's defaults: the next
     /// message without a model runs.
     pub fn run_turn(
@@ -629,18 +629,13 @@ impl LiveEngine {
         let Err(error) = ran else {
             return Ok(());
         };
-        let Some(engine) = self.engine.as_deref_mut().filter(|e| e.model_refused()) else {
-            return Err(error);
-        };
-        let refused = self.models.applied.clone().unwrap_or_default();
-        self.models
-            .refused(harness, task, engine, &refused, &error)?;
-        Err(format!(
-            "{} refused the chosen model or effort ({error}). Choose another one in the \
-             model picker; without a choice, the next message goes with its default \
-             settings.",
-            self.launch.engine.name()
-        ))
+        if let HarnessError::ModelRefused { cause, .. } = &error {
+            let engine = self.engine.as_deref_mut().expect("the engine ran");
+            let refused = self.models.applied.clone().unwrap_or_default();
+            self.models
+                .refused(harness, task, engine, &refused, &cause.to_string())?;
+        }
+        Err(error.to_string())
     }
 
     pub fn compact(&mut self, harness: &Harness, task: &mut Task) -> Result<(), String> {

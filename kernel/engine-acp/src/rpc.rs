@@ -32,6 +32,8 @@ pub enum RpcError {
         what: String,
         /// Length of the waiting period in seconds.
         seconds: u64,
+        /// Request to reconcile if a delayed response arrives.
+        id: Value,
     },
     /// The agent answered with a JSON-RPC error.
     #[error("{what}: {message}")]
@@ -202,6 +204,34 @@ impl AgentProcess {
             }
             result => result?,
         };
+        self.wait_response(method, id, deadline, timeout)
+    }
+
+    /// Wait again for a timed-out configuration request before sending a prompt on the
+    /// session whose state it can still change.
+    pub fn settle_request(
+        &mut self,
+        method: &str,
+        id: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        if let Some(at) = self.queued.iter().position(|incoming| {
+            matches!(incoming, Incoming::Line(message) if is_response(message) && message["id"] == id)
+        }) {
+            if let Some(Incoming::Line(message)) = self.queued.remove(at) {
+                return answer(method, &message);
+            }
+        }
+        self.wait_response(method, id, Instant::now() + timeout, timeout)
+    }
+
+    fn wait_response(
+        &mut self,
+        method: &str,
+        id: Value,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
             let message = match self.incoming.recv_timeout(wait) {
@@ -221,6 +251,7 @@ impl AgentProcess {
                     return Err(RpcError::Timeout {
                         what: method.into(),
                         seconds: timeout.as_secs(),
+                        id,
                     })
                 }
                 Err(RecvTimeoutError::Disconnected) => {

@@ -22,6 +22,7 @@ struct PendingQuestion {
     deadline: Instant,
 }
 
+/// Turns synchronous permission decisions into cards and questions for a client.
 pub struct UiApprover {
     hub: Arc<Hub>,
     timeout: Duration,
@@ -30,6 +31,7 @@ pub struct UiApprover {
 }
 
 impl UiApprover {
+    /// Sets up an approver that publishes to the hub and bounds the wait for each answer.
     pub fn new(hub: Arc<Hub>, timeout: Duration) -> Self {
         Self {
             hub,
@@ -58,6 +60,7 @@ impl UiApprover {
         cards
     }
 
+    /// Reads the full payload of a card while its decision is pending.
     pub fn card_payload(&self, card_id: &str) -> Result<CardPayload, String> {
         self.pending()
             .get(card_id)
@@ -66,6 +69,7 @@ impl UiApprover {
             .ok_or_else(|| "card already handled or unknown".into())
     }
 
+    /// Delivers a decision to the worker waiting on this card.
     pub fn answer(&self, card_id: &str, answer: Answer) -> Result<(), String> {
         let mut pending = self.pending();
         let card = pending
@@ -91,6 +95,7 @@ impl UiApprover {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Lists unanswered questions for a client that subscribes late.
     pub fn waiting_questions(&self) -> Vec<QuestionRequest> {
         let now = Instant::now();
         let mut questions: Vec<_> = self
@@ -103,6 +108,7 @@ impl UiApprover {
         questions
     }
 
+    /// Sends the answers to the call waiting on this question ID.
     pub fn answer_question(&self, id: &str, answers: QuestionAnswers) -> Result<(), String> {
         let mut pending = self.questions();
         let unknown = || format!("question {id} already handled or unknown");

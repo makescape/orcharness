@@ -94,6 +94,7 @@ impl<W: Write> Write for Watched<W> {
     }
 }
 
+/// Serves one harness to daemon clients and coordinates shutdown.
 pub struct Daemon {
     host: HarnessHost,
     gate: Gate,
@@ -139,6 +140,7 @@ pub fn outbox_of(stream: &UnixStream) -> std::io::Result<Outbox> {
 }
 
 impl Daemon {
+    /// Creates a daemon for this host and records the socket it owns.
     pub fn new(host: HarnessHost, version: String, socket: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             host,

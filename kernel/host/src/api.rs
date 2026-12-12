@@ -14,30 +14,43 @@ const MAX_CONSIGNE: usize = 64 * 1024;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Availability and the protocol capabilities this host advertises to a client.
 pub struct StatusView {
+    /// Version of the runtime option and control fields.
     pub runtime_protocol: u32,
+    /// Storage usage and maximum size of retained kernel state, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel_state: Option<orcharness_kernel_python::StateStorage>,
+    /// Version of review execution and scheduling controls.
     pub review_protocol: u32,
+    /// Version of blocking questions and their answer protocol.
     pub question_protocol: u32,
+    /// Version of isolated, non-persisted questions, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_question_protocol: Option<u32>,
     #[serde(flatten)]
+    /// Supported approval decisions and their scopes.
     pub approvals: orcharness_rpc::session::ApprovalCapabilities,
     #[serde(flatten)]
+    /// Whether a client can steer an active turn.
     pub steering: orcharness_rpc::session::SteeringCapabilities,
     #[serde(flatten)]
+    /// Supported structured output requests.
     pub output_schema: orcharness_rpc::session::OutputSchemaCapabilities,
     /// Support for cost and tool-call limits on one message.
     #[serde(flatten)]
     pub turn_limits: orcharness_rpc::session::TurnLimitCapabilities,
     #[serde(flatten)]
+    /// Whether a client can run a user-initiated shell cell.
     pub shell: orcharness_rpc::session::ShellCapabilities,
     #[serde(flatten)]
+    /// Capabilities for sessions delegated to an agent.
     pub agents: orcharness_rpc::session::AgentCapabilities,
     #[serde(flatten)]
+    /// Capabilities for orchestration workers and their sessions.
     pub workers: orcharness_rpc::session::WorkerCapabilities,
     #[serde(flatten)]
+    /// Supported lifetime and retention controls for sessions.
     pub retention: orcharness_rpc::session::SessionRetentionCapabilities,
     /// Checkpoint-backed turn undo and redo.
     pub turn_edit_protocol: u32,
@@ -52,8 +65,10 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_control_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Version of opt-in mission decisions when enabled.
     pub missions_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Version of installed system selection and management, when available.
     pub systems_protocol: Option<u32>,
     /// Exact installed revisions selected by systemDigest at prepare and start.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,15 +89,20 @@ pub struct StatusView {
     /// Absent from an older machine. orcli refuses a daemon that announces another version,
     /// or none.
     pub rpc_protocol: u32,
+    /// Whether this host can open and run a task.
     pub available: bool,
+    /// Reason tasks are unavailable, when the host can identify one.
     pub reason: Option<String>,
+    /// Selected sandbox backend, when one is available.
     pub sandbox: Option<&'static str>,
     /// Why this machine runs without sandbox (`host`, orcharness-kernel-server only): what Landlock
     /// lacks there, or `ORCHARNESS_KERNEL_SANDBOX=host`. Under `landlock` without user namespaces,
     /// why the confinement is partial and what it loses (`partial_reason`). Absent from an
     /// older orcharness-kernel-server.
     pub sandbox_reason: Option<&'static str>,
+    /// Python interpreter selected for the runtime, if found.
     pub python: Option<String>,
+    /// Data directory this host is serving, when initialized.
     pub data_dir: Option<String>,
     /// Engines start under their own profile: the `engine.sandbox` flag, on a backend
     /// that confines (`engine_sandboxed`; never on an SSH machine left on `host`).
@@ -96,9 +116,13 @@ pub struct StatusView {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// The current tasks and unresolved requests when a client subscribes.
 pub struct Snapshot {
+    /// Tracked tasks and their state at subscription.
     pub tasks: Vec<SubscribedTask>,
+    /// Approval requests waiting for a decision.
     pub cards: Vec<Card>,
+    /// Questions waiting for a user answer.
     pub questions: Vec<orcharness_kernel_core::questions::QuestionRequest>,
 }
 
@@ -256,6 +280,7 @@ pub fn digests(values: Vec<String>) -> Result<Vec<String>, String> {
     Ok(values)
 }
 
+/// Parses an approval decision and scope, accepting a bounded note only for a denial.
 pub fn answer(decision: &str, scope: &str, note: Option<&str>) -> Result<Answer, String> {
     let decision = match (decision, note) {
         ("allow", None) => Decision::Allow,
@@ -281,11 +306,17 @@ pub fn answer(decision: &str, scope: &str, note: Option<&str>) -> Result<Answer,
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalEventView {
+    /// Monotonic sequence of the event in the journal.
     pub seq: i64,
+    /// Event time in Unix milliseconds.
     pub ts_ms: i64,
+    /// Task to which the event belongs.
     pub task_id: String,
+    /// Turn number, when the event belongs to a turn.
     pub turn: Option<u32>,
+    /// Discriminator for the event payload.
     pub kind: String,
+    /// Journal payload, abbreviated when its JSON exceeds the display limit.
     pub payload: serde_json::Value,
 }
 

@@ -9,7 +9,9 @@ use serde::Serialize;
 pub struct RuntimeView {
     /// `ready`, `missing` or `outdated`.
     pub state: &'static str,
+    /// Detected version of the candidate program, when it answered.
     pub found: Option<String>,
+    /// Version validated by this host's engine contract.
     pub expected: &'static str,
     /// Official command to run by hand; `None` when orcharness installs it itself.
     pub install_command: Option<String>,

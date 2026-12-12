@@ -146,6 +146,7 @@ fn empty(state: ChangesState, repo: String, base: String, applied: Option<String
     }
 }
 
+/// Reads the current worktree changes for a task located through its journal.
 pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String> {
     let events = journal.task_events(task_id).map_err(|e| e.to_string())?;
     // The window knows the task before `harness_start` journals it.

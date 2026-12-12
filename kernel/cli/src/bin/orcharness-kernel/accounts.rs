@@ -233,6 +233,14 @@ pub fn status(options: &Options) -> Result<(), String> {
 
 fn codex_status(options: &Options) -> Result<(), String> {
     let config = options.codex()?;
+    let salt = std::env::var("ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT")
+        .ok()
+        .filter(|value| value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit()));
+    let cli_account_id = || {
+        let home = config.cli_home.as_deref()?;
+        auth::read_cli_login(home).map(|login| login.account_id)
+    };
+    let before = salt.as_ref().and_then(|_| cli_account_id());
     println!("Codex:     CODEX_HOME {}", config.codex_home.display());
     match config.connect() {
         Err(e) => println!("ChatGPT:   {}", paint(RED, &e.to_string())),
@@ -241,7 +249,11 @@ fn codex_status(options: &Options) -> Result<(), String> {
             if account.is_chatgpt() {
                 println!(
                     "ChatGPT:   {} · plan {}{}",
-                    account.email.as_deref().unwrap_or("?"),
+                    if salt.is_some() {
+                        "connected"
+                    } else {
+                        account.email.as_deref().unwrap_or("?")
+                    },
                     account.plan.as_deref().unwrap_or("?"),
                     if server.borrows_cli_login() {
                         " · through the Codex CLI (the CLI's login)"
@@ -256,6 +268,14 @@ fn codex_status(options: &Options) -> Result<(), String> {
                         }
                     }
                     Err(e) => println!("Quotas:    {e}"),
+                }
+                let stable_id = before.filter(|id| {
+                    server.borrows_cli_login() && cli_account_id().as_ref() == Some(id)
+                });
+                if let Some((salt, id)) = salt.zip(stable_id) {
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::new().chain_update(salt).chain_update(id).finalize();
+                    println!("Account fingerprint: {digest:x}");
                 }
             } else {
                 println!(
@@ -289,15 +309,26 @@ fn claude_status(options: &Options) -> Result<(), String> {
         claude::auth::cli_status(&cli)
             .ok()
             .filter(|status| status.logged_in)
+            .map(|status| (cli, status))
     };
     match read {
         Err(e) => println!("Account:   {}", paint(RED, &e.to_string())),
-        Ok(status) if status.logged_in => println!("Account:   {}", claude_account(&status)),
+        Ok(status) if status.logged_in => {
+            println!("Account:   {}", claude_account(&status));
+            if claude.account.is_cli() && options.engine.as_deref() == Some("claude") {
+                print_cli_usability(&claude, &status);
+            }
+        }
         Ok(_) => match fallback() {
-            Some(status) => println!(
-                "Account:   {} · through Claude Code (the CLI's login)",
-                claude_account(&status)
-            ),
+            Some((cli, status)) => {
+                println!(
+                    "Account:   {} · through Claude Code (the CLI's login)",
+                    claude_account(&status)
+                );
+                if options.engine.as_deref() == Some("claude") {
+                    print_cli_usability(&cli, &status);
+                }
+            }
             None => println!(
                 "Account:   {} (run `orcharness-kernel login --engine claude`)",
                 paint(AMBER, "not logged in")
@@ -305,6 +336,18 @@ fn claude_status(options: &Options) -> Result<(), String> {
         },
     }
     Ok(())
+}
+
+fn print_cli_usability(config: &claude::ClaudeConfig, status: &claude::auth::Status) {
+    let usable = if status.auth_method.as_deref() == Some("claude.ai") {
+        claude::accounts::cli_login_usable(config)
+    } else {
+        Err("Claude Code is not signed in to a Claude subscription".into())
+    };
+    match usable {
+        Ok(()) => println!("Account usable: yes"),
+        Err(reason) => println!("Account usable: no ({reason})"),
+    }
 }
 
 /// `accounts`: the Claude accounts orcharness can run on, never their secrets.

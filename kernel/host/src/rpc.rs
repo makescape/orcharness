@@ -1419,6 +1419,7 @@ fn systems(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, St
     }
 }
 
+/// Validates method parameters and dispatches a host RPC request.
 pub fn dispatch(host: &HarnessHost, method: &str, params: Value) -> Result<Value, String> {
     dispatch_on_connection(host, method, params, None)
 }

@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct UpdateAction {
     /// What a terminal would run, for the window: never executed.
     pub command: String,
+    /// Program that owns the update operation.
     pub executable: PathBuf,
+    /// Arguments supplied directly to the updater executable.
     pub args: Vec<String>,
     /// Two updates with the same key never run at once (one Homebrew, one npm prefix).
     pub lock_key: String,

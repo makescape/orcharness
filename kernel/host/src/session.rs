@@ -8,11 +8,11 @@ use super::workspace::{self, Placement};
 use crate::engines::AccountId;
 use crate::providers::{self, InstanceId};
 use crate::workers::HostWorkers;
-use orcharness_kernel_core::engine::NO_GIT_NOTE;
+use orcharness_kernel_core::engine::{EngineError, NO_GIT_NOTE};
 use orcharness_kernel_core::flags::Flags;
 use orcharness_kernel_core::harness::{CheckpointRestored, Identity, Rebased, TurnEdit};
 use orcharness_kernel_core::permissions::PermissionMode;
-use orcharness_kernel_core::{Harness, Task};
+use orcharness_kernel_core::{Harness, HarnessError, Task};
 use orcharness_kernel_python::Interrupter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,27 +92,38 @@ enum TurnSource {
 /// was created by the harness for its coordinator ([`Spec::worker`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
+    /// Create a task before its first turn.
     New,
+    /// Reopen the task and worktree from its journal.
     Reopen,
+    /// Start a worker the coordinator has already placed.
     Worker,
 }
 
 /// A worker's task, as the harness created it, and what its engine reads first.
 pub struct Worker {
+    /// Task created by the coordinator, with its worktree and kernel settings.
     pub task: Task,
+    /// Instructions the worker receives before its first request.
     pub notes: String,
 }
 
 /// What a task needs to start.
 pub struct Spec {
+    /// Stable task identifier shared by the host and journal.
     pub task_id: String,
+    /// Project directory for new tasks and worker launches.
     pub repo: PathBuf,
+    /// Registry engine to connect for the first turn.
     pub engine: EngineChoice,
     /// The provider instance it runs on, bound and checked ready by the host: its
     /// account in the engine's book, or its own home and key.
     pub bound: providers::Bound,
+    /// Host data directory for journal, worktrees and engine programs.
     pub data_dir: PathBuf,
+    /// Effective flags for this session's runtime and capabilities.
     pub flags: Flags,
+    /// Whether to create, reopen or attach to a worker's task.
     pub origin: Origin,
     /// For a new task; a reopened one follows its journal.
     pub placement: Placement,
@@ -124,6 +135,7 @@ pub struct Spec {
     pub reopen_mode: Option<PermissionMode>,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
+    /// Installed system revision applied to the session, when bound.
     pub system: Option<orcharness_kernel_core::harness::systems::BoundSystem>,
     /// Where its workers run, when the window turned them on (mode dev `workers`): the
     /// engine then gets `spawn_task`, `wait` and `result`, unless the task cannot have
@@ -308,6 +320,7 @@ impl Shared {
     }
 }
 
+/// Handle to one task thread and its current client view.
 pub struct Session {
     commands: Sender<Command>,
     shared: Arc<Shared>,
@@ -357,6 +370,7 @@ impl Session {
         }
     }
 
+    /// Starts a session thread and admits the first message without an idempotency key.
     pub fn spawn(
         harness: Arc<Harness>,
         hub: Arc<Hub>,
@@ -587,6 +601,7 @@ impl Session {
         })
     }
 
+    /// Clones the latest published state of the session.
     pub fn view(&self) -> TaskView {
         self.shared.view().clone()
     }
@@ -831,6 +846,7 @@ impl Session {
             .is_some_and(Interrupter::kernel_alive)
     }
 
+    /// Requests orderly close on the task thread and blocks later automatic wakes.
     pub fn close(&self) {
         let mut admission = self
             .shared
@@ -1790,16 +1806,14 @@ pub(crate) fn run_with_images(
     mut turn: Turn,
     admission_id: Option<&str>,
     automatic: bool,
-) -> Result<(), String> {
+) -> Result<(), HarnessError> {
     let images = std::mem::take(&mut turn.images);
     let output_schema = turn.output_schema.take().map(|schema| *schema);
     let limits = turn.limits;
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
-    let prompt = turn.into_prompt(&task.worktree.path)?;
-    engine.attach_images(images).map_err(|e| e.to_string())?;
-    engine
-        .set_output_schema(output_schema)
-        .map_err(|e| e.to_string())?;
+    let prompt = turn.into_prompt(&task.worktree.path).map_err(EngineError)?;
+    engine.attach_images(images)?;
+    engine.set_output_schema(output_schema)?;
     let ran = if automatic {
         harness.run_automatic_turn(task, &prompt, engine)
     } else {
@@ -1813,9 +1827,8 @@ pub(crate) fn run_with_images(
             )
         })
     }
-    .map(drop)
-    .map_err(|e| e.to_string());
-    engine.set_output_schema(None).map_err(|e| e.to_string())?;
+    .map(drop);
+    engine.set_output_schema(None)?;
     if ran.is_err() {
         let _ = engine.attach_images(Vec::new());
     }

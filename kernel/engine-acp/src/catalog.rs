@@ -1,11 +1,12 @@
 //! The models an agent offers, as its session declares them: a config option of category
 //! `model` (`session/set_config_option`), or the older `models` state (`session/set_model`).
 //! Nothing is sent to a model. An agent that declares none runs on its own choice.
-use crate::rpc::{self, AgentProcess};
+use crate::rpc::{self, AgentProcess, RpcError};
 use crate::{check, AcpConfig, PROTOCOL_VERSION};
-use orcharness_kernel_core::engine::ModelInfo;
+use orcharness_kernel_core::engine::{EngineError, ModelInfo};
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
+use std::time::Duration;
 
 /// The model of an agent that names none: its own choice.
 pub const DEFAULT_MODEL: &str = "default";
@@ -19,6 +20,145 @@ pub enum ModelSlot {
     Model,
     /// The session advertised no way to change models.
     None,
+}
+
+impl ModelSlot {
+    fn method(&self) -> &str {
+        match self {
+            Self::Option(_) => "session/set_config_option",
+            Self::Model => "session/set_model",
+            Self::None => unreachable!("a model slot is required for a model request"),
+        }
+    }
+
+    fn current<'a>(&self, answer: &'a Value) -> Option<&'a str> {
+        match self {
+            Self::Option(config) => answer["configOptions"]
+                .as_array()?
+                .iter()
+                .find(|option| option["id"] == *config)?["currentValue"]
+                .as_str(),
+            Self::Model => answer["models"]["currentModelId"].as_str(),
+            Self::None => None,
+        }
+    }
+}
+
+/// A session's observed model and its own starting choice. Both ACP drivers use the
+/// same negotiation so that a timed-out set cannot override a later prompt's model.
+pub(crate) struct SessionModel {
+    slot: ModelSlot,
+    default: Option<String>,
+    active: Option<String>,
+    selection_requested: bool,
+    pending: Option<(Value, String)>,
+}
+
+pub(crate) struct ModelError {
+    pub error: EngineError,
+    pub refused: bool,
+}
+
+impl SessionModel {
+    pub fn new(answer: &Value, loaded: bool) -> Self {
+        let (slot, _) = session_models(answer);
+        let active = slot.current(answer).map(str::to_owned);
+        Self {
+            slot,
+            default: if loaded { None } else { active.clone() },
+            active,
+            selection_requested: false,
+            pending: None,
+        }
+    }
+
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    fn acknowledge(&mut self, answer: &Value, requested: &str) {
+        self.active = self
+            .slot
+            .current(answer)
+            // A successful legacy set_model has no required model in the response.
+            .or((self.slot == ModelSlot::Model).then_some(requested))
+            .map(str::to_owned);
+    }
+
+    pub fn apply(
+        &mut self,
+        process: &mut AgentProcess,
+        session_id: &str,
+        requested: Option<&str>,
+        agent: &str,
+        timeout: Duration,
+    ) -> Result<(), ModelError> {
+        if let Some((id, model)) = self.pending.take() {
+            match process.settle_request(self.slot.method(), id, timeout) {
+                Ok(answer) => self.acknowledge(&answer, &model),
+                // This was an earlier turn's choice, so its refusal cannot fail this one.
+                Err(RpcError::Remote { .. }) => {}
+                Err(error) => return Err(self.transport_error(error, &model)),
+            }
+        }
+        let Some(model) = requested.or(self.default.as_deref()) else {
+            if self.selection_requested {
+                return Err(ModelError {
+                    error: EngineError(format!(
+                        "{agent} did not report this session's default model"
+                    )),
+                    refused: true,
+                });
+            }
+            return Ok(());
+        };
+        let model = model.to_owned();
+        if self.active() == Some(&model) {
+            return Ok(());
+        }
+        let params = match &self.slot {
+            ModelSlot::Option(config) => {
+                json!({ "sessionId": session_id, "configId": config, "value": model })
+            }
+            ModelSlot::Model => json!({ "sessionId": session_id, "modelId": model }),
+            ModelSlot::None => {
+                return Err(ModelError {
+                    error: EngineError(format!("{agent} offers no model choice")),
+                    refused: true,
+                })
+            }
+        };
+        self.selection_requested = true;
+        match process.request(self.slot.method(), params, timeout) {
+            Ok(answer) => {
+                self.acknowledge(&answer, &model);
+                if requested.is_none() && self.active() != Some(&model) {
+                    return Err(ModelError {
+                        error: EngineError(format!(
+                            "{agent} did not confirm the default model {model}"
+                        )),
+                        refused: true,
+                    });
+                }
+                Ok(())
+            }
+            Err(error @ RpcError::Remote { .. }) => Err(ModelError {
+                error: EngineError(error.to_string()),
+                refused: true,
+            }),
+            Err(error) => Err(self.transport_error(error, &model)),
+        }
+    }
+
+    fn transport_error(&mut self, error: RpcError, model: &str) -> ModelError {
+        if let RpcError::Timeout { id, .. } = &error {
+            self.pending = Some((id.clone(), model.to_owned()));
+        }
+        ModelError {
+            error: EngineError(error.to_string()),
+            refused: false,
+        }
+    }
 }
 
 /// The model choice a `session/new` answer declares, and its models: id, name, description.

@@ -142,6 +142,7 @@ impl HarnessHost {
         }
     }
 
+    /// Signs out the selected managed account and invalidates its remembered identity.
     pub fn logout(&self, provider: &str, account: &AccountId) -> Result<(), String> {
         self.logout_with(provider, account, |provider, data_dir| match provider {
             "chatgpt" => accounts::logout_chatgpt(data_dir, account),
@@ -324,17 +325,20 @@ impl HarnessHost {
         self.install_engine(EngineChoice::parse("codex")?, on_progress)
     }
 
+    /// Requests cancellation of the current engine installation.
     pub fn cancel_install(&self) -> Result<(), String> {
         let ready = self.ready_ref()?;
         ready.install_cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
 
+    /// Requests cancellation of the account's pending sign-in.
     pub fn cancel_login(&self, provider: &str, account: &AccountId) -> Result<(), String> {
         self.login_in_progress(provider, account)?.cancel();
         Ok(())
     }
 
+    /// Validates and forwards a user-entered code to the account's pending sign-in.
     pub fn send_login_code(
         &self,
         provider: &str,
@@ -400,6 +404,7 @@ impl HarnessHost {
         ))
     }
 
+    /// Creates a signed-out account for an engine that keeps an account book.
     pub fn create_engine_account(
         &self,
         engine: EngineChoice,
@@ -408,6 +413,7 @@ impl HarnessHost {
         engine.accounts()?.create(&self.ready_ref()?.data_dir, name)
     }
 
+    /// Changes the display name of an engine account without changing its ID.
     pub fn rename_engine_account(
         &self,
         engine: EngineChoice,

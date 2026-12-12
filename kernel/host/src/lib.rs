@@ -28,6 +28,8 @@
 //! - [`rpc`]: the same surface as JSON lines, for `orcharness-kernel-server` and `orcharness-kerneld`
 //! - [`daemon`]: those daemons, their socket, gate and clients (DEV-ESC-46)
 
+#![deny(missing_docs)]
+
 pub mod logins;
 mod reads;
 mod sessions;
@@ -141,6 +143,7 @@ struct Ready {
 pub struct HarnessHost(Result<Ready, String>);
 
 impl HarnessHost {
+    /// Opens the host at this data directory and retains initialization errors for status.
     pub fn open(data_dir: PathBuf) -> Self {
         Self(Self::ready(data_dir, |_| {}))
     }

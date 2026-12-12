@@ -2,7 +2,9 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// Error returned to work arriving while the daemon is shutting down.
 pub const STOPPING: &str = "the orcharness server is stopping: try again in a moment";
+/// Reason shutdown was refused while sessions still own work.
 pub const BUSY: &str = "sessions are working on this machine";
 const ALREADY: &str = "a stop of the orcharness server is already running";
 

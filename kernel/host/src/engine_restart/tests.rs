@@ -550,6 +550,17 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
     // Hello, On m2, Once more (failed), Afterwards.
     assert_eq!((count("turn.started"), count("turn.failed")), (4, 1));
+    let failed = events
+        .iter()
+        .find(|event| event.kind == "turn.failed")
+        .unwrap();
+    assert!(
+        failed.payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("Choose another one"),
+        "{failed:?}"
+    );
     bench.close();
 }
 
@@ -943,6 +954,22 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
     assert_eq!(*images.lock().unwrap(), [1, 0]);
     assert_eq!(set.lock().unwrap().last(), Some(&ModelChoice::default()));
     assert_eq!(live.models.session, None);
+
+    // The failed start left model_refused set. The next attempt stops before the
+    // engine can reset that flag, after a new choice has been made.
+    let m1 = ModelChoice {
+        model: Some("m1".into()),
+        ..ModelChoice::default()
+    };
+    live.choose_model(&harness, &mut task, Some(m1.clone()))
+        .unwrap();
+    task.turn_control().stop("stopped by the operator");
+    let error = live
+        .run_turn(&harness, &mut task, turn("Do not start"), None, false)
+        .unwrap_err();
+    assert!(error.contains("stopped by the operator"), "{error}");
+    assert_eq!(live.models.session, Some(m1.clone()), "{error}");
+    assert_eq!(set.lock().unwrap().last(), Some(&m1));
     harness.close_task(task).unwrap();
 }
 

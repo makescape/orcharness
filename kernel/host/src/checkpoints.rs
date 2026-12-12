@@ -16,6 +16,7 @@ use orcharness_kernel_core::harness::{CheckpointRestored, Forked, TurnEdit};
 const RUNNING: &str = "the agent is still working: wait for the end of the turn";
 
 impl HarnessHost {
+    /// Undoes the last turn or redoes an undone turn using its recorded checkpoint.
     pub fn edit_turn(&self, task_id: &str, redo: bool) -> Result<TurnEdit, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;

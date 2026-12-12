@@ -26,26 +26,34 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// Account status, usage and runtime details exposed to a client.
 pub struct AccountView {
+    /// Stable ID of the account provider.
     pub provider: &'static str,
     /// The account read (Claude, ChatGPT); absent for an ACP agent, which has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Whether the selected account has a usable login as far as the provider reports.
     pub connected: bool,
+    /// Email reported by the provider, if available.
     pub email: Option<String>,
     /// As Claude Code names it: two accounts of the same address and
     /// organization are the same subscription.
     pub organization: Option<String>,
+    /// Subscription or usage plan reported by the provider.
     pub plan: Option<String>,
+    /// Known usage windows for this account.
     pub windows: Vec<UsageWindow>,
     /// When the windows were read.
     pub observed_at_ms: Option<i64>,
     /// Read from the provider just now, not from the last turn of the journal.
     pub live: bool,
+    /// Diagnostic when the account could not be read.
     pub error: Option<String>,
     /// The login is the CLI's (Codex, or Claude Code's own): orcharness uses it and
     /// cannot sign it out.
     pub borrowed: bool,
+    /// Program discovery and compatibility information for this provider.
     pub runtime: RuntimeView,
     /// The providers an ACP agent is connected to (OpenCode), none for Codex and Claude.
     #[serde(skip_serializing_if = "Option::is_none")]

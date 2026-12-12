@@ -818,18 +818,26 @@ test('the Codex readiness probe and bench pass the same absolute account home', 
     const home = join(base, 'home')
     const log = join(base, 'argv.jsonl')
     const wrapper = join(base, 'orcharness')
+    const claude = join(base, 'slow-claude')
+    const claudeLog = join(base, 'claude-called')
     const binary = join(root, 'target/debug/orcharness-kernel')
     mkdirSync(home)
+    writeFileSync(claude, `#!${realpathSync(Bun.which('node')!)}
+require('node:fs').writeFileSync(${JSON.stringify(claudeLog)}, 'called')
+setTimeout(() => {}, 30_000)
+`, { mode: 0o755 })
     writeFileSync(wrapper, `#!${realpathSync(Bun.which('node')!)}
 const args = process.argv.slice(2)
 require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n')
-process.exit(require('node:child_process').spawnSync(${JSON.stringify(binary)}, args, { stdio: 'inherit' }).status ?? 1)
+const env = args[0] === 'status' ? { ...process.env, ORCHARNESS_KERNEL_CLAUDE: ${JSON.stringify(claude)} } : process.env
+process.exit(require('node:child_process').spawnSync(${JSON.stringify(binary)}, args, { stdio: 'inherit', env }).status ?? 1)
 `, { mode: 0o755 })
     const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/orcharness-kernel')", `const binary = ${JSON.stringify(wrapper)}`), oneJob)
     const ran = Bun.spawnSync([...withTest, process.execPath, script, '--dry-run', '--arms', 'codex-native'], {
       env: { ...process.env, HOME: home }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe',
     })
     expect(ran.exitCode, ran.stderr.toString()).toBe(0)
+    expect(existsSync(claudeLog)).toBe(false)
     const folder = dryFolder(ran.stdout.toString())!
     const calls: string[][] = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
     for (const command of ['status', 'bench']) {
@@ -840,6 +848,58 @@ process.exit(require('node:child_process').spawnSync(${JSON.stringify(binary)}, 
         if (command === 'status') expect(args[args.indexOf('--engine') + 1]).toBe('codex')
       }
     }
+  } finally { rmSync(base, { recursive: true, force: true }) }
+}, 60_000)
+
+test('a different subscription stops the next pilot reservation and refuses resume', () => {
+  const base = mkdtempSync(join(tmpdir(), 'pilot-subscription-'))
+  try {
+    const home = join(base, 'home')
+    const data = join(home, 'campaign')
+    const identity = join(base, 'subscription')
+    const fake = join(base, 'fake-orcharness')
+    const program = join(base, 'codex')
+    const initial = 'synthetic-subscription-a'
+    mkdirSync(home)
+    writeFileSync(identity, initial)
+    writeFileSync(program, '#!/bin/sh\nexit 99\n', { mode: 0o755 })
+    writeFileSync(fake, `#!${realpathSync(Bun.which('node')!)}
+const fs = require('node:fs')
+const { createHash } = require('node:crypto')
+const identity = ${JSON.stringify(identity)}
+switch (process.argv[2]) {
+  case 'programs':
+    console.log(JSON.stringify({ format: 'orcharness-programs/1', claude: { path: null, version: null }, codex: { path: ${JSON.stringify(program)}, version: '1.0', status: 'supported' } }))
+    break
+  case 'status':
+    if (!process.env.ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT) process.exit(2)
+    console.log("ChatGPT:   synthetic@example.test · plan max · through the Codex CLI (borrowed)")
+    console.log('Quotas:    codex · 30% over 5 h')
+    console.log('Account fingerprint: ' + createHash('sha256').update(process.env.ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT).update(fs.readFileSync(identity)).digest('hex'))
+    break
+  case 'bench':
+    fs.writeFileSync(identity, 'synthetic-subscription-b')
+    process.exit(1)
+  default:
+    process.exit(2)
+}
+`, { mode: 0o755 })
+    const { script, key } = pilotCopy(base, (source) => noCaseCheck(source).replace("const binary = join(root, 'target/debug/orcharness-kernel')", `const binary = ${JSON.stringify(fake)}`), oneJob)
+    const pilot = (...args: string[]) => Bun.spawnSync([...withTest, process.execPath, script, ...args], {
+      env: { ...process.env, HOME: home }, stdin: Buffer.from(key), stdout: 'pipe', stderr: 'pipe',
+    })
+    const started = pilot('--run', '--data', data, '--arms', 'codex-native')
+    const changed = 'codex: subscription changed since the campaign started'
+    expect(started.stderr.toString(), started.stdout.toString()).toContain(changed)
+    const ledger = readFileSync(ledgerFile(data), 'utf8')
+    expect(ledger.split('\n').filter((line) => line && JSON.parse(line).kind === 'reserve')).toHaveLength(1)
+    const witness = join(data, 'subscriptions.json')
+    expect(statSync(witness).mode & 0o777).toBe(0o600)
+    expect(readFileSync(witness, 'utf8')).not.toContain(initial)
+    expect(readFileSync(join(data, 'campaign.json'), 'utf8')).not.toContain('subscriptions')
+    const resumed = pilot('--resume', data)
+    expect(resumed.stderr.toString()).toContain(changed)
+    expect(readFileSync(ledgerFile(data), 'utf8')).toBe(ledger)
   } finally { rmSync(base, { recursive: true, force: true }) }
 }, 60_000)
 

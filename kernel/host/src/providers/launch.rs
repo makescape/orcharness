@@ -17,11 +17,13 @@ use std::sync::MutexGuard;
 /// read from the vault at every start of its engine ([`Bound::identity`]).
 #[derive(Debug, Clone)]
 pub struct Bound {
+    /// Instance identifier recorded for the task's engine launch.
     pub id: InstanceId,
     /// The account it is in the engine's book; for an instance billed to the API, its
     /// own id, which no book holds: an older app reading the journal finds no such
     /// account and refuses, never running the task on the default subscription.
     pub account: AccountId,
+    /// Provider settings resolved for this launch.
     pub entry: Instance,
     /// Its own home, for an instance that is not an account of the engine's book.
     pub home: Option<PathBuf>,

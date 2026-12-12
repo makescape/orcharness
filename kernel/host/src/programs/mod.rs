@@ -52,7 +52,9 @@ pub enum Managed {
 pub struct ProgramSpec {
     /// The variable that names it, first.
     pub env: &'static str,
+    /// Lookup rule for executables already installed on the machine.
     pub machine: Machine,
+    /// Location rule for the copy managed by orcharness.
     pub managed: Managed,
     /// The version its contract test validated: the one of orcharness's copy.
     pub validated: &'static str,
@@ -88,24 +90,32 @@ pub use orcharness_rpc::programs::Source;
 /// A program seen on the machine, and how its version stands.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    /// Executable associated with this candidate.
     pub path: PathBuf,
+    /// Version reported by the executable, if it answered.
     pub version: Option<String>,
+    /// Policy decision for this version on this host.
     pub compatibility: Compatibility,
 }
 
 /// The program of an engine on this machine, and what was seen to choose it.
 #[derive(Debug, Clone)]
 pub struct Choice {
+    /// Stable ID of the engine whose programs were considered.
     pub engine: &'static str,
+    /// Display name used in program diagnostics.
     pub name: &'static str,
+    /// Where the selected executable came from, or why there is none.
     pub source: Source,
     /// Named by its variable, not looked for.
     pub named: bool,
+    /// Program selected by the version and installation policy, when any is runnable.
     pub chosen: Option<Program>,
     /// The first program of the machine, chosen or not.
     pub machine: Option<Program>,
     /// orcharness's copy on this machine, where it is or would be; `None`: orcharness installs none.
     pub managed: Option<PathBuf>,
+    /// Version this driver validated and ships when it manages a copy.
     pub validated: &'static str,
     /// The engine checks no version (Claude Code): the manifest only advises.
     pub any_version: bool,

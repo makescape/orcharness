@@ -160,6 +160,7 @@ impl Postman {
 }
 
 impl crate::HarnessHost {
+    /// Enables or disables automatic wakes for agent mail received by this task.
     pub fn wake_set(&self, task_id: &str, on: bool) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;

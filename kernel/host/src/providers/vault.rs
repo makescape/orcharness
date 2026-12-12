@@ -137,6 +137,7 @@ impl Vault {
         }
     }
 
+    /// Credential storage backend selected for this data directory.
     pub fn backend(&self) -> Backend {
         self.backend
     }

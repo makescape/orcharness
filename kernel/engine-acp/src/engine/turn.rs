@@ -275,8 +275,11 @@ impl AcpEngine {
                 payload: json!({ "stopReason": reason }),
             });
         }
-        let model = self.session.as_ref().and_then(|s| s.model.clone());
-        let model = model.or_else(|| self.config.model.clone());
+        let model = self
+            .session
+            .as_ref()
+            .and_then(|s| s.model.active())
+            .map(str::to_owned);
         let usage = match result.get("usage").filter(|u| u.is_object()) {
             Some(usage) => {
                 let tokens = TokenUsage {

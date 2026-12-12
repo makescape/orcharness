@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Endpoint used to check an OpenRouter key and read its limits.
 pub const KEY_URL: &str = "https://openrouter.ai/api/v1/key";
 /// The plan an OpenRouter instance shows instead of a subscription.
 pub const PLAN: &str = "OpenRouter · billed per use";

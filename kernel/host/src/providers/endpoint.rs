@@ -8,18 +8,21 @@ use crate::engines::EngineChoice;
 
 pub use orcharness_rpc::providers::ApiEndpoint;
 
+/// Anthropic's direct API endpoint for Claude requests.
 pub const ANTHROPIC: ApiEndpoint = ApiEndpoint {
     endpoint: Endpoint::Anthropic,
     name: "Anthropic",
     variable: "ANTHROPIC_API_KEY",
     engine_variable: "ANTHROPIC_API_KEY",
 };
+/// OpenAI's direct API endpoint for Codex requests.
 pub const OPENAI: ApiEndpoint = ApiEndpoint {
     endpoint: Endpoint::Openai,
     name: "OpenAI",
     variable: "OPENAI_API_KEY",
     engine_variable: "OPENAI_API_KEY",
 };
+/// OpenRouter's OpenAI-compatible API endpoint.
 pub const OPENROUTER: ApiEndpoint = ApiEndpoint {
     endpoint: Endpoint::Openrouter,
     name: "OpenRouter",

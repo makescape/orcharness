@@ -47,9 +47,12 @@ pub fn rpc_protocol_asked<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> bool {
 pub fn print_rpc_protocol() {
     println!("{}", orcharness_rpc::PROTOCOL_VERSION);
 }
+/// Name of the local daemon's socket in the data directory.
 pub const SOCKET: &str = "orcharness-kerneld.sock";
 // Keep the shared lock name so older daemons cannot open the same data in parallel.
+/// Shared instance-lock name used by this and older daemons.
 pub const LOCK: &str = "termorch-kerneld.lock";
+/// Name of the local daemon's log file.
 pub const LOG: &str = "orcharness-kerneld.log";
 /// Who answers, in the errors the window shows.
 pub const PEER: &str = "the orcharness-kerneld daemon";
@@ -60,13 +63,17 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(unix)]
 const EXIT_TIMEOUT: Duration = Duration::from_secs(40);
 const HELD: &str = "the harness of This PC is already open, in a orcharness window without daemon mode or by a orcharness-kerneld that is starting: close it, then try again";
+/// Diagnostic when an in-process harness cannot take the daemon's data lock.
 pub const IN_PROCESS_REFUSED: &str = "the orcharness-kerneld daemon already holds the harness of This PC: turn on \"orcharness-kerneld daemon\" in Settings → Development, or stop it first";
+/// Diagnostic for clients asking for a local daemon on Windows.
 pub const UNSUPPORTED: &str = "the orcharness-kerneld daemon does not run on Windows yet: it would need a named pipe restricted to the user there. The harness stays in the window";
 
+/// Returns the socket path for this data directory.
 pub fn socket(data: &Path) -> PathBuf {
     data.join(SOCKET)
 }
 
+/// Returns the instance lock path for this data directory.
 pub fn lock(data: &Path) -> PathBuf {
     data.join(LOCK)
 }
@@ -150,6 +157,7 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> 
 /// phase ran yet and `--completed` is absent, the reset itself), `finish` `null`.
 pub const RESET_ARG: &str = "--factory-reset";
 
+/// Parses an out-of-process factory reset request and runs its selected phase.
 pub fn factory_reset_command(args: &[OsString]) -> Result<Value, String> {
     let mut args = args.iter();
     let step = args
@@ -413,6 +421,7 @@ pub fn reach(exe: &Path, data: &Path) -> Result<std::os::unix::net::UnixStream, 
 /// A connection to a daemon that runs: its client, and the thread reading it.
 #[cfg(unix)]
 pub struct Connection {
+    /// Client sharing the request stream and notification reader for this connection.
     pub client: Arc<Client>,
     stream: std::os::unix::net::UnixStream,
 }
@@ -437,6 +446,7 @@ impl Connection {
         Ok(Self { client, stream })
     }
 
+    /// Calls a daemon method with the standard request deadline.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.client.call(method, params, CALL_LIMIT)
     }
@@ -459,6 +469,7 @@ impl Connection {
 /// Whether the daemon kept running another build because it was busy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Build {
+    /// The connected daemon is running the requested build.
     Current,
     /// Replaced once idle, at a later connection.
     Older,

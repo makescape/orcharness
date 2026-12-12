@@ -84,7 +84,16 @@ impl Harness {
         let started = engine.start_turn(&prompt);
         // The session it opened, journaled even when the turn fails after (a refused model).
         self.record_engine_session(&task.id, engine)?;
-        started?;
+        if let Err(cause) = started {
+            return Err(if engine.model_refused() {
+                HarnessError::ModelRefused {
+                    engine: engine.name().to_owned(),
+                    cause,
+                }
+            } else {
+                cause.into()
+            });
+        }
         task.note = None;
         task.spend.start_turn();
         Ok(())

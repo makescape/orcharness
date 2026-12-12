@@ -198,9 +198,25 @@ pub fn bench(options: &Options, which: &[&str]) -> Result<Verdict, String> {
         }
     }
     let table = usecase::bench_markdown(&reports);
-    let claude_account = match kinds.iter().any(|k| k.is_claude()) {
-        true => Some(options.claude_account()?.to_string()),
-        false => None,
+    let mut claude_accounts = std::collections::BTreeSet::new();
+    for report in &reports {
+        let events = harness
+            .journal()
+            .task_events(&report.task_id)
+            .map_err(|e| e.to_string())?;
+        for event in events
+            .into_iter()
+            .filter(|e| e.kind == "engine.claude.account")
+        {
+            if let Some(account) = event.payload["account"].as_str() {
+                claude_accounts.insert(account.to_owned());
+            }
+        }
+    }
+    let claude_account = match claude_accounts.len() {
+        0 => None,
+        1 => claude_accounts.pop_first(),
+        _ => Some("mixed".into()),
     };
     let (file_stamp, iso) = local_now();
     let dir = options.bench_dir();

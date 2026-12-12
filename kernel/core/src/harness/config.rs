@@ -25,6 +25,14 @@ pub enum HarnessError {
     /// The model adapter could not complete its operation.
     #[error(transparent)]
     Engine(#[from] EngineError),
+    /// The engine refused its configured model or effort before sending the prompt.
+    #[error("{engine} refused the chosen model or effort ({cause}). Choose another one in the model picker, or send your message without a model to use the default settings.")]
+    ModelRefused {
+        /// Display name of the engine that declined the selection.
+        engine: String,
+        /// Provider error before dispatch of the user message.
+        cause: EngineError,
+    },
     /// A task already owns this ID in the journal.
     #[error("task {0} already exists")]
     TaskExists(String),

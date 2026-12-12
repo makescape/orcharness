@@ -29,7 +29,9 @@ impl SecretStore for VaultStore {
 /// A declared identity, and whether the vault holds its value (never the value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityState {
+    /// Human-readable identity name used in tool requests.
     pub name: String,
+    /// Hosts the identity is allowed to be used with.
     pub hosts: Vec<String>,
     /// `Ok(true)` when a value is stored; an unreadable vault says why.
     pub stored: Result<bool, String>,

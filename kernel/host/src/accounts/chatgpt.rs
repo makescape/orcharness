@@ -75,6 +75,7 @@ fn sign_in(server: &mut AppServer, login: &Login, on_url: impl Fn(&str)) -> Resu
     .map_err(|e| e.to_string())
 }
 
+/// Signs out the managed ChatGPT account identified by the engine's account book.
 pub fn logout_chatgpt(data_dir: &Path, account: &AccountId) -> Result<(), String> {
     let mut server = own(data_dir, account)?
         .connect()

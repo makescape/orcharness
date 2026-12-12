@@ -345,6 +345,37 @@ fn a_task_restored_to_a_checkpoint_resumes_from_its_recap() {
 }
 
 #[test]
+fn acp_records_the_session_before_a_prompt_that_kills_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((data, program, log)) = scripted(dir.path(), "FAKE_KILL_HOST=1") else {
+        return;
+    };
+    let mut daemon = Daemon::start(&data, &program);
+    let mut start = turn("The first request");
+    start["repo"] = json!(repository(dir.path()));
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("full");
+    let _admission = daemon.client.call("harness_start", start, CALL_LIMIT);
+    let deadline = Instant::now() + WAIT;
+    while daemon.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the fake did not receive the prompt"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let journal =
+        orcharness_kernel_store::journal::Journal::open_query_only(data.join("journal.sqlite3"))
+            .unwrap();
+    let events = journal.task_events(TASK).unwrap();
+    assert_eq!(received(&log, "session/prompt")[0]["sessionId"], "S1");
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "engine.opencode.session" && e.payload["sessionId"] == "S1"));
+    assert!(!events.iter().any(|e| e.kind == "turn.finished"));
+}
+
+#[test]
 fn closing_a_secret_bearing_opencode_session_erases_its_database_pages() {
     let dir = tempfile::tempdir().unwrap();
     let Some((data, acp, _)) = scripted(dir.path(), "FAKE_SESSION_ID=ses_remove") else {

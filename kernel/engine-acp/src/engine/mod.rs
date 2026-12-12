@@ -10,7 +10,7 @@
 //!
 //! - [`turn`]: what the agent sends during a turn
 use crate::bridge::{Bridge, McpCall};
-use crate::catalog::{self, ModelSlot, DEFAULT_MODEL};
+use crate::catalog::{self, SessionModel, DEFAULT_MODEL};
 use crate::check::Tracker;
 use crate::client::{self, Terminals};
 use crate::rpc::{self, AgentProcess, Incoming};
@@ -56,9 +56,7 @@ pub(crate) fn image_block(image: &ToolImage) -> Value {
 /// The session of the task, once open.
 struct Session {
     id: String,
-    models: ModelSlot,
-    /// Model set in the session, `None` for the agent's own.
-    model: Option<String>,
+    model: SessionModel,
     /// The mode the agent opened the session in, and its `plan` mode if it has one.
     first_mode: Option<String>,
     plan_mode: Option<String>,
@@ -300,7 +298,6 @@ impl AcpEngine {
     /// for the journal until the next turn starts, so that a session opened ahead
     /// ([`Engine::warm`]) or loaded before any turn is journaled once, with its id.
     fn adopt(&mut self, id: &str, answer: &Value, loaded: bool) {
-        let (models, _) = catalog::session_models(answer);
         let modes: Vec<&str> = answer["modes"]["availableModes"]
             .as_array()
             .into_iter()
@@ -310,8 +307,7 @@ impl AcpEngine {
         let first_mode = answer["modes"]["currentModeId"].as_str().map(str::to_owned);
         self.session = Some(Session {
             id: id.to_owned(),
-            models,
-            model: None,
+            model: SessionModel::new(answer, loaded),
             plan_mode: modes.contains(&"plan").then(|| "plan".to_owned()),
             mode: first_mode.clone(),
             first_mode,
@@ -351,42 +347,6 @@ impl AcpEngine {
             .ok_or_else(|| EngineError("session/new: sessionId missing".into()))?
             .to_owned();
         Ok((id, answer))
-    }
-
-    /// The model of the composer, in the open session. Back to the agent's own choice,
-    /// the session keeps the last one set: ACP has no way to unset it.
-    fn apply_model(&mut self) -> Result<(), EngineError> {
-        let timeout = self.config.request_timeout;
-        let (Some(session), Some(model)) = (self.session.as_ref(), self.config.model.clone())
-        else {
-            return Ok(());
-        };
-        if session.model.as_deref() == Some(model.as_str()) {
-            return Ok(());
-        }
-        let (method, params) = match &session.models {
-            ModelSlot::Option(config) => (
-                "session/set_config_option",
-                json!({ "sessionId": session.id, "configId": config, "value": model }),
-            ),
-            ModelSlot::Model => (
-                "session/set_model",
-                json!({ "sessionId": session.id, "modelId": model }),
-            ),
-            ModelSlot::None => {
-                return Err(EngineError(format!(
-                    "{} offers no model choice",
-                    self.config.agent.name
-                )))
-            }
-        };
-        self.process()?
-            .request(method, params, timeout)
-            .map_err(err)?;
-        if let Some(session) = self.session.as_mut() {
-            session.model = Some(model);
-        }
-        Ok(())
     }
 
     /// Plan, in the agent's own `plan` mode when it has one; the kernel is read-only anyway.
@@ -587,9 +547,20 @@ impl Engine for AcpEngine {
         self.steps.clear();
         self.open_session()?;
         self.steps.extend(std::mem::take(&mut self.opened));
-        if let Err(error) = self.apply_model() {
-            self.model_refused = true;
-            return Err(error);
+        let session = self.session.as_mut().expect("opened above");
+        let process = self
+            .process
+            .as_mut()
+            .expect("an open session has a process");
+        if let Err(error) = session.model.apply(
+            process,
+            &session.id,
+            self.config.model.as_deref(),
+            self.config.agent.name,
+            self.config.request_timeout,
+        ) {
+            self.model_refused = error.refused;
+            return Err(error.error);
         }
         self.apply_mode()?;
         let mut prompt = Vec::new();

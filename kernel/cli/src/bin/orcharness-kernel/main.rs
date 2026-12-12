@@ -43,7 +43,7 @@ Accounts (through the official binaries: codex app-server, Claude Code)
   accounts rename <id> <name> Renames a Claude account
   accounts remove <id>        Logs out then removes a Claude account (not the main one)
   logout [--engine claude]    Logs out of the account orcharness uses
-  status                      Accounts, quotas, Python, sandbox, data folder
+  status [--engine claude|codex]   Accounts, quotas, Python, sandbox, data folder
   programs [--json]           Engine programs this command would start (Claude Code, Codex, Claude
                               SDK) and their version, without an account or network: what a bench records
 

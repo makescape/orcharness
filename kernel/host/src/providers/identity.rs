@@ -32,10 +32,13 @@ static WRITES: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Identity {
+    /// Email the provider reported for the signed-in account.
     pub email: String,
     #[serde(default)]
+    /// Subscription organization reported alongside the account, when available.
     pub organization: Option<String>,
     #[serde(default)]
+    /// Unix time in milliseconds when the provider identity was observed.
     pub observed_at_ms: Option<i64>,
 }
 
@@ -173,8 +176,10 @@ pub(super) fn flag_views(data_dir: &Path, views: &mut [InstanceView]) {
 #[serde(rename_all = "camelCase")]
 pub struct ListedAccount {
     #[serde(flatten)]
+    /// Engine account as shown in the connection list.
     pub account: EngineAccount,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Earlier instance using the same provider identity, when positively matched.
     pub duplicate_of: Option<InstanceId>,
 }
 

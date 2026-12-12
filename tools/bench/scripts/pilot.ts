@@ -10,8 +10,8 @@
 //
 // Runs are sequential: the arms share accounts and one machine.
 import { Database } from 'bun:sqlite'
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { chmod, cp, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
@@ -148,6 +148,42 @@ type Campaign = {
   inFlight: { id: string; dir: string } | null
 }
 
+type Provider = PilotArm['provider']
+type AccountWitness = { salt: string; accounts: Partial<Record<Provider, string>> }
+type Quota = { percent: number; identity?: string } | { problem: string }
+const subscriptions = (data: string) => join(data, 'subscriptions.json')
+const fingerprintPattern = /^[0-9a-f]{64}$/
+const fingerprint = (salt: string | undefined, identity: string | undefined) =>
+  salt && identity ? createHmac('sha256', salt).update(identity).digest('hex') : undefined
+
+function claudeIdentity(out: string, salt: string | undefined): string | undefined {
+  const status = json(out)
+  if (status?.loggedIn !== true || status?.authMethod !== 'claude.ai') return undefined
+  const account = status.account ?? status
+  const email = account.email ?? account.emailAddress
+  const organization = account.orgId ?? account.organizationId ?? account.orgName ?? account.organizationName
+  const id = account.accountUuid ?? account.accountId ?? status.accountUuid ?? status.accountId ?? email
+  return typeof id === 'string' && id ? fingerprint(salt, JSON.stringify([id, organization ?? null])) : undefined
+}
+
+function checkIdentity(witness: AccountWitness, provider: Provider, identity: string | undefined) {
+  if (!identity || !witness.accounts[provider]) throw new Error(`${provider}: cannot verify the campaign's starting subscription`)
+  if (identity !== witness.accounts[provider]) throw new Error(`${provider}: subscription changed since the campaign started. Restore the starting login or start a new campaign.`)
+}
+
+function readSubscriptions(data: string): AccountWitness {
+  const file = subscriptions(data)
+  if (!existsSync(file)) throw new Error('The campaign has no subscription fingerprints. Start a new campaign.')
+  if (!lstatSync(file).isFile()) throw new Error('The campaign subscription fingerprints are unreadable')
+  const witness = json(readFileSync(file, 'utf8'))
+  if (typeof witness?.salt !== 'string' || !fingerprintPattern.test(witness.salt)
+      || !witness.accounts || typeof witness.accounts !== 'object' || Array.isArray(witness.accounts)
+      || Object.values(witness.accounts).some((value) => typeof value !== 'string' || !fingerprintPattern.test(value))) {
+    throw new Error('The campaign subscription fingerprints are unreadable')
+  }
+  return witness
+}
+
 const protocol: PilotProtocol = JSON.parse(await readFile(join(pilot, 'protocol.json'), 'utf8'))
 if (protocol.format !== 'orcharness-pilot-protocol/1') throw new Error(`Unknown protocol format ${protocol.format}`)
 const prices = parsePrices(await readFile(pricesFile, 'utf8'))
@@ -174,17 +210,22 @@ let piVersion: string | null = null
 /** The highest quota share of the Codex account both Codex arms run on (`codexAccount`), as the bench finds it: the
  * Codex CLI's login, which the probe's own empty `codex-home` borrows when no home is named, or the dry run's fake
  * home. Its probe's data directory in `scratch` (the campaign's folder when there is one). */
-function codexAccountQuota(setup: Setup, env: Record<string, string>, scratch: string): { percent: number } | { problem: string } {
+function codexAccountQuota(setup: Setup, env: Record<string, string>, scratch: string, salt?: string): Quota {
   const dir = mkdtempSync(join(scratch, 'quota-probe-'))
   try {
-    const status = probe([binary, 'status', '--engine', 'codex', '--data', dir, ...(setup.homes ? ['--codex-home', setup.homes.codex] : [])], { cwd: scratch, env })
-    return codexAccount(status.code, status.out, status.err, !setup.homes)
+    const status = probe([binary, 'status', '--engine', 'codex', '--data', dir, ...(setup.homes ? ['--codex-home', setup.homes.codex] : [])], {
+      cwd: scratch, env: salt ? { ...env, ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT: salt } : env,
+    })
+    const quota = codexAccount(status.code, status.out, status.err, !setup.homes)
+    if ('problem' in quota) return quota
+    const identity = status.out.match(/^Account fingerprint: ([0-9a-f]{64})$/m)?.[1]
+    return { ...quota, identity }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
 /** The quota of Pi's own ChatGPT account: its credential, printed by `pi auth` into this process only, asks the
  * ChatGPT usage endpoint Codex reads its windows from. Nothing of it is written or logged. */
-async function piAccountQuota(setup: Setup, env: Record<string, string>, cwd: string): Promise<{ percent: number } | { problem: string }> {
+async function piAccountQuota(setup: Setup, env: Record<string, string>, cwd: string, salt?: string): Promise<Quota> {
   const [provider] = setup.piModel.split('/')
   const token = probe([...piCommand(), '--agent-dir', setup.piAgentDir, 'auth', ...setup.piToken, '--provider', provider!], { cwd, env })
   const secret = token.out.trim()
@@ -198,7 +239,9 @@ async function piAccountQuota(setup: Setup, env: Record<string, string>, cwd: st
   try {
     const answer = await fetch(setup.quotaUrl, { headers, signal: AbortSignal.timeout(PROBE_MS) })
     if (!answer.ok) return { problem: `ChatGPT usage endpoint answered ${answer.status}` }
-    return chatgptQuota(await answer.json())
+    const quota = chatgptQuota(await answer.json())
+    const identity = typeof account === 'string' ? fingerprint(salt, account) : undefined
+    return 'problem' in quota ? quota : { ...quota, identity }
   } catch (error) {
     return { problem: `ChatGPT usage endpoint unreachable: ${(error as Error).message}` }
   }
@@ -217,22 +260,23 @@ function probeEnv(setup: Setup, data: string | null): Record<string, string> {
 /** Readiness of every arm. The cases are checked against the vault only once a campaign folder `data` is locked,
  * one source case at a time in its `.preflight` folder (`checkCases`); without one, `pilot-vault.ts check` does it.
  * Only the providers of the arms the campaign plays (`played`) are probed. */
-async function readiness(setup: Setup, found: Programs, data: string | null, played: PilotArm[]) {
-  if (data) return inspectReadiness(setup, found, data, data, played)
+async function readiness(setup: Setup, found: Programs, data: string | null, played: PilotArm[], salt?: string) {
+  if (data) return inspectReadiness(setup, found, data, data, played, salt)
   const scratch = mkdtempSync(join(tmpdir(), 'orcharness-pilot-readiness-'))
   try { return await inspectReadiness(setup, found, null, scratch, played) }
   finally { rmSync(scratch, { recursive: true, force: true }) }
 }
 
-type ArmReadiness = { ready: boolean; missing: string[]; paused: string | null }
+type ArmReadiness = { ready: boolean; missing: string[]; paused: string | null; identity?: string }
 
-async function inspectReadiness(setup: Setup, found: Programs, data: string | null, scratch: string, played: PilotArm[]): Promise<Record<string, ArmReadiness>> {
+async function inspectReadiness(setup: Setup, found: Programs, data: string | null, scratch: string, played: PilotArm[], salt?: string): Promise<Record<string, ArmReadiness>> {
   const plays = (provider: string) => played.some((arm) => arm.provider === provider)
   const env = probeEnv(setup, scratch)
   const run = (cmd: string[], extra: Record<string, string> = {}) => {
     return probe(cmd, { cwd: scratch, env: { ...env, ...extra } })
   }
   const common: string[] = []
+  const identities: Partial<Record<Provider, string>> = {}
   for (const program of [binary, launcher]) if (!existsSync(program)) common.push(`${program} absent: cargo build --bin orcharness-kernel && cargo build -p orcharness-kernel-sandbox --bin orcharness-kernel-sandbox-launch`)
   // The vault is opened only under a locked campaign: a preparation without one decrypts nothing.
   if (data) {
@@ -250,7 +294,18 @@ async function inspectReadiness(setup: Setup, found: Programs, data: string | nu
     const homes = setup.homes
     const auth = run([found.claude.path, 'auth', 'status', '--json'], homes ? { CLAUDE_CONFIG_DIR: homes.claude, HOME: dirname(homes.claude) } : {})
     const problem = claudeProblem(auth.code, auth.out, auth.err)
+    if (!problem) identities.claude = claudeIdentity(auth.out, salt)
     if (problem) claude.push(homes ? `the dry run's fake Claude account is not signed in (${problem})` : `Claude Code's own login is not signed in to the Claude subscription (${problem}): claude auth login --claudeai`)
+    else if (!homes && played.some((arm) => arm.id === 'claude-harness')) {
+      const dir = mkdtempSync(join(scratch, 'claude-probe-'))
+      try {
+        const status = run([binary, 'status', '--engine', 'claude', '--account', 'cli', '--data', dir], { ORCHARNESS_KERNEL_CLAUDE: found.claude.path })
+        const usable = status.out.split('\n').find((line) => line.startsWith('Account usable: '))
+        if (status.code !== 0 || usable !== 'Account usable: yes') {
+          claude.push(usable ?? (status.code === null ? status.err : "Claude Code's login could not be verified"))
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }) }
+    }
   }
   const codex: string[] = []
   let codexPaused: string | null = null
@@ -258,9 +313,12 @@ async function inspectReadiness(setup: Setup, found: Programs, data: string | nu
   else if (!found.codex.path) codex.push('Codex not found: install the official Codex CLI')
   else if (found.codex.status === 'refused') codex.push(`Codex ${found.codex.version} refused by orcharness's manifest`)
   else {
-    const quota = codexAccountQuota(setup, env, scratch)
+    const quota = codexAccountQuota(setup, env, scratch, salt)
     if ('problem' in quota) codex.push(setup.homes ? `the dry run's fake Codex account: ${quota.problem}` : `the Codex CLI's own login: ${quota.problem}; sign in with: codex login`)
-    else codexPaused = quotaStop(quota, protocol.quotaStopPercent)
+    else {
+      codexPaused = quotaStop(quota, protocol.quotaStopPercent)
+      identities.codex = quota.identity
+    }
   }
   const pi: string[] = []
   let piPaused: string | null = null
@@ -283,18 +341,23 @@ async function inspectReadiness(setup: Setup, found: Programs, data: string | nu
       // The limits the profile gives the model, overrides included: they must fit the reservation.
       const limits = piProfileProblem(piCommand(), setup.piAgentDir, setup.piModel, protocol, env, scratch)
       if (limits) pi.push(limits)
-      const quota = await piAccountQuota(setup, env, scratch)
+      const quota = await piAccountQuota(setup, env, scratch, salt)
       if ('problem' in quota) pi.push(`the quota of Pi's ChatGPT account is unreadable (${quota.problem}): Pi does not run without it`)
-      else piPaused = quotaStop(quota, protocol.quotaStopPercent)
+      else {
+        piPaused = quotaStop(quota, protocol.quotaStopPercent)
+        identities.pi = quota.identity
+      }
     }
   }
   const out: Record<string, ArmReadiness> = {}
   for (const arm of protocol.arms) {
+    const identity = identities[arm.provider]
     const missing = [...common, ...(arm.provider === 'claude' ? claude : arm.provider === 'codex' ? codex : pi)]
+    if (salt && plays(arm.provider) && !missing.length && !identity) missing.push('the subscription has no verifiable identity')
     if (arm.kind === 'bench' && setup.flags(arm).includes('claude.sdk=on') && !existsSync(sdk)) {
       missing.push(`the Claude Agent SDK bridge is not built (${sdk}): bun --cwd kernel/claude-sdk run build`)
     }
-    out[arm.id] = { ready: !missing.length, missing, paused: arm.provider === 'codex' ? codexPaused : arm.provider === 'pi' ? piPaused : null }
+    out[arm.id] = { ready: !missing.length, missing, identity, paused: arm.provider === 'codex' ? codexPaused : arm.provider === 'pi' ? piPaused : null }
   }
   return out
 }
@@ -685,7 +748,7 @@ async function start(setup: Setup, data: string, arms: PilotArm[], ready: Record
   return campaign
 }
 
-async function play(setup: Setup, data: string, campaign: Campaign) {
+async function play(setup: Setup, data: string, campaign: Campaign, witness?: AccountWitness) {
   const selected = campaign.protocol
   const arms = selected.arms
   const markers = hiddenMarkers(root)
@@ -721,7 +784,8 @@ async function play(setup: Setup, data: string, campaign: Campaign) {
       // Each ChatGPT arm reads the quota of the account it runs on, before every run.
       if (arm.provider !== 'claude') {
         const env = probeEnv(setup, data)
-        const quota = arm.provider === 'codex' ? codexAccountQuota(setup, env, data) : await piAccountQuota(setup, env, data)
+        const quota = arm.provider === 'codex' ? codexAccountQuota(setup, env, data, witness?.salt) : await piAccountQuota(setup, env, data, witness?.salt)
+        if (witness && !('problem' in quota)) checkIdentity(witness, arm.provider, quota.identity)
         const reason = quotaStop(quota, selected.quotaStopPercent)
         if (reason) {
           campaign.stoppedProviders[arm.provider] = reason
@@ -729,6 +793,10 @@ async function play(setup: Setup, data: string, campaign: Campaign) {
           await persist(data, campaign)
           break
         }
+      } else if (witness) {
+        const program = campaign.programs.claude.path!
+        const status = probe([program, 'auth', 'status', '--json'], { cwd: data, env: probeEnv(setup, data) })
+        checkIdentity(witness, 'claude', status.code === 0 ? claudeIdentity(status.out, witness.salt) : undefined)
       }
       const id = randomUUID()
       const dir = join(data, 'runs', `${job.repeat}-${job.case}-${arm.id}-a${attempt}`)
@@ -1029,7 +1097,10 @@ if (dryRun) {
   if (data) await claim(data, [], piAgentDir, { claude: found.claude.path, codex: found.codex.path }, !resume)
   // A resume plays its campaign's arms, whatever --arms says: read under its lock (beginResume).
   const played: PilotArm[] = resume ? (JSON.parse(readFileSync(join(resolve(resume), 'campaign.json'), 'utf8')) as Campaign).protocol.arms : arms
-  const ready = await readiness(setup, found, data, played)
+  const witness: AccountWitness | undefined = data
+    ? resume ? readSubscriptions(data) : { salt: randomBytes(32).toString('hex'), accounts: {} }
+    : undefined
+  const ready = await readiness(setup, found, data, played, witness?.salt)
   console.log(`Pilot v${protocol.version}: ${protocol.cases.length} cases × ${played.length} arms × ${protocol.repeat} repeats. Accounts: the CLI logins (Claude Code's, the Codex CLI's); Pi profile: ${piAgentDir}`)
   console.log(`Programs: Claude Code ${found.claude.version ?? 'not found'} (${found.claude.path}), Codex ${found.codex.version ?? 'not found'} (${found.codex.path})`)
   console.log(await estimate())
@@ -1044,9 +1115,10 @@ if (dryRun) {
       if (JSON.stringify(now) !== JSON.stringify(then)) throw new Error('protocol.json changed since this campaign started: start a new campaign')
       const blocked = campaign.protocol.arms.filter((a) => !ready[a.id]!.ready)
       if (blocked.length) throw new Error(`Not ready: ${blocked.map((a) => a.id).join(', ')}`)
+      for (const arm of played) checkIdentity(witness!, arm.provider, ready[arm.id]!.identity)
       // The launches the operator checked and the resume settled, before what the ledger settled without a result.
       campaign.results.push(...resumed!.lost)
-      await play(setup, data, campaign)
+      await play(setup, data, campaign, witness)
     } finally { unlock?.() }
   } else {
     const blocked = arms.filter((a) => !ready[a.id]!.ready)
@@ -1058,9 +1130,11 @@ if (dryRun) {
       throw new Error(`Not ready: ${blocked.map((a) => a.id).join(', ')} (or choose --arms)`)
     }
     try {
+      for (const arm of arms) witness!.accounts[arm.provider] = ready[arm.id]!.identity
+      await writeFile(subscriptions(data), JSON.stringify(witness), { mode: 0o600, flag: 'wx' })
       const campaign = await start(setup, data, arms, Object.fromEntries(arms.map((a) => [a.id, setup.armLabel(a)])))
       campaign.notes = [...CONDITIONS, accountsNote(arms)]
-      await play(setup, data, campaign)
+      await play(setup, data, campaign, witness)
     } finally { unlock?.() }
   }
 }

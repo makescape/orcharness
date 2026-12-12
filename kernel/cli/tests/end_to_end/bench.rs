@@ -393,6 +393,208 @@ fn the_bench_command_refuses_a_runs_link_before_writing() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_claude_bench_reports_the_account_it_fell_back_to() {
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let reports = dir.path().join("reports");
+    let cases = dir.path().join("cases");
+    let case = cases.join("text");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(case.join("repo")).unwrap();
+    std::fs::write(case.join("repo/README.md"), "# Test case\n").unwrap();
+    std::fs::write(
+        case.join("case.json"),
+        r#"{"title":"text","goal":"g","turns":["Say hi"],"checks":[]}"#,
+    )
+    .unwrap();
+    let program = dir.path().join("claude");
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine-claude/tests/fake_claude.py"
+    );
+    super::executable_fixture::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+  ""|*/.claude) export FAKE_SIGNED_IN=1 ;;
+  *) export FAKE_SIGNED_IN=0 ;;
+esac
+FAKE_TURN=text FAKE_LOG=/dev/null exec {python:?} {fake:?} "$@"
+"#
+        ),
+        0o755,
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .args([
+            "bench",
+            "text",
+            "--engines",
+            "claude@natif",
+            "--flag",
+            "engine.sandbox=off",
+            "--flag",
+            "claude.sdk=off",
+            "--flag",
+            "kernel.python_env=off",
+            "--yes",
+            "--cases",
+        ])
+        .arg(&cases)
+        .arg("--data")
+        .arg(&data)
+        .arg("--bench-dir")
+        .arg(&reports)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("ORCHARNESS_KERNEL_CLAUDE", &program)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = std::fs::read_dir(&reports)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report = std::fs::read_to_string(path).unwrap();
+    let (_, block) = report
+        .split_once("```json orcharness-kernel-bench\n")
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(block.split_once("```").unwrap().0).unwrap();
+    assert_eq!(record["claudeAccount"], "cli");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_status_refuses_a_cli_login_its_cli_cannot_renew() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fake-expiring-access","expiresAt":1}}"#,
+    )
+    .unwrap();
+    let program = dir.path().join("claude");
+    super::executable_fixture::write(
+        &program,
+        r#"#!/bin/sh
+case "$*" in
+  'auth status --json') printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+  'auth status --text') exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+        0o755,
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .args([
+            "status",
+            "--engine",
+            "claude",
+            "--account",
+            "cli",
+            "--flag",
+            "engine.sandbox=on",
+            "--data",
+        ])
+        .arg(dir.path().join("data"))
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("ORCHARNESS_KERNEL_CLAUDE", &program)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("Account usable: no (") && stdout.contains("renew"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("fake-expiring-access"));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_status_fingerprints_the_borrowed_account_without_printing_identifiers() {
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    let codex = home.join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    let program = dir.path().join("codex");
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine-codex/tests/fake_app_server.py"
+    );
+    super::executable_fixture::write(
+        &program,
+        format!("#!/bin/sh\nFAKE_SIGNED_IN=0 FAKE_LOG=/dev/null exec {python:?} {fake:?} \"$@\"\n"),
+        0o755,
+    );
+    let salt = "1".repeat(64);
+    let status = |identity: &str, token: &str| {
+        let probe = tempfile::tempdir_in(dir.path()).unwrap();
+        std::fs::write(
+            codex.join("auth.json"),
+            json!({"auth_mode":"chatgpt","tokens":{"account_id":identity,"access_token":token}})
+                .to_string(),
+        )
+        .unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+            .args([
+                "status",
+                "--engine",
+                "codex",
+                "--flag",
+                "engine.sandbox=off",
+                "--data",
+            ])
+            .arg(probe.path())
+            .env("HOME", &home)
+            .env("CODEX_HOME", &codex)
+            .env("ORCHARNESS_KERNEL_CODEX", &program)
+            .env("ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT", &salt)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!stdout.contains(identity) && !stdout.contains(token));
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Account fingerprint: "))
+            .unwrap_or_else(|| panic!("fingerprint missing: {stdout}"))
+            .to_owned()
+    };
+    let first = status("synthetic-account-a", "synthetic-token-a");
+    let renewed = status("synthetic-account-a", "synthetic-token-b");
+    let swapped = status("synthetic-account-b", "synthetic-token-c");
+    assert_eq!(first, renewed);
+    assert_ne!(first, swapped);
+    assert_eq!(first.len(), 64);
+}
+
 #[cfg(all(target_os = "linux", feature = "tbench"))]
 #[test]
 fn an_in_place_bench_task_refuses_a_vanished_repo_before_creating_scratch() {

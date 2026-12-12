@@ -53,6 +53,7 @@ pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateView {
+    /// Installer detected from the engine program's installation layout.
     pub owner: Owner,
     /// The last version published where the owner takes it; `None` when unknown.
     pub latest_version: Option<String>,
@@ -63,6 +64,7 @@ pub struct UpdateView {
     /// What `harness_engine_update` runs, quoted for a terminal: to [`Target::version`]
     /// when pinned, else to the latest.
     pub update_command: Option<String>,
+    /// Whether orcharness can invoke the responsible updater.
     pub can_update: bool,
     /// An update of this engine runs on this machine now.
     pub updating: bool,

@@ -160,6 +160,7 @@ impl Drop for Held<'_> {
 
 impl HarnessHost {
     #[cfg(feature = "orchestration")]
+    /// Lists sessions belonging to this orchestration worker source, including retained tasks.
     pub fn worker_sessions(
         &self,
         task_id: &str,
@@ -262,6 +263,7 @@ impl HarnessHost {
     }
 
     #[cfg(feature = "orchestration")]
+    /// Returns the task's current orchestration plan and each step's state.
     pub fn plan_state(
         &self,
         task_id: &str,
@@ -362,6 +364,7 @@ impl HarnessHost {
     }
 
     #[cfg(feature = "orchestration")]
+    /// Applies a pause, resume or stop to a task's durable orchestration plan.
     pub fn plan_control(
         &self,
         task_id: &str,
@@ -434,6 +437,7 @@ impl HarnessHost {
         Ok(goal)
     }
 
+    /// Pauses, resumes or otherwise controls the task's stored goal.
     pub fn goal_control(
         &self,
         task_id: &str,
@@ -460,6 +464,7 @@ impl HarnessHost {
         Ok(goal)
     }
 
+    /// Returns the goal and its progress recorded for this task.
     pub fn goal_get(
         &self,
         task_id: &str,
@@ -1094,6 +1099,7 @@ impl HarnessHost {
         publish(&self.ready_ref()?.harness)
     }
 
+    /// Sets the display title in durable session metadata.
     pub fn set_session_title(&self, task_id: &str, title: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1104,6 +1110,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Changes whether this session appears as archived.
     pub fn set_session_archived(&self, task_id: &str, archived: bool) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1114,6 +1121,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Requests context compaction on an idle session.
     pub fn compact(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1225,6 +1233,7 @@ impl HarnessHost {
         Ok(act(session))
     }
 
+    /// Admits a user message on an open task without an idempotency key.
     pub fn send(&self, task_id: &str, turn: Turn) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1368,6 +1377,7 @@ impl HarnessHost {
         admitted
     }
 
+    /// Interrupts a named delegated agent, leaving the owning task open.
     pub fn interrupt_agent(
         &self,
         task_id: &str,
@@ -1414,6 +1424,7 @@ impl HarnessHost {
         })
     }
 
+    /// Admits a user shell command on the session's kernel under its normal policy.
     pub fn user_shell(
         &self,
         task_id: &str,
@@ -1433,6 +1444,7 @@ impl HarnessHost {
             .map_err(|_| "the task closed during the command".to_string())?
     }
 
+    /// Passes a steering message to the active engine when it supports steering.
     pub fn steer(
         &self,
         task_id: &str,
@@ -1496,6 +1508,7 @@ impl HarnessHost {
         closed
     }
 
+    /// Preview or release a stopped task's checkout while holding exclusive access.
     pub fn release_worktree(
         &self,
         task_id: &str,
@@ -1601,6 +1614,7 @@ impl HarnessHost {
         }
     }
 
+    /// Resolves a pending approval card in the task.
     pub fn answer(
         &self,
         card_id: &str,
@@ -1611,6 +1625,7 @@ impl HarnessHost {
         ready.approver.answer(card_id, answer)
     }
 
+    /// Submits the answer to a pending question in the task.
     pub fn answer_question(
         &self,
         id: &str,

@@ -17,7 +17,7 @@ pub mod permission;
 mod tree;
 mod turn;
 
-use crate::catalog::{session_models, ModelSlot, DEFAULT_MODEL};
+use crate::catalog::{session_models, SessionModel, DEFAULT_MODEL};
 use crate::rpc::{self, AgentProcess};
 use crate::{AcpAgent, AcpConfig, PROTOCOL_VERSION};
 use orcharness_kernel_core::engine::{
@@ -165,9 +165,7 @@ pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
 /// The session of the task, once open.
 struct Session {
     id: String,
-    models: ModelSlot,
-    /// Model set in the session, `None` for the agent's own.
-    model: Option<String>,
+    model: SessionModel,
 }
 
 /// An ACP session using the agent's native tools under the task's permission policy.
@@ -310,11 +308,9 @@ impl NativeAcpEngine {
         let id = answer["sessionId"]
             .as_str()
             .ok_or_else(|| EngineError("session/new: sessionId missing".into()))?;
-        let (models, _) = session_models(&answer);
         self.session = Some(Session {
             id: id.to_owned(),
-            models,
-            model: None,
+            model: SessionModel::new(&answer, false),
         });
         self.steps.push_back(EngineStep::Event {
             kind: self.kind("init"),
@@ -326,41 +322,6 @@ impl NativeAcpEngine {
                 "isolation": "native",
             }),
         });
-        Ok(())
-    }
-
-    /// The model of the composer, in the open session.
-    fn apply_model(&mut self) -> Result<(), EngineError> {
-        let timeout = self.config.request_timeout;
-        let (Some(session), Some(model)) = (self.session.as_ref(), self.config.model.clone())
-        else {
-            return Ok(());
-        };
-        if session.model.as_deref() == Some(model.as_str()) {
-            return Ok(());
-        }
-        let (method, params) = match &session.models {
-            ModelSlot::Option(config) => (
-                "session/set_config_option",
-                json!({ "sessionId": session.id, "configId": config, "value": model }),
-            ),
-            ModelSlot::Model => (
-                "session/set_model",
-                json!({ "sessionId": session.id, "modelId": model }),
-            ),
-            ModelSlot::None => {
-                return Err(EngineError(format!(
-                    "{} offers no model choice",
-                    self.config.agent.name
-                )))
-            }
-        };
-        self.process()?
-            .request(method, params, timeout)
-            .map_err(err)?;
-        if let Some(session) = self.session.as_mut() {
-            session.model = Some(model);
-        }
         Ok(())
     }
 
@@ -503,9 +464,20 @@ impl Engine for NativeAcpEngine {
         }
         self.steps.clear();
         self.open_session()?;
-        if let Err(error) = self.apply_model() {
-            self.model_refused = true;
-            return Err(error);
+        let session = self.session.as_mut().expect("opened above");
+        let process = self
+            .process
+            .as_mut()
+            .expect("an open session has a process");
+        if let Err(error) = session.model.apply(
+            process,
+            &session.id,
+            self.config.model.as_deref(),
+            self.config.agent.name,
+            self.config.request_timeout,
+        ) {
+            self.model_refused = error.refused;
+            return Err(error.error);
         }
         let mut prompt = Vec::new();
         if let Some(notes) = self.notes.take() {

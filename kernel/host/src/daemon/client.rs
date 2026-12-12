@@ -38,6 +38,7 @@ fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<&'de Raw
 /// Past it the window gives up, and cancels what it started (a sign-in).
 pub const CALL_LIMIT: Duration = Duration::from_secs(300);
 
+/// RPC client that correlates responses and dispatches daemon notifications.
 pub struct Client {
     input: Mutex<Box<dyn Write + Send>>,
     next: AtomicU64,
@@ -51,6 +52,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Client {
+    /// Creates a client over the writer for its request stream.
     pub fn new(input: impl Write + Send + 'static, peer: &'static str) -> Self {
         Self {
             input: Mutex::new(Box::new(input)),

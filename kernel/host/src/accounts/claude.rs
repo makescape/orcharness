@@ -57,6 +57,7 @@ pub fn login_claude(
     }
 }
 
+/// Signs out of the selected orcharness-managed Claude account.
 pub fn logout_claude(data_dir: &Path, account: &AccountId) -> Result<(), String> {
     orcharness_kernel_engine_claude::accounts::require(data_dir, account)
         .map_err(|e| e.to_string())?;
@@ -64,6 +65,7 @@ pub fn logout_claude(data_dir: &Path, account: &AccountId) -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
+/// Reads the selected Claude login and its latest known usage windows.
 pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> AccountView {
     use orcharness_kernel_engine_claude::auth::{installed_version, AuthError};
     let named = |view: AccountView| AccountView {

@@ -173,8 +173,12 @@ impl NativeAcpEngine {
         }
         let usage = match result.get("usage").filter(|u| u.is_object()) {
             Some(usage) => {
-                let model = self.session.as_ref().and_then(|s| s.model.clone());
-                let tokens = turn_tokens(usage, model.or_else(|| self.config.model.clone()));
+                let model = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.model.active())
+                    .map(str::to_owned);
+                let tokens = turn_tokens(usage, model);
                 self.steps.push_back(EngineStep::Usage(vec![tokens]));
                 json!({ "measured": true, "stopReason": reason, "usage": usage })
             }

@@ -259,6 +259,10 @@ The cost is the API equivalent computed from token counts, not a bill: subscript
 - **Fingerprints**: the campaign records the hash of the binaries, the protocol, the vault, the price table and
   every module the runner imports, followed from its imports (`localModules`: `pilot-ledger.ts` included); a resume
   refuses a campaign any of them changed under.
+- **Subscriptions**: the campaign stores salted fingerprints in a private `subscriptions.json` alongside its ledger.
+  It checks the starting subscriptions before resuming and before reserving another run. A changed sign-in requires
+  restoring the starting subscription or starting a new campaign. Reports omit both the fingerprints and the raw
+  account identities. Campaigns created before the subscription record existed need a fresh start.
 - **One runner**: `runner.lock` in the campaign folder, created exclusively before the ledger is read, held until the
   runner ends: admission and reservation happen under it. A resume reads `campaign.json` once before taking it, only
   to refuse a dry run (anything but `dryRun: false`), and reads it again under the lock. A runner finding it refuses

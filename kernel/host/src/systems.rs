@@ -5,6 +5,7 @@ use orcharness_rpc::systems::SystemView;
 use std::path::Path;
 
 impl HarnessHost {
+    /// Verifies and imports an orchestration system package from this directory.
     pub fn import_system(&self, path: &Path) -> Result<SystemView, String> {
         self.ready_ref()?
             .harness
@@ -13,6 +14,7 @@ impl HarnessHost {
             .map_err(|error| error.to_string())
     }
 
+    /// Lists installed orchestration systems.
     pub fn systems(&self) -> Result<Vec<SystemView>, String> {
         self.ready_ref()?
             .harness
@@ -21,6 +23,7 @@ impl HarnessHost {
             .map_err(|error| error.to_string())
     }
 
+    /// Reads the installed catalog entry for the given system ID.
     pub fn inspect_system(&self, id: &str) -> Result<SystemView, String> {
         self.ready_ref()?
             .harness
@@ -29,6 +32,7 @@ impl HarnessHost {
             .map_err(|error| error.to_string())
     }
 
+    /// Revokes a system and stops its use by this host's sessions.
     pub fn revoke_system(&self, id: &str) -> Result<SystemView, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;

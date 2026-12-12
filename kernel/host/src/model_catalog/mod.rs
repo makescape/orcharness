@@ -17,8 +17,11 @@ const DAY_MS: i64 = 86_400_000;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Provider for model catalog metadata cached by the host.
 pub enum Source {
+    /// Model and pricing metadata from models.dev.
     ModelsDev,
+    /// OpenRouter model catalog and supported request parameters.
     OpenRouter,
 }
 

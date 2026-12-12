@@ -18,6 +18,7 @@ enum Prompt {
 }
 
 impl Login {
+    /// Creates a sign-in state and the receiver for a code entered by its client.
     pub fn new() -> (Self, Receiver<String>) {
         let (code, codes) = channel();
         let login = Self {
@@ -29,6 +30,7 @@ impl Login {
         (login, codes)
     }
 
+    /// Publishes the current browser sign-in URL.
     pub fn set_url(&self, url: &str) {
         if let Ok(mut prompt) = self.prompt.lock() {
             if !self.is_cancelled() {
@@ -37,6 +39,7 @@ impl Login {
         }
     }
 
+    /// Returns the sign-in URL currently offered to the client.
     pub fn url(&self) -> Option<String> {
         match self.prompt.lock().ok()?.as_ref()? {
             Prompt::Browser(url) => Some(url.clone()),
@@ -44,6 +47,7 @@ impl Login {
         }
     }
 
+    /// Publishes the device verification URL and its user code.
     pub fn set_device_code(&self, url: &str, code: &str) {
         if let Ok(mut prompt) = self.prompt.lock() {
             if !self.is_cancelled() {
@@ -55,6 +59,7 @@ impl Login {
         }
     }
 
+    /// Returns the currently published device sign-in instructions.
     pub fn device_code(&self) -> Option<DeviceCode> {
         match self.prompt.lock().ok()?.as_ref()? {
             Prompt::Device(device) => Some(device.clone()),
@@ -70,15 +75,18 @@ impl Login {
         }
     }
 
+    /// Signals the sign-in operation to stop.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.clear_prompt();
     }
 
+    /// Whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// Delivers a user-entered code to the ongoing sign-in.
     pub fn send_code(&self, code: String) -> Result<(), String> {
         self.code
             .lock()

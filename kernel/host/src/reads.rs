@@ -77,6 +77,7 @@ fn now_ms() -> i64 {
 }
 
 impl HarnessHost {
+    /// Returns host capabilities and whether the harness can run sessions.
     pub fn status(&self) -> api::StatusView {
         let ready = self.ready_ref().and_then(|ready| {
             orcharness_kernel_sandbox::require()
@@ -215,6 +216,7 @@ impl HarnessHost {
         }
     }
 
+    /// Returns the folder in which the named task works.
     pub fn session_folder(&self, task_id: &str) -> Result<String, String> {
         let ready = self.ready_ref()?;
         let path = workspace::session_folder(&ready.data_dir, task_id)?;
@@ -293,6 +295,7 @@ impl HarnessHost {
         }))
     }
 
+    /// Subscribes the local client to updates and returns its current visible sessions.
     pub fn subscribe(
         &self,
         channel: impl Fn(hub::Update) -> bool + Send + 'static,
@@ -348,6 +351,7 @@ impl HarnessHost {
         })
     }
 
+    /// Lists durable sessions, optionally including archived ones.
     pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<SessionListing>, String> {
         let ready = self.ready_ref()?;
         let engine_events: Vec<_> = EngineChoice::all()
@@ -488,14 +492,17 @@ impl HarnessHost {
         })
     }
 
+    /// Shows committed task changes from its recorded base to its latest checkpoint.
     pub fn changes(&self, task_id: &str) -> Result<changes::Changes, String> {
         changes::task_changes(self.ready_ref()?.harness.journal(), task_id)
     }
 
+    /// Reads a supported file under the task's worktree with the display limit.
     pub fn read_file(&self, task_id: &str, path: &str) -> Result<files::TaskFile, String> {
         files::read_task_file(self.ready_ref()?.harness.journal(), task_id, path)
     }
 
+    /// Lists a directory within the task's worktree.
     pub fn list_dir(&self, task_id: &str, path: &str) -> Result<explorer::TaskDir, String> {
         explorer::list_task_dir(self.ready_ref()?.harness.journal(), task_id, path)
     }

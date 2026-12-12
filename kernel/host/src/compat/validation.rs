@@ -13,10 +13,12 @@ pub fn contract() -> String {
     super::contracts::CODEX.digest()
 }
 
+/// Builds the local validation record for this version of Codex.
 pub fn result(version: String) -> Result<Validation, String> {
     result_for("codex", version)
 }
 
+/// Builds a version validation record tied to this engine's contract digest.
 pub fn result_for(engine: &str, version: String) -> Result<Validation, String> {
     let driver = crate::engines::EngineChoice::parse(engine)?;
     let contract = driver

@@ -504,6 +504,11 @@ fn launch_with(
 }
 
 impl ClaudeEngine {
+    /// Account selected at connection, including the fallback to Claude Code's login.
+    pub fn account_id(&self) -> &str {
+        self.config.account.as_str()
+    }
+
     /// Refuses to go on without a Claude sign-in. Call `set_cwd` with the
     /// task worktree before the first turn.
     /// Without orcharness's sandbox nothing is spawned, not even `claude auth status`.

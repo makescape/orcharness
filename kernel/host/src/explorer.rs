@@ -127,6 +127,7 @@ fn order(a: &DirEntry, b: &DirEntry) -> std::cmp::Ordering {
         .then_with(|| a.name.cmp(&b.name))
 }
 
+/// Lists a task directory after resolving it within the task's worktree.
 pub fn list_task_dir(journal: &Journal, task_id: &str, asked: &str) -> Result<TaskDir, String> {
     list_with(journal, task_id, asked, Gitignore::global().0)
 }
