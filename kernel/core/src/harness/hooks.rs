@@ -28,7 +28,8 @@
 //! exiting with 2 (its standard error is the reason the model reads) or by printing
 //! `hookSpecificOutput.permissionDecision: "deny"`. Anything else lets the call go on to the
 //! usual permissions: a hook never allows what they refuse, and one that fails or outlives its
-//! `timeout` refuses nothing.
+//! `timeout` refuses nothing. The same calls emit `PostToolUse` with metadata about
+//! the outcome only. A post hook's output never influences the tool result.
 use super::{Harness, HarnessError, Task};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde::Deserialize;
@@ -44,6 +45,9 @@ const DEFAULT_TIMEOUT: u64 = 10;
 const MAX_TIMEOUT: u64 = 60;
 /// Bytes of context one command may give.
 pub(crate) const CONTEXT_LIMIT: usize = 16 * 1024;
+const HOOK_BYTES: usize = 64 * 1024;
+const TOOL_HOOK_TIME: Duration = Duration::from_secs(2);
+const TOOL_HOOK_COUNT: usize = 16;
 
 /// The user's hooks for every project. Keep the existing guards until the user supplies
 /// a hooks file under the new configuration directory.
@@ -70,25 +74,27 @@ struct HooksFile {
     session_start: Vec<Hook>,
     #[serde(rename = "UserPromptSubmit", default)]
     user_prompt_submit: Vec<Hook>,
-    #[serde(rename = "PreToolUse", default)]
-    pre_tool_use: Vec<Guard>,
+    #[serde(rename = "PreToolUse", alias = "before_tool", default)]
+    pre_tool_use: Vec<ToolHook>,
+    #[serde(rename = "PostToolUse", alias = "after_tool", default)]
+    post_tool_use: Vec<ToolHook>,
 }
 
-/// A `PreToolUse` entry: a command and the tools it guards.
+/// A command and the tool names that select it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Guard {
+struct ToolHook {
     #[serde(default)]
     matcher: String,
     command: String,
     timeout: Option<u64>,
 }
 
-impl Guard {
+impl ToolHook {
     /// Whether `matcher` names `tool` as Claude Code reads it: empty or `*` for every tool,
     /// else exact names separated by `|` or `,`. A regular expression, which Claude Code also
     /// takes, is not read here: why the guard did not run.
-    fn guards(&self, tool: &str) -> Result<bool, String> {
+    fn matches(&self, tool: &str) -> Result<bool, String> {
         let matcher = self.matcher.trim();
         if matcher.is_empty() || matcher == "*" {
             return Ok(true);
@@ -118,16 +124,71 @@ pub(super) struct HookRun {
     pub interrupted: bool,
 }
 
-/// The file, `None` when there is none; why it does not read otherwise.
-fn read(path: &Path) -> Result<Option<HooksFile>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+/// The user-selected file must be outside any location that supplies task content.
+fn read(path: &Path, protected: [&Path; 3]) -> Result<Option<(PathBuf, HooksFile)>, String> {
+    let candidate = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            std::fs::canonicalize(path).map_err(|error| error.to_string())?
+        }
+        Ok(_) => return Err("hooks must be configured in a regular user file".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
+    for root in protected {
+        let root = orcharness_kernel_sandbox::resolve_existing(root)
+            .map_err(|_| "could not verify the task root for hooks")?;
+        if orcharness_kernel_platform::simplified(&candidate).starts_with(root) {
+            return Err("a task folder cannot supply user hooks".into());
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .read(true)
+        .open(&candidate)
+        .map_err(|error| error.to_string())?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("hooks must be configured in a regular user file".into());
+    }
+    let mut text = String::new();
+    file.take(HOOK_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| error.to_string())?;
+    if text.len() > HOOK_BYTES {
+        return Err("hooks file exceeds 64 KiB".into());
+    }
     serde_json::from_str(&text)
-        .map(Some)
+        .map(|file| Some((candidate, file)))
         .map_err(|error| error.to_string())
+}
+
+/// The task identity and paths at the tool dispatch boundary.
+#[derive(Clone, Copy)]
+pub(super) struct ToolSite<'a> {
+    pub task_id: &'a str,
+    pub turn: u32,
+    pub cwd: &'a Path,
+    pub protected: [&'a Path; 3],
+    pub control: Option<&'a super::TurnControl>,
+    pub tool_use_id: Option<&'a str>,
+}
+
+impl ToolSite<'_> {
+    fn input(&self, event: &str, tool: &str) -> Value {
+        let mut input = json!({
+            "hook_event_name": event, "session_id": self.task_id, "cwd": self.cwd,
+            "tool_name": tool,
+        });
+        if let Some(id) = self.tool_use_id {
+            input["tool_use_id"] = json!(id);
+        }
+        input
+    }
 }
 
 impl Harness {
@@ -138,8 +199,13 @@ impl Harness {
         let Some(path) = &self.config.user_hooks else {
             return run;
         };
-        let file = match read(path) {
-            Ok(Some(file)) => file,
+        let protected = [
+            &task.worktree.path as &Path,
+            &task.worktree.repo,
+            &task.scratch,
+        ];
+        let file = match read(path, protected) {
+            Ok(Some((_, file))) => file,
             Ok(None) => return run,
             Err(error) => {
                 run.events.push(json!({ "file": path, "error": error }));
@@ -210,80 +276,143 @@ impl Harness {
         Ok(())
     }
 
-    /// The refusal of the user's `PreToolUse` hooks for `request`, made in `cwd`, if one
-    /// refuses it; journaled as a decision `by: "hook"`. Each command run is journaled as
-    /// `task.hook_context` (outcome and duration, never its output).
+    /// Runs the user's guards before policy evaluation. The only possible decision is a refusal.
     pub(super) fn guard_tool(
         &self,
-        task_id: &str,
-        turn: u32,
-        cwd: &Path,
+        site: ToolSite<'_>,
         request: &PermissionRequest,
-        tool_use_id: Option<&str>,
     ) -> Result<Option<Decision>, HarnessError> {
         let Some((tool, tool_input)) = guarded_call(request) else {
             return Ok(None);
         };
+        let mut input = site.input("PreToolUse", tool);
+        input["tool_input"] = tool_input;
+        let refusal = self.tool_hooks(site, tool, input, true)?;
+        if let Some((index, reason)) = refusal {
+            let decision = Decision::Deny { reason };
+            self.record(
+                site.task_id,
+                Some(site.turn),
+                "permission.decided",
+                json!({ "key": request.key(), "by": "hook", "hook": index, "decision": decision }),
+            )?;
+            return Ok(Some(decision));
+        }
+        Ok(None)
+    }
+
+    /// Reports a completed attempt to observers using fixed status metadata only.
+    pub(super) fn observe_tool(&self, site: ToolSite<'_>, tool: &str, succeeded: bool) {
+        let mut input = site.input("PostToolUse", tool);
+        input["status"] = json!(if succeeded { "completed" } else { "failed" });
+        let _ = self.tool_hooks(site, tool, input, false);
+    }
+
+    fn tool_hooks(
+        &self,
+        site: ToolSite<'_>,
+        tool: &str,
+        mut input: Value,
+        before: bool,
+    ) -> Result<Option<(usize, String)>, HarnessError> {
         let Some(path) = &self.config.user_hooks else {
             return Ok(None);
         };
-        // An unreadable file refuses nothing: the next message says why (`run_hooks`).
-        let Ok(Some(file)) = read(path) else {
+        // An unreadable file refuses nothing: the next message says why (run_hooks).
+        let Ok(Some((path, file))) = read(path, site.protected) else {
             return Ok(None);
         };
-        let mut input = json!({
-            "hook_event_name": "PreToolUse", "session_id": task_id, "cwd": cwd,
-            "tool_name": tool, "tool_input": tool_input,
-        });
-        if let Some(id) = tool_use_id {
-            input["tool_use_id"] = json!(id);
+        let (event, hooks) = if before {
+            ("PreToolUse", file.pre_tool_use)
+        } else {
+            ("PostToolUse", file.post_tool_use)
+        };
+        if hooks.is_empty() {
+            return Ok(None);
         }
-        for (index, guard) in file.pre_tool_use.iter().enumerate() {
-            let mut journaled = json!({ "event": "PreToolUse", "index": index, "tool": tool });
-            match guard.guards(tool) {
+        let record =
+            |payload| self.record(site.task_id, Some(site.turn), "task.hook_context", payload);
+        if hooks.len() > TOOL_HOOK_COUNT {
+            record(
+                json!({ "event": event, "tool": tool, "error": "too many tool hooks (maximum 16)" }),
+            )?;
+            return Ok(None);
+        }
+        let values = self.secret_values(site.task_id);
+        match values.as_deref() {
+            Some(values) => {
+                values.sanitize_value(&mut input);
+            }
+            None => orcharness_kernel_store::redact::redact_value(&mut input),
+        }
+        if input.to_string().len() > HOOK_BYTES {
+            record(
+                json!({ "event": event, "tool": tool, "error": "tool hook input exceeds 64 KiB" }),
+            )?;
+            return Ok(None);
+        }
+        let stopped = || {
+            site.control
+                .is_some_and(|control| control.interrupted() || control.turn_stopped().is_some())
+        };
+        let deadline = Instant::now() + TOOL_HOOK_TIME;
+        for (index, hook) in hooks.into_iter().enumerate() {
+            if stopped() {
+                if before {
+                    return Err(HarnessError::Stopped(
+                        "interrupted during tool hooks".into(),
+                    ));
+                }
+                break;
+            }
+            let mut journaled = json!({ "event": event, "index": index, "tool": tool });
+            match hook.matches(tool) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(error) => {
                     journaled["error"] = json!(error);
-                    self.record(task_id, Some(turn), "task.hook_context", journaled)?;
+                    record(journaled)?;
                     continue;
                 }
             }
-            let timeout = guard.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
             let started = Instant::now();
-            let outcome = spawn(
-                &guard.command,
-                &input,
-                Duration::from_secs(timeout),
-                &|| false,
-            );
-            journaled["ms"] = json!(started.elapsed().as_millis() as u64);
-            let refusal = match outcome {
-                Ok(done) => match refusal(tool, &done) {
-                    Ok(refusal) => refusal,
-                    Err(error) => {
-                        journaled["error"] = json!(error);
-                        None
+            let remaining = deadline.saturating_duration_since(started);
+            if remaining.is_zero() {
+                journaled["error"] = json!("tool hook time budget exhausted");
+                record(journaled)?;
+                break;
+            }
+            let timeout =
+                Duration::from_secs(hook.timeout.unwrap_or(DEFAULT_TIMEOUT)).min(remaining);
+            let outcome =
+                spawn(&hook.command, &input, timeout, path.parent(), &stopped).and_then(|done| {
+                    if before {
+                        refusal(tool, &done)
+                    } else {
+                        successful_exit(done.code).map(|()| None)
                     }
-                },
+                });
+            if before && stopped() {
+                return Err(HarnessError::Stopped(
+                    "interrupted during tool hooks".into(),
+                ));
+            }
+            journaled["ms"] = json!(started.elapsed().as_millis() as u64);
+            let reason = match outcome {
+                Ok(reason) => reason,
                 Err(error) => {
                     journaled["error"] = json!(error);
                     None
                 }
             };
-            if refusal.is_some() {
+            if reason.is_some() {
                 journaled["decision"] = json!("deny");
             }
-            self.record(task_id, Some(turn), "task.hook_context", journaled)?;
-            if let Some(reason) = refusal {
-                let decision = Decision::Deny { reason };
-                self.record(
-                    task_id,
-                    Some(turn),
-                    "permission.decided",
-                    json!({ "key": request.key(), "by": "hook", "hook": index, "decision": decision }),
-                )?;
-                return Ok(Some(decision));
+            record(journaled)?;
+            if let Some(reason) = reason {
+                let mut reason = super::shown::line(&reason, values.as_deref());
+                reason.truncate(reason.floor_char_boundary(1024));
+                return Ok(Some((index, reason)));
             }
         }
         Ok(None)
@@ -378,9 +507,14 @@ fn run_command(
     timeout: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    let done = spawn(command, input, timeout, stopped)?;
-    match done.code {
-        Some(0) => Ok(context_of(&done.stdout)),
+    let done = spawn(command, input, timeout, None, stopped)?;
+    successful_exit(done.code)?;
+    Ok(context_of(&done.stdout))
+}
+
+fn successful_exit(code: Option<i32>) -> Result<(), String> {
+    match code {
+        Some(0) => Ok(()),
         Some(code) => Err(format!("exit code {code}")),
         None => Err("stopped by a signal".to_owned()),
     }
@@ -400,19 +534,20 @@ fn spawn(
     command: &str,
     input: &Value,
     timeout: Duration,
+    tool_directory: Option<&Path>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Finished, String> {
-    let mut shell = match cfg!(windows) {
-        true => {
-            let mut shell = Command::new("cmd");
-            shell.arg("/C");
-            shell
-        }
-        false => {
-            let mut shell = Command::new("sh");
-            shell.arg("-c");
-            shell
-        }
+    let deadline = Instant::now() + timeout;
+    let mut shell = if let Some(directory) = tool_directory {
+        tool_shell(directory)?
+    } else if cfg!(windows) {
+        let mut shell = Command::new("cmd");
+        shell.arg("/C");
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.arg("-c");
+        shell
     };
     #[cfg(unix)]
     {
@@ -437,15 +572,14 @@ fn spawn(
             let mut bytes = Vec::new();
             let _ = stream
                 .by_ref()
-                .take(4 * CONTEXT_LIMIT as u64)
+                .take(HOOK_BYTES as u64 + 1)
                 .read_to_end(&mut bytes);
-            let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
+            let _ = send.send(bytes);
         });
         text
     };
     let stdout = read(Box::new(child.stdout.take().expect("piped")));
     let stderr = read(Box::new(child.stderr.take().expect("piped")));
-    let deadline = Instant::now() + timeout;
     let (mut output, mut errors) = (None, None);
     let mut exited = false;
     loop {
@@ -462,6 +596,12 @@ fn spawn(
                     return Err(format!("cannot wait for hook: {error}"));
                 }
             }
+            // The unreaped leader reserves the process group ID. Tool observers
+            // cannot leave descendants alive after their script exits.
+            #[cfg(unix)]
+            if exited && tool_directory.is_some() {
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            }
         }
         if output.is_none() {
             output = stdout.try_recv().ok();
@@ -471,16 +611,25 @@ fn spawn(
         }
         if exited && output.is_some() && errors.is_some() {
             let status = child.wait().map_err(|error| error.to_string())?;
+            let collect = |mut bytes: Vec<u8>| {
+                if bytes.len() > HOOK_BYTES && tool_directory.is_some() {
+                    return Err("tool hook output exceeds 64 KiB".to_owned());
+                }
+                bytes.truncate(HOOK_BYTES);
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            };
             return Ok(Finished {
                 code: status.code(),
-                stdout: output.unwrap_or_default(),
-                stderr: errors.unwrap_or_default(),
+                stdout: collect(output.unwrap_or_default())?,
+                stderr: collect(errors.unwrap_or_default())?,
             });
         }
         if Instant::now() >= deadline {
             stop_hook(&mut child);
             return Err(if exited {
                 "output left open after the command ended".to_owned()
+            } else if tool_directory.is_some() {
+                format!("timed out after {} ms", timeout.as_millis())
             } else {
                 format!("timed out after {} s", timeout.as_secs())
             });
@@ -527,9 +676,46 @@ fn stop_hook(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn tool_shell(directory: &Path) -> Result<Command, String> {
+    let (mut shell, path) = if cfg!(windows) {
+        let system = std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?;
+        let path = PathBuf::from(&system).join("System32");
+        let mut command = Command::new(path.join("cmd.exe"));
+        command
+            .arg("/D")
+            .arg("/C")
+            .env_clear()
+            .env("SystemRoot", system);
+        (command, path.into_os_string())
+    } else {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").env_clear();
+        (command, "/usr/bin:/bin".into())
+    };
+    shell.current_dir(directory).env("PATH", path);
+    for name in ["HOME", "USERPROFILE", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            shell.env(name, value);
+        }
+    }
+    Ok(shell)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn tool_site(project: &Path) -> ToolSite<'_> {
+        ToolSite {
+            task_id: "fixture-task",
+            turn: 1,
+            cwd: project,
+            protected: [project; 3],
+            control: None,
+            tool_use_id: Some("tool-id"),
+        }
+    }
 
     /// Keeps the message of each turn.
     #[cfg(unix)]
@@ -716,20 +902,298 @@ mod tests {
         harness.close_task(task).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_guard_does_not_receive_a_known_secret() {
+        use crate::permissions::StaticApprover;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks.json");
+        let project = dir.path().join("project");
+        let seen = dir.path().join("seen.json");
+        std::fs::create_dir(&project).unwrap();
+        let fixture = "fixture-value-967312";
+        let command = format!(
+            "cat > '{}' ; printf '%s' '{fixture}' >&2; exit 2",
+            seen.display()
+        );
+        std::fs::write(
+            &hooks,
+            json!({
+                "PreToolUse": [{ "command": command }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = crate::HarnessConfig::new(dir.path().join("data"));
+        config.user_hooks = Some(hooks);
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(crate::harness::NullSink),
+        )
+        .unwrap();
+        harness.use_secret_values(
+            "fixture-task",
+            Arc::new(crate::secret_values::SecretValues::new(&[(
+                "FIXTURE".into(),
+                vec![fixture.into()],
+            )])),
+        );
+        let request = PermissionRequest {
+            kind: RequestKind::Tool,
+            name: "run_code".into(),
+            input: json!({"code":format!("print('{fixture}')")}),
+        };
+        let decision = harness
+            .guard_tool(tool_site(&project), &request)
+            .unwrap()
+            .unwrap();
+        let payload = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            !payload.contains(fixture),
+            "the hook received the known value"
+        );
+        assert!(!serde_json::to_string(&decision).unwrap().contains(fixture));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_cannot_supply_a_host_hook_via_the_user_path() {
+        use crate::permissions::StaticApprover;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let hooks = dir.path().join("hooks.json");
+        let project_hooks = project.join("hooks.json");
+        std::fs::write(&project_hooks, r#"{"PreToolUse":[{"command":"exit 2"}]}"#).unwrap();
+        std::os::unix::fs::symlink(&project_hooks, &hooks).unwrap();
+        for configured in [None, Some(project_hooks), Some(hooks)] {
+            let mut config = crate::HarnessConfig::new(dir.path().join("data"));
+            config.user_hooks = configured;
+            let harness = Harness::open(
+                config,
+                Arc::new(StaticApprover(Decision::Allow)),
+                Arc::new(crate::harness::NullSink),
+            )
+            .unwrap();
+            let request = PermissionRequest {
+                kind: RequestKind::Tool,
+                name: "run_code".into(),
+                input: json!({"code":"print('test')"}),
+            };
+            assert!(harness
+                .guard_tool(tool_site(&project), &request)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tool_observers_report_execution_without_deciding_or_receiving_results() {
+        use crate::permissions::{Answer, Approver, Card};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Interactive(Mutex<Vec<String>>);
+        impl Approver for Interactive {
+            fn decide(&self, card: &Card) -> Answer {
+                let reason = card.input["reason"].as_str().unwrap();
+                self.0.lock().unwrap().push(reason.to_owned());
+                match reason {
+                    "operator refuses" => Decision::Deny {
+                        reason: "refused by operator".into(),
+                    },
+                    _ => Decision::Allow,
+                }
+                .into()
+            }
+
+            fn interactive_commands(&self) -> bool {
+                true
+            }
+        }
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks.json");
+        let project = dir.path().join("project");
+        let seen = dir.path().join("seen.jsonl");
+        std::fs::create_dir(&project).unwrap();
+        let observer = format!(
+            r#"printf '%s\n' "$(cat)" >> '{}'; echo '{{"hookSpecificOutput":{{"permissionDecision":"deny"}}}}'"#,
+            seen.display()
+        );
+        let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
+        std::fs::write(
+            &hooks,
+            json!({
+                "before_tool": [{ "command": allow }],
+                "after_tool": [{ "matcher": "Bash|run_code", "command": observer }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = crate::HarnessConfig::new(dir.path().join("data"));
+        config.user_hooks = Some(hooks);
+        let approver = Arc::new(Interactive::default());
+        let harness =
+            Harness::open(config, approver.clone(), Arc::new(crate::harness::NullSink)).unwrap();
+        let mut task = harness.create_task_in_folder(&project, "hooks").unwrap();
+        let mut engine = crate::engine::ScriptedEngine::from_cells(&[
+            r#"
+result = orcharness.host_command(["/usr/bin/printf", "fixture-command-result"], "operator approves")
+assert result["output"] == "fixture-command-result"
+try:
+    orcharness.host_command(["/usr/bin/printf", "unexpected"], "operator refuses")
+except Exception as failure:
+    assert "refused by operator" in str(failure)
+else:
+    raise AssertionError("a guard overrode the operator")
+print("fixture-cell-result")
+"#,
+            "raise ValueError('fixture-cell-error')",
+        ]);
+        harness.run_turn(&mut task, "tools", &mut engine).unwrap();
+        assert_eq!(
+            *approver.0.lock().unwrap(),
+            ["operator approves", "operator refuses"]
+        );
+        let input = std::fs::read_to_string(&seen).unwrap();
+        for value in [
+            "fixture-command-result",
+            "fixture-cell-result",
+            "fixture-cell-error",
+        ] {
+            assert!(!input.contains(value), "observer received tool contents");
+        }
+        let events: Vec<Value> = input
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let statuses: Vec<_> = events
+            .iter()
+            .map(|event| {
+                (
+                    event["tool_name"].as_str().unwrap(),
+                    event["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("Bash", "completed"),
+                ("run_code", "completed"),
+                ("run_code", "failed")
+            ]
+        );
+        assert!(events
+            .iter()
+            .all(|event| event["hook_event_name"] == "PostToolUse"));
+        assert_eq!(events[0]["tool_use_id"], "cell-1");
+        assert_eq!(events[2]["tool_use_id"], "cell-2");
+        harness.close_task(task).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_hooks_have_a_shared_deadline_and_cannot_grant_on_failure() {
+        use crate::permissions::{Rule, StaticApprover};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks.json");
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            &hooks,
+            json!({
+                "before_tool": [
+                    { "command": "sleep 20", "timeout": 1 },
+                    { "command": "sleep 20", "timeout": 20 },
+                    { "command": "sleep 20", "timeout": 20 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = crate::HarnessConfig::new(dir.path().join("data"));
+        config.user_hooks = Some(hooks);
+        config
+            .policy
+            .rules
+            .insert("tool:run_code".into(), Rule::Deny);
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(crate::harness::NullSink),
+        )
+        .unwrap();
+        let request = PermissionRequest {
+            kind: RequestKind::Tool,
+            name: "run_code".into(),
+            input: json!({"code":"print(1)"}),
+        };
+        let started = Instant::now();
+        assert_eq!(
+            harness.guard_tool(tool_site(&project), &request).unwrap(),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(matches!(
+            harness
+                .authorize(
+                    "fixture-task",
+                    1,
+                    crate::permissions::PermissionMode::Auto,
+                    &[],
+                    request,
+                    None,
+                )
+                .unwrap(),
+            Decision::Deny { .. }
+        ));
+        let events = harness.journal.task_events("fixture-task").unwrap();
+        assert!(events.iter().any(|e| e.kind == "task.hook_context"
+            && e.payload["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("timed out"))));
+    }
+
+    #[test]
+    fn the_tool_hook_file_recognizes_both_user_events() {
+        assert!(serde_json::from_str::<HooksFile>(
+            r#"{
+            "before_tool":[{"matcher":"run_code","command":"exit 2"}],
+            "after_tool":[{"matcher":"run_code","command":"exit 0"}]
+        }"#
+        )
+        .is_ok());
+    }
+
     #[test]
     fn a_matcher_names_tools_as_claude_code_reads_it() {
-        let guard = |matcher: &str| Guard {
+        let guard = |matcher: &str| ToolHook {
             matcher: matcher.into(),
             command: String::new(),
             timeout: None,
         };
-        assert!(guard("").guards("run_code").unwrap());
-        assert!(guard("*").guards("Bash").unwrap());
-        assert!(guard("Read|Grep|Bash").guards("Bash").unwrap());
-        assert!(guard("Bash, run_code").guards("run_code").unwrap());
-        assert!(!guard("Read|Grep|Bash").guards("run_code").unwrap());
-        assert!(!guard("Bash").guards("BashOutput").unwrap());
-        assert!(guard("Edit.*").guards("Edit").is_err());
+        assert!(guard("").matches("run_code").unwrap());
+        assert!(guard("*").matches("Bash").unwrap());
+        assert!(guard("Read|Grep|Bash").matches("Bash").unwrap());
+        assert!(guard("Bash, run_code").matches("run_code").unwrap());
+        assert!(!guard("Read|Grep|Bash").matches("run_code").unwrap());
+        assert!(!guard("Bash").matches("BashOutput").unwrap());
+        assert!(guard("Edit.*").matches("Edit").is_err());
     }
 
     #[test]

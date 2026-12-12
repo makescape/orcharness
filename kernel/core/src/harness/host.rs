@@ -927,11 +927,15 @@ impl TurnHandler<'_> {
         // a secret never reaches them, it is refused before.
         let guarded = match method == "command.once" && !unshowable {
             true => match self.harness.guard_tool(
-                &self.task_id,
-                self.turn,
-                &self.worktree,
+                super::hooks::ToolSite {
+                    task_id: &self.task_id,
+                    turn: self.turn,
+                    cwd: &self.worktree,
+                    protected: [&self.worktree, &self.placement.repo, self.scratch],
+                    control: Some(self.turn_control),
+                    tool_use_id: Some(&self.tool_id),
+                },
                 &request,
-                None,
             ) {
                 Ok(guarded) => guarded,
                 Err(error) => {
@@ -1072,11 +1076,27 @@ impl TurnHandler<'_> {
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
             Decision::Allow if method == "command.once" => {
-                super::host_command::run(params, &self.worktree, self.scratch, &|| {
-                    interrupted()
-                        || self.turn_control.interrupted()
-                        || self.turn_control.stopped().is_some()
-                })
+                let result =
+                    super::host_command::run(params, &self.worktree, self.scratch, &|| {
+                        interrupted()
+                            || self.turn_control.interrupted()
+                            || self.turn_control.stopped().is_some()
+                    });
+                self.harness.observe_tool(
+                    super::hooks::ToolSite {
+                        task_id: &self.task_id,
+                        turn: self.turn,
+                        cwd: &self.worktree,
+                        protected: [&self.worktree, &self.placement.repo, self.scratch],
+                        control: Some(self.turn_control),
+                        tool_use_id: Some(&self.tool_id),
+                    },
+                    "Bash",
+                    result
+                        .as_ref()
+                        .is_ok_and(|reply| reply.value["exitCode"] == 0),
+                );
+                result
             }
             Decision::Allow if method == "rlm.job_wait" => {
                 // A cell that waits already knows `job.wait()`: no reminder after it.

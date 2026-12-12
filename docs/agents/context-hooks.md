@@ -16,13 +16,19 @@ and skills (`user_hooks` of `HarnessConfig`, set by `orcharness-kernel-host`; th
 {
   "SessionStart": [{ "command": "/path/to/brain-session-hook", "timeout": 5 }],
   "UserPromptSubmit": [{ "command": "/path/to/brain-prompt-hook", "timeout": 5 }],
-  "PreToolUse": [
-    { "matcher": "Read|Grep|Bash|run_code", "command": "\"$HOME\"/.claude/hooks/deny-dotenv.sh", "timeout": 10 }
+  "before_tool": [
+    { "matcher": "Bash|run_code", "command": "\"$HOME\"/.claude/hooks/deny-dotenv.sh", "timeout": 1 }
+  ],
+  "after_tool": [
+    { "matcher": "run_code", "command": "/path/to/observe-cell" }
   ]
 }
 ```
 
-Any other key is an error. `timeout` is in seconds: 10 by default, at most 60 (the message waits for its hooks).
+The harness treats this user configuration as authorization to run its commands on the host. It ignores
+project configuration and refuses symlinked hook files and configuration inside the project, worktree or
+scratch directory. The configuration must be a regular file of at most 64 KiB. Any other key is an error.
+For the context events, `timeout` is in seconds, 10 by default and at most 60.
 
 ## What runs, and when
 
@@ -45,11 +51,16 @@ the engine:
 - Stop interrupts the current context hook and ends the turn before later hooks or the engine run. On Unix,
   a hook has its own process group. A timeout or Stop sends SIGTERM to the group, then SIGKILL after 50 ms.
 
-## Guards: `PreToolUse`
+## Tool hooks
 
-The user's Claude Code guards (a script that refuses to read a real `.env`, for instance) refuse the same calls through
-orcharness (owner decision, 09/12/2026, orcharness #214). `guard_tool` in `harness/hooks.rs` runs them before
-the permissions decide a call, for two calls only:
+`before_tool` configures `PreToolUse` and `after_tool` configures `PostToolUse`. Either spelling is
+accepted for each event. The hook input uses the Claude Code event name. Hooks apply to a model's
+`run_code` and to one-time host commands (`Bash`). Writes, web, MCP and interactive user shell calls
+keep their existing paths.
+
+### Before a tool call
+
+Guards run before the usual permission checks. Their input contains:
 
 - a cell the model asks for (`run_code`, `turn/tools.rs`): `tool_name: "run_code"`, `tool_input: { "code": … }`, and
   `tool_use_id`;
@@ -58,10 +69,11 @@ the permissions decide a call, for two calls only:
   single-quoted), so that a Bash guard reads it as it reads Claude Code's. A host command that holds a secret is
   refused before, and never reaches a guard.
 
-Other calls (writes, web, MCP, the user's own `!` commands) run no guard. `matcher` reads as Claude Code's: empty or
-`*` for every tool, else exact names separated by `|` or `,`; a regular expression, which Claude Code also takes, is
-not read here (the guard does not run, and the journal says why). The input also holds `hook_event_name`,
-`session_id` and `cwd`, as for context hooks. Matching guards run in turn, and the first refusal stands:
+Both phases accept an empty `matcher` or `*` for every supported tool, or exact names separated by `|`
+or `,`. A regular expression produces a diagnostic. In addition to `tool_name`, the hook receives
+`hook_event_name`, `session_id`, `cwd` and the parent `tool_use_id` when available. Generic secret formats
+and registered task values are masked before the hook receives its JSON. Matching guards run in order,
+and the first refusal stands:
 
 - exit code 2 refuses the call, and the model reads `PreToolUse:<tool> hook error: <its standard error>`, as in
   Claude Code;
@@ -71,11 +83,24 @@ not read here (the guard does not run, and the journal says why). The input also
   grants what the mode or the policy refuses), and a guard that fails, outlives its `timeout` or leaves its output
   open refuses nothing, as in Claude Code.
 
-A refused call raises no card: it is journaled as `permission.decided` with `by: "hook"`, `hook` (the entry's index)
-and the decision with its reason, and the model gets the reason as the tool's refusal.
+A guard refusal raises no card. The model and the `permission.decided` event receive a masked, single-line
+reason of up to 1 KiB. The event also includes `by: "hook"` and the hook entry's index.
+
+### After a tool call
+
+Observers run after a dispatched tool returns. The input adds `status` with `completed` or `failed`. For
+`Bash`, exit code zero counts as completed. For `run_code`, successful execution counts as completed.
+The observer receives no code, arguments, or tool result. Its output and exit status have no effect on
+the result or any later permission decision.
+
+Both tool events accept up to 16 entries, with a shared two-second execution budget per event. Each
+hook's `timeout` may reduce its share of that budget. Hook input and each output stream are capped at
+64 KiB. Hooks run from the user configuration directory using the system shell, with a fixed system
+`PATH` and only home, locale and Windows system-root settings from the parent environment. On Unix,
+the harness cleans up the tool hook's process group before resuming the turn.
 
 ## Journal
 
 `task.hook_context`, once per command run, after `turn.started`: `event`, `index`, `ms`, then `bytes` or `error`;
 or `file` and `error` when the file does not read. Never the text, which may be private: `turn.started` keeps the
-message as the user wrote it. A guard's run adds `tool`, and `decision: "deny"` when it refused.
+message as the user wrote it. Tool hooks add `tool`, and guards that refused add `decision: "deny"`.
