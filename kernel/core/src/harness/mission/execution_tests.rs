@@ -859,6 +859,7 @@ fn one_reminder_is_sent_per_attempt_before_replacing_a_reportless_worker() {
     assert!(executor.calls("freeze").is_empty());
     let trials = state["execution"]["trials"].as_array().unwrap();
     assert!(trials.iter().all(|trial| trial["counted"] == true));
+    assert!(trials.iter().all(|trial| trial["reason"] == "no_report"));
     assert_ne!(
         trials[0]["attempt"]["taskId"],
         trials[1]["attempt"]["taskId"]

@@ -25,7 +25,10 @@ impl EventSink for Cut {
         }
         let phase = &event.payload["trials"][0]["phase"];
         let matched = match self {
-            Cut::Intent => phase == "intent",
+            Cut::Intent => event.payload["trials"]
+                .as_array()
+                .and_then(|trials| trials.last())
+                .is_some_and(|trial| trial["phase"] == "intent"),
             Cut::LaunchMarker => phase == "launched",
             Cut::Report => phase.get("reported").is_some(),
             Cut::Checkpoint => phase.get("frozen").is_some(),
@@ -263,6 +266,7 @@ fn a_launch_marker_without_a_process_requires_proof_before_replacement() {
         assert_eq!(trials.len(), 3);
         assert_eq!(trials[0]["attempt"], trial["attempt"]);
         assert_eq!(trials[0]["phase"], "closed");
+        assert_eq!(trials[0]["reason"], "crash");
         assert_eq!(trials[0]["proof"]["domain"], domain);
         assert_eq!(trials[0]["counted"], true);
         assert_eq!(
@@ -551,4 +555,68 @@ fn an_approved_revision_can_only_retire_a_launch_already_journaled() {
     assert_eq!(trial["proof"]["domain"], trial["attempt"]["domain"]);
     assert_eq!(executor.calls("launch"), ["a"]);
     assert_eq!(executor.calls("stop"), ["a"]);
+}
+
+#[test]
+fn a_cold_replay_closes_an_unlaunched_intent_before_readmission() {
+    let directory = tempfile::tempdir().unwrap();
+    let cut = Cut::Intent;
+    let executor = RecoveryExecutor::new(repository(directory.path(), false), cut);
+    let harness = executor.open(directory.path(), Arc::new(cut));
+    seed(&harness, &executor.scripted);
+    let interrupted = interrupt(&harness, cut, 1);
+    let abandoned_intent = &interrupted["execution"]["trials"][0];
+    assert_eq!(abandoned_intent["phase"], "intent");
+    assert!(executor.scripted.calls("prepare").is_empty());
+    assert!(executor.started.lock().unwrap().is_empty());
+    drop(harness);
+
+    let restarted = executor.open(directory.path(), Arc::new(NullSink));
+    let state = reconcile_to_verified(&restarted, &executor);
+    let trials = state["execution"]["trials"].as_array().unwrap();
+    assert_eq!(trials[0]["attempt"], abandoned_intent["attempt"]);
+    assert_eq!(
+        trials[0]["phase"], "closed",
+        "the durable intent predates the restart and has no launch marker"
+    );
+    assert_eq!(trials[0]["counted"], false);
+    assert!(trials[0]["proof"].is_null());
+    let id = abandoned_intent["attempt"]["taskId"].as_str().unwrap();
+    assert!(!executor.started.lock().unwrap().contains_key(id));
+    assert!(!executor
+        .stopped
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(task, _)| task == id));
+    assert_eq!(trials.len(), 3);
+    assert_eq!(trials[1]["attempt"]["number"], 2);
+    assert_ne!(trials[1]["attempt"]["taskId"], id);
+    assert_eq!(
+        trials[1]["attempt"]["generation"],
+        abandoned_intent["attempt"]["generation"]
+    );
+    assert_eq!(trials[1]["phase"], "integrated");
+    assert_eq!(state["execution"]["ledger"]["spent"], json!(amounts(30)));
+}
+
+#[test]
+fn interrupted_intents_never_consume_the_sixteen_worker_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let executor = RecoveryExecutor::new(repository(directory.path(), false), Cut::Intent);
+    for number in 1..=16 {
+        let harness = executor.open(directory.path(), Arc::new(Cut::Intent));
+        if number == 1 {
+            seed(&harness, &executor.scripted);
+        }
+        let state = interrupt(&harness, Cut::Intent, 1);
+        let trials = state["execution"]["trials"].as_array().unwrap();
+        assert_eq!(trials.len(), number);
+        assert_eq!(trials.last().unwrap()["attempt"]["number"], number);
+        assert!(executor.scripted.calls("launch").is_empty());
+    }
+    let restarted = executor.open(directory.path(), Arc::new(NullSink));
+    let state = reconcile_to_verified(&restarted, &executor);
+    assert_eq!(state["execution"]["trials"][16]["attempt"]["number"], 17);
+    assert_eq!(state["execution"]["ledger"]["spent"], json!(amounts(30)));
 }

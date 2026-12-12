@@ -529,7 +529,7 @@ impl Run {
                 let limit: MissionAmounts = serde_json::from_value(plan["budget"].clone())
                     .map_err(|error| invalid(&error.to_string()))?;
                 if spent_attempts >= task["max_attempts"].as_u64().unwrap_or(0)
-                    || self.trials.len() >= MAX_SESSIONS
+                    || self.started_sessions() >= MAX_SESSIONS
                     || self.ledger.violated
                     || self.ledger.spent.exhausted(limit)
                 {
@@ -797,6 +797,15 @@ impl Run {
             .count()
     }
 
+    fn started_sessions(&self) -> usize {
+        // The domain is persisted with the launch marker and retained after
+        // closure. Intent numbers alone do not consume worker sessions.
+        self.trials
+            .iter()
+            .filter(|trial| !trial.attempt.domain.is_empty())
+            .count()
+    }
+
     fn latest(&self, node: &str) -> Option<&Trial> {
         self.trials
             .iter()
@@ -1047,6 +1056,18 @@ impl Harness {
             let Some(task) = ordered.iter().find(|task| task["id"] == trial.attempt.node) else {
                 return Err(fail("attempt references an absent node"));
             };
+            // Fresh admissions advance under this same lock below. An intent
+            // already in the journal here never reached its launch marker.
+            if matches!(trial.phase, Phase::Intent) {
+                let reason = if trial.attempt.generation == run.generation {
+                    "interrupted before launch"
+                } else {
+                    "superseded admission"
+                };
+                close_unlaunched(&mut run.trials[index], &mut run.ledger, reason)?;
+                self.persist_mission_run(coordinator, run)?;
+                continue;
+            }
             let definition = trial.definition.clone().unwrap_or_else(|| (*task).clone());
             let stopped =
                 self.observe_mission_activity(coordinator, run, backend, index, now_ms())?;
@@ -1122,7 +1143,7 @@ impl Harness {
                 .iter()
                 .filter(|trial| trial.attempt.node == node && trial.counted)
                 .count() as u64;
-            if counted >= max_attempts || run.trials.len() >= MAX_SESSIONS {
+            if counted >= max_attempts || run.started_sessions() >= MAX_SESSIONS {
                 run.state = "held".into();
                 return self.persist_mission_run(coordinator, run);
             }
@@ -1243,10 +1264,7 @@ impl Harness {
         let trial = &mut run.trials[index];
         match &trial.phase {
             Phase::Intent => {
-                if trial.attempt.generation != run.generation {
-                    close_unlaunched(trial, &mut run.ledger, "superseded admission")?;
-                    return self.persist_mission_run(coordinator, run);
-                }
+                debug_assert_eq!(trial.attempt.generation, run.generation);
                 self.register_mission_worker(coordinator, &trial.attempt, repo)?;
                 match backend.prepare(&trial.attempt) {
                     Ok(domain) if !domain.is_empty() && !occupied_domains.contains(&domain) => {
@@ -1307,10 +1325,12 @@ impl Harness {
                         trial.counted = true;
                         if prove_stop(trial, backend) && settle(&mut run.ledger, trial, backend) {
                             trial.phase = Phase::Closed;
-                            trial.reason = Some(
-                                "worker session lost or still missing a report after its reminder"
-                                    .into(),
-                            );
+                            let reason = if matches!(report, MissionReport::Unknown) {
+                                "crash"
+                            } else {
+                                "no_report"
+                            };
+                            trial.reason = Some(reason.into());
                         }
                     }
                 }
