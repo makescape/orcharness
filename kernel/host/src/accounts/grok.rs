@@ -159,6 +159,60 @@ fn managed_access(
     }
 }
 
+/// The CLI's model list can contain private fields. Read only the pinned model's
+/// metadata and never expose the document or a deserialization error.
+pub(crate) fn model_windows() -> std::collections::BTreeMap<String, u64> {
+    orcharness_kernel_platform::home_dir()
+        .and_then(|home| cached_windows(&home))
+        .unwrap_or_default()
+}
+
+fn cached_windows(home: &Path) -> Option<std::collections::BTreeMap<String, u64>> {
+    use serde::Deserialize;
+    use serde_json::value::RawValue;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize)]
+    struct Catalog<'a> {
+        #[serde(borrow)]
+        models: BTreeMap<&'a str, &'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        #[serde(borrow)]
+        info: Info<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Info<'a> {
+        id: &'a str,
+        context_window: u64,
+        #[serde(default)]
+        context_windows: Vec<u64>,
+    }
+    let dir = home.join(".grok");
+    if !storage::directory(&dir, false).ok()? {
+        return None;
+    }
+    let bytes = storage::read_private(&dir.join("models_cache.json")).ok()??;
+    let catalog: Catalog<'_> = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        catalog
+            .models
+            .into_iter()
+            .filter_map(|(id, raw)| {
+                let entry: Entry<'_> = serde_json::from_str(raw.get()).ok()?;
+                let info = entry.info;
+                // Alternative sizes are capabilities, not the active selection.
+                (id == info.id
+                    && info.context_window > 0
+                    && (info.context_windows.is_empty()
+                        || info.context_windows.contains(&info.context_window)))
+                .then(|| (id.to_owned(), info.context_window))
+            })
+            .collect(),
+    )
+}
+
 fn borrowed() -> Result<Option<(SecretValue, DateTime<Utc>)>, String> {
     let Some(home) = orcharness_kernel_platform::home_dir() else {
         return Ok(None);

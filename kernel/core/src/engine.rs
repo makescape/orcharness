@@ -666,6 +666,9 @@ pub struct ModelInfo {
     pub name: String,
     /// Description from the engine's catalog.
     pub description: String,
+    /// Window for this exact model in the engine's catalog, in tokens when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// Effort levels, lowest first; empty when the model has none.
     pub efforts: Vec<String>,
     /// Reasoning effort the catalog uses when no override is selected.

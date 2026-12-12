@@ -122,7 +122,7 @@ impl Session {
     }
 
     fn record_usage(&mut self, id: &str, summary: &Value, seq: &mut u64) {
-        let mut events = usage(id, self.turns, summary);
+        let mut events = usage(id, self.turns, &self.engine, summary);
         for event in &mut events {
             *seq += 1;
             event["seq"] = json!(*seq);
@@ -1163,7 +1163,7 @@ fn status(id: &str, state: &str, error: Option<&str>) -> Value {
     json!({"type": "status", "taskId": id, "state": state, "error": error})
 }
 
-fn usage(id: &str, turn: usize, summary: &Value) -> Vec<Value> {
+fn usage(id: &str, turn: usize, engine: &str, summary: &Value) -> Vec<Value> {
     let mut models = Vec::new();
     if let Some(entries) = summary["models"].as_object() {
         for (model, count) in entries {
@@ -1179,6 +1179,25 @@ fn usage(id: &str, turn: usize, summary: &Value) -> Vec<Value> {
             "taskId": id, "kind": "budget.usage", "seq": 2, "turn": turn,
             "payload": {"models": models, "usd": summary["providerCostUsd"]},
         }));
+    }
+    // Keep a single last-request measurement separate from the whole turn's
+    // budget. The session assigns the final sequence numbers when recording it.
+    let request = &summary["lastRequest"];
+    if let Some(tokens) = request["totalTokens"].as_u64().filter(|n| *n > 0) {
+        let window = &request["contextWindow"];
+        let (kind, payload) = match engine {
+            "grok" => ("engine.grok.usage", json!({"usage":request})),
+            "codex" => (
+                "engine.codex.usage",
+                json!({"tokenUsage":{
+                "last":{"totalTokens":tokens}, "modelContextWindow":window}}),
+            ),
+            _ => (
+                "engine.claude.context",
+                json!({"usedTokens":tokens, "maxTokens":window}),
+            ),
+        };
+        result.push(json!({"taskId":id, "kind":kind, "turn":turn, "payload":payload}));
     }
     let count = summary["tool_calls"].as_u64().unwrap_or(0);
     result.extend((0..count).map(|call| {
@@ -1387,6 +1406,7 @@ impl Finished {
     fn read_journal(&mut self, path: &Path) -> Result<(), String> {
         let journal = File::open(path).map_err(|error| error.to_string())?;
         let mut requests = HashMap::new();
+        let mut latest = Value::Null;
         let mut calls = 0;
         let mut streamed = String::new();
         for line in BufReader::new(journal).lines() {
@@ -1406,6 +1426,13 @@ impl Finished {
                     self.summary["providerCostUsd"] = cost;
                 }
                 Some("assistant") => {
+                    let tokens = entry["request_tokens"].as_u64().or_else(|| {
+                        TOKEN_FIELDS
+                            .iter()
+                            .try_fold(0u64, |sum, field| sum.checked_add(entry[field].as_u64()?))
+                    });
+                    latest = json!({"model":entry["model"],"totalTokens":tokens,
+                        "contextWindow":entry["context_window"].as_u64().filter(|n| *n>0)});
                     if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
                         self.partial = Some(text.to_owned());
                     }
@@ -1415,6 +1442,13 @@ impl Finished {
                 }
                 Some("tool") => calls += 1,
                 Some("result") => {
+                    if let Some(model) = latest["model"].as_str()
+                        && let Some(window) = entry["model_usage"][model]["contextWindow"]
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                    {
+                        latest["contextWindow"] = json!(window);
+                    }
                     if entry["is_error"] != true {
                         self.answer = entry["text"]
                             .as_str()
@@ -1428,6 +1462,9 @@ impl Finished {
                 }
                 _ => {}
             }
+        }
+        if latest["totalTokens"].is_u64() {
+            self.summary["lastRequest"] = latest;
         }
         if !self.summary["models"].is_object() && !requests.is_empty() {
             let mut observed = HashMap::<&str, [u64; 4]>::new();

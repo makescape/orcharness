@@ -75,6 +75,7 @@ fn catalog_model(model: &Value) -> Option<ModelInfo> {
         .filter_map(|level| level.as_str().map(str::to_owned))
         .collect();
     Some(ModelInfo {
+        context_window: None,
         id: text("value")?,
         name: text("displayName")?,
         description: text("description").unwrap_or_default(),

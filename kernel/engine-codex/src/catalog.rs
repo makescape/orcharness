@@ -36,6 +36,7 @@ fn listed_models(catalog: &Value) -> Vec<ModelInfo> {
             let levels = model["supported_reasoning_levels"].as_array();
             let efforts = levels.map_or(&[][..], Vec::as_slice).iter();
             Some(ModelInfo {
+                context_window: None,
                 modes: vec![
                     PermissionMode::Plan,
                     PermissionMode::Auto,
