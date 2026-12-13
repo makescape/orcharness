@@ -89,8 +89,12 @@ worktree, same checkpoints, numbered after the previous ones in the same transcr
 The Kernel builds the handoff from the redacted journal projection also used by
 `runtime.context`. If it fits, requests and answers are transferred whole, with prior tool calls
 and results tagged as historical observations. The budget uses the incoming model's available
-catalog limit minus room for the incoming prompt, instructions and output. A model without a
-known limit uses a conservative estimate. The portable checkpoint has a byte ceiling of its own.
+catalog limit minus room for the incoming prompt, instructions and output. Claude Code chooses
+its default model at launch. For direct Claude sessions, a missing model or `default` uses the
+smallest usable allowance among the local Anthropic catalog's Claude models. A family alias
+such as `opus` or `sonnet[1m]` uses the smallest allowance in that family. This does not select
+or change the model. An unknown model, an incomplete set of limits or a gateway alias keeps
+the conservative 32,768-token estimate. The portable checkpoint still has a 96,000-byte ceiling.
 
 When an open task's history does not fit, the Kernel uses its isolated auxiliary runtime on the
 outgoing engine to summarize older turns. Recent turns are kept whole. The bounded, reusable

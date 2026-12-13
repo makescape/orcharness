@@ -1,5 +1,49 @@
 use super::*;
+use serde_json::json;
 use sha2::{Digest, Sha256};
+
+#[test]
+fn claude_aliases_reserve_output_before_choosing_the_smallest_budget() {
+    let mut models = json!({
+        "claude-opus-1": {"limit":{"context":100_000,"output":20_000}},
+        "claude-opus-2": {"limit":{"context":140_000,"output":87_000}},
+        "claude-sonnet-1": {"limit":{"context":96_000,"output":66_000}}
+    });
+    assert_eq!(claude_room(&models, "default"), Some(25_904));
+    assert_eq!(claude_room(&models, "opus"), Some(48_904));
+    assert_eq!(claude_room(&models, "opus[1m]"), Some(48_904));
+    assert_eq!(claude_room(&models, "claude-opus-1[1m]"), Some(70_904));
+    assert_eq!(claude_room(&models, "claude-opus-1"), Some(70_904));
+    assert_eq!(claude_room(&models, "opus-unknown"), None);
+    models["claude-sonnet-2"] = json!({"limit":{}});
+    assert_eq!(claude_room(&models, "default"), None);
+    assert_eq!(claude_room(&models, "sonnet"), None);
+    assert_eq!(claude_room(&models, "opus"), Some(48_904));
+}
+
+#[test]
+fn claude_default_handoff_respects_the_prompt_and_the_bound_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut target: crate::providers::Instance = serde_json::from_value(json!({
+        "driver":"claude", "home":{"managed":"instances/test"}, "auth":"api-key"
+    }))
+    .unwrap();
+    let budget = handoff_budget(dir.path(), &target, None, 2);
+    assert!(budget > 39_000);
+    assert_eq!(
+        handoff_budget(dir.path(), &target, Some("default"), 2),
+        budget
+    );
+    assert_eq!(handoff_budget(dir.path(), &target, None, budget + 3), 0);
+    assert_eq!(
+        handoff_budget(dir.path(), &target, Some("custom"), 2),
+        20_478
+    );
+    target.endpoint = Some(crate::providers::Endpoint::Openrouter);
+    for model in [None, Some("default"), Some("opus")] {
+        assert_eq!(handoff_budget(dir.path(), &target, model, 2), 20_478);
+    }
+}
 
 #[test]
 fn snapshot_sources_dates_and_digests_match_the_embedded_documents() {
