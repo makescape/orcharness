@@ -38,7 +38,13 @@ fn request(event: &Event) -> Option<Request<'_>> {
             event.payload["model"].as_str(),
         ),
         "engine.openrouter.usage" | "engine.grok.usage" | "engine.openai-compatible.usage" => {
-            (&Value::Null, &event.payload["usage"], None)
+            let usage = &event.payload["usage"];
+            // Additional streaming reports contain billing increments for
+            // the same request, not the next prompt in the conversation.
+            if usage["requestTokens"].is_u64() {
+                return None;
+            }
+            (&Value::Null, usage, usage["model"].as_str())
         }
         _ => return None,
     };
@@ -103,7 +109,7 @@ pub fn cache_trace(events: &[Event]) -> Option<CacheTrace> {
     seen.then_some(trace)
 }
 
-/// A request that read from the cache less of the previous prompt than it could.
+/// A drop in reported cache reuse. Counters do not identify the provider's cause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheMiss {
     /// Tokens of the previous request's prompt sent again but not read from the cache.
@@ -300,6 +306,37 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((trace.resent, trace.reused), (4000, 3500));
+    }
+
+    #[test]
+    fn direct_cache_comparisons_ignore_partial_reports_and_recognize_the_selected_model() {
+        for driver in ["grok", "openrouter", "openai-compatible"] {
+            let kind = format!("engine.{driver}.usage");
+            let request = |seq, usage| event(seq, &kind, json!({"usage":usage}));
+            let observed = misses(&[
+                request(
+                    1,
+                    json!({"model":"a","inputTokens":7172,"cachedInputTokens":4864}),
+                ),
+                request(
+                    2,
+                    json!({"model":"a","inputTokens":5000,"requestTokens":12172,"cachedInputTokens":0}),
+                ),
+                request(
+                    3,
+                    json!({"model":"a","inputTokens":7267,"cachedInputTokens":1152}),
+                ),
+                request(
+                    4,
+                    json!({"model":"b","inputTokens":8200,"cachedInputTokens":0}),
+                ),
+            ]);
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0].missed_tokens, 3712);
+            assert!(!observed[0].model_changed);
+            assert_eq!(observed[1].missed_tokens, 1152);
+            assert_eq!(observed[1].payload()["reason"], "model_changed");
+        }
     }
 
     #[test]

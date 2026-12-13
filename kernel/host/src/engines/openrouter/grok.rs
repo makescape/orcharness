@@ -154,6 +154,7 @@ fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
 pub(super) fn headers(
     request: reqwest::RequestBuilder,
     model: &str,
+    conversation: &str,
 ) -> Result<reqwest::RequestBuilder, String> {
     if !IDS.contains(&model) {
         return Err("The requested model is not in the Grok subscription catalog".into());
@@ -164,6 +165,7 @@ pub(super) fn headers(
         .header("x-grok-client-mode", "headless")
         .header("x-grok-client-version", "1.0.106")
         .header("x-grok-client-identifier", "grok-shell")
+        .header("x-grok-conv-id", conversation)
         .header("x-grok-model-override", model)
         .header(reqwest::header::ACCEPT, "text/event-stream"))
 }

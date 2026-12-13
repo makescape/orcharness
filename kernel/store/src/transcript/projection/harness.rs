@@ -461,7 +461,7 @@ fn grouped_tokens(tokens: u64) -> String {
     grouped
 }
 
-/// `cache.miss`: how many tokens went without the cache, and the likely cause.
+/// A drop in measured cache reuse does not prove that the prompt was edited.
 pub(super) fn cache_miss(p: &Value) -> String {
     let grouped = grouped_tokens(p["missedTokens"].as_u64().unwrap_or(0));
     let cause = match p["reason"].as_str() {
@@ -470,7 +470,7 @@ pub(super) fn cache_miss(p: &Value) -> String {
             "{} min without a request",
             p["idleMs"].as_i64().unwrap_or(0) / 60_000
         ),
-        _ => "start of the context changed".to_owned(),
+        _ => return format!("Prompt cache reuse decreased by {grouped} tokens"),
     };
     format!("Prompt cache missed: {grouped} tokens sent again without the cache ({cause})")
 }

@@ -10,6 +10,11 @@ latest request size if it differs from the increment. A client can also match th
 in `harness_models` by its exact ID for a restored session. A catalog size is an estimate of
 the effective window. A session reading takes precedence.
 
+The Grok subscription route sends the conversation's random, in-memory identifier as
+[`x-grok-conv-id`](https://docs.grok.com/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
+Retries and tool continuations reuse that value. It contains no local identifier and is
+never added to requests to a compatible endpoint. The provider can still evict a cache entry.
+
 Grok subscription models use `info.context_window` from the exact entry in the CLI model
 cache. `context_windows` lists alternatives. Never select its largest entry by default.
 Missing or inconsistent metadata leaves the window unknown. No catalog lookup starts a

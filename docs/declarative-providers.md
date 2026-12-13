@@ -18,8 +18,9 @@ OpenAI-compatible HTTPS endpoint, so adding a provider of that family is an entr
   `anthropic/` model needs to cache at all (golden test
   `openrouter_request_bodies_are_byte_identical_to_the_pinned_ones`). A declarative endpoint gets
   neither: it may refuse fields it does not know. Cache writes (`prompt_tokens_details.cache_write_tokens`)
-  are counted apart from the input, as 5 minute writes. Each `usage` event carries the request's
-  `inputTokens`, `cachedInputTokens` and `cacheWriteTokens` for the bench.
+  are counted apart from the input, as 5 minute writes. The bench reads `inputTokens` and
+  `cacheWriteTokens` from `usage`. A reported `cachedInputTokens` of zero means no cache hit.
+  When the upstream omits its cache counter the optional reading stays absent.
   Events are `openai-compatible.usage` and `openai-compatible.reasoning`. The compatible driver
   replays streamed `reasoning_content` (for example DeepSeek and Kimi) and Gemini tool-call
   thought signatures with the original assistant message when continuing with tool results.

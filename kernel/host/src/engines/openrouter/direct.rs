@@ -202,7 +202,7 @@ impl Direct {
         });
         // A missing login or a rejected refresh must leave a durable
         // admission unsent. Resolve the token before marking dispatch.
-        let authorization = self.key.resolve(&self.service.target)?;
+        let authorization = self.key.resolve(&self.service.target, &self.session)?;
         before_send()?;
         self.request = Some(
             Request::start(&self.service.target, authorization, body, recovery)
@@ -339,7 +339,7 @@ impl Direct {
         body
     }
 
-    fn report_usage(&mut self, usage: TokenUsage) {
+    fn report_usage(&mut self, usage: TokenUsage, cache_measured: bool) {
         let delta = usage.since(&self.request_usage);
         self.request_usage = usage;
         if delta.total() == 0 {
@@ -356,9 +356,13 @@ impl Direct {
             "model": format!("{}{}", self.service.prefix, model.id),
             "totalTokens": delta.total(),
             "inputTokens": prompt,
-            "cachedInputTokens": delta.cache_read,
             "cacheWriteTokens": delta.cache_write + delta.cache_write_long,
         });
+        // The accounting total includes every input token even if the provider
+        // omits its cache breakdown. Only a measured zero means no cache read.
+        if cache_measured {
+            report["cachedInputTokens"] = json!(delta.cache_read);
+        }
         if self.window() > 0 {
             report["contextWindow"] = json!(self.window());
         }
@@ -437,7 +441,7 @@ impl Direct {
                         self.reported_model = Some(model);
                     }
                     if let Some(usage) = self.response.usage(&self.models[self.selected].id) {
-                        self.report_usage(usage);
+                        self.report_usage(usage, self.response.measured_cache_read().is_some());
                     }
                     if let Some(step) = self.ready.pop_front() {
                         return Ok(step);
@@ -468,7 +472,7 @@ impl Direct {
                         payload: measurement,
                     });
                     if let Some(usage) = response.usage {
-                        self.report_usage(usage);
+                        self.report_usage(usage, cached_input.is_some());
                     }
                     if response.text.trim().is_empty() && response.pending.is_empty() {
                         if recovery {
@@ -1501,17 +1505,49 @@ mod tests {
         assert!(body.get("session_id").is_none() && body.get("cache_control").is_none());
     }
     #[test]
+    fn grok_does_not_invent_zero_cache_reads_for_unmeasured_requests() {
+        for cached in [None, Some(0), Some(1_152)] {
+            let mut engine = grok_engine();
+            let mut usage = json!({"prompt_tokens": 4937, "completion_tokens": 4});
+            if let Some(tokens) = cached {
+                usage["prompt_tokens_details"] = json!({"cached_tokens":tokens});
+            }
+            engine.start_turn("next").unwrap();
+            engine.request = Some(Request::scripted(vec![json!({
+                "choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],
+                "usage":usage
+            })]));
+            let mut reads = Vec::new();
+            loop {
+                match engine.next(None).unwrap() {
+                    EngineStep::Event { kind, payload } if kind == "grok.usage" => {
+                        assert_eq!(payload["usage"]["inputTokens"], 4937);
+                        assert_eq!(payload["usage"]["totalTokens"], 4941);
+                        reads.push(payload["usage"]["cachedInputTokens"].as_u64());
+                    }
+                    EngineStep::Done => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(reads, [cached]);
+        }
+    }
+
+    #[test]
     fn usage_event_reports_each_request_prompt_cache() {
         let mut engine = engine();
         engine.request_usage = TokenUsage::default();
-        engine.report_usage(TokenUsage {
-            model: Some("maker/model".into()),
-            input: 10,
-            cache_read: 900,
-            cache_write: 90,
-            output: 5,
-            ..Default::default()
-        });
+        engine.report_usage(
+            TokenUsage {
+                model: Some("maker/model".into()),
+                input: 10,
+                cache_read: 900,
+                cache_write: 90,
+                output: 5,
+                ..Default::default()
+            },
+            true,
+        );
         let event = engine
             .ready
             .iter()
@@ -1655,12 +1691,15 @@ mod tests {
             engine.models[1].context = window;
             engine.ready.clear();
             engine.request_usage = TokenUsage::default();
-            engine.report_usage(TokenUsage {
-                model: Some("grok-4.7-build-fast".into()),
-                input: 7003,
-                output: 35,
-                ..Default::default()
-            });
+            engine.report_usage(
+                TokenUsage {
+                    model: Some("grok-4.7-build-fast".into()),
+                    input: 7003,
+                    output: 35,
+                    ..Default::default()
+                },
+                false,
+            );
             let Some(EngineStep::Event { kind, payload }) = engine.ready.back() else {
                 panic!("no usage")
             };
@@ -1680,11 +1719,14 @@ mod tests {
         engine.service.id = "openai-compatible";
         engine.service.prefix = "";
         for output in [10, 25] {
-            engine.report_usage(TokenUsage {
-                input: 7000,
-                output,
-                ..Default::default()
-            });
+            engine.report_usage(
+                TokenUsage {
+                    input: 7000,
+                    output,
+                    ..Default::default()
+                },
+                false,
+            );
         }
         let Some(EngineStep::Event { kind, payload }) = engine.ready.back() else {
             panic!("no usage")

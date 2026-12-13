@@ -101,7 +101,7 @@ pub enum Update {
         question_id: String,
     },
     /// A journal event a client counts as the task goes, as it was committed: what a model
-    /// call used and cost (`budget.usage`, `engine.*.usage`) and each tool requested. A
+    /// call used and cost (`budget.usage`, `engine.*.usage`), tools and nested calls. A
     /// client shows the task's context and tools live instead of reading the journal
     /// after each turn. One it does not know is ignored.
     Activity {
@@ -111,7 +111,7 @@ pub enum Update {
         seq: i64,
         /// Journal event kind.
         kind: String,
-        /// Payload as committed, with the event's own schema.
+        /// Display fields from the event, with the event's own schema.
         payload: serde_json::Value,
     },
 }
@@ -119,13 +119,55 @@ pub enum Update {
 /// The journal events sent as [`Update::Activity`].
 fn is_activity(kind: &str) -> bool {
     kind == "budget.usage"
-        || kind == "tool.requested"
+        || matches!(
+            kind,
+            "tool.requested" | "kernel.exec" | "host.call" | "host.result"
+        )
         || matches!(kind, "engine.claude.init" | "engine.claude.model_ran")
         || matches!(
             kind,
             "worker.spawned" | "plan.declared" | "plan.node" | "plan.held" | "plan.proposed"
         )
         || (kind.starts_with("engine.") && kind.ends_with(".usage"))
+}
+
+/// Activity is broadcast to other windows too. Never relay arbitrary call arguments,
+/// page paths, command text, result bodies or errors as subtool metadata.
+fn activity_payload(event: &Event) -> serde_json::Value {
+    use serde_json::json;
+    let p = &event.payload;
+    match event.kind.as_str() {
+        "engine.claude.init" => json!({"model":p["model"]}),
+        "kernel.exec" => json!({"toolId":p["toolId"], "requestSeq":p["requestSeq"]}),
+        "host.call" | "host.result" => {
+            let method = p["method"]
+                .as_str()
+                .filter(|m| orcharness_kernel_core::permissions::HOST_METHODS.contains(m))
+                .unwrap_or("unknown");
+            let mut shown = json!({"method":method});
+            if event.kind == "host.result" {
+                shown["ok"] = json!(p["ok"].as_bool());
+                let key = match method {
+                    "web.search" => "count",
+                    "web.fetch" => "status",
+                    _ => return shown,
+                };
+                if let Some(value) = p["summary"][key].as_u64() {
+                    shown["summary"][key] = json!(value);
+                }
+            } else if method == "web.fetch" {
+                if let Some(url) = p["params"]["url"]
+                    .as_str()
+                    .and_then(|url| url::Url::parse(url).ok())
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                {
+                    shown["params"]["url"] = json!(url.origin().ascii_serialization());
+                }
+            }
+            shown
+        }
+        _ => p.clone(),
+    }
 }
 
 /// Where updates go: the window's channel, or the socket of `orcharness-kernel-server`. False once it is gone.
@@ -232,18 +274,11 @@ impl EventSink for Hub {
             });
         }
         if is_activity(&event.kind) {
-            // Only the active model belongs in a live initialization update.
-            // Plugin sources, the provider session id and tools stay in the journal.
-            let payload = if event.kind == "engine.claude.init" {
-                serde_json::json!({"model":event.payload["model"]})
-            } else {
-                event.payload.clone()
-            };
             self.send(Update::Activity {
                 task_id: event.task_id.clone(),
                 seq: event.seq,
                 kind: event.kind.clone(),
-                payload,
+                payload: activity_payload(event),
             });
         }
 
@@ -434,6 +469,81 @@ mod tests {
             assert_eq!(actual, inputs);
         }
         harness.close_task(task).unwrap();
+    }
+
+    #[test]
+    fn cell_activity_shares_only_the_parent_method_host_and_result_counters() {
+        let hub = Hub::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        hub.subscribe(move |update| sender.send(update).is_ok());
+        let events = [
+            (
+                "kernel.exec",
+                json!({"toolId":"c1","requestSeq":7,"code":"private"}),
+            ),
+            (
+                "host.call",
+                json!({"method":"web.fetch","params":{"url":"https://example.org/private?hidden=1"}}),
+            ),
+            (
+                "host.result",
+                json!({"method":"web.fetch","ok":true,"summary":{"status":200,"private":"private"}}),
+            ),
+            (
+                "host.call",
+                json!({"method":"web.search","params":{"query":"private"}}),
+            ),
+            (
+                "host.result",
+                json!({"method":"web.search","ok":true,"summary":{"count":5}}),
+            ),
+            (
+                "host.call",
+                json!({"method":"fs.write","params":{"text":"private"}}),
+            ),
+            (
+                "host.result",
+                json!({"method":"fs.write","ok":false,"error":"private"}),
+            ),
+        ];
+        for (i, (kind, payload)) in events.into_iter().enumerate() {
+            hub.publish(&Event {
+                task_id: "desk-1".into(),
+                seq: i as i64 + 8,
+                turn: Some(1),
+                ts_ms: 0,
+                kind: kind.into(),
+                payload,
+            });
+        }
+        let actual: Vec<_> = receiver
+            .try_iter()
+            .map(|event| {
+                let Update::Activity {
+                    seq,
+                    task_id,
+                    kind,
+                    payload,
+                } = event
+                else {
+                    panic!("unexpected transcript entry for a nested call")
+                };
+                assert_eq!(task_id, "desk-1");
+                json!([seq, kind, payload])
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                json!([8,"kernel.exec",{"toolId":"c1","requestSeq":7}]),
+                json!([9,"host.call",{"method":"web.fetch","params":{"url":"https://example.org"}}]),
+                json!([10,"host.result",{"method":"web.fetch","ok":true,"summary":{"status":200}}]),
+                json!([11,"host.call",{"method":"web.search"}]),
+                json!([12,"host.result",{"method":"web.search","ok":true,"summary":{"count":5}}]),
+                json!([13,"host.call",{"method":"fs.write"}]),
+                json!([14,"host.result",{"method":"fs.write","ok":false}]),
+            ]
+        );
     }
 
     /// Usage and tool requests reach the client as they are committed.
