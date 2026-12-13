@@ -1,6 +1,6 @@
 //! Guard mutations of a task whose journal holds an interrupted assembly of an
 //! automatic plan. The assembly was removed with automatic plans, so nothing can
-//! reconcile such an intent any more: the task stays held, fail closed.
+//! reconcile such an intent any more: the task stays held until explicitly deleted.
 use super::HarnessError;
 use orcharness_kernel_store::journal::Event;
 

@@ -40,7 +40,9 @@ pub fn user_skills_path() -> Option<PathBuf> {
 /// (`HarnessConfig::native_user_skills`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeUserSkills {
+    /// Engine whose native skill discovery uses this directory.
     pub engine: RulesFor,
+    /// Native user skills directory inspected for that engine.
     pub dir: PathBuf,
 }
 

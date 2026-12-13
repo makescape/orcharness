@@ -181,13 +181,13 @@ pub struct Includes {
 }
 
 #[cfg(unix)]
-fn path_of_bytes(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path_of_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     PathBuf::from(OsStr::from_bytes(bytes))
 }
 
 #[cfg(not(unix))]
-fn path_of_bytes(bytes: &[u8]) -> PathBuf {
+pub(crate) fn path_of_bytes(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -205,12 +205,17 @@ pub fn current_branch(dir: &Path) -> Result<Option<String>, GitError> {
     }
 }
 
+/// A task's checkout together with the Git references used to track its work.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Worktree {
+    /// Root of the repository that owns the objects and refs.
     pub repo: PathBuf,
+    /// Path where the task runs, either a linked checkout or the project itself.
     pub path: PathBuf,
+    /// Full ID of the start commit used as the baseline for task changes.
     pub base: String,
+    /// Fully qualified ref pointing at the latest checkpoint.
     pub checkpoint_ref: String,
 }
 
@@ -259,8 +264,20 @@ impl Worktree {
             ],
             &[],
         )?;
-        let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
-        register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
+        let registered = (|| {
+            let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
+            register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
+            Ok(path)
+        })();
+        let path = match registered {
+            Ok(path) => path,
+            Err(error) => {
+                if let Err(cleanup) = remove_linked(&repo, path) {
+                    eprintln!("orcharness: could not roll back worktree creation: {cleanup}");
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             path,
             repo,
@@ -391,22 +408,79 @@ impl Worktree {
         Ok(resolved(dir))
     }
 
+    /// Detects content a checkout of `checkpoint` cannot recreate, including ignored files.
+    /// A disposable index lets Git compare to the checkpoint without writing new objects.
+    pub fn clean_at_checkpoint(&self, checkpoint: &str, index: &Path) -> Result<bool, GitError> {
+        let admin = linked_git_dir(&self.repo, &self.path)?;
+        if admin.join("locked").exists() {
+            return Ok(false);
+        }
+        let head = git(&self.path, ["rev-parse", "--verify", "HEAD"], &[])?;
+        match git(
+            &self.path,
+            ["merge-base", "--is-ancestor", &head, checkpoint],
+            &[],
+        ) {
+            Ok(_) => {}
+            Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let env = [("GIT_INDEX_FILE", index.as_os_str())];
+        git(&self.path, ["read-tree", checkpoint], &env)?;
+        let status = git(
+            &self.path,
+            [
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--no-renames",
+                "--ignore-submodules=none",
+            ],
+            &env,
+        )?;
+        // The first status column compares the checkpoint to HEAD. Only the
+        // second column (the actual files) matters here, as do ?? and !!.
+        Ok(!status
+            .split('\0')
+            .any(|entry| entry.as_bytes().get(1).is_some_and(|b| *b != b' ')))
+    }
+
+    /// Keep a pristine task's base reachable when it has not needed a checkpoint ref yet.
+    pub fn pin_checkpoint_if_absent(&self, checkpoint: &str) -> Result<(), GitError> {
+        if self.commit_of(&self.checkpoint_ref).as_deref().ok() == Some(checkpoint) {
+            return Ok(());
+        }
+        git(
+            &self.path,
+            ["update-ref", &self.checkpoint_ref, checkpoint, ""],
+            &[],
+        )
+        .map(drop)
+    }
+
     /// Removes the worktree directory; checkpoints stay reachable by their ref.
     pub fn remove(&self) -> Result<(), GitError> {
-        git_direct(
-            &self.repo,
-            [
-                OsStr::new("worktree"),
-                "remove".as_ref(),
-                "--force".as_ref(),
-                self.path.as_os_str(),
-            ],
-            &[],
-        )?;
+        remove_linked(&self.repo, &self.path)?;
         let mut registry = SEPARATE.lock().unwrap_or_else(|p| p.into_inner());
         registry.retain(|known| known.work_tree != self.path);
         Ok(())
     }
+}
+
+fn remove_linked(repo: &Path, path: &Path) -> Result<(), GitError> {
+    git_direct(
+        repo,
+        [
+            "worktree".as_ref(),
+            "remove".as_ref(),
+            "--force".as_ref(),
+            path.as_os_str(),
+        ],
+        &[],
+    )
+    .map(drop)
 }
 
 #[cfg(test)]

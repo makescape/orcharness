@@ -9,46 +9,69 @@ use crate::permissions::PermissionMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Manifest describing the instructions, declarations and limits of an orchestration system package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
+    /// Manifest schema version required by the package validator.
     pub schema_version: u32,
+    /// Stable lowercase system identifier used in the catalog.
     pub id: String,
+    /// Version label declared by the package.
     pub version: String,
+    /// Human-readable system name.
     pub name: String,
+    /// Required entry point for the coordinator's instructions, `orchestrator.md`.
     pub orchestrator: String,
+    /// Names of agent declarations supplied by the package.
     #[serde(default)]
     pub agents: Vec<String>,
+    /// Names of skills supplied by the package.
     #[serde(default)]
     pub skills: Vec<String>,
+    /// Worker and review limits supplied by the package.
     #[serde(default)]
     pub delegation: Delegation,
+    /// Highest permission mode a task bound to this system may use.
     pub max_mode: Option<PermissionMode>,
+    /// Whether the package allows job completion to wake a task.
     pub wake: Option<bool>,
+    /// Optional MCP server the package declares for its memory tools.
     pub memory: Option<Memory>,
+    /// Feature flag names that must be enabled to use the system.
     #[serde(default)]
     pub requires: Vec<String>,
 }
 
+/// Additional constraints on workers created by a bound system task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Delegation {
+    /// Optional subset of the package's agents that may be delegated to.
     pub agents: Option<Vec<String>>,
+    /// Ceiling on the total workers in a task under this system.
     pub max_workers: Option<usize>,
+    /// Ceiling on workers admitted concurrently.
     pub max_running: Option<usize>,
+    /// Optional review requirements for the system's work.
     pub review: Option<Review>,
 }
 
+/// Review settings declared by the system package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Review {
+    /// Whether the package requires review.
     pub required: bool,
+    /// Maximum allowed review rounds.
     pub max_rounds: usize,
 }
 
+/// MCP configuration reference for the system's memory service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Memory {
+    /// Name of the package's MCP server providing the memory service.
     pub mcp_server: String,
 }
 

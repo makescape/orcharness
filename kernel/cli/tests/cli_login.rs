@@ -450,7 +450,14 @@ fn the_bench_output_never_shows_the_given_chatgpt_token() {
     assert!(!login.exists());
     let log = std::fs::read_to_string(machine.dir.path().join("data/codex-home/fake.log"))
         .unwrap_or_default();
-    assert!(log.contains(token), "the fake got the token: {log} {text}");
-    assert!(!text.contains(token), "{text}");
-    assert!(text.contains(&"*".repeat(token.len())), "{text}");
+    assert!(
+        log.contains(token),
+        "the simulated server received the login"
+    );
+    assert!(
+        !text.contains(token),
+        "the command exposed the test credential"
+    );
+    // The Codex adapter masks this rejection before the CLI's output filter runs.
+    assert!(text.contains("invalid token [redacted]"));
 }

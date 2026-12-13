@@ -8,6 +8,8 @@ FAKE_SYSTEM_PROMPT=1     declares sessionCapabilities.systemPrompt
 FAKE_IMAGES=1            declares promptCapabilities.image
 FAKE_MODELS=1            declares a model option and a `plan` mode in `session/new`
 FAKE_REFUSE_MODEL=m      `session/set_config_option` and `session/set_model` refuse the model m
+FAKE_HOLD_MODEL=m        delay acknowledging m until the file `<FAKE_LOG>.model-release` exists
+FAKE_RESOLVE_MODEL=m:n   resolve a request for m to n in the config option acknowledgement
 FAKE_TURN=tool           permission for run_code, one run_code through MCP, a reply, usage
 FAKE_TURN=client         an edit and a command of its own, through fs/* and terminal/*
 FAKE_TURN=own            a tool of its own that edits without orcharness
@@ -38,12 +40,17 @@ FAKE_LOAD=1             declares loadSession; `session/load` replays the session
                         session `gone` is refused, as one OpenCode no longer has; with
                         FAKE_LOAD_FAIL_ONCE=1 the first load of the process fails, a later one works
 FAKE_NEW=silent         `session/new` is never answered
+FAKE_SESSION_ID          session identifier reported by `session/new` (default S1)
+FAKE_KILL_HOST=1         kill the test daemon on the first `session/prompt`
+FAKE_KILL_HOST_ON_MODEL=m     kill the test daemon before acknowledging model m
+FAKE_KILL_HOST_ON_PROMPT=text kill the test daemon when it receives a prompt with this text
 FAKE_LIFETIME           seconds after which the agent exits by itself, whatever the client waits for
 FAKE_PID                a file the agent writes its pid to when it starts
 FAKE_BROKEN             a file which, when it exists, makes the agent die at `initialize` (code 4)
 """
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -318,13 +325,19 @@ def handle(message):
         servers = params.get("mcpServers", [])
         if servers:
             state["mcp"] = Mcp(servers[0])
-        result = {"sessionId": "S1"}
+        result = {"sessionId": os.environ.get("FAKE_SESSION_ID", "S1")}
         if os.environ.get("FAKE_MODELS") == "1":
             result["modes"] = {"currentModeId": "build", "availableModes": [
                 {"id": "build", "name": "Build"}, {"id": "plan", "name": "Plan"}]}
             result["configOptions"] = [{"id": "model", "name": "Model", "category": "model",
                                         "type": "select", "currentValue": "m1", "options": [
                 {"value": "m1", "name": "Model one"}, {"value": "m2", "name": "Model two"}]}]
+            state["model_option"] = result["configOptions"][0]
+        if os.environ.get("FAKE_ZEN_MODELS") == "1":
+            result["models"] = {"currentModelId": "opencode/savant-free", "availableModels": [
+                {"modelId": "opencode/savant-free", "name": "Savant free"},
+                {"modelId": "openrouter/other/model", "name": "Other"},
+            ]}
         send({"jsonrpc": "2.0", "id": rid, "result": result})
     elif method == "session/load" and (params.get("sessionId") == "gone" or (
             os.environ.get("FAKE_LOAD_FAIL_ONCE") == "1" and not state.get("load_failed"))):
@@ -343,12 +356,35 @@ def handle(message):
                          "content": {"type": "text", "text": "Earlier answer"}})
         update(session, {"sessionUpdate": "usage_update", "used": 900, "size": 200000})
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
-    elif method in ("session/set_config_option", "session/set_model") and os.environ.get(
-            "FAKE_REFUSE_MODEL") and os.environ["FAKE_REFUSE_MODEL"] in (params.get("value"), params.get("modelId")):
-        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "model not available"}})
-    elif method in ("session/set_mode", "session/set_config_option", "session/set_model"):
+    elif method in ("session/set_config_option", "session/set_model"):
+        model = params.get("value", params.get("modelId"))
+        if model == os.environ.get("FAKE_KILL_HOST_ON_MODEL"):
+            os.kill(os.getppid(), signal.SIGKILL)
+            os._exit(0)
+        if model == os.environ.get("FAKE_REFUSE_MODEL"):
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "model not available"}})
+            return
+        if model == os.environ.get("FAKE_HOLD_MODEL"):
+            deadline = time.monotonic() + 10
+            while not os.path.exists(f"{LOG}.model-release") and time.monotonic() < deadline:
+                time.sleep(0.01)
+        result = {}
+        if method == "session/set_config_option" and "model_option" in state:
+            option = state["model_option"]
+            alias, _, canonical = os.environ.get("FAKE_RESOLVE_MODEL", "").partition(":")
+            option["currentValue"] = canonical if model == alias else model
+            result["configOptions"] = [option]
+        send({"jsonrpc": "2.0", "id": rid, "result": result})
+    elif method == "session/set_mode":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif method == "session/prompt":
+        if "model_option" in state:
+            log({"prompt_model": state["model_option"]["currentValue"]})
+        kill_on = os.environ.get("FAKE_KILL_HOST_ON_PROMPT")
+        if os.environ.get("FAKE_KILL_HOST") == "1" or (kill_on and
+                kill_on in params["prompt"][-1].get("text", "").splitlines()):
+            os.kill(os.getppid(), signal.SIGKILL)
+            os._exit(0)
         def play():
             try:
                 turn(rid, params)

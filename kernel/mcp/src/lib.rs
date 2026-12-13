@@ -15,6 +15,8 @@
 //! next call after its backoff ([`lifecycle`]), a `notifications/tools/list_changed`
 //! makes the next catalog list the tools again, and each `tools/call` names the task in
 //! its `_meta` ([`SESSION_META_KEY`]).
+#![deny(missing_docs)]
+
 mod http;
 mod lifecycle;
 mod oauth;
@@ -31,7 +33,7 @@ pub use oauth::{
     check_redirect, credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState,
     Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
 };
-use oauth::{Auth, Seen};
+use oauth::{Auth, AuthState};
 use protocol::{envelope, modern_headers, Era, HeaderParam};
 pub use protocol::{LEGACY_VERSION, LEGACY_VERSIONS, MODERN_VERSION, PROBE_TIMEOUT};
 pub use rustls::pki_types::CertificateDer;
@@ -71,8 +73,11 @@ const CONNECT_RETRIES: [Duration; 2] = [Duration::from_millis(250), Duration::fr
 /// and every read of its phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeouts {
+    /// Time allowed to connect and finish the initial protocol handshake.
     pub startup: Duration,
+    /// Time allowed to fetch one page of the tool catalog.
     pub catalog: Duration,
+    /// Time allowed to execute one tool call, including its response stream.
     pub execution: Duration,
 }
 
@@ -643,6 +648,7 @@ fn answer(
         .ok_or_else(|| transport("answer without the request id"))
 }
 
+/// An initialized MCP connection, including its negotiated protocol, tool catalog and optional OAuth state.
 pub struct Client {
     transport: Box<dyn Transport>,
     next_id: u64,
@@ -980,7 +986,7 @@ enum Negotiated {
 /// (`seen`, filled before a token is first sent), sorted again when one is added.
 struct ServerMasks {
     secrets: Vec<String>,
-    seen: Seen,
+    oauth: AuthState,
     masks: redact::Masks,
 }
 
@@ -989,13 +995,18 @@ impl ServerMasks {
         Self {
             masks: redact::Masks::new(&secrets),
             secrets,
-            seen: Seen::default(),
+            oauth: AuthState::default(),
         }
     }
 
     /// The masks, with the tokens seen since the last look.
     fn current(&mut self) -> &redact::Masks {
-        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let seen = self
+            .oauth
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let before = self.secrets.len();
         for token in seen {
             if !self.secrets.contains(&token) {
@@ -1030,6 +1041,7 @@ pub struct Hub {
 }
 
 impl Hub {
+    /// Creates a task's server catalog and controls. Connections open lazily on demand.
     pub fn new(servers: Vec<ServerSpec>, timeouts: Timeouts) -> Self {
         let masks = servers
             .iter()
@@ -1088,6 +1100,7 @@ impl Hub {
         self
     }
 
+    /// Configured server declarations, in their original catalog order.
     pub fn servers(&self) -> &[ServerSpec] {
         &self.servers
     }
@@ -1249,11 +1262,12 @@ impl Hub {
     fn attempt(&self, spec: &ServerSpec, wait: Wait) -> Result<Client, Failure> {
         let start = |hub: &Self| -> Result<Client, Failure> {
             let changed = Changed::default();
-            let seen = hub
+            let state = hub
                 .masks
                 .get(&spec.name)
-                .map_or_else(Seen::default, |m| m.seen.clone());
-            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, seen);
+                .map(|m| m.oauth.clone())
+                .unwrap_or_default();
+            let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, state);
             let transport = hub.open(spec, wait, &mut auth, &changed)?;
             Ok(Client::new(transport, auth, changed))
         };

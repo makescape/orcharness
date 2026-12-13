@@ -115,7 +115,69 @@ fn program_with(
         arch,
     )
     .map_err(error)?;
-    filter.try_into().map_err(error)
+    let program = filter.try_into().map_err(error)?;
+    #[cfg(target_arch = "x86_64")]
+    let program = native_abi::guard(program);
+    Ok(program)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod native_abi {
+    use seccompiler::{sock_filter, BpfProgram};
+
+    const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+    const X32: u32 = 0x4000_0000;
+    const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    const EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    const AT_LEAST: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
+    const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+    const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+
+    pub(super) fn guard(mut filter: BpfProgram) -> BpfProgram {
+        // seccomp_data starts with the syscall number and audit architecture.
+        // Leave the compiler's architecture policy in charge of all other ABIs.
+        let op = |code, jt, jf, k| sock_filter { code, jt, jf, k };
+        filter.splice(
+            ..0,
+            [
+                op(LOAD, 0, 0, 4),
+                op(EQUAL, 0, 3, ARCH),
+                op(LOAD, 0, 0, 0),
+                op(AT_LEAST, 0, 1, X32),
+                op(RETURN, 0, 0, REFUSE),
+            ],
+        );
+        filter
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_native_filter_refuses_x32_before_matching_individual_syscalls() {
+        let filter = super::program(crate::Services::None).unwrap();
+        let decision = |nr, arch| {
+            let data = [nr, arch]; // The two words of synthetic seccomp_data used here.
+            let mut accumulator = 0;
+            let mut next = 0;
+            while next < 5 {
+                let op = &filter[next];
+                next += 1;
+                match op.code {
+                    LOAD => accumulator = data[op.k as usize / 4],
+                    EQUAL => next += usize::from(if accumulator == op.k { op.jt } else { op.jf }),
+                    AT_LEAST => {
+                        next += usize::from(if accumulator >= op.k { op.jt } else { op.jf })
+                    }
+                    RETURN => return Some(op.k),
+                    _ => panic!("unexpected instruction in ABI guard"),
+                }
+            }
+            None
+        };
+        assert_eq!(decision(X32, ARCH), Some(REFUSE));
+        assert_eq!(decision(X32 + 1, ARCH), Some(REFUSE));
+        assert_eq!(decision(X32 - 1, ARCH), None);
+        assert_eq!(decision(X32, 0), None);
+    }
 }
 
 /// Syscalls numbered alike on every architecture seccompiler knows (x86_64,

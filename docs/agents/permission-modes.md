@@ -14,9 +14,10 @@ journaled in `task.created` then `task.mode_changed`, and read on resume. **Plan
 and `fs.write` and [web HostCalls](web-access.md) refused. The mode is also sent to the engine (`Engine::set_mode`):
 `collaborationMode` on `turn/start` for Codex and `set_permission_mode` for Claude. Codex uses its own Plan mode and
 sends the final plan as a completed plan item. Claude with the SDK bridge uses `KernelPlan` (wire mode `default`);
-Claude Code's own Plan mode expects a plan file and an `ExitPlanMode` call. The bridge offers `propose_plan` alongside
-`run_code` in Plan, with input `{ "plan": "<Markdown>" }`. The Claude SDK Plan prompt is added on every Plan turn,
-including after a mode change. It asks the model to read the relevant code and use one `AskUserQuestion` call for
+Claude Code's own Plan mode expects a plan file and an `ExitPlanMode` call. The bridge advertises `propose_plan` and
+`run_code` with the same tool definitions across modes. It accepts a `propose_plan` call with
+`{ "plan": "<Markdown>" }` only in Plan mode. This keeps the MCP tool definitions stable for the prompt cache.
+The Claude SDK Plan instructions go in the current turn's user message, including after a mode change. It asks the model to read the relevant code and use one `AskUserQuestion` call for
 decisions the repository cannot answer before presenting the plan, with up to four questions and two to four options
 each, recommended option first. The plan records answers as decisions and unanswered choices as assumptions. It has
 no open-questions section. `propose_plan` takes the complete plan starting with its title, without a greeting or
@@ -29,6 +30,10 @@ In interactive Linux sessions with a confined kernel, Auto supports
 `orcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH and Docker.
 Pass an absolute executable and individual arguments. The card identifies the work directory, arguments and
 reason. Each invocation requires its own human decision, even if an earlier cell or command was approved.
+Explicit arguments identifying a path under the worktree or scratch are refused because the task can change
+those files. The check covers absolute paths, explicit relative paths, existing relative paths and option
+values such as `--file=path`. It runs before showing the card and again immediately before starting the
+command. The executable can still discover files on its own, including configuration in the working directory.
 The command runs with the host account's rights in the task directory. It can read or change anything that
 account can. The kernel stays confined. A refusal returns an error to the cell. Approval returns
 `exitCode` and combined `output`, with `timedOut` and `truncated`: a command still running after 45 seconds, or
@@ -46,6 +51,9 @@ auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `b
 card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still
 refuses. `.env`, `.github`, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
 follows the MCP rules below ([MCP tools](#mcp-tools)).
+The former Ask mode and its separate rule for clean web searches are retired (DEV-TOAUTH-32).
+In Auto a clean search from a cell needs neither a cell card nor a web card. Web requests affected by
+taint still require an individual approval, and one-time host commands always require their own card.
 For `claude@orcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
 confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
 registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still
@@ -97,6 +105,10 @@ The Plan note also
 asks the model to read the code first and give a complete plan with verification steps. In kernel sessions without a
 question tool, including ACP and OpenRouter, it asks for assumptions and open questions at the end of the plan. The
 note defers to the engine's workflow and template in engine-native Plan modes such as Codex's.
+
+On Linux, the sandbox can hide other Orcharness worktrees in the data directory. A confined
+kernel can therefore see them as `prunable` in Git even when those folders still exist.
+The linked worktree's context tells the model about that restricted view.
 
 ### What the model reads about its kernel (DEV-ESC-101)
 
@@ -170,8 +182,8 @@ nested: the flag still applies only to orcharness mode.
   manager installed alongside it (`program_support` in `orcharness-kernel-sandbox`, except Windows): the highest `node_modules`
   folder containing it (Codex's native binary is the neighboring `@openai/codex-<platform>` package; pnpm links it from
   `.pnpm`) and its first-line interpreter (`#!/usr/bin/env node`), searched in the login shell's PATH. Codex keeps that tree for its
-  launcher script only: a native Codex reads its package (its `codex-package.json` root) or its own file, never the
-  `node_modules` around it (`engine_profile` in `orcharness-kernel-engine-codex`). Codex in orcharness
+  launcher script only. A native Codex installation grants access to its package or binary alone. An independent task grant on a parent still covers the surrounding `node_modules` tree.
+  Linked dependencies with unreadable, special or oversized manifests (over 1 MiB) receive no installation grant. Codex in orcharness
   mode receives this PATH, as do Claude Code and ACP agents: an app launched from the desktop does not inherit it, and
   `node` was missing for the npm Codex. Measured 08/11/2026 (macOS 26, Seatbelt): without this change, Codex 0.164.0
   installed by `bun add -g` in HOME failed under the sandbox ("Missing optional dependency @openai/codex-darwin-arm64");

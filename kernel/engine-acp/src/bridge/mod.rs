@@ -49,7 +49,9 @@ pub fn tool_result(result: &ToolResult) -> Value {
 
 /// One `tools/call` waiting for the harness.
 pub struct McpCall {
+    /// Tool name sent by the agent, before harness dispatch.
     pub name: String,
+    /// Decoded arguments received in the MCP request.
     pub arguments: Value,
     id: Value,
     out: Arc<Mutex<File>>,
@@ -129,6 +131,7 @@ impl Bridge {
         })
     }
 
+    /// Private runtime directory containing this MCP bridge's socket.
     pub fn dir(&self) -> &Path {
         &self.dir
     }

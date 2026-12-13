@@ -80,6 +80,7 @@ pub trait AgentSource: Send + Sync {
     }
 }
 
+/// Shared wall-clock and task-stop bound for an auxiliary agent operation.
 #[derive(Clone)]
 pub struct AgentDeadline {
     pub(crate) at: Instant,
@@ -87,6 +88,7 @@ pub struct AgentDeadline {
 }
 
 impl AgentDeadline {
+    /// Creates a deadline relative to now and attaches the supplied stop control.
     pub fn with_timeout(timeout: Duration, turn: super::TurnControl) -> Self {
         Self {
             at: Instant::now() + timeout,
@@ -94,6 +96,7 @@ impl AgentDeadline {
         }
     }
 
+    /// Returns the remaining duration or the stop or timeout reason.
     pub fn remaining(&self) -> Result<Duration, String> {
         if let Some(reason) = self.turn.stopped() {
             return Err(reason);
@@ -455,6 +458,7 @@ fn launch(
         None if agent.runs_on.inherit => inherit(&agent.runs_on.engine),
         None => (
             ModelChoice {
+                model_context: Default::default(),
                 model: agent.runs_on.model.clone(),
                 effort: agent.runs_on.effort.clone(),
                 fast: None,
@@ -938,6 +942,7 @@ mod tests {
             runtime_dir: "/runtime".into(),
             scratch_dir: "/scratch/home".into(),
             denied_roots: Vec::new(),
+            extra_directories: Vec::new(),
             readable_roots: Vec::new(),
             home: None,
             write_denied: Vec::new(),

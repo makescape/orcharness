@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 
 const DIR: &str = "trust";
 
+/// Saved trust decision for the observed declarations of a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustRecord {
     /// The project: the repository all its worktrees share, or the folder.
     pub project: PathBuf,
+    /// Unix milliseconds when the user made the trust decision.
     pub decided_at_ms: i64,
+    /// Exact declarations covered by the saved decision.
     pub declarations: Vec<Declaration>,
 }
 

@@ -103,7 +103,7 @@ class CampaignTests(unittest.TestCase):
                     raise answer
 
         from orchestration_host import RunError
-        busy = "l’environnement Python se prépare : attends"
+        busy = "server_shutdown_for_update: the Python environment is being prepared: the update waits for its end"
         rpc = Rpc([RunError(busy), None])
         with patch("orchestration_host.time.sleep"):
             shutdown_daemon(rpc, SimpleNamespace(pid=42), Path("/tmp/campaign"))
@@ -112,7 +112,11 @@ class CampaignTests(unittest.TestCase):
         with self.assertRaisesRegex(ShutdownUncertain, "pid 42.*preserve /tmp/campaign"):
             shutdown_daemon(rpc, SimpleNamespace(pid=42), Path("/tmp/campaign"), timeout=0)
         self.assertEqual(rpc.methods, ["server_shutdown_for_update"])
-        rpc = Rpc([RunError("méthode inconnue")])
+        rpc = Rpc([RunError("server_shutdown_for_update: unknown method")])
+        with self.assertRaises(ShutdownUncertain):
+            shutdown_daemon(rpc, SimpleNamespace(pid=42), Path("/tmp/campaign"))
+        self.assertEqual(rpc.methods, ["server_shutdown_for_update"])
+        rpc = Rpc([OSError(busy)])
         with self.assertRaises(ShutdownUncertain):
             shutdown_daemon(rpc, SimpleNamespace(pid=42), Path("/tmp/campaign"))
         self.assertEqual(rpc.methods, ["server_shutdown_for_update"])

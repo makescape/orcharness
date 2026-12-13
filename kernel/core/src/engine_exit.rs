@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 /// Restarts allowed in [`RESTART_WINDOW`], as for the kernel: beyond, none until the
 /// oldest leaves the window.
 pub const MAX_RESTARTS: usize = 3;
+/// Rolling interval used to decide whether automatic restart is still allowed.
 pub const RESTART_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 /// How long a process whose output closed gets to exit before orcharness stops it.
@@ -25,6 +26,7 @@ const STDERR_LINE_MAX: usize = 300;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineExit {
+    /// Child process exit code, absent when it ended by signal or could not be collected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
     /// The signal that ended it (Unix).
@@ -172,7 +174,9 @@ pub struct Restart {
     pub number: u32,
     /// Restarts counted in the window, this one included; 0 after a cap.
     pub recent: usize,
+    /// Maximum automatic restarts permitted in the rolling interval.
     pub max: usize,
+    /// Length of the restart accounting interval in seconds.
     pub window_secs: u64,
 }
 

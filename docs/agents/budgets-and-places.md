@@ -2,6 +2,16 @@
 
 ## Budgets and engine places
 
+The Kernel advertises `turnLimitsProtocol: 1`. The start, send and resume RPCs accept
+`maxSteps` (positive 32-bit integer) and `maxCostUsd` (finite positive number).
+The limits belong to this message, including a queued message recovered after a restart.
+They do not change the durable task budget. Steps count the main turn's tool calls.
+The host stops before executing a call above the smaller of the two step limits.
+Cost counts usage deltas for this message, including reported sub-agent usage.
+A missing report at completion or continuation, an unpriced model or a cost at or above
+the ceiling ends the turn with an error. An in-flight request can cross the limit before
+its cost arrives. Workers are separate tasks with separate budgets.
+
 A task has a budget in tokens and dollars, and an engine has a limit on concurrent turns (DEV-ESC-32, 08/11/2026). Sole owner, `orcharness-kernel-core`: `harness/budget/` (`prices.rs`, `spend.rs`, `mod.rs`) and `harness/places.rs`; the engine does not apply the rule, and the model is only told of it at 80% (below, **Model note**).
 
 - **Tokens**: each engine reports the tokens for the current turn, by model, in one shape (`EngineStep::Usage`, `TokenUsage` from `orcharness-kernel-core/src/usage.rs`: uncached input, cache read, cache write for 5 min, cache write for 1 h or unspecified duration, output with reasoning); each report replaces the previous one, and `Spend::report` adds only the difference. Codex: `tokenUsage.last` of each request. Claude: each request (`claude.request`), then the result's `usage`, which adds output and anything the requests did not report, including on failure. A streamed request (`--include-partial-messages`, the orcharness mode and the SDK bridge) is journaled and reported when its stream ends (`message_stop`, or the next request's start, or the turn's result), with its whole output (`outputTokens`) and the time its stream started (`startedAtMs`, Unix ms, at `message_start`): before 04/12/2026 it was journaled at its first frame, so its output was reported with the next request's cache, and one `budget.usage` mixed two requests. A request that is not streamed (native mode on the CLI) is still journaled at its first frame, without these two fields. ACP: end-of-turn `usage` (input and cache read counted separately, reasoning added to output: the broadest reading). Fast mode is a separate model (`modèle@fast`), priced for Claude only (below).
@@ -22,4 +32,24 @@ A task has a budget in tokens and dollars, and an engine has a limit on concurre
 
 ### Prompt cache misses (01/12/2026)
 
-A real session now sees what the bench measured alone (parity #12): `harness/usage_summary/cache.rs` follows each conversation's requests (`engine.claude.request`, `engine.codex.usage` `tokenUsage.last`, the direct API engines' `usage`), and the bench's `cache_trace` moved there beside it. The two share only how a request's counters are read: `cache_trace` keeps its own measure (what each prompt repeats of the previous one, per thread and parent, without Claude Code sessions or resets), and `cache.miss` the one below. When a request reads from the cache more than 1024 tokens fewer than the prefix the previous request of the same conversation left there (what it read plus what it wrote, as far as the new prompt goes; Pi's noise floor), `Harness::record` journals `cache.miss` (`missedTokens`, `promptTokens`, `cachedTokens`, `model`, `modelChanged`, `idleMs`, `reason`: `model_changed`, `idle` after 5 minutes, else `prefix_changed`; `idleMs` runs between the two requests' `startedAtMs` when they have one, else between their journal times, which hid an expired cache behind a long answer before 04/12/2026) and the thread shows a French notice. A conversation is a task's Claude Code session (`engine.claude.init` `sessionId`) or Codex thread, and a sub-agent's parent; a request after one that cached nothing is never a miss, and a report without its input counters (read as zeros) is no request: it never replaces the reference. A compaction, a rebuilt or resumed context (`runtime.reconstructed`, `runtime.resumed`), an engine that exits, restarts or changes, and a reopening start every conversation of the task over. Codex reports no cache writes: its prefix is what the previous request read. The previous request is kept in memory only: after a restart of orcharness, the first request of a conversation is never a miss. Sub-agents' requests are not followed.
+The bench (`cache_trace`) and live sessions (`CacheWatch`) share the request counter reader
+in `harness/usage_summary/cache.rs`. Claude requests are scoped to a session and parent,
+Codex requests to a thread, and direct requests to a driver. The live comparison is per task.
+It starts over after a compaction, context reconstruction or resume, engine exit, restart,
+switch, task reopening or harness restart. It skips unmeasured cache reads, empty usage and
+additional streaming increments for one direct request. The bench keeps its own trace.
+
+The comparison uses the smaller of the previous cached prefix (reads plus writes) and
+the current input. A drop in reuse greater than 1,024 tokens produces `cache.miss`.
+The journal retains `missedTokens`, `promptTokens`, `cachedTokens`, `model`, `modelChanged`,
+`idleMs` and `reason`. Direct drivers can report a selected model just as Claude can.
+`model_changed` takes precedence over `idle` (five minutes since the previous request,
+using start times where available). The remaining category, `prefix_changed`, is a
+heuristic. Counters alone cannot distinguish a changed prompt from a provider cache
+eviction or routing change. The notice reports the measured drop without asserting a cause.
+
+Before applying an explicitly changed model in an ongoing Claude session, the host journals
+`cache.model_change` with `engine`, `fromModel`, `toModel` and `estimatedUncachedTokens`, and sends the
+corresponding transcript notice. The estimate is the cached prefix last observed for the main Claude
+conversation (cache reads plus writes). It is available when that conversation reported a model and a
+nonzero cached prefix. A later `cache.miss` reports the measured result of the new request.

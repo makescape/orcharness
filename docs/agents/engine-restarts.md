@@ -77,7 +77,10 @@ warns about an engine exit that is not a cap (`engine.exited`) and a refused res
 `claude -p`): a task closed then reopened on a new daemon gets `--resume` with its journaled session, the same system
 prompt and no recap, its earlier cost not charged again, and its transcript removed with it; an engine dead during a
 turn restarts with `--resume` (`resume: "native"`); a refused resume, a checkpoint restore and an engine switch start
-from the recap. `orcharness-kernel-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
+from the recap. In the Linux test with a borrowed CLI login, a token with fewer than five minutes
+remaining is renewed by the CLI on the host. The next sandboxed process loads the same session and keeps
+its history. When the CLI changes its subscription, the next turn is refused before sending that history.
+`orcharness-kernel-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
 dies at `initialize` while `<log>.broken` exists, and `FAKE_TURN=crash` dies during the first turn): agent killed between
 turns, then next turn succeeds on a restarted agent that read the summary; agent that dies on every startup, three failed
 restarts then refusal; death during a turn, error with the cause and without the stderr secret, then next turn succeeds
@@ -263,8 +266,8 @@ measured between 5 and 6 minutes, and the observations show stalls, not a bound 
 `--include-partial-messages` in this mode (`ClaudeConfig::agent_command`, `kernel/claude-sdk/src/protocol.ts` for the bridge), so
 visible thinking streams `thinking_delta` frames (fake `reasoning_cut_with_marker`); with its text omitted, the fake
 (`reasoning_cut_once`) sends only the block's start and stop, and what a real Claude Code sends in between is not
-recorded. The continuations stay four (`MAX_CONTINUED`), not pi's three retries: one Terminal-Bench turn met five stalled
-streams. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_stall_watchdog_waits_300_seconds`,
+recorded. The turn allows four consecutive continuations (`MAX_CONTINUED`). A completed message, plan, question or
+tool request resets that allowance and its backoff. Tests: `a_stalled_request_is_interrupted_and_the_turn_continues`, `the_stall_watchdog_waits_300_seconds`,
 `a_stalled_request_is_interrupted_through_the_sdk_bridge` (fake Claude Code `FAKE_TURN=stall_once`).
 
 A refusal ends the turn because orcharness turns off Claude Code's own refusal fallback (`CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`,

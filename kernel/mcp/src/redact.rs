@@ -64,6 +64,7 @@ pub fn variable_name(name: &str) -> bool {
 pub struct Masks(Vec<String>);
 
 impl Masks {
+    /// Builds the mask set from sufficiently long secrets, preferring longer matches.
     pub fn new(secrets: &[String]) -> Self {
         let mut kept: Vec<String> = secrets
             .iter()
@@ -75,6 +76,7 @@ impl Masks {
         Self(kept)
     }
 
+    /// Whether there are any candidate values long enough to mask.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

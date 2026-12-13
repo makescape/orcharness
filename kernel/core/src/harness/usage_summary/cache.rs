@@ -37,8 +37,14 @@ fn request(event: &Event) -> Option<Request<'_>> {
             &event.payload,
             event.payload["model"].as_str(),
         ),
-        "engine.openrouter.usage" | "engine.openai-compatible.usage" => {
-            (&Value::Null, &event.payload["usage"], None)
+        "engine.openrouter.usage" | "engine.grok.usage" | "engine.openai-compatible.usage" => {
+            let usage = &event.payload["usage"];
+            // Additional streaming reports contain billing increments for
+            // the same request, not the next prompt in the conversation.
+            if usage["requestTokens"].is_u64() {
+                return None;
+            }
+            (&Value::Null, usage, usage["model"].as_str())
         }
         _ => return None,
     };
@@ -56,14 +62,18 @@ fn request(event: &Event) -> Option<Request<'_>> {
 pub struct CacheTrace {
     /// What each prompt repeats of the previous one, and what of it came from the cache.
     pub resent: u64,
+    /// Resent prompt tokens that were served by the cache.
     pub reused: u64,
     /// Cache reads of each conversation's first request, by model when the event says.
     pub carried: Vec<(Option<String>, u64)>,
+    /// Count of requests whose cache reuse decreased relative to the preceding request.
     pub breaks: u64,
+    /// Prompt-token count of the first observed request in the trace.
     pub first_request: Option<u64>,
 }
 
 impl CacheTrace {
+    /// Sums cached tokens carried in from earlier conversations or runs.
     pub fn carried_total(&self) -> u64 {
         self.carried.iter().map(|(_, n)| n).sum()
     }
@@ -99,15 +109,18 @@ pub fn cache_trace(events: &[Event]) -> Option<CacheTrace> {
     seen.then_some(trace)
 }
 
-/// A request that read from the cache less of the previous prompt than it could.
+/// A drop in reported cache reuse. Counters do not identify the provider's cause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheMiss {
     /// Tokens of the previous request's prompt sent again but not read from the cache.
     pub missed_tokens: u64,
+    /// Total prompt tokens sent by the observed request.
     pub prompt_tokens: u64,
+    /// Prompt tokens read from the cache by the observed request.
     pub cached_tokens: u64,
     /// The model is not the previous request's: its cache is another one.
     pub model_changed: bool,
+    /// Model used for the observed request, if known.
     pub model: Option<String>,
     /// Since the previous request, which last refreshed the cache.
     pub idle_ms: i64,
@@ -163,6 +176,20 @@ impl CacheWatch {
         kind.starts_with("engine.") || kind.ends_with(".compacted") || RESETS.contains(&kind)
     }
 
+    /// The main Claude conversation's last observed prefix, if a named model would change.
+    pub(in crate::harness) fn claude_model_change(
+        &self,
+        task: &str,
+        to: &str,
+    ) -> Option<(String, u64)> {
+        let session = self.sessions.get(task).map_or("", String::as_str);
+        let previous =
+            self.previous
+                .get(&cache_key(task, session, "engine.claude.request|null"))?;
+        let from = previous.model.as_deref()?;
+        (from != to && previous.cached > 0).then(|| (from.to_owned(), previous.cached))
+    }
+
     fn reset(&mut self, task: &str) {
         let prefix = format!("{task}|");
         self.previous.retain(|key, _| !key.starts_with(&prefix));
@@ -196,7 +223,7 @@ impl CacheWatch {
             "engine.claude.request" => self.sessions.get(task).map_or("", String::as_str),
             _ => "",
         };
-        let key = format!("{task}|{session}|{}", request.conversation);
+        let key = cache_key(task, session, &request.conversation);
         // When the request left, which refreshed the cache: Claude's streamed requests say
         // (`startedAtMs`); the event itself is journaled when the answer is complete.
         let at = event.payload["startedAtMs"].as_i64().unwrap_or(event.ts_ms);
@@ -224,6 +251,10 @@ impl CacheWatch {
             idle_ms: (at - before.at).max(0),
         })
     }
+}
+
+fn cache_key(task: &str, session: &str, conversation: &str) -> String {
+    format!("{task}|{session}|{conversation}")
 }
 
 #[cfg(test)]
@@ -262,6 +293,50 @@ mod tests {
     fn misses(events: &[Event]) -> Vec<CacheMiss> {
         let mut watch = CacheWatch::default();
         events.iter().filter_map(|e| watch.observe(e)).collect()
+    }
+
+    #[test]
+    fn grok_and_other_direct_drivers_have_distinct_prompt_histories() {
+        let usage =
+            |input, cached| json!({"usage":{"inputTokens":input, "cachedInputTokens":cached}});
+        let trace = cache_trace(&[
+            event(0, "engine.grok.usage", usage(4000, 0)),
+            event(1, "engine.openrouter.usage", usage(11000, 0)),
+            event(2, "engine.grok.usage", usage(5000, 3500)),
+        ])
+        .unwrap();
+        assert_eq!((trace.resent, trace.reused), (4000, 3500));
+    }
+
+    #[test]
+    fn direct_cache_comparisons_ignore_partial_reports_and_recognize_the_selected_model() {
+        for driver in ["grok", "openrouter", "openai-compatible"] {
+            let kind = format!("engine.{driver}.usage");
+            let request = |seq, usage| event(seq, &kind, json!({"usage":usage}));
+            let observed = misses(&[
+                request(
+                    1,
+                    json!({"model":"a","inputTokens":7172,"cachedInputTokens":4864}),
+                ),
+                request(
+                    2,
+                    json!({"model":"a","inputTokens":5000,"requestTokens":12172,"cachedInputTokens":0}),
+                ),
+                request(
+                    3,
+                    json!({"model":"a","inputTokens":7267,"cachedInputTokens":1152}),
+                ),
+                request(
+                    4,
+                    json!({"model":"b","inputTokens":8200,"cachedInputTokens":0}),
+                ),
+            ]);
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0].missed_tokens, 3712);
+            assert!(!observed[0].model_changed);
+            assert_eq!(observed[1].missed_tokens, 1152);
+            assert_eq!(observed[1].payload()["reason"], "model_changed");
+        }
     }
 
     #[test]

@@ -11,15 +11,22 @@ use rayon::prelude::*;
 /// so the result does not depend on thread timing.
 const STEP: usize = 256;
 
+/// Matches, omissions and limit status after scanning the selected files.
 #[derive(Debug, Default)]
 pub struct Found {
+    /// Returned matching files in input path order.
     pub hits: Vec<FileHits>,
+    /// Number of matching lines retained.
     pub lines: usize,
+    /// Whether the matching-line limit was reached.
     pub limit_hit: bool,
+    /// Whether the serialized reply size budget caused omissions.
     pub truncated: bool,
+    /// Number of candidates skipped for an unreadable or unsupported file.
     pub skipped: usize,
 }
 
+/// Scans the selected paths in bounded batches and collects ordered, capped results.
 pub fn run(root: &Root, paths: &[String], matcher: &Matcher, request: &GrepRequest) -> Found {
     let mut found = Found::default();
     let mut bytes = 0;

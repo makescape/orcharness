@@ -73,23 +73,24 @@ pub(super) const ABORTED: &str = "Operation aborted";
 
 pub(super) fn answer_during_interrupt(
     capabilities: Capabilities,
+    deadline: std::time::Instant,
 ) -> impl FnMut(&mut ClaudeProcess, &Value) -> Result<bool, StreamError> {
     move |process, message| {
-        if answer_mcp(process, message, &capabilities)? {
-            return Ok(true);
-        }
         let request = &message["request"];
         let id = &message["request_id"];
         let reason = ABORTED;
         match request["subtype"].as_str() {
-            Some("mcp_message") => process.respond(id, json!({
+            Some("mcp_message") if request["message"]["method"] != "tools/call" =>
+                process.respond_before(id,
+                    json!({ "mcp_response": mcp_reply(&request["message"], &capabilities) }), deadline)?,
+            Some("mcp_message") => process.respond_before(id, json!({
                 "mcp_response": { "jsonrpc": "2.0", "id": request["message"]["id"],
                     "result": { "isError": true, "content": [{ "type": "text", "text": reason }] } }
-            }))?,
-            Some("can_use_tool") => process.respond(id, json!({
+            }), deadline)?,
+            Some("can_use_tool") => process.respond_before(id, json!({
                 "behavior": "deny", "message": reason, "toolUseID": request["tool_use_id"],
-            }))?,
-            _ => process.respond_error(id, reason)?,
+            }), deadline)?,
+            _ => process.respond_error_before(id, reason, deadline)?,
         }
         Ok(true)
     }

@@ -11,7 +11,8 @@ use std::process::Command;
 /// 3 (10/12/2026): the bridge's options are renamed with the harness (`--termorch-sdk-session`,
 /// `--termorch-sdk-resume`, `--termorch-sdk-harness-compaction`); a bridge of protocol 2 is passed over.
 /// 4 (10/12/2026): the protocol options now use the `--orcharness-sdk-` prefix.
-pub const PROTOCOL_VERSION: u64 = 4;
+/// 5 (12/12/2026): the MCP tool list contains the Plan tool in every mode.
+pub const PROTOCOL_VERSION: u64 = 5;
 
 /// Written beside the bridge by its build (`kernel/claude-sdk/scripts/build.ts`) and shipped with
 /// it (`scripts-package.ts`): the protocol it speaks, read without running anything.
@@ -58,6 +59,7 @@ fn bridge_name() -> String {
     )
 }
 
+/// Resolves the SDK bridge from the explicit override, managed runtime or shipped executable.
 pub fn program(data: &Path) -> std::io::Result<PathBuf> {
     let explicit = std::env::var_os("ORCHARNESS_KERNEL_CLAUDE_SDK").map(PathBuf::from);
     let candidates = match explicit {

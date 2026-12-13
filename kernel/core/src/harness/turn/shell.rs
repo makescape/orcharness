@@ -5,16 +5,22 @@ use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+/// Captured result of a command submitted by the user to the task kernel.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserShellResult {
+    /// Kernel outcome or permission refusal code.
     pub status: String,
+    /// Captured command output after masking.
     pub output: String,
+    /// Reason for refusal or execution failure, when reported.
     pub error: Option<String>,
+    /// Command exit status when the shell process returned one.
     pub exit_code: Option<i32>,
 }
 
 impl Harness {
+    /// Evaluates and runs a user-submitted shell command through the task's kernel permissions.
     pub fn user_shell(
         &self,
         task: &mut Task,
@@ -48,7 +54,7 @@ impl Harness {
             name: "run_code".into(),
             input: json!({"code": code, "command": command, "source": "user_shell"}),
         };
-        let decision = self.authorize(&task.id, turn, mode, task.taint.sources(), request)?;
+        let decision = self.authorize(&task.id, turn, mode, task.taint.sources(), request, None)?;
         if task.system.is_some() {
             self.set_mode(task, mode)?;
         }
@@ -70,7 +76,14 @@ impl Harness {
                 exit_code: None,
             }
         } else {
-            let run = self.run_code_for_turn(task, Some(turn), &id, &code, None, None);
+            let run = self.run_code_for_turn(
+                task,
+                Some(turn),
+                &id,
+                super::super::cell::CellCode::Inline(&code),
+                None,
+                None,
+            );
             self.save_kernel_state(task);
             match run {
                 Ok((output, _)) => UserShellResult {

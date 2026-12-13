@@ -37,6 +37,7 @@ orcharness-kernel-search.workspace = true
 orcharness-kernel-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 # `secret set` reads a value from the terminal without echo (termios).

@@ -44,15 +44,43 @@ fn wake_count(events: &[Event], now: i64) -> usize {
         .filter(|e| e.kind == "mail.wake" && e.ts_ms > now - WAKE_WINDOW_MS)
         .count()
 }
+
+/// The admission closed by a dispatch or a settled failure. Older journals
+/// consumed admissions at `turn.started`, before a dispatch marker existed.
+pub fn consumed_admission(event: &Event) -> Option<&str> {
+    match event.kind.as_str() {
+        "turn.admission_dispatched" | "turn.admission_failed" => {}
+        "turn.started" if event.payload["admissionPending"] != true => {}
+        _ => return None,
+    }
+    event.payload["admissionId"].as_str()
+}
+
+/// Turn preparation is visible in the transcript. A prepared message does not
+/// enter the engine's past conversation until its dispatch is recorded.
+pub(super) fn undispatched_turns(events: &[Event]) -> HashSet<u32> {
+    let mut turns = HashSet::new();
+    for event in events {
+        let Some(turn) = event.turn else { continue };
+        match event.kind.as_str() {
+            "turn.started" if event.payload["admissionPending"] == true => {
+                turns.insert(turn);
+            }
+            "turn.admission_dispatched" => {
+                turns.remove(&turn);
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
 impl Harness {
-    /// A failed preparation consumed the admission even though no turn started.
+    /// A failed preparation settled the admission before its prompt could leave.
     /// Never replay it on reopen; retain the reason alongside its stable id.
     pub fn fail_queued_turn(&self, task: &str, id: &str, reason: &str) -> Result<(), HarnessError> {
         let events = self.journal.task_events(task)?;
-        if events.iter().any(|e| {
-            matches!(e.kind.as_str(), "turn.started" | "turn.admission_failed")
-                && e.payload["admissionId"] == id
-        }) {
+        if events.iter().any(|e| consumed_admission(e) == Some(id)) {
             return Ok(());
         }
         self.record(

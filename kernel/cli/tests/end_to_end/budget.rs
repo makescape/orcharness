@@ -643,6 +643,116 @@ fn write(id: &str) -> EngineStep {
     }
 }
 
+#[test]
+fn a_request_step_limit_stops_before_the_second_tool_and_expires_after_the_checkpoint() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = open(dir.path(), Budget::default(), &[]);
+    let mut task = harness.create_task(&repo, "one-step", "HEAD").unwrap();
+    let mut engine = Reads::new(vec![
+        vec![write("first"), write("never")],
+        vec![write("second"), write("third")],
+    ]);
+    let error = task
+        .with_turn_limits(Some(1), None, |task| {
+            harness.run_turn(task, "First", &mut engine)
+        })
+        .unwrap_err();
+    assert!(matches!(error, HarnessError::StepLimit(1, _)), "{error}");
+    assert!(task.worktree.path.join("first.txt").is_file());
+    assert!(!task.worktree.path.join("never.txt").exists());
+    assert!(engine.read[0].contains("That was the last tool call"));
+    let events = harness.journal().task_events("one-step").unwrap();
+    assert_eq!(
+        last(&events, "turn.started")["turnLimits"],
+        json!({"maxSteps": 1})
+    );
+    assert_eq!(last(&events, "turn.failed")["reason"], "tool_call_limit");
+    assert!(events.iter().any(|e| e.kind == "checkpoint.created"));
+    harness.run_turn(&mut task, "Next", &mut engine).unwrap();
+    assert!(task.worktree.path.join("third.txt").is_file());
+}
+
+#[test]
+fn a_request_cost_limit_counts_deltas_and_keeps_the_task_budget() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let budget = Budget {
+        tokens: None,
+        usd: Some(12.0),
+    };
+    let harness = open(dir.path(), budget.clone(), &[]);
+    let mut task = harness.create_task(&repo, "one-cost", "HEAD").unwrap();
+    let billed = |cost_usd| {
+        EngineStep::Usage(vec![TokenUsage {
+            cost_usd: Some(cost_usd),
+            ..Default::default()
+        }])
+    };
+    let mut engine = Reads::new(vec![
+        vec![billed(1.0)],
+        vec![billed(0.125), billed(0.125), billed(0.25), write("never")],
+        vec![billed(2.0)],
+    ]);
+    harness.run_turn(&mut task, "Earlier", &mut engine).unwrap();
+    let error = task
+        .with_turn_limits(None, Some(0.25), |task| {
+            harness.run_turn(task, "First", &mut engine)
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, HarnessError::Budget(_)) && error.to_string().contains("maxCostUsd"),
+        "{error}"
+    );
+    assert_eq!(task.spend().usd(), Some(1.25));
+    assert_eq!(task.spend().budget(), &budget);
+    assert!(!task.worktree.path.join("never.txt").exists());
+    let events = harness.journal().task_events("one-cost").unwrap();
+    assert_eq!(
+        last(&events, "turn.started")["turnLimits"],
+        json!({"maxCostUsd": 0.25})
+    );
+    assert_eq!(last(&events, "budget.turn_exceeded")["maxCostUsd"], 0.25);
+    assert_eq!(last(&events, "turn.failed")["reason"], "budget");
+    harness.run_turn(&mut task, "Next", &mut engine).unwrap();
+    assert_eq!(task.spend().usd(), Some(3.25));
+}
+
+#[test]
+fn a_request_cost_limit_cannot_silently_run_unmeasured() {
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = open(dir.path(), Budget::default(), &[]);
+    let mut task = harness.create_task(&repo, "no-cost", "HEAD").unwrap();
+    let mut engine = Reads::new(vec![
+        vec![],
+        vec![EngineStep::Usage(Vec::new())],
+        vec![
+            EngineStep::Usage(vec![TokenUsage {
+                model: Some("no-known-price".into()),
+                input: 12,
+                ..Default::default()
+            }]),
+            write("never"),
+        ],
+    ]);
+    for reason in ["missing engine usage", "missing engine usage", "no price"] {
+        let error = task
+            .with_turn_limits(None, Some(1.0), |task| {
+                harness.run_turn(task, "First", &mut engine)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, HarnessError::Budget(_)) && error.to_string().contains(reason),
+            "{error}"
+        );
+    }
+    assert!(!task.worktree.path.join("never.txt").exists());
+}
+
 const BUDGET_NOTE: &str = "[orcharness] By the usage the engine reported so far";
 
 /// The model is told of 80 % of its budget with the next tool result, once in the turn;

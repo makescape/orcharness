@@ -2,8 +2,8 @@
 
 use crate::appcontainer::acl::{
     capability, deny_held, fingerprint, grant, grant_error, hold_acls, parents, path_key,
-    read_only, without_delete_child, SavedDacl, ATTRIBUTES, DELETE, DELETE_CHILD, MODIFY, READ,
-    WRITE,
+    read_capability, read_only, without_delete_child, SavedDacl, ATTRIBUTES, DELETE, DELETE_CHILD,
+    MODIFY, READ, WRITE,
 };
 use crate::appcontainer::job::spawn_and_wait;
 use crate::appcontainer::profile::{container_name, INTERNET_CLIENT};
@@ -146,8 +146,7 @@ pub(crate) fn command<A: AsRef<OsStr>>(
         guard_git(&profile.git_protected, &writable, &write_sid)?;
     }
     for path in &readable {
-        let sid = capability(&format!("orcharness.read.{}", fingerprint(&path_key(path))))
-            .map_err(|e| grant_error(path, e))?;
+        let sid = capability(&read_capability(path)).map_err(|e| grant_error(path, e))?;
         match grant(path, &sid, READ, path.is_dir()) {
             // Program Files and the like: only their administrators may change
             // the DACL, and every AppContainer already reads them.

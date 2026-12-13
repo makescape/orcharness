@@ -76,6 +76,7 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 /// the machine's vault. Its `Debug` names the variables, never their values.
 #[derive(Debug, Clone, Default)]
 pub struct EngineIdentity {
+    /// Account in the engine's own book, or the default for an independent instance.
     pub account: AccountId,
     /// The instance's own home (`instances/<id>/`): the engine runs there, never on an
     /// account folder, so a subscription login never serves an instance by mistake.
@@ -104,12 +105,19 @@ impl EngineIdentity {
 
 /// What [`Entry::connect`] gets, once the parts common to every engine are done.
 pub struct Connection<'a> {
+    /// Effective feature flags for this task.
     pub flags: &'a Flags,
+    /// Provider instance and account already bound for the launch.
     pub identity: &'a EngineIdentity,
+    /// Local orcharness data directory.
     pub data_dir: &'a Path,
+    /// Actions and features offered to the engine in its instructions.
     pub capabilities: Capabilities,
+    /// Process sandbox profile, when the engine is confined.
     pub sandbox: Option<orcharness_kernel_sandbox::EngineSandbox>,
+    /// Task working directory to open its session in.
     pub worktree: &'a Path,
+    /// Extra instructions for this session, such as a resume recap.
     pub notes: Option<String>,
     /// The task's project rules (`Task::rules`), the same block for every engine.
     pub rules: Option<String>,
@@ -132,11 +140,13 @@ pub struct Entry {
     /// The engine's name in the journal (`task.created.engine`), the commands
     /// and `delegate`: never renamed, old journals and sessions name it so.
     pub id: &'static str,
+    /// Display name in the engine picker.
     pub name: &'static str,
     /// Key of the logo the window draws; an unknown key gets a generic one.
     pub logo: &'static str,
     /// The account it runs on, as `harness_account` names it.
     pub provider: &'static str,
+    /// Display name of the account provider.
     pub provider_name: &'static str,
     /// Several accounts, chosen per session (Claude, Codex), and how this machine keeps
     /// them; `None`: the engine runs on its single account, the default one.
@@ -149,6 +159,7 @@ pub struct Entry {
     /// How the journal counts the tokens of its turns (« Réglages → Activité »).
     pub(crate) usage: TokenReport,
     driver: Driver,
+    /// Whether the driver talks directly to a remote API instead of a local program.
     pub native: bool,
     /// On trial: the window offers it under dev mode only (ACP agents, native ACP agents).
     pub(crate) trial: bool,
@@ -220,6 +231,7 @@ impl Driver {
 
 /// What [`AccountBook::list`] gets from the host.
 pub struct Listing<'a> {
+    /// Directory containing this engine's local account book.
     pub data_dir: &'a Path,
     /// A sign-in of this account runs now: its card stays, with the link and the code field.
     pub signing_in: &'a dyn Fn(&AccountId) -> bool,
@@ -246,14 +258,14 @@ pub(crate) struct InstanceSpec {
 /// no removal while a session runs on it (`logins.rs`).
 pub struct AccountBook {
     /// The accounts of this machine, in the order the window lists them.
-    list: fn(&Listing<'_>) -> Result<Vec<EngineAccount>, String>,
+    pub(crate) list: fn(&Listing<'_>) -> Result<Vec<EngineAccount>, String>,
     /// A new, signed-out account.
-    create: fn(&Path, &str) -> Result<EngineAccount, String>,
-    rename: fn(&Path, &AccountId, &str) -> Result<EngineAccount, String>,
+    pub(crate) create: fn(&Path, &str) -> Result<EngineAccount, String>,
+    pub(crate) rename: fn(&Path, &AccountId, &str) -> Result<EngineAccount, String>,
     /// Signs the account out, then removes its folder.
-    remove: fn(&Path, &AccountId) -> Result<(), String>,
+    pub(crate) remove: fn(&Path, &AccountId) -> Result<(), String>,
     /// Refuses an account that is gone; nothing replaces it.
-    require: fn(&Path, &AccountId) -> Result<(), String>,
+    pub(crate) require: fn(&Path, &AccountId) -> Result<(), String>,
     /// Every account folder of the machine, the default one included, without the
     /// window's filtering: what `providers` imports as instances.
     pub(crate) folders: fn(&Path) -> Result<Vec<EngineAccount>, String>,
@@ -262,14 +274,17 @@ pub struct AccountBook {
 }
 
 impl AccountBook {
+    /// Lists accounts in the order shown by the client.
     pub fn list(&self, at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
         (self.list)(at)
     }
 
+    /// Creates a signed-out account with the given display name.
     pub fn create(&self, data_dir: &Path, name: &str) -> Result<EngineAccount, String> {
         (self.create)(data_dir, name)
     }
 
+    /// Renames an account while preserving its identifier and login.
     pub fn rename(
         &self,
         data_dir: &Path,
@@ -279,6 +294,7 @@ impl AccountBook {
         (self.rename)(data_dir, account, name)
     }
 
+    /// Signs out and removes the account's data directory.
     pub fn remove(&self, data_dir: &Path, account: &AccountId) -> Result<(), String> {
         (self.remove)(data_dir, account)
     }
@@ -445,6 +461,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         },
     ];
     engines.push(openrouter::entry());
+    engines.push(openrouter::grok::entry());
     // Every ACP agent is a kernel engine. OpenCode, validated by its contract test
     // (`tests/opencode.rs`), is offered without dev mode; another one stays on trial.
     engines.extend(
@@ -467,6 +484,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
 #[cfg(not(feature = "agy"))]
 pub const STANDBY: &[(&str, &str)] = &[("agy", "Antigravity")];
 #[cfg(feature = "agy")]
+/// Engine IDs and names intentionally unavailable in this build.
 pub const STANDBY: &[(&str, &str)] = &[];
 
 /// The OpenAI-compatible driver of the declarative instances (`providers::declarative`):
@@ -495,6 +513,16 @@ impl Serialize for Entry {
         view.serialize_field("provider", self.provider)?;
         view.serialize_field("providerName", self.provider_name)?;
         view.serialize_field("accounts", &self.accounts.is_some())?;
+        if matches!(self.provider, "chatgpt" | "grok") {
+            use orcharness_rpc::accounts::LoginMethod::{Browser, Device};
+            let methods: &[_] = if orcharness_kernel_sandbox::HOST_BUILD || self.provider == "grok"
+            {
+                &[Device]
+            } else {
+                &[Browser, Device]
+            };
+            view.serialize_field("loginMethods", methods)?;
+        }
         view.serialize_field("modeNames", &ModeNames(self.mode_names))?;
         // An ACP agent is on trial: the window offers it under dev mode only.
         if self.native {
@@ -505,7 +533,9 @@ impl Serialize for Entry {
         view.serialize_field("isolation", &self.isolation())?;
         // Where its instances billed to the API may send requests, and their key's variable.
         view.serialize_field("apiEndpoints", self.instances.endpoints)?;
-        if matches!(self.driver, Driver::Api { .. }) {
+        // The wire flag routes the client to the API key form. A direct
+        // subscription transport still uses the provider account picker.
+        if matches!(self.driver, Driver::Api { .. }) && self.accounts.is_none() {
             view.serialize_field("api", &true)?;
         }
         // Its providers are connected in its own terminal (`harness_engine_login_terminal`).
@@ -602,6 +632,7 @@ pub(crate) fn mark_loopback_refusal(
 pub struct EngineChoice(&'static Entry);
 
 impl EngineChoice {
+    /// Resolves an exact registry ID, with an error naming available engines.
     pub fn parse(name: &str) -> Result<Self, String> {
         ENGINES
             .iter()
@@ -615,32 +646,38 @@ impl EngineChoice {
             })
     }
 
+    /// Stable ID used in commands, task identity and journal entries.
     pub fn id(self) -> &'static str {
         self.0.id
     }
 
+    /// Human-readable name of the engine.
     pub fn name(self) -> &'static str {
         self.0.name
     }
 
-    /// A provider called directly over HTTPS, with no local executable.
+    /// Whether this engine executes its own tools outside the Kernel.
     pub fn is_native(self) -> bool {
         self.0.native
     }
 
+    /// Whether the registry entry is driven by an API provider.
     pub fn is_api(self) -> bool {
         matches!(self.0.driver, Driver::Api { .. })
     }
 
+    /// Registry entry used to launch this choice's runtime.
     pub fn runtime(self) -> Self {
         self
     }
 
+    /// Whether an ID can run on the same runtime as this choice.
     pub fn uses_runtime(self, engine: &str) -> bool {
         self.id() == engine
             || Self::parse(engine).is_ok_and(|other| other.runtime() == self.runtime())
     }
 
+    /// Selects the local program with the compatibility policy, when the driver has one.
     pub fn program(self, data_dir: &Path) -> Option<Choice> {
         let runtime = self.runtime();
         let spec = runtime.0.program.as_ref()?;
@@ -833,7 +870,7 @@ pub fn connect(
     program: Option<Choice>,
 ) -> Result<Box<dyn Engine>, String> {
     connect_ahead(
-        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp,
+        choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp, false,
         mcp_tools, program, false, false,
     )
 }
@@ -850,6 +887,7 @@ pub(crate) fn connect_ahead(
     delegates: bool,
     workers: bool,
     mcp: bool,
+    host_command: bool,
     mcp_tools: Vec<orcharness_kernel_core::engine::ToolSpec>,
     program: Option<Choice>,
     ahead: bool,
@@ -860,6 +898,7 @@ pub(crate) fn connect_ahead(
         agents: delegates,
         workers,
         mcp,
+        host_command,
         mcp_tools: mcp_tools.into(),
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),
@@ -980,6 +1019,44 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     let mut engine = CodexEngine::connect(config, TURN_TIMEOUT).map_err(|e| e.to_string())?;
     engine.set_cwd(at.worktree.to_path_buf());
     Ok(Box::new(engine))
+}
+
+pub(crate) fn connect_side_question(
+    choice: EngineChoice,
+    identity: &EngineIdentity,
+    data_dir: &Path,
+    worktree: &Path,
+    model: &orcharness_kernel_core::engine::ModelChoice,
+    deadline: &orcharness_kernel_core::harness::AgentDeadline,
+) -> Result<Box<dyn Engine>, String> {
+    let program = choice.program(data_dir);
+    let mut engine: Box<dyn Engine> = match choice.id() {
+        "codex" => {
+            let config = codex_identity_config(data_dir, identity, program.as_ref())?;
+            Box::new(
+                CodexEngine::connect_side_question(config, worktree, data_dir, deadline)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        "claude" => {
+            let mut config = claude_identity_config(data_dir, identity)?;
+            if let Some(chosen) = program.and_then(|program| program.chosen) {
+                config.program = vec![chosen.path.into_os_string()];
+            }
+            Box::new(
+                ClaudeEngine::connect_side_question(config, worktree, data_dir, deadline)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
+        _ => {
+            return Err(format!(
+                "{} does not support isolated side questions",
+                choice.name()
+            ))
+        }
+    };
+    engine.set_model(model).map_err(|error| error.to_string())?;
+    Ok(engine)
 }
 
 /// Lifetime of Claude Code's prompt-cache writes on this machine, as the CLI's
@@ -1107,7 +1184,9 @@ pub(crate) fn web_search_fallback(
 /// sub-agent on the task's engine runs on the task's account, on another engine
 /// on that engine's default account.
 pub struct Agents {
+    /// Data directory containing the task's engine programs and provider accounts.
     pub data_dir: PathBuf,
+    /// Flags copied from the owning task and used when a sub-agent starts.
     pub flags: Flags,
     /// The task's identity on its own engine (its account, or its instance's home and key).
     pub identity: EngineIdentity,
@@ -1120,6 +1199,7 @@ pub struct Agents {
 }
 
 impl Agents {
+    /// Creates a sub-agent source for a task with an initially empty model catalog cache.
     pub fn new(
         data_dir: PathBuf,
         flags: Flags,
@@ -1374,10 +1454,11 @@ mod tests {
     fn only_the_engines_of_the_registry_are_accepted() {
         assert_eq!(EngineChoice::parse("codex").unwrap().id(), "codex");
         assert_eq!(EngineChoice::parse("claude").unwrap().id(), "claude");
+        assert_eq!(EngineChoice::parse("grok").unwrap().id(), "grok");
         let refused = EngineChoice::parse("api").unwrap_err();
         let known = match cfg!(feature = "agy") {
-            true => "codex or claude or openrouter or opencode or agy",
-            false => "codex or claude or openrouter or opencode",
+            true => "codex or claude or openrouter or grok or opencode or agy",
+            false => "codex or claude or openrouter or grok or opencode",
         };
         assert_eq!(
             refused,
@@ -1502,6 +1583,34 @@ mod tests {
     }
 
     #[test]
+    fn grok_offers_device_auth_without_a_paid_key_and_never_replaces_a_named_account() {
+        let grok = EngineChoice::parse("grok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(grok.isolation(), Isolation::Kernel);
+        assert!(grok.has_accounts());
+        assert_eq!(
+            grok.instances().auth,
+            [crate::providers::AuthMethod::Subscription]
+        );
+        assert!(grok.instances().endpoints.is_empty());
+        assert!(grok.instances().env.is_empty());
+        assert!(grok.program(dir.path()).is_none());
+        let gone = AccountId::parse("deleted").unwrap();
+        assert!(grok.require_account(dir.path(), &gone).is_err());
+        let missing = EngineIdentity {
+            account: gone,
+            cli_fallback: true,
+            ..Default::default()
+        };
+        assert!(models(grok, &missing, dir.path()).is_err());
+        let home = EngineIdentity {
+            home: Some(dir.path().into()),
+            ..Default::default()
+        };
+        assert!(models(grok, &home, dir.path()).is_err());
+    }
+
+    #[test]
     fn a_codex_account_that_is_gone_is_refused_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let gone = AccountId::parse("travail-1").unwrap();
@@ -1537,10 +1646,18 @@ mod tests {
                   "providerName": "OpenRouter", "accounts": false, "modeNames": {}, "trial": false, "isolation": "kernel",
                   "apiEndpoints": [{ "id": "openrouter", "name": "OpenRouter", "variable": "OPENROUTER_API_KEY" }],
                   "api": true },
+                { "id": "grok", "name": "Grok", "logo": "grok", "provider": "grok",
+                  "providerName": "Grok", "accounts": true, "modeNames": {}, "trial": false,
+                  "isolation": "kernel", "apiEndpoints": [], "loginMethods": ["device"] },
                 { "id": "opencode", "name": "OpenCode", "logo": "opencode", "provider": "opencode",
                   "providerName": "OpenCode", "accounts": false, "modeNames": {}, "trial": false,
                   "isolation": "kernel", "apiEndpoints": [], "terminalLogin": true },
         ]);
+        expected[0]["loginMethods"] = if orcharness_kernel_sandbox::HOST_BUILD {
+            json!(["device"])
+        } else {
+            json!(["browser", "device"])
+        };
         if cfg!(feature = "agy") {
             expected.as_array_mut().unwrap().push(json!(
                 { "id": "agy", "name": "Antigravity", "logo": "antigravity", "provider": "agy",
@@ -1616,7 +1733,7 @@ mod tests {
     #[cfg(not(feature = "agy"))]
     #[test]
     fn a_build_without_agy_knows_no_native_engine() {
-        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        let kernel = ["codex", "claude", "openrouter", "grok", "opencode"];
         assert_eq!(ENGINE_IDS.as_slice(), kernel);
         for id in kernel {
             let engine = EngineChoice::parse(id).unwrap();
@@ -1639,9 +1756,9 @@ mod tests {
     fn delegate_offers_the_engines_its_session_isolation_allows() {
         assert_eq!(
             ENGINE_IDS.as_slice(),
-            ["codex", "claude", "openrouter", "opencode", "agy"]
+            ["codex", "claude", "openrouter", "grok", "opencode", "agy"]
         );
-        let kernel = ["codex", "claude", "openrouter", "opencode"];
+        let kernel = ["codex", "claude", "openrouter", "grok", "opencode"];
         for id in kernel {
             let engine = EngineChoice::parse(id).unwrap();
             assert_eq!(engine.agent_engines(), kernel, "{id}");

@@ -41,6 +41,8 @@ impl Fake {
         ];
         config.request_timeout = Duration::from_secs(10);
         std::env::set_var("FAKE_LOG", dir.path().join("fake.log"));
+        // The prepared-connection test creates a signed-out fixture after a signed-in
+        // one in the same process. Without this reset it inherits the first login.
         std::env::remove_var("FAKE_SIGNED_IN");
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
@@ -111,6 +113,49 @@ impl Fake {
 
 // The fake is configured through process env vars: run these tests one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn the_model_that_replied_is_journaled_and_a_catalog_mismatch_is_shown_once() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "reported_model")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-model-ran", "HEAD")
+        .unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    for prompt in ["First", "Second"] {
+        harness.run_turn(&mut task, prompt, &mut engine).unwrap();
+    }
+    let events = harness
+        .journal()
+        .events("claude-model-ran", 0, 1000)
+        .unwrap();
+    let models: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "engine.claude.model_ran")
+        .collect();
+    assert_eq!(models.len(), 2);
+    for model in &models {
+        assert_eq!(model.payload["engine"], "claude");
+        assert_eq!(model.payload["model"], "claude-sonnet-5-5");
+        assert_eq!(model.payload["advertised"], "claude-opus-5-5");
+        assert_eq!(model.payload["source"], "usage");
+        assert!(model.payload["requested"].is_null());
+    }
+    assert_eq!(models[0].payload["notice"], true);
+    assert_eq!(models[1].payload["notice"], false);
+    let path =
+        orcharness_kernel_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
+    let transcript = std::fs::read_to_string(path).unwrap();
+    assert_eq!(transcript.matches("engine.model_mismatch").count(), 1);
+}
 
 fn repo(dir: &Path) -> PathBuf {
     let repo = dir.join("repo");
@@ -886,8 +931,7 @@ fn a_prepared_connection_starts_claude_code_while_its_sign_in_is_checked() {
     assert_eq!(launches(&fake), 1, "the turn runs on that process");
     assert_eq!(prompts(&fake).len(), 1);
 
-    // Named: the first fake left `FAKE_SIGNED_IN=1` in this process's environment.
-    let Some(signed_out) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+    let Some(signed_out) = Fake::new(&[]) else {
         return;
     };
     let plain = ClaudeEngine::connect(signed_out.config.clone(), Duration::from_secs(20))
@@ -2836,6 +2880,84 @@ fn a_stopped_turn_is_drained_until_its_own_result_through_the_sdk_bridge() {
     a_stopped_turn_is_drained_until_its_own_result(true);
 }
 
+#[test]
+fn a_cancelled_queued_prompt_needs_no_result_before_the_next_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "queue_prompt")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config.request_timeout = Duration::from_secs(5);
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "claude-queued", "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine.start_turn("Do not run").unwrap();
+    let at = std::time::Instant::now();
+    assert!(!engine.stop_with_usage("Stop").complete);
+    assert!(
+        at.elapsed() < fake.config.request_timeout,
+        "{:?}",
+        at.elapsed()
+    );
+    assert!(fake.entry("queued_interrupt")["cancel"] == true);
+    assert!(engine.exited().is_none());
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Now run", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+}
+
+/// An older CLI reports the prompt as still queued despite the cancellation request.
+/// A fresh engine must take the next message without waiting for a terminal result.
+#[test]
+fn a_surviving_queue_retires_the_process_before_the_next_message() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "queue_survives")])
+    else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "claude-queue-survives", "HEAD")
+        .unwrap();
+    let timeout = Duration::from_secs(20);
+    fake.config.request_timeout = timeout;
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), timeout).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine.start_turn("Do not run").unwrap();
+    let at = std::time::Instant::now();
+    assert!(!engine.stop_with_usage("Stop").complete);
+    assert_eq!(fake.entry("queued_interrupt")["cancel"], true);
+    assert!(engine.exited().expect("surviving queue retired").cap);
+    assert!(engine.start_turn("Must not reuse").is_err());
+    std::env::set_var("FAKE_TURN", "tool");
+    let mut fresh = ClaudeEngine::connect(fake.config.clone(), timeout).unwrap();
+    fresh.set_cwd(task.worktree.path.clone());
+    let turn = harness.run_turn(&mut task, "Now run", &mut fresh).unwrap();
+    assert_eq!(turn.executed, 1);
+    assert!(at.elapsed() < timeout, "{:?}", at.elapsed());
+    assert_eq!(prompts(&fake), ["Do not run", "Now run"]);
+    assert!(!fake.log().iter().any(|e| e.get("released_queue").is_some()));
+}
+
 /// A stopped turn whose result never comes is not waited for past the request timeout:
 /// Claude Code is then stopped as a cap, as before sessions were kept, and the host starts
 /// a new one at the next message.
@@ -3349,6 +3471,49 @@ fn flag(argv: &[String], name: &str) -> Option<String> {
     argv.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
+/// Run both SDK launches through the actual bridge. A scripted CLI that drops
+/// the joined session argument responds under a different id and loses the turn.
+#[test]
+fn the_sdk_opens_and_resumes_the_exact_journaled_session() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    fake.config.persist_session = true;
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo(fake.dir.path()), "sdk-kept", "HEAD")
+        .unwrap();
+    let connect = || ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    let mut first = connect();
+    first.set_cwd(task.worktree.path.clone());
+    let turn = harness
+        .run_turn(&mut task, "SDK marker", &mut first)
+        .unwrap();
+    assert_eq!((turn.executed, turn.denied), (1, 0));
+    let events = harness.journal().task_events("sdk-kept").unwrap();
+    let saved = orcharness_kernel_core::harness::native_session(&events, "claude").unwrap();
+    assert_eq!(first.session_id(), Some(saved.id.as_str()));
+    drop(first);
+
+    let mut second = connect();
+    second.set_cwd(task.worktree.path.clone());
+    second.restore_session(&saved.id).unwrap();
+    let turn = harness
+        .run_turn(&mut task, "Continue", &mut second)
+        .unwrap();
+    assert_eq!((turn.executed, turn.denied), (1, 0));
+    assert_eq!(second.session_id(), Some(saved.id.as_str()));
+    assert_eq!(fake.entry("resumed"), saved.id);
+    assert_eq!(fake.entry("history"), serde_json::json!(["SDK marker"]));
+}
+
 /// A kept session (`persist_session`) is opened with its own id (`--session-id`), journaled
 /// with the notes of its instructions and the folder of its transcript. A new engine loads
 /// it (`--resume`) with those notes, not the recap it was connected with, says so with its
@@ -3502,7 +3667,7 @@ fn a_session_claude_code_lost_is_refused_once_and_a_new_one_starts() {
 }
 
 #[test]
-fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
+fn claude_keeps_the_same_tools_and_restricts_proposals_to_plan_mode() {
     use orcharness_kernel_core::engine::DeltaKind;
     use orcharness_kernel_core::permissions::{Answer, Approver, Card};
     use orcharness_kernel_core::questions::{QuestionAnswers, QuestionRequest};
@@ -3581,11 +3746,27 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
     }
 
     let log = fake.log();
-    let modes: Vec<_> = log
+    let tools: Vec<_> = log
         .iter()
-        .filter_map(|entry| entry["offers_plan"].as_bool())
+        .filter_map(|entry| entry["plan_tools"].as_array())
         .collect();
-    assert_eq!(modes, [false, true, false]);
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0], tools[1], "the tools changed on entry to Plan");
+    assert_eq!(tools[1], tools[2], "the tools changed on exit from Plan");
+    assert!(tools[0].iter().any(|tool| tool["name"] == "propose_plan"));
+    let refusals: Vec<_> = log
+        .iter()
+        .filter_map(|entry| entry.get("plan_refusal"))
+        .map(|entry| &entry["response"]["mcp_response"]["result"])
+        .collect();
+    assert_eq!(refusals.len(), 2);
+    for failure in refusals {
+        assert_eq!(failure["isError"], true);
+        assert!(failure["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("only available in Plan mode"));
+    }
     assert!(log
         .iter()
         .any(|entry| entry["argv"].as_array().is_some_and(|argv| {
@@ -3601,7 +3782,7 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
                     == "notifications/tools/list_changed"
             })
             .count(),
-        2
+        0
     );
 
     let prompts: Vec<_> = log
@@ -3671,6 +3852,14 @@ fn claude_relays_questions_and_offers_the_plan_tool_only_in_plan_mode() {
         .iter()
         .any(|event| event.kind == "permission.card" || event.kind == "engine.message"));
     let plan = "# Plan \"Claude\"\nDecision: 🚗";
+    let proposals: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "plan.proposed")
+        .collect();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].turn, Some(2));
+    assert_eq!(proposals[0].payload["engine"], "claude");
+    assert_eq!(proposals[0].payload["text"], plan);
     let updates = updates.0.lock().unwrap();
     let (committed, deltas) = updates.split_last().unwrap();
     assert_eq!(*committed, json!({"plan": plan}));

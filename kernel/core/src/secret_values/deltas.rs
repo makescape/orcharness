@@ -63,6 +63,7 @@ pub const SCAN_DUTY: u32 = 9;
 
 /// Where the masker reads the time: the system clock in a turn, a fake one in tests.
 pub trait Clock {
+    /// Current monotonic time used when deciding whether to flush delayed text.
     fn now(&self) -> Instant;
 }
 
@@ -521,6 +522,16 @@ mod tests {
                 assert_as_whole(values.as_ref(), &text);
             }
         }
+    }
+
+    #[test]
+    fn a_url_password_split_anywhere_is_redacted() {
+        let text = "remote https://u:long%21password@host/x (push)";
+        assert_eq!(
+            whole(None, text),
+            format!("remote https://u:{REDACTED}@host/x (push)")
+        );
+        assert_as_whole(None, text);
     }
 
     /// Up to the bound, counted from the start of the run that holds the token.

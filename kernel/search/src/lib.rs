@@ -10,6 +10,8 @@
 //! - [`index`]: phase 2, trigram index of the base commit
 //! - [`overlay`]: files changed since that commit (git, or FSEvents)
 //! - [`search`]: the search of one worktree, by scan or by index
+#![deny(missing_docs)]
+
 pub mod index;
 pub mod matcher;
 pub mod overlay;

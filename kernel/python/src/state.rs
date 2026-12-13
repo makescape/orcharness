@@ -22,10 +22,20 @@ use std::time::{Duration, Instant};
 /// Bytes a snapshot file holds at most, enforced at every write as the kernel
 /// pickles straight to it; a value that does not fit is skipped.
 pub const STATE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Name of the host-owned snapshot directory.
+pub const STATE_DIR: &str = "kernel-state";
+/// Maximum total bytes reserved to persistent snapshots and their staging files.
+pub const STATE_STORAGE_LIMIT: u64 = 1024 * 1024 * 1024;
+// A record holds at least a kind byte, a u16 name length, a nonempty
+// name and a u64 value length. A bitmap of every possible record fits
+// in 683 KiB, even for an older snapshot with more than 500 names.
+const RECORD_LIMIT: usize = STATE_LIMIT as usize / 12;
+const BITMAP_LIMIT: usize = RECORD_LIMIT.div_ceil(8);
 const HEADER_LIMIT: u64 = 256 * 1024;
 const FORMAT: u32 = 1;
 const SNAPSHOT: &str = "snapshot";
 const PART: &str = "snapshot.part";
+const STORAGE_LOCK: &str = ".storage.lock";
 /// Exchange files in the kernel's scratch directory, opened without following a link.
 const SAVE_EXCHANGE: &str = ".orcharness-snapshot";
 const RESTORE_EXCHANGE: &str = ".orcharness-restore";
@@ -80,27 +90,158 @@ struct Header {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Saved {
+    /// Turn at the end of which these variables were saved.
     pub turn: u32,
+    /// Names of variables retained in the snapshot.
     pub saved: Vec<String>,
+    /// Variables excluded from the snapshot with the reason for each.
     pub skipped: Vec<StateSkip>,
+    /// Size of the snapshot file in bytes.
     pub bytes: u64,
+    /// Time spent saving the snapshot, in milliseconds.
     pub duration_ms: u64,
     /// Nothing new kept: `failed` (the kernel could not write it, or its hash did not
     /// match), `secrets` (it holds a known secret value: the old one is removed too),
+    /// `storage_limit` (that write would exceed the shared snapshot limit),
     /// `timed_out` (abandoned past a cell's time, the kernel left alive and the old
     /// snapshot kept), `lost` (the kernel died).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'static str>,
+    /// Old records removed while a new snapshot could not be kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<SnapshotExclusions>,
+}
+
+/// Positions in a particular durable snapshot, with no names or Python values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotExclusions {
+    // Numeric fields keep journal secret redaction from rewriting the bitmap
+    // or digest if their encoded text happens to match a known secret.
+    sha256: [u8; 32],
+    removed: RemovedRecords,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RemovedRecords {
+    Bits(Vec<u8>),
+    Positions(Vec<u32>),
+}
+
+impl RemovedRecords {
+    fn new(bits: &[u8]) -> Self {
+        let count = bits
+            .iter()
+            .map(|bits| bits.count_ones() as usize)
+            .sum::<usize>();
+        if count <= bits.len() / 2 {
+            Self::Positions(
+                bits.iter()
+                    .enumerate()
+                    .filter(|&(_, byte)| *byte != 0)
+                    .flat_map(|(offset, byte)| {
+                        (0..8)
+                            .filter(move |bit| byte & (1 << bit) != 0)
+                            .map(move |bit| (offset * 8 + bit) as u32)
+                    })
+                    .collect(),
+            )
+        } else {
+            Self::Bits(bits.to_vec())
+        }
+    }
+
+    fn apply(self, target: &mut Vec<u8>) {
+        match self {
+            Self::Bits(bits) if bits.len() <= BITMAP_LIMIT => {
+                target.resize(target.len().max(bits.len()), 0);
+                for (target, bits) in target.iter_mut().zip(bits) {
+                    *target |= bits;
+                }
+            }
+            Self::Positions(positions) if positions.len() <= BITMAP_LIMIT / 2 => {
+                for index in positions {
+                    let index = index as usize;
+                    if index < RECORD_LIMIT {
+                        target.resize(target.len().max(index / 8 + 1), 0);
+                        target[index / 8] |= 1 << (index % 8);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PreviousSnapshot {
+    sha256: String,
+    digest: [u8; 32],
+    excluded: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl PreviousSnapshot {
+    fn new(sha256: String) -> Option<Self> {
+        let digest = decode_hex(&sha256, 32)?.try_into().ok()?;
+        Some(Self {
+            sha256,
+            digest,
+            excluded: Vec::new(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn remove(&mut self, hex: &str) {
+        let Some(bits) = decode_hex(hex, BITMAP_LIMIT) else {
+            return;
+        };
+        self.excluded.resize(self.excluded.len().max(bits.len()), 0);
+        for (index, bits) in bits.into_iter().enumerate() {
+            let new = bits & !self.excluded[index];
+            if new != 0 {
+                self.excluded[index] |= new;
+                self.pending.resize(self.pending.len().max(index + 1), 0);
+                self.pending[index] |= new;
+            }
+        }
+    }
+
+    fn exclusions(&self) -> Option<SnapshotExclusions> {
+        (!self.pending.is_empty()).then(|| SnapshotExclusions {
+            sha256: self.digest,
+            removed: RemovedRecords::new(&self.pending),
+        })
+    }
+}
+
+fn decode_hex(hex: &str, limit: usize) -> Option<Vec<u8>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() > limit {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|[high, low]| {
+            let high = char::from(*high).to_digit(16)?;
+            let low = char::from(*low).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
 }
 
 /// Why a snapshot did not come back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// Unreadable, truncated, or its bytes do not match their hash.
+    /// Truncated, malformed, or its bytes do not match their hash.
     Damaged,
+    /// A filesystem operation failed. Preserve the snapshot for a later opening.
+    Unavailable,
+    /// The snapshot belongs to a different task.
     OtherTask,
+    /// The Python environment changed since the variables were saved.
     PythonChanged,
+    /// The kernel permission mode changed since the variables were saved.
     ModeChanged,
     /// Loading it stopped the kernel, or took longer than a cell may.
     KernelLost,
@@ -112,9 +253,11 @@ pub enum Refusal {
 pub struct Restored {
     /// The turn at whose end the variables were saved; 0 when unknown.
     pub turn: u32,
+    /// Names successfully restored into the new kernel.
     pub restored: Vec<String>,
     /// Left out when saved, or saved but failed to load.
     pub missing: Vec<StateSkip>,
+    /// Reason an otherwise available snapshot was refused or failed to load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Refusal>,
 }
@@ -138,6 +281,7 @@ impl Restored {
                 Refusal::PythonChanged => "the Python interpreter changed since",
                 Refusal::ModeChanged => "the sandbox mode changed since",
                 Refusal::KernelLost => "loading them stopped the kernel",
+                Refusal::Unavailable => return "The saved Python variables could not be loaded due to a filesystem error. The snapshot is kept for another opening.".into(),
             };
             return format!(
                 "The saved Python variables were not restored ({why}): variables from earlier cells are gone."
@@ -182,6 +326,7 @@ fn listed(items: impl Iterator<Item = String>) -> String {
 
 /// A name from the kernel, which runs untrusted code: an identifier, or nothing.
 fn valid_name(name: &str) -> bool {
+    let name = name.strip_suffix('…').unwrap_or(name);
     !name.is_empty()
         && name.chars().count() <= NAME_CHARS
         && !name.starts_with(|c: char| c.is_numeric())
@@ -224,7 +369,7 @@ fn read_capped(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     reader.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
-        return Err(io::Error::other("over the limit"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "over the limit"));
     }
     Ok(data)
 }
@@ -242,6 +387,11 @@ pub(crate) struct KernelState {
     pub(crate) restore: bool,
     /// A cell ran since the last snapshot.
     pub(crate) dirty: bool,
+    /// A failed filesystem operation left earlier variables recoverable on another opening.
+    pub(crate) unavailable: bool,
+    previous: Option<PreviousSnapshot>,
+    /// Journaled deltas to use once the reopened file's identity is checked.
+    pub(crate) recovered_exclusions: Vec<SnapshotExclusions>,
 }
 
 impl KernelState {
@@ -250,14 +400,26 @@ impl KernelState {
             dir,
             restore: true,
             dirty: false,
+            unavailable: false,
+            previous: None,
+            recovered_exclusions: Vec::new(),
         }
     }
 
     /// Removes the snapshot; true when there was one.
     pub(crate) fn discard(&mut self) -> bool {
         self.restore = false;
+        self.unavailable = false;
+        self.previous = None;
+        self.recovered_exclusions.clear();
         remove(&self.dir.join(PART));
         remove(&self.dir.join(SNAPSHOT))
+    }
+
+    pub(crate) fn confirm_exclusions(&mut self) {
+        if let Some(previous) = &mut self.previous {
+            previous.pending.clear();
+        }
     }
 
     /// Takes a snapshot of `kernel`, alive and between cells. `holds_secret` says
@@ -279,9 +441,19 @@ impl KernelState {
             path: exchange.to_string_lossy().into_owned(),
             limit: STATE_LIMIT,
             budget_ms: config.exec_timeout.as_millis() as u64,
+            previous_sha256: self
+                .previous
+                .as_ref()
+                .map(|previous| previous.sha256.clone()),
         });
         let answer = match asked {
-            Ok(()) => kernel.state_answer(id, config.exec_timeout, config.interrupt_grace),
+            Ok(()) => {
+                kernel.state_answer(id, config.exec_timeout, config.interrupt_grace, |bits| {
+                    if let Some(previous) = &mut self.previous {
+                        previous.remove(&bits);
+                    }
+                })
+            }
             Err(_) => Answer::Dead,
         };
         let mut saved = Saved {
@@ -291,6 +463,7 @@ impl KernelState {
             bytes: 0,
             duration_ms: 0,
             error: None,
+            exclusions: None,
         };
         match answer {
             Answer::Frame(FromKernel::Saved {
@@ -320,12 +493,18 @@ impl KernelState {
                     self.keep(&exchange, &header, holds_secret)
                 };
                 match kept {
-                    Ok(()) => self.dirty = false,
+                    Ok(()) => {
+                        self.dirty = false;
+                        if !saved.saved.is_empty() || !saved.skipped.is_empty() {
+                            self.previous = PreviousSnapshot::new(header.sha256);
+                        }
+                    }
                     Err(Keep::Secret) => {
                         self.discard();
                         saved.error = Some("secrets");
                     }
                     Err(Keep::Failed) => saved.error = Some("failed"),
+                    Err(Keep::StorageLimit) => saved.error = Some("storage_limit"),
                 }
             }
             // The same namespace as one that went past its time: not tried again.
@@ -338,6 +517,12 @@ impl KernelState {
                 self.discard();
                 saved.error = Some("lost");
             }
+        }
+        if saved.error.is_some() {
+            saved.exclusions = self
+                .previous
+                .as_ref()
+                .and_then(PreviousSnapshot::exclusions);
         }
         remove(&exchange);
         saved.duration_ms = started.elapsed().as_millis() as u64;
@@ -366,7 +551,7 @@ impl KernelState {
         }) {
             return Ok(());
         }
-        Ok(self.write(header, &payload)?)
+        self.write(header, &payload, STATE_STORAGE_LIMIT)
     }
 
     /// The stored snapshot's header, if it reads.
@@ -379,15 +564,30 @@ impl KernelState {
         serde_json::from_slice(&line).ok()
     }
 
-    fn write(&self, header: &Header, payload: &[u8]) -> io::Result<()> {
+    fn write(&self, header: &Header, payload: &[u8], limit: u64) -> Result<(), Keep> {
+        let root = self
+            .dir
+            .parent()
+            .ok_or_else(|| io::Error::other("snapshot has no storage directory"))?;
+        orcharness_kernel_platform::private_dir(root)?;
+        let lock = orcharness_kernel_platform::private_file(
+            OpenOptions::new().create(true).truncate(false).write(true),
+        )
+        .open(root.join(STORAGE_LOCK))?;
+        lock.lock()?;
         orcharness_kernel_platform::private_dir(&self.dir)?;
         let part = self.dir.join(PART);
         remove(&part);
+        let header = serde_json::to_vec(header).map_err(io::Error::from)?;
+        let bytes = (header.len() + 1 + payload.len()) as u64;
+        if snapshot_bytes(root)?.saturating_add(bytes) > limit {
+            return Err(Keep::StorageLimit);
+        }
         let mut file = orcharness_kernel_platform::private_file(
             OpenOptions::new().write(true).create_new(true),
         )
         .open(&part)?;
-        serde_json::to_writer(&mut file, header)?;
+        file.write_all(&header)?;
         file.write_all(b"\n")?;
         file.write_all(payload)?;
         file.sync_all()?;
@@ -399,8 +599,8 @@ impl KernelState {
     }
 
     /// Loads the snapshot into `kernel`, just started. `None`: there is none. A
-    /// refused or failed one is removed; a kernel that died or hung loading it is
-    /// killed, and the caller starts another.
+    /// Invalid snapshots are removed. A failed filesystem operation preserves the snapshot.
+    /// A kernel that died or hung loading it is killed, and the caller starts another.
     pub(crate) fn restore_into(
         &mut self,
         kernel: &mut Kernel,
@@ -409,15 +609,19 @@ impl KernelState {
         let file = match File::open(self.dir.join(SNAPSHOT)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(_) => return Some(self.refuse(Refusal::Damaged)),
+            Err(_) => return Some(self.unavailable()),
         };
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
-        let header = (&mut reader)
+        if (&mut reader)
             .take(HEADER_LIMIT)
             .read_until(b'\n', &mut line)
+            .is_err()
+        {
+            return Some(self.unavailable());
+        }
+        let header = serde_json::from_slice::<Header>(&line)
             .ok()
-            .and_then(|_| serde_json::from_slice::<Header>(&line).ok())
             .filter(|header| header.format == FORMAT);
         let Some(header) = header else {
             return Some(self.refuse(Refusal::Damaged));
@@ -442,8 +646,20 @@ impl KernelState {
             {
                 payload
             }
-            _ => return Some(self.refuse(Refusal::Damaged)),
+            Ok(_) => return Some(self.refuse(Refusal::Damaged)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Some(self.refuse(Refusal::Damaged))
+            }
+            Err(_) => return Some(self.unavailable()),
         };
+        let Some(mut previous) = PreviousSnapshot::new(header.sha256.clone()) else {
+            return Some(self.refuse(Refusal::Damaged));
+        };
+        for excluded in self.recovered_exclusions.drain(..) {
+            if excluded.sha256 == previous.digest {
+                excluded.removed.apply(&mut previous.excluded);
+            }
+        }
         let exchange = config.scratch_dir.join(RESTORE_EXCHANGE);
         remove(&exchange);
         let written = orcharness_kernel_platform::private_file(
@@ -453,7 +669,7 @@ impl KernelState {
         .and_then(|mut file| file.write_all(&payload));
         if written.is_err() {
             remove(&exchange);
-            return Some(Restored::refused(Refusal::Damaged));
+            return Some(self.unavailable());
         }
         kernel.next_exec += 1;
         let id = kernel.next_exec;
@@ -462,11 +678,12 @@ impl KernelState {
             path: exchange.to_string_lossy().into_owned(),
             sha256: header.sha256.clone(),
             limit: STATE_LIMIT,
+            excluded: previous.excluded.clone(),
         });
         // No interrupt: a restore cut halfway would leave half a namespace. It may take
         // as long as a cell; past that, this new kernel is killed.
         let answer = match asked {
-            Ok(()) => kernel.state_answer(id, config.exec_timeout, Duration::ZERO),
+            Ok(()) => kernel.state_answer(id, config.exec_timeout, Duration::ZERO, |_| {}),
             Err(_) => Answer::Dead,
         };
         remove(&exchange);
@@ -477,6 +694,7 @@ impl KernelState {
                 refused: false,
                 ..
             }) => {
+                self.previous = Some(previous);
                 let mut missing = header.skipped;
                 missing.extend(valid_skips(failed));
                 Some(Restored {
@@ -499,18 +717,68 @@ impl KernelState {
         self.discard();
         Restored::refused(refusal)
     }
+
+    fn unavailable(&mut self) -> Restored {
+        self.unavailable = true;
+        Restored::refused(Refusal::Unavailable)
+    }
 }
 
 /// Why a snapshot was not kept.
 enum Keep {
     Failed,
     Secret,
+    StorageLimit,
 }
 
 impl From<io::Error> for Keep {
     fn from(_: io::Error) -> Self {
         Keep::Failed
     }
+}
+
+/// Persistent storage usage for the machine's settings. Unknown usage stays null.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateStorage {
+    /// Bytes in saved kernels and staging files, or unknown on an I/O failure.
+    pub used_bytes: Option<u64>,
+    /// Shared ceiling checked before publishing another snapshot.
+    pub limit_bytes: u64,
+}
+
+impl StateStorage {
+    /// Read the storage totals without creating or changing any snapshot.
+    pub fn read(data_dir: &Path) -> Self {
+        Self {
+            used_bytes: snapshot_bytes(&data_dir.join(STATE_DIR)).ok(),
+            limit_bytes: STATE_STORAGE_LIMIT,
+        }
+    }
+}
+
+fn snapshot_bytes(root: &Path) -> io::Result<u64> {
+    let items = match std::fs::read_dir(root) {
+        Ok(items) => items,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0u64;
+    for item in items {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        for name in [SNAPSHOT, PART] {
+            match std::fs::symlink_metadata(item.path().join(name)) {
+                Ok(metadata) if metadata.is_file() => total = total.saturating_add(metadata.len()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(total)
 }
 
 enum Answer {
@@ -524,7 +792,13 @@ enum Answer {
 
 impl Kernel {
     /// The answer `id` to a snapshot or a restore; a dead kernel is killed (reaped).
-    fn state_answer(&mut self, id: u64, timeout: Duration, grace: Duration) -> Answer {
+    fn state_answer(
+        &mut self,
+        id: u64,
+        timeout: Duration,
+        grace: Duration,
+        removed: impl FnMut(String),
+    ) -> Answer {
         let writer = std::sync::Arc::clone(&self.writer);
         let interrupt = || {
             if let Ok(mut writer) = writer.lock() {
@@ -534,7 +808,25 @@ impl Kernel {
                 );
             }
         };
-        let answer = next_answer(&self.events, id, timeout, grace, interrupt);
+        let answer = next_answer(
+            |wait| self.events.recv_timeout(wait),
+            id,
+            timeout,
+            grace,
+            interrupt,
+            |call| {
+                self.send(&ToKernel::HostReply {
+                    id: call,
+                    ok: false,
+                    result: None,
+                    error: Some(
+                        "host calls are unavailable during a Python snapshot or restore".into(),
+                    ),
+                })
+                .is_ok()
+            },
+            removed,
+        );
         if matches!(answer, Answer::Dead) {
             self.kill();
         }
@@ -545,20 +837,34 @@ impl Kernel {
 /// Waits on the kernel's events for the answer `id`: past `timeout`, `interrupt` once,
 /// then `grace` more.
 fn next_answer(
-    events: &std::sync::mpsc::Receiver<Event>,
+    receive: impl Fn(Duration) -> Result<Event, RecvTimeoutError>,
     id: u64,
     timeout: Duration,
     grace: Duration,
     interrupt: impl Fn(),
+    refuse_call: impl Fn(u64) -> bool,
+    mut removed: impl FnMut(String),
 ) -> Answer {
     let mut deadline = Instant::now() + timeout;
     let mut interrupted = false;
+    let mut saw_removed = false;
     loop {
         let wait = deadline.saturating_duration_since(Instant::now());
-        match events.recv_timeout(wait) {
+        match receive(wait) {
             Ok(Event::Frame(
                 answer @ (FromKernel::Saved { id: got, .. } | FromKernel::Restored { id: got, .. }),
             )) if got == id => return Answer::Frame(answer),
+            Ok(Event::Frame(FromKernel::SnapshotRemoved { id: got, bits }))
+                if got == id && !saw_removed =>
+            {
+                saw_removed = true;
+                removed(bits);
+            }
+            Ok(Event::Frame(FromKernel::HostCall { id: call, .. })) => {
+                if !refuse_call(call) {
+                    return Answer::Dead;
+                }
+            }
             // A CPU cap flagged for the cell that just ended: not this kernel's end.
             Ok(
                 Event::Frame(_)
@@ -584,6 +890,42 @@ fn next_answer(
 mod tests {
     use super::*;
     use crate::KernelSupervisor;
+
+    #[test]
+    fn concurrent_state_writes_share_one_limit_and_keep_existing_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(STATE_DIR);
+        let bytes = b"old variables";
+        let header = header(bytes);
+        let record_bytes = (serde_json::to_vec(&header).unwrap().len() + 1 + bytes.len()) as u64;
+        let retained = KernelState::new(root.join("retained"));
+        assert!(retained.write(&header, bytes, 2 * record_bytes).is_ok());
+        let expected = std::fs::read(retained.dir.join(SNAPSHOT)).unwrap();
+        let counts = std::thread::scope(|scope| {
+            let first = KernelState::new(root.join("first"));
+            let second = KernelState::new(root.join("second"));
+            let header = &header;
+            let first = scope.spawn(move || first.write(header, bytes, 2 * record_bytes));
+            let second = scope.spawn(move || second.write(header, bytes, 2 * record_bytes));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(counts.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            counts
+                .iter()
+                .filter(|result| matches!(result, Err(Keep::StorageLimit)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            StateStorage::read(dir.path()).used_bytes,
+            Some(2 * record_bytes)
+        );
+        assert_eq!(
+            std::fs::read(retained.dir.join(SNAPSHOT)).unwrap(),
+            expected
+        );
+    }
 
     fn header(payload: &[u8]) -> Header {
         Header {
@@ -685,7 +1027,15 @@ mod tests {
         sent.send(saved(7)).unwrap();
         let wait = Duration::from_secs(5);
         assert!(matches!(
-            next_answer(&events, 7, wait, wait, || {}),
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                7,
+                wait,
+                wait,
+                || {},
+                |_| true,
+                |_| {}
+            ),
             Answer::Frame(FromKernel::Saved { id: 7, .. })
         ));
         let memory = Breach::Memory {
@@ -698,18 +1048,64 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            next_answer(&events, 8, wait, wait, || {}),
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                8,
+                wait,
+                wait,
+                || {},
+                |_| true,
+                |_| {}
+            ),
             Answer::Dead
         ));
         // No answer: interrupted once, then given up, the kernel left alone.
         let interrupts = std::cell::Cell::new(0);
         let short = Duration::from_millis(20);
         assert!(matches!(
-            next_answer(&events, 9, short, short, || interrupts
-                .set(interrupts.get() + 1)),
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                9,
+                short,
+                short,
+                || interrupts.set(interrupts.get() + 1),
+                |_| true,
+                |_| {}
+            ),
             Answer::TimedOut
         ));
         assert_eq!(interrupts.get(), 1);
+    }
+
+    #[test]
+    fn a_host_call_during_a_snapshot_is_rejected_without_holding_up_the_answer() {
+        let (sender, events) = std::sync::mpsc::channel();
+        sender
+            .send(Event::Frame(FromKernel::HostCall {
+                id: 2,
+                exec_id: 1,
+                method: "env.info".into(),
+                params: serde_json::Value::Null,
+            }))
+            .unwrap();
+        sender.send(Event::Closed(None)).unwrap();
+        let refused = std::cell::Cell::new(None);
+        assert!(matches!(
+            next_answer(
+                |wait| events.recv_timeout(wait),
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+                || {},
+                |call| {
+                    refused.set(Some(call));
+                    true
+                },
+                |_| {},
+            ),
+            Answer::Dead
+        ));
+        assert_eq!(refused.get(), Some(2));
     }
 
     /// A FIFO planted where the kernel's file should be neither blocks the harness
@@ -750,6 +1146,7 @@ mod tests {
             runtime_dir: dir.path().join("runtime"),
             scratch_dir: dir.path().join("home"),
             denied_roots: Vec::new(),
+            extra_directories: Vec::new(),
             readable_roots: Vec::new(),
             home: None,
             write_denied: Vec::new(),

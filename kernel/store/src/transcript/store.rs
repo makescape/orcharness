@@ -61,16 +61,22 @@ pub fn rebuild(dir: &Path, journal: &Journal, task_id: &str) -> Result<PathBuf, 
     write(dir, task_id, &project(&journal.task_events(task_id)?))
 }
 
+/// Comparison of the saved transcript and the journal projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Sync {
+    /// Every saved entry matches the projection in order.
     InSync,
+    /// The task has no saved transcript file.
     Missing,
     /// First line (1-based) that differs; past the end when lines are missing.
     #[serde(rename_all = "camelCase")]
     Diverged {
+        /// One-based index of the first differing entry or missing line.
         line: usize,
+        /// Number of entries projected from the journal.
         expected: usize,
+        /// Number of lines present in the saved file.
         found: usize,
     },
 }

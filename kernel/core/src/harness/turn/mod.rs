@@ -30,7 +30,8 @@ use serde_json::{json, Value};
 /// (or waits, then sends it, for a temporary refusal) as a new prompt in the session: one
 /// more request that reads the whole context again. Raised from 2 to 4 on 22/11/2026
 /// (commit 94728aa): one Terminal-Bench turn met five stalled API streams
-/// (freight-dispatch-shift). Past it the turn fails with the engine's own error.
+/// (freight-dispatch-shift). The budget resets on a completed message, plan, or tool
+/// request. Past it the turn fails with the engine's own error.
 pub(super) const MAX_CONTINUED: u32 = 4;
 /// Continuations after a response cut by the output limit while the model was still
 /// reasoning, before any text or tool call (`Engine::output_cut_before_answer`), counted
@@ -173,15 +174,23 @@ fn retry_wait(refusal: &crate::refusal::Refusal, attempt: u32) -> std::time::Dur
         .min(MAX_RETRY_WAIT)
 }
 
+/// Recorded outcome of an engine turn, including its task checkpoint.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSummary {
+    /// Task that ran the turn.
     pub task_id: String,
+    /// Number assigned to this turn in the task journal.
     pub turn: u32,
+    /// Number of tool calls executed by the harness.
     pub executed: usize,
+    /// Number of tool requests the harness refused.
     pub denied: usize,
+    /// Finalized text responses recorded during the turn.
     pub messages: Vec<String>,
+    /// Git checkpoint marking the resulting task files.
     pub checkpoint: Checkpoint,
+    /// Reported completion status when the runtime provided one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion: Option<CompletionStatus>,
 }
@@ -197,7 +206,27 @@ fn folders_present(task: &Task) -> Result<(), HarnessError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum TurnOrigin<'a> {
+    User(Option<&'a str>),
+    Automatic,
+}
+
+impl<'a> TurnOrigin<'a> {
+    fn operator(self) -> bool {
+        matches!(self, Self::User(_))
+    }
+
+    fn admission(self) -> Option<&'a str> {
+        match self {
+            Self::User(id) => id,
+            Self::Automatic => None,
+        }
+    }
+}
+
 impl Harness {
+    /// Runs a user prompt to completion with the supplied engine and task state.
     pub fn run_turn(
         &self,
         task: &mut Task,
@@ -207,7 +236,7 @@ impl Harness {
         self.run_admitted_turn(task, consigne, engine, None)
     }
 
-    /// Like `run_turn`, with the durable host admission consumed by this attempt.
+    /// Like `run_turn`, with a durable host admission consumed at prompt dispatch.
     pub fn run_admitted_turn(
         &self,
         task: &mut Task,
@@ -227,7 +256,13 @@ impl Harness {
         admission_id: Option<&str>,
         editor_prompt: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
-        self.run_turn_with_origin(task, consigne, engine, admission_id, editor_prompt, true)
+        self.run_turn_with_origin(
+            task,
+            consigne,
+            engine,
+            editor_prompt,
+            TurnOrigin::User(admission_id),
+        )
     }
 
     /// Runs a background wake or goal continuation admitted by the host.
@@ -237,7 +272,7 @@ impl Harness {
         consigne: &str,
         engine: &mut dyn Engine,
     ) -> Result<TurnSummary, HarnessError> {
-        self.run_turn_with_origin(task, consigne, engine, None, None, false)
+        self.run_turn_with_origin(task, consigne, engine, None, TurnOrigin::Automatic)
     }
 
     fn run_turn_with_origin(
@@ -245,11 +280,45 @@ impl Harness {
         task: &mut Task,
         consigne: &str,
         engine: &mut dyn Engine,
-        admission_id: Option<&str>,
         editor_prompt: Option<&str>,
-        operator_turn: bool,
+        origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
-        super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
+        #[cfg(feature = "orchestration")]
+        {
+            let turn = task
+                .turn
+                .checked_add(1)
+                .ok_or_else(|| HarnessError::Plan("turn counter exhausted".into()))?;
+            if let Some(turn_lock) = self.begin_mission_coordinator(&task.id, turn, engine)? {
+                let result = self.run_turn_inner(task, consigne, engine, editor_prompt, origin);
+                let closed = self.finish_mission_coordinator(&task.id, turn, turn_lock);
+                return result.and_then(|summary| closed.map(|()| summary));
+            }
+        }
+        self.run_turn_inner(task, consigne, engine, editor_prompt, origin)
+    }
+
+    fn run_turn_inner(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+        editor_prompt: Option<&str>,
+        origin: TurnOrigin<'_>,
+    ) -> Result<TurnSummary, HarnessError> {
+        super::assembly_recovery::ensure_resolved(
+            &self
+                .journal
+                .task_events_matching(&task.id, "plan.assembly_*")?,
+        )?;
+        let restores = self
+            .journal
+            .task_events_matching(&task.id, "checkpoint.restor*")?;
+        if super::checkpoints::pending_restore(&restores).is_some() {
+            return Err(HarnessError::Restore(
+                "reopen this task to reconcile its interrupted checkpoint restore".into(),
+            ));
+        }
         // Deleted while the task stayed open: no turn starts in what is not there.
         folders_present(task)?;
         if task.system.is_some() {
@@ -285,7 +354,7 @@ impl Harness {
             prompt = format!("{results}\n\n{prompt}");
         }
         // What the user's hooks add to a message they send, before it (orcharness #189).
-        let hooks = match operator_turn {
+        let hooks = match origin.operator() {
             true => self.run_hooks(task, turn, consigne),
             false => super::hooks::HookRun::default(),
         };
@@ -301,6 +370,9 @@ impl Harness {
             prompt = format!("{job_note}\n{prompt}");
         }
         let mut started = json!({ "consigne": consigne, "engine": engine.name() });
+        if let Some(limits) = task.spend.request_limits() {
+            started["turnLimits"] = limits;
+        }
         if let Some(editor_prompt) = editor_prompt {
             started["editorPrompt"] = json!(editor_prompt);
         }
@@ -321,8 +393,9 @@ impl Harness {
         if !jobs.is_empty() {
             started["rlmJobs"] = json!(jobs);
         }
-        if let Some(id) = admission_id {
+        if let Some(id) = origin.admission() {
             started["admissionId"] = json!(id);
+            started["admissionPending"] = json!(true);
         }
         // Their names only, never a value (DEV-ESC-97).
         let withheld = engine.withheld_env();
@@ -345,6 +418,13 @@ impl Harness {
         // A turn waits for a place of its engine; it holds it to its end.
         let mut accepted = false;
         let ran = self.budget_left(task).and_then(|()| {
+            if hooks.interrupted {
+                return Err(HarnessError::Stopped(
+                    task.turn_control
+                        .turn_stopped()
+                        .unwrap_or_else(|| "context hooks interrupted".into()),
+                ));
+            }
             let _place = self.take_place(task, turn, engine.id())?;
             if task.system.is_some() {
                 self.set_mode(task, task.mode())?;
@@ -355,13 +435,14 @@ impl Harness {
                 engine,
                 &mut accepted,
                 user_shell.is_some(),
-                operator_turn,
+                origin,
             )
         });
         // The kernel is idle until the next turn: its variables are kept for a reopening.
         self.save_kernel_state(task);
         match ran {
             Ok(summary) => {
+                self.record_plan_proposal(task, engine.id(), &summary)?;
                 self.record(
                     &task.id,
                     Some(turn),
@@ -447,7 +528,7 @@ impl Harness {
         engine: &mut dyn Engine,
         accepted: &mut bool,
         user_shell: bool,
-        operator_turn: bool,
+        origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
         let turn = task.turn;
         // Stopped before it began (a worker stopped right after its spawn): the engine
@@ -459,30 +540,39 @@ impl Harness {
         let mut meter = meter::Meter::new(self.config.flags.on(crate::flags::Flag::RuntimeMeter));
         let trace =
             self.config.flags.on(crate::flags::Flag::RuntimeTrace) && !engine.uses_native_tools();
-        let editable = operator_turn && self.runtime_outputs_editable(task, engine);
+        let editable = origin.operator() && self.runtime_outputs_editable(task, engine);
         // Watched by the engine itself while it waits (`Engine::watch_stop`): once it reads
         // that the provider took the prompt, or from its start for Claude Code.
         let stop_probe = task.turn_control.stop_probe();
         engine.watch_stop(stop_probe.clone());
         // A stop the engine saw while it started (a cold Claude Code's `initialize`): the turn
         // ends as one stopped before it began, its prompt never sent.
-        if let Err(error) = self.start_runtime_turn(task, consigne, engine, operator_turn) {
+        let mut capability_update = self.capability_update(task, engine);
+        let capability_note = capability_update
+            .as_ref()
+            .and_then(|update| update.note.as_deref());
+        if let Err(error) =
+            self.start_runtime_turn(task, consigne, engine, origin, &stop_probe, capability_note)
+        {
             return Err(match stop_probe.take_seen() {
                 Some(reason) => HarnessError::Stopped(reason),
                 None => error,
             });
         }
         if engine.prompt_accepted() {
+            self.record_capabilities(task, capability_update.take())?;
             if self.jobs_enabled() || user_shell {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
             }
             *accepted = true;
         }
+        self.confirm_model_selection(task, engine)?;
         let steering = task.turn_control.steering();
-        let _steering = steering.open(turn, engine.supports_steering());
+        let mut followups = steering.open(self, &task.id, turn, engine.supports_steering());
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
+        let max_tool_calls = task.spend.step_limit(self.config.max_tool_calls);
         // Budget limits the model was told of in this turn (`budget_note`).
         let mut budget_told = Vec::new();
         // Set when the budget is spent: the turn ends after its checkpoint.
@@ -523,7 +613,7 @@ impl Harness {
                 .next_with_steering(result, &mut |send| {
                     self.check_task_system(task)
                         .map_err(|error| crate::engine::EngineError(error.to_string()))?;
-                    steering.poll(self, &task.id, turn, send)
+                    followups.poll(send)
                 })
                 .map_err(HarnessError::from);
             // A step that ends the model's writing, an error included: what waited goes
@@ -540,10 +630,17 @@ impl Harness {
             // A deferred engine may accept the prompt, then fail in this same call.
             // Preserve that boundary before propagating the error.
             if !*accepted && engine.prompt_accepted() {
+                self.record_capabilities(task, capability_update.take())?;
                 if self.jobs_enabled() || user_shell {
                     self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
                 }
                 *accepted = true;
+            }
+            self.confirm_model_selection(task, engine)?;
+            // A retry or a fallback can finish without ever having received
+            // the follow-up sent to the failed request.
+            if step.is_err() {
+                followups.settle(false)?;
             }
             if let Some(reason) = seen_stop {
                 stopped = Some(HarnessError::Stopped(reason));
@@ -667,6 +764,18 @@ impl Harness {
                 step => step?,
             };
             self.save_runtime(task, engine, false)?;
+            // Partial text and usage can arrive during an answer that still fails.
+            if matches!(
+                step,
+                EngineStep::Say { .. }
+                    | EngineStep::Plan { .. }
+                    | EngineStep::Question { .. }
+                    | EngineStep::UseTool { .. }
+                    | EngineStep::ToolPermission { .. }
+                    | EngineStep::NativePermission { .. }
+            ) {
+                continued = 0;
+            }
             // Asked while the engine was thinking: what it wants next is not run.
             let acts = matches!(
                 step,
@@ -684,7 +793,11 @@ impl Harness {
             }
             match step {
                 EngineStep::Done => {
-                    self.turn_measured(task, turn, engine.name())?;
+                    followups.settle(true)?;
+                    if let Err(error) = self.turn_measured(task, turn, engine.name()) {
+                        stopped = Some(error);
+                        break;
+                    }
                     if !refused_cells.is_empty() && !task.turn_control.interrupted() {
                         // Claude Code has finished its response to the refusal. Continue
                         // its session before finalizing this harness turn.
@@ -774,6 +887,9 @@ impl Harness {
                 // Only the host can create a chat message in explicit mode.
                 EngineStep::Event { kind, .. } if explicit.is_some() && kind == "message" => {}
                 EngineStep::Event { kind, payload } => {
+                    if kind == "claude.steering_undelivered" {
+                        followups.settle(false)?;
+                    }
                     meter.observe(&kind, &payload);
                     self.record(&task.id, Some(turn), &format!("engine.{kind}"), payload)?;
                 }
@@ -807,9 +923,9 @@ impl Harness {
                 EngineStep::Plan { text, tool_id } => {
                     if let Some(id) = &tool_id {
                         tool_calls += 1;
-                        if tool_calls > self.config.max_tool_calls {
+                        if tool_calls > max_tool_calls {
                             stopped = Some(HarnessError::StepLimit(
-                                self.config.max_tool_calls,
+                                max_tool_calls,
                                 LimitCheckpoint::Pending,
                             ));
                             continue;
@@ -842,9 +958,9 @@ impl Harness {
                 }
                 EngineStep::Question { id, questions } => {
                     tool_calls += 1;
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                         continue;
@@ -892,14 +1008,24 @@ impl Harness {
                     };
                     let answers = self.approver.ask(&request, &cancelled);
                     if answers.is_empty() {
+                        let reason = if cancelled() {
+                            "The turn was stopped before the question was answered."
+                        } else {
+                            "The user did not answer the question. Do not assume a choice was approved."
+                        };
                         self.record(
                             &task.id,
                             Some(turn),
                             "question.unanswered",
                             json!({
-                                "questionId": request.id
+                                "questionId": request.id, "reason": reason
                             }),
                         )?;
+                        last = Some(ToolResult::Denied {
+                            id,
+                            reason: reason.into(),
+                        });
+                        continue;
                     } else {
                         self.record(
                             &task.id,
@@ -937,11 +1063,11 @@ impl Harness {
                         .into());
                     }
                     tool_calls += 1;
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         // Returned, not `stopped`: the engine's own tools may still run, so the
                         // checkpoint waits until it confirms they stopped (`run_admitted_turn`).
                         return Err(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                     }
@@ -949,9 +1075,9 @@ impl Harness {
                         Some(self.native_permission(task, id, name, input, exit, &mut denied)?);
                 }
                 EngineStep::ToolPermission { id, name, input } => {
-                    if tool_calls >= self.config.max_tool_calls {
+                    if tool_calls >= max_tool_calls {
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                         continue;
@@ -982,20 +1108,20 @@ impl Harness {
                          or use orcharness.write_file once per file. Do not end the turn with the work undone \
                          unless a smaller step is refused too."
                     ));
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                     }
                 }
                 EngineStep::UseTool { id, name, input } => {
                     tool_calls += 1;
-                    if tool_calls > self.config.max_tool_calls {
+                    if tool_calls > max_tool_calls {
                         // Not run. The turn ends like any other stop, after the checkpoint of
                         // what the earlier calls wrote; the engine's stop drops this call.
                         stopped = Some(HarnessError::StepLimit(
-                            self.config.max_tool_calls,
+                            max_tool_calls,
                             LimitCheckpoint::Pending,
                         ));
                         continue;
@@ -1014,11 +1140,7 @@ impl Harness {
                             let notes: Vec<String> = [
                                 meter.note(&task.spend),
                                 budget_note(&task.spend, &mut budget_told, explicit.is_some()),
-                                tool_calls_note(
-                                    tool_calls,
-                                    self.config.max_tool_calls,
-                                    explicit.is_some(),
-                                ),
+                                tool_calls_note(tool_calls, max_tool_calls, explicit.is_some()),
                             ]
                             .into_iter()
                             .flatten()

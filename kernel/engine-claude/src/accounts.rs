@@ -40,25 +40,39 @@ const CREATE_ATTEMPTS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AccountId(String);
 
+/// Invalid account metadata or an account operation that could not be completed.
 #[derive(Debug, thiserror::Error)]
 pub enum AccountError {
+    /// The identifier failed the account directory's naming rules.
     #[error("invalid Claude account id: {0:?}")]
     InvalidId(String),
+    /// The trimmed label is empty, too long or contains a control character.
     #[error("invalid account name: 1 to {MAX_LABEL} characters, no line break")]
     InvalidLabel,
+    /// No managed account exists under the supplied identifier.
     #[error("Claude account \"{0}\" does not exist on this machine: pick another account in the model picker")]
     Unknown(AccountId),
+    /// The default account may be signed out but keeps its directory entry.
     #[error("the main Claude account cannot be removed: it can only sign out")]
     DefaultIsPermanent,
+    /// The borrowed account must be managed through Claude Code outside orcharness.
     #[error("the CLI account belongs to Claude Code: orcharness does not rename, sign out or remove it (`claude auth logout` in a terminal)")]
     Borrowed,
+    /// Signing out failed, so removal leaves the account registered.
     #[error("Claude account \"{id}\": cannot sign out ({source}); the account is not removed")]
-    Logout { id: AccountId, source: AuthError },
+    Logout {
+        /// Managed account that remains registered.
+        id: AccountId,
+        /// Authentication command failure that prevented removal.
+        source: AuthError,
+    },
+    /// The account directory or its metadata could not be read or written.
     #[error("Claude account: {0}")]
     Io(#[from] std::io::Error),
 }
 
 impl AccountId {
+    /// Validates an identifier before using it as a directory or account key.
     pub fn parse(value: &str) -> Result<Self, AccountError> {
         let valid = !value.is_empty()
             && value.len() <= MAX_ID
@@ -81,14 +95,17 @@ impl AccountId {
         value.map_or_else(|| Ok(Self::default()), Self::parse)
     }
 
+    /// Canonical account identifier, without any display label.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
+    /// Whether this is the permanent default managed account.
     pub fn is_default(&self) -> bool {
         self.0 == DEFAULT_ACCOUNT
     }
 
+    /// Returns the identifier for the borrowed machine-wide Claude Code login.
     pub fn cli() -> Self {
         Self(CLI_ACCOUNT.to_owned())
     }
@@ -189,12 +206,15 @@ struct CliOauth {
 /// lists them. `Debug` shows the token's length only ([`SecretValue`]).
 #[derive(Debug)]
 pub struct CliLogin {
+    /// Access token borrowed for the engine; the source credential remains managed by Claude Code.
     pub token: SecretValue,
+    /// Scopes recorded by the CLI; absent when the source omits them.
     pub scopes: Option<Vec<String>>,
     /// The plan and rate-limit tier of the login, when its entry names them as a plain
     /// word (`max`, `default_claude_max_20x`): a token alone does not tell Claude Code the
     /// plan, and it then picks a smaller default model than the CLI does on its own login.
     pub subscription_type: Option<String>,
+    /// Rate-limit tier reported by the CLI in its local account data.
     pub rate_limit_tier: Option<String>,
 }
 
@@ -351,9 +371,11 @@ struct Meta {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
+    /// Identifier used by the session picker and account actions.
     pub id: String,
     /// `None` for the default account until it is renamed: the window names it.
     pub label: Option<String>,
+    /// Creation time in Unix milliseconds, when recorded.
     pub created_at_ms: Option<i64>,
     /// `account.json` unreadable: the account still works, under its id.
     pub error: Option<String>,
@@ -463,6 +485,7 @@ pub fn shown(mut accounts: Vec<Account>, default_signed_in: Option<bool>) -> Vec
     accounts
 }
 
+/// Trims and validates an account's display label.
 pub fn label(value: &str) -> Result<String, AccountError> {
     let value = value.trim();
     if value.is_empty() || value.chars().count() > MAX_LABEL || value.chars().any(char::is_control)

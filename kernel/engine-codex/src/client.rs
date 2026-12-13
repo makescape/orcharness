@@ -16,40 +16,63 @@ const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
 const STDERR_SETTLE: Duration = Duration::from_millis(200);
 
+/// Failure to prepare or run app-server, or to complete an RPC exchange.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error(
         "codex not found or not executable ({0}): install Codex CLI or set ORCHARNESS_KERNEL_CODEX"
     )]
+    /// The configured Codex executable could not be started.
     Spawn(std::io::Error),
+    /// The app-server command or its local setup could not be prepared.
     #[error("preparing codex: {0}")]
     Setup(std::io::Error),
+    /// The server stream ended before the pending exchange completed.
     #[error("app-server stopped: {0}")]
     Closed(String),
+    /// No response arrived before the request's timeout.
     #[error("{method}: timed out after {seconds} s")]
-    Timeout { method: String, seconds: u64 },
+    Timeout {
+        /// Method whose request did not receive a response.
+        method: String,
+        /// Time allowed for the response, in seconds.
+        seconds: u64,
+    },
+    /// The app-server returned an error response to the request.
     #[error("{method}: error {code}: {message}")]
     Rpc {
+        /// Method whose request failed.
         method: String,
+        /// Numeric error code returned by app-server.
         code: i64,
+        /// Diagnostic from the app-server response.
         message: String,
     },
+    /// Writing or flushing the app-server's input stream failed.
     #[error("writing to app-server: {0}")]
     Write(std::io::Error),
+    /// The operator stopped the exchange or its overall deadline elapsed.
     #[error("{0}")]
     Control(String),
 }
 
+/// Unsolicited traffic arriving from Codex while the client waits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
+    /// A server update that requires no reply.
     Notification {
+        /// Notification method name.
         method: String,
+        /// Parameters supplied with the notification.
         params: Value,
     },
     /// The server waits for `respond` / `respond_error` with this id.
     Request {
+        /// Server-supplied ID echoed in the response.
         id: Value,
+        /// Method the app-server is asking the harness to perform.
         method: String,
+        /// Arguments supplied with the request.
         params: Value,
     },
 }
@@ -63,6 +86,7 @@ enum Incoming {
     Closed(String),
 }
 
+/// Running Codex child with its JSON-RPC stream, reply queue and account state.
 pub struct AppServer {
     child: Child,
     stdin: Input,
@@ -74,7 +98,7 @@ pub struct AppServer {
     stderr_done: Arc<AtomicBool>,
     closed: Option<String>,
     /// Signed in with the login of the Codex CLI, see `auth::borrow_cli_login`.
-    pub(crate) borrowed_login: bool,
+    pub(crate) borrowed_login: Option<crate::auth::CliLogin>,
 }
 
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
@@ -84,20 +108,15 @@ enum Input {
     Bounded(mpsc::Sender<WriteRequest>),
 }
 
-fn classify(line: &str) -> Incoming {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return Incoming::Closed(format!(
-            "invalid JSON line: {}",
-            line.chars().take(200).collect::<String>()
-        ));
-    };
+fn classify(line: &[u8]) -> Option<Incoming> {
+    let value = serde_json::from_slice::<Value>(line).ok()?;
     let id = value.get("id").cloned();
     let method = value
         .get("method")
         .and_then(Value::as_str)
         .map(str::to_owned);
     let params = value.get("params").cloned().unwrap_or(Value::Null);
-    match (id, method) {
+    Some(match (id, method) {
         (Some(id), Some(method)) => Incoming::Message(Message::Request { id, method, params }),
         (None, Some(method)) => Incoming::Message(Message::Notification { method, params }),
         (Some(id), None) => {
@@ -115,6 +134,19 @@ fn classify(line: &str) -> Incoming {
             Incoming::Response { id, outcome }
         }
         (None, None) => Incoming::Closed("message without an id or a method".into()),
+    })
+}
+
+fn keep_diagnostic(tail: &Mutex<String>, text: &str) {
+    if let Ok(mut tail) = tail.lock() {
+        tail.push_str(text);
+        if tail.len() > STDERR_TAIL {
+            let cut = tail.len() - STDERR_TAIL;
+            let cut = (cut..tail.len())
+                .find(|i| tail.is_char_boundary(*i))
+                .unwrap_or(0);
+            tail.drain(..cut);
+        }
     }
 }
 
@@ -140,38 +172,43 @@ impl AppServer {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut tail) = tail.lock() {
-                    tail.push_str(&String::from_utf8_lossy(&buffer[..n]));
-                    if tail.len() > STDERR_TAIL {
-                        let cut = tail.len() - STDERR_TAIL;
-                        let cut = (cut..tail.len())
-                            .find(|i| tail.is_char_boundary(*i))
-                            .unwrap_or(0);
-                        tail.drain(..cut);
-                    }
-                }
+                keep_diagnostic(&tail, &String::from_utf8_lossy(&buffer[..n]));
             }
             done.store(true, Ordering::Release);
         });
 
         let (sender, incoming) = mpsc::channel();
+        let tail = Arc::clone(&stderr);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut line = Vec::new();
             loop {
                 line.clear();
-                match reader.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+                match reader
+                    .by_ref()
+                    .take(MAX_LINE as u64)
+                    .read_until(b'\n', &mut line)
+                {
                     Ok(0) => {
                         let _ = sender.send(Incoming::Closed("end of stream".into()));
                         return;
                     }
-                    Ok(_) if !line.ends_with('\n') && line.len() >= MAX_LINE => {
+                    Ok(_) if !line.ends_with(b"\n") && line.len() >= MAX_LINE => {
                         let _ = sender.send(Incoming::Closed("line longer than 64 MiB".into()));
                         return;
                     }
-                    Ok(_) if line.trim().is_empty() => {}
+                    Ok(_) if line.iter().all(u8::is_ascii_whitespace) => {}
                     Ok(_) => {
-                        let message = classify(line.trim_end());
+                        let Some(message) = classify(&line) else {
+                            let text = masked_tail(&String::from_utf8_lossy(&line), &[]);
+                            let notice = format!(
+                                "[orcharness] Codex skipped a non-JSON stdout line: {}",
+                                text.chars().take(200).collect::<String>()
+                            );
+                            eprintln!("{notice}");
+                            keep_diagnostic(&tail, &format!("{notice}\n"));
+                            continue;
+                        };
                         let fatal = matches!(message, Incoming::Closed(_));
                         if sender.send(message).is_err() || fatal {
                             return;
@@ -194,7 +231,7 @@ impl AppServer {
             stderr,
             stderr_done,
             closed: None,
-            borrowed_login: false,
+            borrowed_login: None,
         })
     }
 
@@ -247,10 +284,12 @@ impl AppServer {
         }
     }
 
+    /// Whether this server session was initialized with the borrowed CLI login.
     pub fn borrows_cli_login(&self) -> bool {
-        self.borrowed_login
+        self.borrowed_login.is_some()
     }
 
+    /// Returns the retained diagnostic tail from app-server's standard error.
     pub fn stderr_tail(&self) -> String {
         self.stderr
             .lock()
@@ -316,6 +355,7 @@ impl AppServer {
         }
     }
 
+    /// Sends a notification without allocating a request ID.
     pub fn notify(&mut self, method: &str, params: Value) -> Result<(), ClientError> {
         let mut message = json!({ "method": method });
         if !params.is_null() {
@@ -324,10 +364,12 @@ impl AppServer {
         self.write(&message)
     }
 
+    /// Answers a server request with a successful result.
     pub fn respond(&mut self, id: &Value, result: Value) -> Result<(), ClientError> {
         self.write(&json!({ "id": id, "result": result }))
     }
 
+    /// Rejects a server request with an RPC error code and message.
     pub fn respond_error(
         &mut self,
         id: &Value,
@@ -503,24 +545,43 @@ mod tests {
     #[test]
     fn lines_are_classified_by_id_and_method() {
         assert!(matches!(
-            classify(r#"{"id":3,"result":{"ok":true}}"#),
-            Incoming::Response { outcome: Ok(_), .. }
+            classify(br#"{"id":3,"result":{"ok":true}}"#),
+            Some(Incoming::Response { outcome: Ok(_), .. })
         ));
         assert!(matches!(
-            classify(r#"{"id":3,"error":{"code":-32600,"message":"non"}}"#),
-            Incoming::Response {
+            classify(br#"{"id":3,"error":{"code":-32600,"message":"non"}}"#),
+            Some(Incoming::Response {
                 outcome: Err((-32600, _)),
                 ..
-            }
+            })
         ));
         assert!(matches!(
-            classify(r#"{"id":"s1","method":"item/tool/call","params":{}}"#),
-            Incoming::Message(Message::Request { .. })
+            classify(br#"{"id":"s1","method":"item/tool/call","params":{}}"#),
+            Some(Incoming::Message(Message::Request { .. }))
         ));
         assert!(matches!(
-            classify(r#"{"method":"turn/completed","params":{}}"#),
-            Incoming::Message(Message::Notification { .. })
+            classify(br#"{"method":"turn/completed","params":{}}"#),
+            Some(Incoming::Message(Message::Notification { .. }))
         ));
-        assert!(matches!(classify("not json"), Incoming::Closed(_)));
+        assert!(classify(b"not json").is_none());
     }
+}
+#[cfg(unix)]
+#[test]
+fn a_skipped_stdout_line_is_logged_with_at_most_200_characters() {
+    let banner = format!("Update available {}", "x".repeat(240));
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"printf '%s\n' "$BANNER"; read request; printf '%s\n' '{"id":1,"result":{}}'"#,
+        ])
+        .env("BANNER", &banner);
+    let mut server = AppServer::spawn(command).unwrap();
+    server
+        .request("initialize", json!({}), Duration::from_secs(5))
+        .unwrap();
+    let tail = server.stderr_tail();
+    let logged = tail.split_once("stdout line: ").unwrap().1;
+    assert_eq!(logged, &banner[..200]);
 }

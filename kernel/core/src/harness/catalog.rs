@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 /// One skill as the catalog lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CatalogSkill {
+    /// Skill name available to kernels and engines.
     pub name: String,
+    /// Short explanation taken from the skill front matter.
     pub description: String,
     /// `user`, `project` or `system`.
     pub source: SkillOrigin,
@@ -21,7 +23,9 @@ pub struct CatalogSkill {
 /// One declared agent as the catalog lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CatalogAgent {
+    /// Name used when requesting the declared agent.
     pub name: String,
+    /// Short description supplied by the agent declaration.
     pub description: String,
     /// The engine it runs on; `None` when it takes the task's own and none was named.
     pub engine: Option<String>,
@@ -32,7 +36,9 @@ pub struct CatalogAgent {
 /// The skills and agents of a folder, each list sorted by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FolderCatalog {
+    /// Skills visible in this folder, sorted by name.
     pub skills: Vec<CatalogSkill>,
+    /// Declared agents visible in this folder, sorted by name.
     pub agents: Vec<CatalogAgent>,
 }
 

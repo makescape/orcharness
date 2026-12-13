@@ -10,7 +10,7 @@ use crate::session::{Session, TaskView};
 use crate::HarnessHost;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,7 @@ pub fn email(value: Option<&str>) -> Result<Option<String>, String> {
     if valid {
         Ok(Some(value.to_owned()))
     } else {
-        Err(format!("invalid email address: {value}"))
+        Err("invalid email address".into())
     }
 }
 
@@ -61,6 +61,7 @@ fn provider(name: &str) -> Result<&'static str, String> {
     match name {
         "chatgpt" => Ok("chatgpt"),
         "claude" => Ok("claude"),
+        "grok" => Ok("grok"),
         other => Err(format!("unknown provider: {other}")),
     }
 }
@@ -112,6 +113,7 @@ impl HarnessHost {
         }
         let view = match self::provider(provider)? {
             "chatgpt" => accounts::chatgpt(&ready.data_dir, account),
+            "grok" => accounts::grok::account(&ready.data_dir, account),
             _ => accounts::claude(&ready.data_dir, ready.harness.journal(), account),
         };
         if let Some(engine) = EngineChoice::of_provider(provider) {
@@ -142,9 +144,11 @@ impl HarnessHost {
         }
     }
 
+    /// Signs out the selected managed account and invalidates its remembered identity.
     pub fn logout(&self, provider: &str, account: &AccountId) -> Result<(), String> {
         self.logout_with(provider, account, |provider, data_dir| match provider {
             "chatgpt" => accounts::logout_chatgpt(data_dir, account),
+            "grok" => accounts::grok::logout(data_dir, account),
             _ => accounts::logout_claude(data_dir, account),
         })?;
         if let Some(engine) = EngineChoice::of_provider(provider) {
@@ -164,6 +168,15 @@ impl HarnessHost {
         let provider = self::provider(provider)?;
         refuse_borrowed(account)?;
         let _held = self.reserve(provider, account, AccountOp::SignOut)?;
+        if let Some(engine) = EngineChoice::of_provider(provider) {
+            if self.sessions()?.values().any(|session| {
+                let view = session.view();
+                works_on(&view, engine, account)
+                    && matches!(view.state, TaskState::Starting | TaskState::Running)
+            }) {
+                return Err("Wait for the current turn to finish before signing out".into());
+            }
+        }
         sign_out(provider, &ready.data_dir)
     }
 
@@ -177,25 +190,69 @@ impl HarnessHost {
         email: Option<&str>,
         on_url: impl Fn(&str) + Send + 'static,
     ) -> Result<LoginEnd, String> {
+        self.login_with_method(provider, account, email, None, None, on_url)
+    }
+
+    pub(crate) fn login_with_method(
+        &self,
+        provider: &str,
+        account: &AccountId,
+        email: Option<&str>,
+        method: Option<orcharness_rpc::accounts::LoginMethod>,
+        connection_closed: Option<Arc<AtomicBool>>,
+        on_url: impl Fn(&str) + Send + 'static,
+    ) -> Result<LoginEnd, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let provider = self::provider(provider)?;
         refuse_borrowed(account)?;
-        let (login, codes) = accounts::Login::new();
+        match (provider, method) {
+            ("grok", Some(orcharness_rpc::accounts::LoginMethod::Browser)) => {
+                return Err("Grok sign-in requires a device code".into());
+            }
+            ("grok", _) if email.is_some() => {
+                return Err("Grok sign-in does not take an email".into())
+            }
+            ("claude", Some(_)) => {
+                return Err("loginMethod is only available for ChatGPT and Grok".into())
+            }
+            _ => {}
+        }
+        let (mut login, codes) = accounts::Login::new();
+        login.method = method;
+        login.connection_closed = connection_closed;
         let login = Arc::new(login);
         let _held = self.reserve_sign_in(provider, account, &login)?;
-        let seen = Arc::clone(&login);
-        let on_url = move |url: &str| {
-            seen.set_url(url);
-            on_url(url);
-        };
+        // After insertion, disconnect finds us under the reservation lock. If
+        // it ran before the insertion, skip the provider altogether.
+        if login
+            .connection_closed
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Ok(LoginEnd::Cancelled);
+        }
         let run = || {
             orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
             if provider == "chatgpt" {
                 accounts::login_chatgpt(&ready.data_dir, account, &login, on_url)
                     .map(|()| LoginEnd::Connected)
+            } else if provider == "grok" {
+                accounts::grok::login(&ready.data_dir, account, &login)
+                    .map(|()| LoginEnd::Connected)
             } else {
-                accounts::login_claude(&ready.data_dir, account, email, &login, &codes, on_url)
+                let seen = Arc::clone(&login);
+                accounts::login_claude(
+                    &ready.data_dir,
+                    account,
+                    email,
+                    &login,
+                    &codes,
+                    move |url| {
+                        seen.set_url(url);
+                        on_url(url);
+                    },
+                )
             }
         };
         #[cfg(test)]
@@ -205,7 +262,8 @@ impl HarnessHost {
         };
         #[cfg(not(test))]
         let result = run();
-        // ChatGPT's sign-in has no cancel of its own: a cancelled one ends in some error.
+        login.clear_prompt();
+        // Some providers surface cancellation as an error.
         let end = match result {
             Err(_) if login.is_cancelled() => Ok(LoginEnd::Cancelled),
             result => result,
@@ -221,6 +279,7 @@ impl HarnessHost {
                     |account| accounts::signed_in_as(provider, data_dir, account),
                     || match provider {
                         "chatgpt" => accounts::logout_chatgpt(data_dir, account),
+                        "grok" => accounts::grok::logout(data_dir, account),
                         _ => accounts::logout_claude(data_dir, account),
                     },
                 )?;
@@ -293,17 +352,38 @@ impl HarnessHost {
         self.install_engine(EngineChoice::parse("codex")?, on_progress)
     }
 
+    /// Requests cancellation of the current engine installation.
     pub fn cancel_install(&self) -> Result<(), String> {
         let ready = self.ready_ref()?;
         ready.install_cancelled.store(true, Ordering::SeqCst);
         Ok(())
     }
 
+    /// Requests cancellation of the account's pending sign-in.
     pub fn cancel_login(&self, provider: &str, account: &AccountId) -> Result<(), String> {
         self.login_in_progress(provider, account)?.cancel();
         Ok(())
     }
 
+    /// Cancel only the attempts owned by this connection. The same account
+    /// can already have been retried from another window.
+    pub(crate) fn cancel_disconnected_logins(&self, connection: &Arc<AtomicBool>) {
+        let Ok(ready) = self.ready_ref() else { return };
+        let held = ready.logins.lock().unwrap_or_else(|e| e.into_inner());
+        for operation in held.values() {
+            if let AccountOp::SignIn(login) = operation {
+                if login
+                    .connection_closed
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, connection))
+                {
+                    login.cancel();
+                }
+            }
+        }
+    }
+
+    /// Validates and forwards a user-entered code to the account's pending sign-in.
     pub fn send_login_code(
         &self,
         provider: &str,
@@ -369,6 +449,7 @@ impl HarnessHost {
         ))
     }
 
+    /// Creates a signed-out account for an engine that keeps an account book.
     pub fn create_engine_account(
         &self,
         engine: EngineChoice,
@@ -377,6 +458,7 @@ impl HarnessHost {
         engine.accounts()?.create(&self.ready_ref()?.data_dir, name)
     }
 
+    /// Changes the display name of an engine account without changing its ID.
     pub fn rename_engine_account(
         &self,
         engine: EngineChoice,

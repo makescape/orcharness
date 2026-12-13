@@ -56,6 +56,19 @@ describe('SDK transport boundaries', () => {
     expect(read).toEqual(['first', 'second'])
     expect(() => queue.push('late')).toThrow()
   })
+
+  test('closing releases a forwarding wait when the SDK abandons its iterator', async () => {
+    for (const started of [false, true]) {
+      const queue = new InputQueue<string>()
+      queue.push('first')
+      const iterator = queue[Symbol.asyncIterator]()
+      if (started) await iterator.next()
+      const forwarded = queue.forwarded()
+      queue.close()
+      await forwarded
+      await queue.forwarded()
+    }
+  }, 1000)
 })
 
 describe('frameReader', () => {

@@ -2,11 +2,12 @@
 //! admission; attachment bytes are flushed before their references are accepted.
 use super::*;
 use crate::attachments::RequestIdentity;
+use orcharness_kernel_core::harness::mail::consumed_admission;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-/// The staged files and images of an admission whose turn is journaled (`turn.started`, or
-/// its failure): recovery never reads them again, and they leave the disk now rather than
+/// The staged files and images of an admission whose dispatch or failure is journaled:
+/// recovery never reads them again, and they leave the disk now rather than
 /// with the task. An id that is not an admission's (hex) names nothing.
 pub(crate) fn release(data_dir: &std::path::Path, task: &str, id: &str) {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -118,10 +119,13 @@ impl Queue {
             "admissionId": id, "consigne": turn.consigne, "attachments": attachments,
             "runtime": turn.runtime, "review": turn.review, "requestReview": turn.request_review,
             "permissionMode": turn.permission_mode,
-            "model": turn.model.as_ref().map(|m| json!({"model":m.model,"effort":m.effort,"fast":m.fast})),
+            "model": turn.model,
         });
         if let Some(digest) = schema_digest {
             request["outputSchemaDigest"] = json!(digest);
+        }
+        if turn.limits != Default::default() {
+            request["turnLimits"] = json!(turn.limits);
         }
         if let Some(response) = response {
             request["idempotentResponse"] = response.clone();
@@ -171,11 +175,7 @@ impl Queue {
             .journal()
             .task_events(task)
             .map_err(|e| e.to_string())?;
-        let consumed: HashSet<_> = events
-            .iter()
-            .filter(|e| matches!(e.kind.as_str(), "turn.started" | "turn.admission_failed"))
-            .filter_map(|e| e.payload["admissionId"].as_str())
-            .collect();
+        let consumed: HashSet<_> = events.iter().filter_map(consumed_admission).collect();
         let applied_mode = |event: &orcharness_kernel_store::journal::Event| {
             match event.kind.as_str() {
                 "task.created" => event.payload["permissionMode"].as_str(),
@@ -235,7 +235,7 @@ impl Queue {
                 .as_str()
                 .ok_or("admission without an identifier")?;
             if consumed.contains(id) {
-                // Started or failed before a crash, its journal entry committed: what it
+                // Dispatched or failed before a crash, its journal entry committed: what it
                 // staged is never read again.
                 release(&self.dir, task, id);
                 continue;
@@ -283,6 +283,9 @@ impl Queue {
             turn.output_schema = Some(Box::new(Turn::recover_output_schema(&root, id, digest)?));
         }
         turn.runtime = decode(&p["runtime"])?;
+        if let Some(limits) = p.get("turnLimits") {
+            turn.limits = decode::<orcharness_rpc::session::TurnLimitFields>(limits)?.checked()?;
+        }
         turn.review = decode(&p["review"])?;
         turn.request_review = decode(&p["requestReview"])?;
         turn.permission_mode = if p["permissionMode"] == "ask" {
@@ -291,11 +294,7 @@ impl Queue {
             decode(&p["permissionMode"])?
         };
         if !p["model"].is_null() && !newer_model {
-            turn.model = Some(orcharness_kernel_core::engine::ModelChoice {
-                model: decode(&p["model"]["model"])?,
-                effort: decode(&p["model"]["effort"])?,
-                fast: decode(&p["model"]["fast"])?,
-            });
+            turn.model = Some(decode(&p["model"])?);
         }
         Ok(turn)
     }

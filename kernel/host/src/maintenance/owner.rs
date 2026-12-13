@@ -10,12 +10,16 @@ use std::path::{Path, PathBuf};
 const MISE_WRAPPER_MAX_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Platform family used to interpret installer paths and shims.
 pub enum Os {
+    /// Unix directory layout and executable conventions.
     Unix,
+    /// Windows directory layout and package-manager shims.
     Windows,
 }
 
 impl Os {
+    /// Returns the platform family of this process.
     pub fn current() -> Self {
         if cfg!(windows) {
             Self::Windows
@@ -28,7 +32,9 @@ impl Os {
 /// The program as found (`resolved`, along the PATH) and the file its links lead to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Located {
+    /// Path found on the program search path.
     pub resolved: PathBuf,
+    /// Filesystem path after following links.
     pub real: PathBuf,
 }
 
@@ -50,11 +56,15 @@ pub enum Owner {
     /// The engine's own installer, which updates in place.
     #[serde(rename_all = "camelCase")]
     Native {
+        /// Stable name for the recognized native installer.
         installer: &'static str,
+        /// Display path of the executable it owns.
         path: String,
         #[serde(skip)]
+        /// Installer selected for the update action.
         native: NativeInstaller,
         #[serde(skip)]
+        /// Executable to invoke for an in-place update.
         executable: PathBuf,
         /// Codex standalone: the `CODEX_HOME` its updater reads.
         #[serde(skip)]
@@ -63,49 +73,70 @@ pub enum Owner {
     /// A global npm package, under `prefix`.
     #[serde(rename_all = "camelCase")]
     Npm {
+        /// Prefix in which the package manager installed this global package.
         prefix: String,
+        /// Name of the installed package.
         package: String,
         #[serde(skip)]
+        /// Discovered npm executable, if available for updates.
         npm: Option<PathBuf>,
     },
     #[serde(rename_all = "camelCase")]
+    /// A global package installed by Bun.
     Bun {
+        /// Name of the installed package.
         package: String,
         #[serde(skip)]
+        /// Discovered Bun executable, if available for updates.
         bun: Option<PathBuf>,
     },
     #[serde(rename_all = "camelCase")]
+    /// A global package installed by pnpm.
     Pnpm {
+        /// Name of the installed package.
         package: String,
         #[serde(skip)]
+        /// Discovered pnpm executable, if available for updates.
         pnpm: Option<PathBuf>,
         /// pnpm 10.4 and later skip the package's scripts unless allowed by name.
         #[serde(skip)]
         allow_build: bool,
     },
     #[serde(rename_all = "camelCase")]
+    /// A global package installed by Yarn.
     Yarn {
+        /// Name of the installed package.
         package: String,
         #[serde(skip)]
+        /// Discovered Yarn executable, if available for updates.
         yarn: Option<PathBuf>,
     },
     /// A formula (`Cellar/<name>/`) or a cask (`Caskroom/<name>/`) of the Homebrew at
     /// `prefix`, which `brew --prefix` confirmed.
     #[serde(rename_all = "camelCase")]
     Homebrew {
+        /// Whether this installation is a cask rather than a formula.
         cask: bool,
+        /// Name of the installed formula or cask.
         name: String,
+        /// Homebrew prefix that contains the installation.
         prefix: String,
         #[serde(skip)]
+        /// Executable belonging to that Homebrew prefix.
         brew: PathBuf,
     },
     /// orcharness's own copy (`runtime/` of its data): its version follows orcharness's.
     #[serde(rename_all = "camelCase")]
-    Orcharness { path: String },
+    Orcharness {
+        /// Display path of the managed program.
+        path: String,
+    },
     /// Nothing proves who installed it: the user updates it with the tool they used.
     #[serde(rename_all = "camelCase")]
     Manual {
+        /// Display path of the program the user maintains.
         path: String,
+        /// Installer hint when the path identifies a tool but offers no managed update.
         via: Option<ManualVia>,
     },
     /// No program of this engine on the machine.

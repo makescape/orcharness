@@ -19,6 +19,8 @@
 //! In orcharness mode Claude Code gets no built-in tool (`--tools ""`) and one MCP
 //! server hosted by orcharness on the same stdio (`type: sdk`), so the model's
 //! only tool is `run_code`, run in orcharness's kernel.
+#![deny(missing_docs)]
+
 pub mod accounts;
 pub mod auth;
 mod context;
@@ -127,10 +129,12 @@ pub enum CacheTtl {
     /// Cheaper while requests follow within 5 minutes (unattended runs); a
     /// longer pause, a card left waiting for instance, writes the context again.
     FiveMinutes,
+    /// Keeps cache entries for an hour when the selected transport supports that duration.
     OneHour,
 }
 
 impl CacheTtl {
+    /// Parses the two durations accepted by the cache TTL setting.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "5m" => Ok(Self::FiveMinutes),
@@ -139,6 +143,7 @@ impl CacheTtl {
         }
     }
 
+    /// Spelling supplied to Claude Code for this cache duration.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FiveMinutes => "5m",
@@ -162,6 +167,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Engine identifier used by configuration and the session journal.
     pub fn name(self) -> &'static str {
         match self {
             Mode::Orcharness => "orcharness-claude",
@@ -178,6 +184,7 @@ pub fn native_settings() -> serde_json::Value {
     json!({ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true } })
 }
 
+/// Launch, authentication and session settings shared by the CLI and SDK transports.
 #[derive(Debug, Clone)]
 pub struct ClaudeConfig {
     /// The public Agent SDK bridge; absent keeps the historical CLI transport.
@@ -185,6 +192,9 @@ pub struct ClaudeConfig {
     /// Claude Code keeps the session in `config_dir` (without `--no-session-persistence`),
     /// so that a reopened task or a restarted engine goes on in it (`--resume`).
     pub persist_session: bool,
+    /// Host-verified binding of a sandboxed CLI account to its managed session directory.
+    #[doc(hidden)]
+    pub cli_session_identity: Option<String>,
     /// The session to go on in (`--resume`, the SDK's `resume`).
     pub resume_session: Option<String>,
     /// The id of the new session (`--session-id`, the SDK's `sessionId`).
@@ -192,6 +202,8 @@ pub struct ClaudeConfig {
     /// orcharness compacts the context itself (`runtime.context`): Claude Code's own
     /// automatic compaction is off. Never only because the session is kept.
     pub harness_compaction: bool,
+    /// Session-scoped preference for the native SDK or the runtime compactor.
+    pub auto_compact: orcharness_kernel_core::engine::AutoCompact,
     /// Program and leading args; the Claude Code binary normally, a fake in tests.
     pub program: Vec<OsString>,
     /// Where Claude Code keeps this account: `CLAUDE_CONFIG_DIR`, or `~/.claude`
@@ -205,6 +217,7 @@ pub struct ClaudeConfig {
     /// Working and temporary folder of a sandboxed Claude Code: `config_dir`,
     /// except for the CLI's login, whose folder orcharness does not write.
     pub work_dir: PathBuf,
+    /// Selects the external tool and approval policy for this session.
     pub mode: Mode,
     /// Operator note appended to the harness instructions (use-case specific).
     pub extra_instructions: Option<String>,
@@ -213,6 +226,7 @@ pub struct ClaudeConfig {
     pub rules: Option<String>,
     /// Kernel helpers announced to the model (orcharness mode), from the flags.
     pub capabilities: orcharness_kernel_core::engine::Capabilities,
+    /// Explicit model identifier; absent uses Claude Code's default.
     pub model: Option<String>,
     /// `--effort` (low … max); `None` keeps Claude Code's choice.
     pub effort: Option<String>,
@@ -331,6 +345,8 @@ pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 /// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
 /// file at each start, never from [`ClaudeConfig::secret_env`], never kept by orcharness.
 pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+const CLI_ACCOUNT_CHANGED: &str =
+    "The Claude CLI account changed. Restore the original sign-in or explicitly choose another account.";
 /// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
 pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 /// The plan of [`CLI_TOKEN_ENV`]'s login (`max`), as Claude Code reads it.
@@ -479,9 +495,11 @@ impl ClaudeConfig {
         Self {
             sdk_bridge: None,
             persist_session: false,
+            cli_session_identity: None,
             resume_session: None,
             requested_session: None,
             harness_compaction: false,
+            auto_compact: Default::default(),
             program: vec![default_program()],
             work_dir: config_dir.clone(),
             config_dir,
@@ -506,10 +524,12 @@ impl ClaudeConfig {
     }
 
     /// Claude Code keeps its session on disk: asked for (`persist_session`, by the host or
-    /// `runtime.context`), and never on the CLI account, whose folder is the machine's
-    /// `~/.claude`, outside what orcharness removes.
+    /// `runtime.context`). The borrowed login keeps sessions only with token-only confinement
+    /// in an Orcharness-owned directory scoped to the verified CLI identity.
     pub fn keeps_sessions(&self) -> bool {
-        self.persist_session && !self.account.is_cli()
+        self.persist_session
+            && (!self.account.is_cli()
+                || (self.cli_token_only() && self.cli_session_identity.is_some()))
     }
 
     /// Auto always requests a sandboxed kernel. Only a sandbox backend can confine it.
@@ -645,6 +665,20 @@ impl ClaudeConfig {
                 auth::renew_cli_login(self).map_err(|e| e.to_string())
             })
             .map_err(std::io::Error::other)?;
+            if let Some(expected) = &self.cli_session_identity {
+                // A sign-in while the host is preparing this command must not launch an
+                // old transcript with the new account's token.
+                let current = auth::cli_status(self)
+                    .ok()
+                    .and_then(|status| status.session_identity());
+                let login_matches = accounts::cli_current_token(&accounts::cli_credentials_file())
+                    .is_ok_and(|(current, usable)| {
+                        usable && current.token.expose() == login.token.expose()
+                    });
+                if current.as_ref() != Some(expected) || !login_matches {
+                    return Err(std::io::Error::other(CLI_ACCOUNT_CHANGED));
+                }
+            }
             command.env(CLI_TOKEN_ENV, login.token.expose());
             // A token alone makes Claude Code assume the scope `user:inference` only, and
             // then it arms `claude-opus-4-8` rather than `claude-opus-5` as the refusal
@@ -669,8 +703,19 @@ impl ClaudeConfig {
         Ok(command)
     }
 
-    fn web_search_command(&self, cwd: &Path, worktree: &Path) -> std::io::Result<Command> {
-        let mut command = self.base_command_excluding(Some(worktree))?;
+    fn one_shot_command(
+        &self,
+        cwd: &Path,
+        scope: &orcharness_kernel_core::engine::WebSearchSandbox,
+    ) -> std::io::Result<Command> {
+        let search = scope.allow_web_search;
+        let tools = if search { "WebSearch" } else { "" };
+        let instructions = if search {
+            "You perform a single public web search and return structured results."
+        } else {
+            orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS
+        };
+        let mut command = self.base_command_excluding(Some(&scope.worktree))?;
         command.current_dir(cwd).args([
             "-p",
             "--output-format",
@@ -690,18 +735,23 @@ impl ClaudeConfig {
             r#"{"disableAllHooks":true}"#,
             "--no-chrome",
             "--tools",
-            "WebSearch",
+            tools,
             "--allowedTools",
-            "WebSearch",
+            tools,
             "--permission-mode",
             "dontAsk",
             "--permission-prompts",
             "none",
             "--system-prompt",
-            "You perform a single public web search and return structured results.",
+            instructions,
         ]);
         if let Some(model) = &self.model {
             command.arg("--model").arg(model);
+        }
+        if !search {
+            if let Some(effort) = &self.effort {
+                command.arg("--effort").arg(effort);
+            }
         }
         command.env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1");
         Ok(command)

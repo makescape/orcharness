@@ -121,9 +121,34 @@ return `unsupported`. A stale turn is `unavailable`. If a tool or card prevents 
 to the engine for two seconds, the request expires as `busy`, so the client can queue instead.
 `rejected` means the input was refused without delivery. `uncertain` means delivery may have happened.
 
-The host journals the redacted input as `turn.steer_requested` before sending it. A delivered message
-becomes a user entry on the same turn through `turn.steered` with `{text}` and the existing `entries` update.
-A failed send records `turn.steer_refused` with `{status}`.
+The host journals the redacted input as `turn.steer_requested` before sending it. An accepted message
+becomes a user entry immediately through `turn.steered` with `{text,pendingConfirmation:true}`.
+The provider request finishing normally records `turn.steer_confirmed` with the entry's `messageSeq`.
+An interrupted or failed request records `turn.steer_unconfirmed` with that sequence and a short,
+masked one-line preview. A failed send records `turn.steer_refused` with `status` and, for an
+uncertain outcome, the same kind of preview. Clients must not automatically retry uncertain sends.
+Neither a recap nor a context rebuild promotes a provisional message to an instruction without the
+matching confirmation. Historical entries have no provisional flag. A crash before confirmation
+therefore leaves a visible entry that the harness will not submit a second time.
+
+On 12 December 2026, a Linux run interrupted a pending tool immediately after a follow-up.
+The [sanitized frame sequence](evidence/steering-2026-12-12.jsonl) uses ordinal prompt labels
+instead of identifiers and records no prompt text, paths, account metadata, credentials or tool inputs.
+Times are milliseconds from the first observed frame per transport. `stage` rows are harness markers.
+
+| Transport | Observation at interruption | Following Plan request |
+|---|---|---|
+| Claude Code 2.1.346, CLI | Prompt 2 cancelled. One result for prompt 1, 3,525 tokens including cache writes. | One result for prompt 3, 3,433 cached input tokens. |
+| Claude Code 2.1.346, SDK 0.3.318 | Prompt 2 cancelled. One result for prompt 1, 5,166 tokens including cache writes. | One result for prompt 3, 5,073 cached input tokens. |
+| Codex app-server 0.164.0 | The steering receipt names the same turn. Interrupt completed without a usage update or a second visible user item. Usage is unknown. | No further prompt. |
+
+The probe used a disposable folder, the engine sandbox and an existing CLI subscription.
+It requested one arithmetic tool call, sent a follow-up while the tool was pending, then issued Stop.
+The raw CLI injection was a transport experiment. Production steering for Claude requires the SDK.
+For each Claude transport the next message asked for one fixed word in Plan mode. Its answer matched
+once and the session stayed the same. No late second result was observed during that exchange or
+the following 750 ms. These observations cover one sequence per transport and give no guarantee
+about deliveries at other timings. A missing usage frame never establishes zero actual consumption.
 
 ## User shell commands
 
@@ -156,6 +181,25 @@ Subscribers receive the existing `entries` update, with an `assistant` `tool_use
 and a matching successful `tool` `tool_result`, both using `codex-todo-<event seq>` as their ID.
 An explicit empty plan emits an empty list. This checklist is separate from finalized plans.
 
+## Model reported by the provider
+
+`harness_status.modelRanProtocol` is `1`. On initialization an `activity` update carries
+`engine.claude.init` with only `{model}`. This is the model at launch. A subsequent
+`engine.claude.model_ran` activity names the model that responded. A client reading
+both live events and the journal reconciles them by event sequence, keeping the
+launch model separate from the last completed response.
+
+Claude results with an identified model carry an
+`engine.claude.model_ran` event on the turn:
+`{engine:"claude",model:string,requested:string|null,advertised:string|null,source:"message"|"usage",notice:boolean}`.
+A foreground provider message supplies the model when available. Otherwise, a result with new output
+identifies it only when its usage names a single model. The catalog's `resolvedModel` supplies
+`advertised`. A changed mismatch projects the notice `engine.model_mismatch` into the conversation.
+Codex currently reports rerouting separately as `engine.codex.model.rerouted`. Its turn contract
+does not attest the model that generated every reply, so there is no `engine.codex.model_ran` event.
+
+## Sub-agent interruption
+
 `harness_status.agentInterruptProtocol` is `1`. Call `harness_interrupt_agent` with
 `{taskId:string,expectedTurn:number,agentId:string}`, using the `agentId` of the `started` agent block.
 The result is `{status:"interrupted"|"not_running"|"unsupported",reason:string|null}`.
@@ -176,7 +220,7 @@ interrupted this way. Durable workers remain separate tasks with their own contr
 
 A request contains one to four questions, each with two to four options. The client adds the free-text choice.
 Claude question IDs are zero-based index strings. Codex uses its own IDs, with indices substituted if the IDs
-require masking. Codex secret questions receive no answer. The separate Codex web search thread still refuses
+require masking. Codex refuses requests that contain only secret or unsupported questions. The separate Codex web search thread still refuses
 interactive requests. Claude's `AskUserQuestion` is available through the SDK bridge in every permission mode.
 Auxiliary runs, sub-agents and approvers without an interactive question handler dismiss questions.
 
@@ -185,12 +229,29 @@ labels or free text, up to 2,000 characters per string. Each provided key must n
 A single-select takes one string and a multi-select takes one to four. An absent or empty answers map dismisses
 the request. Invalid answers leave the question waiting. An unknown or closed request ID returns an error.
 
-Resolution, timeout, interruption or task closure produces
+Resolution, timeout, interruption, last subscriber disconnect or task closure produces
 `{"type":"questionClosed","taskId":"desk-example","questionId":"question-12"}`. The host uses the card timeout
 and records `question.asked` and `question.answered` or `question.unanswered` with the turn.
+The engine receives an explicit refusal when a question has no answer.
 Questions create no permission card, grant, scope or policy entry. See [streaming](streaming.md#plans) for how
 completed plans reach the transcript.
 
+
+## Plan decisions
+
+`harness_status.planDecisionProtocol` is `1`. A successful Plan-mode turn journals
+`plan.proposed` with `{planId,text,engine,revision}` and sends it as an activity update.
+The opaque ID identifies this session's proposal at its checkpoint revision. Codex and
+Claude use their explicit plan; other engines use their last nonempty response.
+
+When the task is idle, call `harness_plan_decide` with the `taskId` and `planId`.
+Set `decision` to `approve` with `mode:"auto"` to start an execution turn carrying the
+approved plan. Set `decision` to `keep_planning` with an optional `note` (up to 4096 bytes)
+to start a new Plan-mode turn with the feedback. A successful admission returns `null`.
+Approval uses the task's permission ceiling and the ordinary sandbox and tool rules.
+A newer turn, mode change, engine change or checkpoint move invalidates an undecided
+proposal. Repeating the same successful decision returns `null` without starting another
+turn. Submitting a different decision for that proposal returns an error.
 
 ## Turn undo and redo
 

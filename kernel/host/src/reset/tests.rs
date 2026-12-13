@@ -48,6 +48,7 @@ fn populated(data: &Path) -> HarnessHost {
         "transcripts",
         "worktrees",
         "codex-home",
+        "grok-home/default",
         "kernel-state/task-1",
     ] {
         std::fs::create_dir_all(data.join(folder)).unwrap();
@@ -373,6 +374,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         review: None,
         request_review: false,
         output_schema: None,
+        limits: Default::default(),
         consigne: "test".into(),
         attachments: Vec::new(),
         images: Vec::new(),
@@ -385,6 +387,7 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         review: None,
         request_review: false,
         output_schema: None,
+        limits: Default::default(),
         consigne: "test".into(),
         attachments: Vec::new(),
         images: Vec::new(),

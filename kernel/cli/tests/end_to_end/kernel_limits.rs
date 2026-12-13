@@ -283,3 +283,80 @@ fn the_journal_and_the_model_get_the_cap_and_the_task_goes_on() {
     }
     harness.close_task(task).unwrap();
 }
+
+/// Seeks to the actual inherited size limit, then tries to write one byte.
+/// Seeking does not allocate data blocks; the test never writes more than one byte.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_confined_kernel_reports_the_file_and_process_caps() {
+    assert!(
+        python().is_some(),
+        "the fixture requires real sandboxed Python"
+    );
+    let dir = tempdir();
+    let root = repo(dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task(&root, "rlimit-fixture", "HEAD")
+        .unwrap();
+    let outcome = cell(
+        &harness,
+        &mut task,
+        r#"
+import os, resource
+maximum, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+assert maximum == hard == 1024**3
+with open('bounded-output', 'wb', buffering=0) as file:
+    os.lseek(file.fileno(), maximum, os.SEEK_SET)
+    file.write(b'x')
+"#,
+    );
+    assert_eq!(outcome["status"], "error", "{outcome}");
+    let error = outcome["error"].as_str().unwrap();
+    assert!(
+        error.contains("File too large") && error.contains("File size limit:"),
+        "{error}"
+    );
+    let events = harness.journal().task_events("rlimit-fixture").unwrap();
+    let start = &events
+        .iter()
+        .find(|e| e.kind == "kernel.started")
+        .unwrap()
+        .payload["limits"];
+    assert_eq!(start["fileBytes"], 1024 * MIB);
+    let held = start["processHeldBy"].as_str().unwrap();
+    match held {
+        "uid" => assert_eq!(start["processTasks"], 1024),
+        "cgroup" => assert_eq!(start["processTasks"], 512),
+        other => panic!("unexpected process limit holder: {other}"),
+    }
+    eprintln!("kernel file and process caps: {}", start);
+    let job = cell(
+        &harness,
+        &mut task,
+        r#"
+import signal, sys
+command = """import os, resource, signal
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+maximum, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+assert maximum == hard == 1024**3
+with open('bounded-job-output', 'wb', buffering=0) as file:
+    os.lseek(file.fileno(), maximum, os.SEEK_SET)
+    file.write(b'x')
+"""
+handle = orcharness.run([sys.executable, "-c", command], timeout=15)
+result = handle.wait(10)
+assert result["exitCode"] == -signal.SIGXFSZ, result
+assert "File size limit:" in handle.tail()["text"]
+os.stat('bounded-output').st_size, os.stat('bounded-job-output').st_size
+"#,
+    );
+    assert_eq!(job["status"], "ok", "{job}");
+    assert_eq!(job["value"], "(0, 0)");
+    harness.close_task(task).unwrap();
+}

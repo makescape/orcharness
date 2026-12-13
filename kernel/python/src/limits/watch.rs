@@ -88,20 +88,26 @@ impl Watch {
                 .is_some_and(|cell| cell.id == id && cell.flagged)
     }
 
-    /// The breach the watcher stopped the kernel for, and the cell then running.
-    pub(crate) fn stopped(&self) -> Option<(u64, Breach)> {
-        lock(&self.shared.state).stopped
+    /// Liveness probes only need the latest sample while the channel is open.
+    pub(crate) fn stop_observed(&self) -> bool {
+        lock(&self.shared.state).stopped.is_some()
     }
 
-    /// Whether the system stopped the kernel for its memory cap; the breach
-    /// as the system saw it then.
-    pub(crate) fn stopped_by_system(&self) -> Option<Breach> {
+    /// The channel may close before the next idle sample. Read the system's
+    /// evidence while the process domain still exists, and retain the same
+    /// cause for both the restart counter and the next cell's notice.
+    pub(crate) fn stopped(&self) -> Option<(u64, Breach)> {
+        let running = {
+            let state = lock(&self.shared.state);
+            if state.stopped.is_some() {
+                return state.stopped;
+            }
+            state.cell.as_ref().map_or(0, |cell| cell.id)
+        };
         let limit = self.shared.limits.memory?;
-        let mut meter = lock(&self.shared.meter);
-        meter.stopped_for_memory().then(|| Breach::Memory {
-            limit_bytes: limit,
-            used_bytes: meter.peak_memory().unwrap_or(limit),
-        })
+        let breach = memory_stop(&mut **lock(&self.shared.meter), limit)?;
+        let mut state = lock(&self.shared.state);
+        Some(*state.stopped.get_or_insert((running, breach)))
     }
 
     /// An allocation the system refused at the cap (`MemoryError` under a job).
@@ -136,6 +142,13 @@ impl Drop for Watch {
     }
 }
 
+fn memory_stop(meter: &mut dyn Meter, limit: u64) -> Option<Breach> {
+    meter.stopped_for_memory().then(|| Breach::Memory {
+        limit_bytes: limit,
+        used_bytes: meter.peak_memory().unwrap_or(limit),
+    })
+}
+
 impl Shared {
     fn run(&self, events: &Sender<Event>) {
         loop {
@@ -163,10 +176,7 @@ impl Shared {
                 let holds = meter.holds_memory();
                 // A cgroup's OOM killer stopped the kernel, even between cells.
                 let by_system = match (holds, self.limits.memory) {
-                    (true, Some(limit)) if meter.stopped_for_memory() => Some(Breach::Memory {
-                        limit_bytes: limit,
-                        used_bytes: meter.peak_memory().unwrap_or(limit),
-                    }),
+                    (true, Some(limit)) => memory_stop(&mut **meter, limit),
                     _ => None,
                 };
                 (meter.sample(), holds, by_system)
@@ -219,4 +229,55 @@ impl Shared {
             }
         }
     }
+}
+
+#[test]
+fn an_oom_before_the_next_idle_sample_is_visible_on_channel_close() {
+    use super::Usage;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SystemMeter(Arc<AtomicBool>);
+
+    impl Meter for SystemMeter {
+        fn sample(&mut self) -> Usage {
+            Usage::default()
+        }
+        fn holds_memory(&self) -> bool {
+            true
+        }
+        fn stopped_for_memory(&mut self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn peak_memory(&mut self) -> Option<u64> {
+            Some(257)
+        }
+        fn kill(&self) {
+            panic!("the system already stopped the kernel");
+        }
+    }
+
+    let killed = Arc::new(AtomicBool::new(false));
+    let mut watch = Watch::start(
+        Box::new(SystemMeter(Arc::clone(&killed))),
+        KernelLimits {
+            memory: Some(256),
+            cell_cpu: None,
+        },
+        std::sync::mpsc::channel().0,
+    )
+    .unwrap();
+    // Freeze the periodic sampler before the system records the termination.
+    watch.stop();
+    assert_eq!(watch.stopped(), None);
+    killed.store(true, Ordering::Release);
+    assert_eq!(
+        watch.stopped(),
+        Some((
+            0,
+            Breach::Memory {
+                limit_bytes: 256,
+                used_bytes: 257
+            }
+        ))
+    );
 }

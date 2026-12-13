@@ -47,6 +47,7 @@ fn turn(consigne: &str) -> Turn {
         review: None,
         request_review: false,
         output_schema: None,
+        limits: Default::default(),
         consigne: consigne.into(),
         attachments: Vec::new(),
         images: Vec::new(),
@@ -455,6 +456,7 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     };
     let mut chosen = turn("On m2");
     chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -485,6 +487,45 @@ fn a_resumed_session_goes_on_with_the_model_journaled_for_its_engine() {
     bench.close();
 }
 
+#[test]
+fn only_the_model_the_acp_agent_confirms_is_journaled() {
+    let Some(bench) = Bench::start_with(
+        "desk-model-confirmed",
+        "text",
+        &[
+            "FAKE_MODELS=1",
+            "FAKE_HOLD_MODEL=m2",
+            "FAKE_RESOLVE_MODEL=m2:m1",
+        ],
+    ) else {
+        return;
+    };
+    let mut chosen = turn("With a renamed model");
+    chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
+        model: Some("m2".into()),
+        effort: Some("high".into()),
+        fast: Some("fast".into()),
+    });
+    bench.host.send(bench.task, chosen).unwrap();
+    wait_for("the agent to receive the change", || {
+        std::fs::read_to_string(bench.log()).is_ok_and(|log| {
+            log.lines().any(|line| {
+                line.contains("session/set_config_option") && line.contains("\"value\": \"m2\"")
+            })
+        })
+    });
+    assert_eq!(bench.count("task.model_selected"), 0);
+    std::fs::write(bench.log().with_extension("log.model-release"), "").unwrap();
+    assert_eq!(bench.idle(), None);
+    assert_eq!(bench.count("task.model_selected"), 1);
+    assert_eq!(
+        bench.event("task.model_selected").payload,
+        serde_json::json!({"engine": "scripted", "model": "m1", "effort": null, "fast": null})
+    );
+    bench.close();
+}
+
 /// A session reopened on a model its ACP agent took at `set_model` and refused when the
 /// turn starts: that turn fails once, saying to choose another model, its message never
 /// sent again; the next message without a model runs on the agent's defaults.
@@ -495,6 +536,7 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     };
     let mut chosen = turn("On m2");
     chosen.model = Some(orcharness_kernel_core::engine::ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -525,7 +567,8 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     );
     let notice = bench.event("engine.scripted.model_not_restored").payload;
     assert_eq!(notice["model"], "m2");
-    assert_eq!(notice["effort"], "high");
+    // ACP confirmed the model only. The original picker effort was never applied.
+    assert!(notice["effort"].is_null());
     assert_eq!(
         notice["kept"],
         serde_json::json!({"model": null, "effort": null, "fast": null})
@@ -549,6 +592,17 @@ fn a_journaled_model_refused_when_the_turn_starts_fails_it_then_the_defaults_run
     let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
     // Hello, On m2, Once more (failed), Afterwards.
     assert_eq!((count("turn.started"), count("turn.failed")), (4, 1));
+    let failed = events
+        .iter()
+        .find(|event| event.kind == "turn.failed")
+        .unwrap();
+    assert!(
+        failed.payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("Choose another one"),
+        "{failed:?}"
+    );
     bench.close();
 }
 
@@ -562,6 +616,7 @@ fn a_recovered_message_runs_on_the_journaled_model_before_the_resume_names_anoth
     };
     let m = |model: &str| {
         Some(orcharness_kernel_core::engine::ModelChoice {
+            model_context: Default::default(),
             model: Some(model.into()),
             effort: None,
             fast: None,
@@ -696,6 +751,7 @@ fn a_model_the_engine_refuses_never_blocks_the_next_message() {
     let (harness, repo) = picky_harness(dir.path());
     let mut task = harness.create_task(&repo, "picky", "HEAD").unwrap();
     let choice = |model: &str| ModelChoice {
+        model_context: Default::default(),
         model: Some(model.into()),
         effort: Some("high".into()),
         fast: None,
@@ -796,6 +852,7 @@ fn claude_refusing_the_journaled_effort_after_its_model_keeps_neither() {
     let mut models = super::Models {
         id: "claude",
         session: Some(ModelChoice {
+            model_context: Default::default(),
             model: Some("claude-opus-5-5".into()),
             effort: Some("max".into()),
             fast: None,
@@ -894,6 +951,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
         .unwrap();
     let (images, set) = (Arc::default(), Arc::default());
     let m2 = ModelChoice {
+        model_context: Default::default(),
         model: Some("m2".into()),
         effort: Some("high".into()),
         fast: None,
@@ -915,6 +973,7 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
         })),
         ended: None,
         renew: false,
+        prepared_resume_mode: None,
         budget: Default::default(),
         models: super::Models {
             id: "scripted",
@@ -941,6 +1000,22 @@ fn a_turn_with_images_whose_model_is_refused_releases_them_and_resets_the_choice
     assert_eq!(*images.lock().unwrap(), [1, 0]);
     assert_eq!(set.lock().unwrap().last(), Some(&ModelChoice::default()));
     assert_eq!(live.models.session, None);
+
+    // The failed start left model_refused set. The next attempt stops before the
+    // engine can reset that flag, after a new choice has been made.
+    let m1 = ModelChoice {
+        model: Some("m1".into()),
+        ..ModelChoice::default()
+    };
+    let mut next = turn("Do not start");
+    next.model = Some(m1.clone());
+    task.turn_control().stop("stopped by the operator");
+    let error = live
+        .run_turn(&harness, &mut task, next, None, false)
+        .unwrap_err();
+    assert!(error.contains("stopped by the operator"), "{error}");
+    assert_eq!(live.models.session, Some(m1.clone()), "{error}");
+    assert_eq!(set.lock().unwrap().last(), Some(&m1));
     harness.close_task(task).unwrap();
 }
 
@@ -1006,5 +1081,108 @@ fn a_session_loaded_again_knows_the_runtime_context_before_it_starts() {
         &mut engine
     ));
     assert_eq!(*calls.lock().unwrap(), ["runtime", "restore"]);
+    harness.close_task(task).unwrap();
+}
+
+#[test]
+fn a_claude_model_change_previews_the_cached_prefix_before_the_engine_changes() {
+    use orcharness_kernel_core::engine::{
+        Engine, EngineError, EngineStep, ModelChoice, ToolResult,
+    };
+    use orcharness_kernel_core::Harness;
+    use serde_json::json;
+
+    struct Inspect<'a> {
+        harness: &'a Harness,
+        task: &'a str,
+    }
+
+    impl Engine for Inspect<'_> {
+        fn name(&self) -> &str {
+            "Claude fixture"
+        }
+
+        fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+            let notices: Vec<_> = self
+                .harness
+                .journal()
+                .task_events(self.task)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.kind == "cache.model_change")
+                .collect();
+            if choice.model.as_deref() == Some("m2") {
+                assert_eq!(notices.len(), 1);
+                assert_eq!(
+                    notices[0].payload,
+                    json!({"engine":"claude","fromModel":"m1","toModel":"m2","estimatedUncachedTokens":3100})
+                );
+            } else {
+                assert!(notices.is_empty());
+            }
+            Ok(())
+        }
+
+        fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+            Ok(())
+        }
+
+        fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            Ok(EngineStep::Done)
+        }
+    }
+
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_python::find_python().is_none()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, repo) = picky_harness(dir.path());
+    let mut task = harness.create_task(&repo, "model-preview", "HEAD").unwrap();
+    let id = task.id.clone();
+    let mut engine = Inspect {
+        harness: &harness,
+        task: &id,
+    };
+    let mut models = super::Models {
+        id: "claude",
+        session: None,
+        applied: None,
+    };
+    let choice = |model: &str| {
+        Some(ModelChoice {
+            model: Some(model.into()),
+            ..Default::default()
+        })
+    };
+    models
+        .choose(&harness, &mut task, &mut engine, choice("m1"))
+        .unwrap();
+
+    for (parent, cached, written) in [(None, 2300, 800), (Some("aux"), 4000, 2000)] {
+        harness
+            .record_engine_fact(
+                &id,
+                "claude",
+                "request",
+                json!({
+                    "parent": parent, "model": "m1", "inputTokens": 9000,
+                    "cachedInputTokens": cached, "cacheWriteTokens": written,
+                }),
+            )
+            .unwrap();
+    }
+    let mut same_model = choice("m1").unwrap();
+    same_model.effort = Some("high".into());
+    models
+        .choose(&harness, &mut task, &mut engine, Some(same_model))
+        .unwrap();
+    models
+        .choose(&harness, &mut task, &mut engine, choice("m2"))
+        .unwrap();
+    models
+        .choose(&harness, &mut task, &mut engine, choice("m2"))
+        .unwrap();
     harness.close_task(task).unwrap();
 }

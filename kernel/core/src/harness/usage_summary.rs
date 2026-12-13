@@ -51,13 +51,19 @@ pub enum CostSplit {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Counts {
+    /// Uncached prompt tokens reported in this slot.
     pub input: u64,
+    /// Prompt tokens read from a provider cache.
     pub cache_read: u64,
+    /// Prompt tokens written using the provider's short cache duration.
     pub cache_write: u64,
+    /// Prompt tokens written using its long or unspecified cache duration.
     pub cache_write_long: u64,
+    /// Output tokens recorded for this slot, including applicable reasoning tokens.
     pub output: u64,
     /// API-equivalent cost; `None`: these tokens have no price.
     pub cost_usd: Option<f64>,
+    /// Whether each model's cost was measured separately or allocated proportionally.
     pub cost_split: CostSplit,
     /// The reports counted in it.
     pub reports: u32,
@@ -88,8 +94,11 @@ impl Counts {
 pub struct EngineBucket {
     /// Start of the slot, a multiple of [`SLOT_MS`].
     pub slot_start_ms: i64,
+    /// Engine registry ID for this slot, when recorded.
     pub engine: Option<String>,
+    /// Model name for this slot, when recorded.
     pub model: Option<String>,
+    /// Token counts and cost accumulated for the engine and model in this slot.
     #[serde(flatten)]
     pub counts: Counts,
 }
@@ -98,9 +107,13 @@ pub struct EngineBucket {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderBucket {
+    /// UTC slot start as Unix milliseconds, aligned to the slot duration.
     pub slot_start_ms: i64,
+    /// Provider identifier derived from the usage, when known.
     pub provider: Option<String>,
+    /// Model named by the usage reports, when known.
     pub model: Option<String>,
+    /// Token counts and cost accumulated for the provider and model in this slot.
     #[serde(flatten)]
     pub counts: Counts,
 }
@@ -108,13 +121,18 @@ pub struct ProviderBucket {
 /// Distinct tasks that used a provider in the period, deleted ones included.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProviderTasks {
+    /// Provider identifier, absent when it could not be determined.
     pub provider: Option<String>,
+    /// Number of distinct tasks that contributed usage for the provider.
     pub tasks: u32,
 }
 
+/// Usage grouped into time slots and distinct task counts per provider.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Summary {
+    /// Provider and model totals for each usage slot.
     pub buckets: Vec<ProviderBucket>,
+    /// Distinct task counts by provider.
     pub providers: Vec<ProviderTasks>,
 }
 

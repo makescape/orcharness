@@ -25,6 +25,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// Importance assigned to a finding during journal replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -32,33 +33,51 @@ pub enum Severity {
     Error,
     /// Worth a look: provider refusal, model change, kernel restart…
     Warning,
+    /// An observation that needs neither a warning nor a failure.
     Info,
 }
 
+/// One observation from replaying a task's journal.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Finding {
+    /// Importance of the observation to the caller.
     pub severity: Severity,
     /// Stable identifier of the rule, e.g. `turn.unfinished`.
     pub code: &'static str,
+    /// Task whose events led to the observation.
     pub task_id: String,
+    /// Turn involved, when the finding relates to one turn.
     pub turn: Option<u32>,
+    /// Sequence of the relevant event, if the rule can identify it.
     pub seq: Option<i64>,
+    /// Human-readable description of the observation.
     pub message: String,
 }
 
+/// Task-level facts accumulated while replaying the recorded events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSummary {
+    /// Journal identifier of the task.
     pub task_id: String,
+    /// Named engine from the task or turn metadata, when available.
     pub engine: Option<String>,
+    /// Timestamp of the first observed event, in Unix milliseconds.
     pub first_ms: i64,
+    /// Timestamp of the latest observed event, in Unix milliseconds.
     pub last_ms: i64,
+    /// Number of turns opened in the selected record stream.
     pub turns: u32,
+    /// Number of turns whose replay recorded a failure.
     pub turns_failed: u32,
+    /// Number of observed tool executions.
     pub tools_executed: u32,
+    /// Number of tool requests the permission policy refused.
     pub tools_denied: u32,
+    /// Number of recorded permission cards.
     pub cards: u32,
+    /// Number of kernel starts that lost the previous state.
     pub kernel_restarts: u32,
     /// ChatGPT: tokens reported by Codex, summed over threads.
     pub tokens: Option<u64>,
@@ -67,19 +86,25 @@ pub struct TaskSummary {
     pub cached_tokens: Option<u64>,
     /// Claude: cost reported by Claude Code (list price, not what a subscription pays).
     pub cost_usd: Option<f64>,
+    /// Flag values recorded for the task, when available.
     pub flags: Option<Value>,
     /// Version of orcharness that created the task; `None` for a journal older than 0.1.0.
     pub orcharness_version: Option<String>,
+    /// Whether the selected events leave the task marked closed.
     pub closed: bool,
 }
 
+/// Journal replay summaries and observations for the selected tasks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Report {
+    /// One summary for each task represented in replay.
     pub tasks: Vec<TaskSummary>,
+    /// Findings emitted by the replay rules.
     pub findings: Vec<Finding>,
 }
 
 impl Report {
+    /// Counts findings at the specified severity.
     pub fn count(&self, severity: Severity) -> usize {
         self.findings
             .iter()

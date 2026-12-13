@@ -123,6 +123,7 @@ pub fn withhold(command: &mut Command) -> Vec<String> {
 pub struct SecretValue(String);
 
 impl SecretValue {
+    /// Takes ownership of a secret string for masking and removal when dropped.
     pub fn new(value: String) -> Self {
         Self(value)
     }
@@ -161,14 +162,17 @@ impl std::fmt::Debug for SecretEnv {
 }
 
 impl SecretEnv {
+    /// Takes ownership of the secret variable assignments for an engine launch.
     pub fn new(vars: Vec<(String, SecretValue)>) -> Self {
         Self(vars)
     }
 
+    /// Whether the environment contributes no secret assignments.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Returns the variable names without exposing the assigned values.
     pub fn names(&self) -> Vec<&str> {
         self.0.iter().map(|(name, _)| name.as_str()).collect()
     }

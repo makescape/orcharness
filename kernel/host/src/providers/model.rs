@@ -16,6 +16,7 @@ pub const BORROWED_SUFFIX: &str = "cli";
 pub struct InstanceId(String);
 
 impl InstanceId {
+    /// Accepts lowercase ASCII identifiers beginning with a letter, limited to 40 bytes.
     pub fn parse(value: &str) -> Result<Self, String> {
         let valid = !value.is_empty()
             && value.len() <= MAX_ID
@@ -46,6 +47,7 @@ impl InstanceId {
         Self::of(driver, BORROWED_SUFFIX)
     }
 
+    /// Borrows the stable identifier used in journals and paths.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -108,10 +110,13 @@ pub use orcharness_rpc::providers::{AuthMethod, Endpoint};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvVar {
+    /// Variable name the driver permits an instance to set.
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Literal value, when the setting is public.
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Machine vault reference for a credential value.
     pub secret: Option<String>,
 }
 
@@ -119,16 +124,23 @@ pub struct EnvVar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Instance {
+    /// Registry ID of the driver that runs this instance.
     pub driver: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional display name chosen by the user.
     pub label: Option<String>,
+    /// How the instance locates its own data or shares a driver account.
     pub home: Home,
+    /// Authentication method this instance is configured to use.
     pub auth: AuthMethod,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Allowed environment settings supplied to the driver's launch.
     pub environment: Vec<EnvVar>,
     #[serde(default = "enabled")]
+    /// Whether the instance may start a new session.
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Creation time in Unix milliseconds, absent for older entries.
     pub created_at_ms: Option<i64>,
     /// The account id it had before instances (`claude-accounts/<id>`), by which old
     /// journals and sessions name it.
@@ -163,16 +175,23 @@ pub use orcharness_rpc::providers::Availability;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceView {
+    /// Instance identifier used in requests and journals.
     pub id: InstanceId,
+    /// Registry driver for this instance.
     pub driver: String,
     /// `None`: the window names it (its driver's provider, "CLI account").
     pub label: Option<String>,
+    /// Authentication method shown in the connection controls.
     pub auth: AuthMethod,
+    /// Whether it reuses the official CLI login on this machine.
     pub borrowed: bool,
     /// The default instance of its driver: it cannot be removed, only renamed or disabled.
     pub default: bool,
+    /// Whether the instance can be selected and, if unavailable, why.
     pub availability: Availability,
+    /// Creation time in Unix milliseconds when recorded.
     pub created_at_ms: Option<i64>,
+    /// Account name used by older sessions, when this instance supersedes one.
     pub legacy_account: Option<String>,
     /// Signed in to the same account as this earlier instance of its driver (the
     /// borrowed login first): the window hides it wherever it is chosen. Absent otherwise.

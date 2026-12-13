@@ -19,9 +19,21 @@ pub(in crate::harness) struct Frontmatter {
 const NAME_LIMIT: usize = 64;
 const DESCRIPTION_LIMIT: usize = 1024;
 
-/// The front matter of `text`, checked against the specification; why not, in French,
-/// for the user. `folder`: the name of the skill's folder, which `name` must match.
+/// The strict header required by a bound orchestration package.
 pub(in crate::harness) fn parse(text: &str, folder: &str) -> Result<Frontmatter, String> {
+    let (front, warnings) = parse_with_warnings(text, folder)?;
+    match warnings.into_iter().next() {
+        Some(warning) => Err(warning),
+        None => Ok(front),
+    }
+}
+
+/// Read a user or project skill. A valid name stays usable when it differs from
+/// the folder, and a long description is cut for display.
+pub(super) fn parse_with_warnings(
+    text: &str,
+    folder: &str,
+) -> Result<(Frontmatter, Vec<String>), String> {
     let (fields, _) = split(text)?;
     let field = |key: &str| {
         fields
@@ -31,19 +43,29 @@ pub(in crate::harness) fn parse(text: &str, folder: &str) -> Result<Frontmatter,
             .filter(|v| !v.is_empty())
     };
     let name = field("name").ok_or("name is missing from the header")?;
-    let description = field("description").ok_or("description is missing from the header")?;
-    check_name(&name, folder)?;
-    if description.chars().count() > DESCRIPTION_LIMIT {
-        return Err(format!(
+    let mut description = field("description").ok_or("description is missing from the header")?;
+    check_name_format(&name)?;
+    let mut warnings = Vec::new();
+    if name != folder {
+        warnings.push(format!(
+            "name \"{name}\" differs from its folder \"{folder}\""
+        ));
+    }
+    if let Some((end, _)) = description.char_indices().nth(DESCRIPTION_LIMIT) {
+        description.truncate(end);
+        warnings.push(format!(
             "description longer than {DESCRIPTION_LIMIT} characters"
         ));
     }
     let disable_model_invocation = field("disable-model-invocation").as_deref() == Some("true");
-    Ok(Frontmatter {
-        name,
-        description,
-        disable_model_invocation,
-    })
+    Ok((
+        Frontmatter {
+            name,
+            description,
+            disable_model_invocation,
+        },
+        warnings,
+    ))
 }
 
 /// The top-level keys of the front matter of `text` with their values, then the text
@@ -70,18 +92,6 @@ pub(in crate::harness) fn split(text: &str) -> Result<(Vec<(String, String)>, St
     }
     let body = lines.collect::<Vec<_>>().join("\n");
     Ok((fields(&header)?, body))
-}
-
-/// `name`: 1 to 64 of `a-z`, `0-9` and `-`, neither first nor last nor doubled, the
-/// name of its folder.
-fn check_name(name: &str, folder: &str) -> Result<(), String> {
-    check_name_format(name)?;
-    if name != folder {
-        return Err(format!(
-            "name \"{name}\" differs from its folder \"{folder}\""
-        ));
-    }
-    Ok(())
 }
 
 /// `name`: 1 to 64 of `a-z`, `0-9` and `-`, neither first nor last nor doubled.

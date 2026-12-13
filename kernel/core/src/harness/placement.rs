@@ -24,10 +24,13 @@ const WORKTREES: &str = "worktrees";
 const MAX_FOLDER_FILES: usize = 20_000;
 const MAX_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Whether a task writes in its own checkout or works in a supplied folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Placement {
+    /// Task files live in a separate Git worktree.
     Worktree,
+    /// Task files are read and written in the selected folder.
     Folder,
 }
 
@@ -54,8 +57,11 @@ pub enum FolderReason {
 /// folder is not given a worktree, none for one that is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FolderInfo {
+    /// Placement selected for a new session in this location.
     pub kind: Placement,
+    /// Current project branch, if it can be identified.
     pub branch: Option<String>,
+    /// Reason a worktree is not offered for this folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<FolderReason>,
 }
@@ -122,6 +128,7 @@ pub fn confirmed(data_dir: &Path, folder: &Path, expected: Placement) -> Result<
     }
 }
 
+/// Classifies where a new task would run for the supplied project path.
 pub fn placement(data_dir: &Path, folder: &Path) -> Result<Placement, String> {
     placement_and_reason(data_dir, folder).map(|(placement, _)| placement)
 }
@@ -251,6 +258,83 @@ mod tests {
         assert_eq!(place(), Placement::Folder);
         commit(folder.path());
         assert_eq!(place(), Placement::Worktree);
+    }
+
+    #[test]
+    fn a_committed_project_defaults_to_a_detached_worktree_and_accepts_explicit_folder() {
+        use crate::engine::ScriptedEngine;
+        use crate::harness::{Harness, HarnessConfig, NullSink};
+        use crate::permissions::{Decision, StaticApprover};
+        use std::sync::Arc;
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let project = orcharness_kernel_platform::canonicalize(project.path()).unwrap();
+        run(&project, &["init", "-q", "-b", "trunk"]);
+        fs::write(project.join("edit.txt"), "base\n").unwrap();
+        run(&project, &["add", "edit.txt"]);
+        commit(&project);
+        let data = tempfile::tempdir().unwrap();
+        let harness = Harness::open(
+            HarnessConfig::new(data.path()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert_eq!(
+            placement(data.path(), &project).unwrap(),
+            Placement::Worktree
+        );
+        let detached = harness
+            .create_task(&project, "default-place", "HEAD")
+            .unwrap();
+        assert_ne!(detached.worktree.path, project);
+        assert_eq!(current_branch(&detached.worktree.path).unwrap(), None);
+        harness.close_task(detached).unwrap();
+        let paths = [
+            ".git/HEAD",
+            ".git/index",
+            ".git/config",
+            ".git/refs/heads/trunk",
+        ];
+        let before = paths.map(|path| fs::read(project.join(path)).unwrap());
+
+        assert_eq!(
+            confirmed(data.path(), &project, Placement::Folder).unwrap(),
+            Placement::Folder
+        );
+        let mut task = harness
+            .create_task_in_folder(&project, "explicit-folder")
+            .unwrap();
+        assert_eq!(task.worktree.path, project);
+        fs::write(project.join("edit.txt"), "changed in place\n").unwrap();
+        harness
+            .run_turn(
+                &mut task,
+                "Make the folder change",
+                &mut ScriptedEngine::from_cells::<&str>(&[]),
+            )
+            .unwrap();
+        let checkpoint = task
+            .worktree
+            .commit_of(&task.worktree.checkpoint_ref)
+            .unwrap();
+        assert_eq!(
+            task.worktree
+                .diff(&task.worktree.base, &checkpoint)
+                .unwrap()[0]
+                .path,
+            "edit.txt"
+        );
+        harness.close_task(task).unwrap();
+        assert_eq!(
+            before,
+            paths.map(|path| fs::read(project.join(path)).unwrap())
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 // All triggers for one coordinator must replay and admit against the same state.
 static PLAN_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
 
-pub(super) fn coordinator_lock(id: &str) -> Arc<Mutex<()>> {
+pub(in crate::harness) fn coordinator_lock(id: &str) -> Arc<Mutex<()>> {
     let mut locks = PLAN_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -31,9 +31,28 @@ pub(super) fn coordinator_lock(id: &str) -> Arc<Mutex<()>> {
 }
 
 /// Serialize different hosts using the same data directory across replay and admission.
-pub(super) fn coordinator_file_lock(
+pub(in crate::harness) fn coordinator_file_lock(
     data: &std::path::Path,
     id: &str,
+) -> Result<std::fs::File, String> {
+    plan_file_lock(data, id, std::time::Duration::from_secs(5))
+}
+
+pub(in crate::harness) fn coordinator_turn_file_lock(
+    data: &std::path::Path,
+    id: &str,
+) -> Result<std::fs::File, String> {
+    plan_file_lock(
+        data,
+        &format!("mission-turn:{id}"),
+        std::time::Duration::ZERO,
+    )
+}
+
+fn plan_file_lock(
+    data: &std::path::Path,
+    id: &str,
+    wait: std::time::Duration,
 ) -> Result<std::fs::File, String> {
     let directory = data.join("plan-locks");
     if std::fs::symlink_metadata(&directory).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -75,7 +94,7 @@ pub(super) fn coordinator_file_lock(
     // Another host, or a child between fork and exec, can briefly retain the
     // lock even after this process released its local mutex. Retry only a
     // bounded interval; a stuck host remains an explicit, recoverable hold.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => break,
@@ -113,6 +132,7 @@ fn only_retired_open(plans: &[ReplayedPlan]) -> bool {
 }
 
 impl Harness {
+    /// Reports whether the coordinator's journal currently pauses new plan launches.
     pub fn plan_is_paused(&self, task_id: &str) -> Result<bool, HarnessError> {
         Ok(plan_paused(&self.events_of(task_id)?))
     }
@@ -196,6 +216,9 @@ impl Harness {
         tool_id: &str,
         input: &Value,
     ) -> Result<(String, Vec<TaintSource>), Refusal> {
+        if self.missions_enabled() {
+            return self.propose_mission(task, turn, tool_id, input);
+        }
         let id = {
             let lock = coordinator_lock(&task.id);
             let _coordinator = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

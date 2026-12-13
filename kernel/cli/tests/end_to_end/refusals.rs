@@ -17,6 +17,9 @@ struct Refusing {
     prompts: Vec<String>,
     /// Also flags each refused request as continuable, as Claude Code's overload is.
     continuable: bool,
+    progress_after_refusal: bool,
+    progress_due: bool,
+    first_refusal: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Refusing {
@@ -26,6 +29,9 @@ impl Refusing {
             current: None,
             prompts: Vec::new(),
             continuable: false,
+            progress_after_refusal: false,
+            progress_due: false,
+            first_refusal: None,
         }
     }
 }
@@ -36,14 +42,22 @@ impl Engine for Refusing {
     }
     fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
         self.prompts.push(prompt.into());
-        self.current = None;
+        self.progress_due = self.current.take().is_some() && self.progress_after_refusal;
         Ok(())
     }
     fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+        if std::mem::take(&mut self.progress_due) {
+            return Ok(EngineStep::Say {
+                text: "Recovered".into(),
+            });
+        }
         if self.current.is_none() {
             if let Some(refusal) = self.refusals.pop_front() {
                 let text = format!("refusé : {}", refusal.kind());
                 self.current = Some(refusal);
+                if let Some(sent) = self.first_refusal.take() {
+                    sent.send(()).unwrap();
+                }
                 return Err(EngineError(text));
             }
         }
@@ -160,6 +174,32 @@ fn temporary_limits_are_retried_a_bounded_number_of_times() {
 }
 
 #[test]
+fn temporary_limits_after_progress_get_a_fresh_continuation_budget() {
+    let dir = tempdir();
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::default(),
+    );
+    let mut task = h
+        .create_task(&repo(dir.path()), "rate-separated", "HEAD")
+        .unwrap();
+    let limited = Refusal::RateLimited {
+        retry_after_ms: Some(1),
+    };
+    let mut engine = Refusing::new(vec![limited; 5]);
+    engine.progress_after_refusal = true;
+    h.run_turn(&mut task, "Proceed", &mut engine).unwrap();
+    let all = events(&h, "rate-separated");
+    let tries: Vec<_> = all
+        .iter()
+        .filter(|e| e.kind == "runtime.turn_continued")
+        .map(|e| e.payload["attempt"].clone())
+        .collect();
+    assert_eq!(tries, vec![serde_json::json!(1); 5]);
+    assert!(all.iter().any(|e| e.kind == "turn.finished"));
+}
+#[test]
 fn a_used_up_quota_or_a_spending_limit_ends_the_turn_at_once_with_its_kind() {
     for (id, refusal) in [
         (
@@ -209,18 +249,32 @@ fn a_stop_during_the_wait_ends_it_without_another_request() {
     let mut engine = Refusing::new(vec![Refusal::RateLimited {
         retry_after_ms: Some(60_000),
     }]);
+    // Under load, preparing the first checkpoint can take longer than a fixed delay.
+    let (sent, refused) = std::sync::mpsc::channel();
+    engine.first_refusal = Some(sent);
     let stopper = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(200));
+        refused
+            .recv()
+            .expect("the engine refused the first request");
+        let started = Instant::now();
         control.stop("stopped by the user");
+        started
     });
-    let started = Instant::now();
-    let _ = h.run_turn(&mut task, "Travaille", &mut engine);
-    stopper.join().unwrap();
+    let ran = h.run_turn(&mut task, "Travaille", &mut engine);
+    drop(engine.first_refusal.take());
+    let started = stopper.join().unwrap();
+    assert!(
+        matches!(&ran, Err(orcharness_kernel::HarnessError::Stopped(reason)) if reason == "stopped by the user"),
+        "{ran:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "the wait ended at the stop"
     );
     assert_eq!(engine.prompts.len(), 1, "no request after the stop");
+    assert!(!events(&h, "rate-3")
+        .iter()
+        .any(|event| event.kind == "runtime.turn_continued"));
 }
 
 /// Refused by the model and then by its fallback, `refusals` times in a row: such a refusal

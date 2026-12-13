@@ -9,8 +9,23 @@ use crate::runs::{harness, stamp, warn_transcripts};
 use crate::term::{paint, BOLD, DIM};
 use orcharness_kernel::harness::{Forked, PublishRequest, PullRequest};
 
+fn lock_for_mutation(options: &Options) -> Result<std::fs::File, String> {
+    let data = options.data_dir();
+    orcharness_kernel_platform::private_dir(&data).map_err(|error| error.to_string())?;
+    let lock = orcharness_kernel_host::daemon::local::lock(&data);
+    orcharness_kernel_host::daemon::instance::try_hold(&lock)
+        .map_err(|error| format!("{}: {error}", lock.display()))?
+        .ok_or_else(|| {
+            format!(
+                "The orcharness daemon or another harness holds {}. Run this operation through the daemon or close the other harness first.",
+                data.display()
+            )
+        })
+}
+
 pub fn delete(options: &Options, task: &str) -> Result<(), String> {
     orcharness_kernel_git::validate_task_id(task).map_err(|e| e.to_string())?;
+    let _instance = lock_for_mutation(options)?;
     let harness = harness(options)?;
     let events = harness
         .journal()
@@ -34,6 +49,7 @@ pub fn delete(options: &Options, task: &str) -> Result<(), String> {
 }
 
 pub fn restore(options: &Options, task: &str, checkpoint: &str) -> Result<(), String> {
+    let _instance = lock_for_mutation(options)?;
     require_sandbox()?;
     let harness = harness(options)?;
     let restored = harness
@@ -63,6 +79,7 @@ pub fn restore(options: &Options, task: &str, checkpoint: &str) -> Result<(), St
 }
 
 pub fn rebase(options: &Options, task: &str) -> Result<(), String> {
+    let _instance = lock_for_mutation(options)?;
     require_sandbox()?;
     let harness = harness(options)?;
     let rebased = harness
@@ -105,6 +122,7 @@ pub fn rebase(options: &Options, task: &str) -> Result<(), String> {
 }
 
 pub fn fork(options: &Options, source: &str, checkpoint: &str) -> Result<(), String> {
+    let _instance = lock_for_mutation(options)?;
     require_sandbox()?;
     let harness = harness(options)?;
     let id = format!("fork-{}", stamp());
@@ -122,6 +140,7 @@ pub fn fork(options: &Options, source: &str, checkpoint: &str) -> Result<(), Str
 /// `--allow-tainted` says the diff was read; a secret file or a known secret
 /// value in the change is refused whatever is passed.
 pub fn publish(options: &Options, task: &str) -> Result<(), String> {
+    let _instance = lock_for_mutation(options)?;
     let harness = harness(options)?;
     if options.allow_tainted {
         println!(

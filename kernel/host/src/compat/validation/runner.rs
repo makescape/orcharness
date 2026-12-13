@@ -3,6 +3,7 @@ use crate::engines::EngineChoice;
 use std::path::Path;
 
 #[cfg(unix)]
+/// Runs the selected engine's offline contract against a candidate executable.
 pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};

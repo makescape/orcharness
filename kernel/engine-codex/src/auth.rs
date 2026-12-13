@@ -6,30 +6,36 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Default time allowed for a user to complete the ChatGPT sign-in flow.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// On Linux app-server signs in under the engine profile, which listens on no port: the
-/// browser could never hand the login back on localhost, so ChatGPT's sign-in there is
-/// by device code (a URL and a code to type), from the CLI as from the window.
+/// The Linux CLI signs in inside a profile with no listening ports. The local
+/// daemon also defaults to device codes until a client requests a browser.
 pub const DEVICE_CODE_ONLY: bool = cfg!(target_os = "linux");
 const SHORT: Duration = Duration::from_secs(30);
 
+/// Authentication metadata returned by the app-server, without tokens.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     /// `chatgpt`, `apiKey`, … ; `None` when signed out.
     pub kind: Option<String>,
+    /// Account address reported by the server, if present.
     pub email: Option<String>,
+    /// Plan type reported by the server, if present.
     pub plan: Option<String>,
+    /// Whether the app-server requires OpenAI authentication, defaulting to true.
     pub requires_openai_auth: bool,
 }
 
 impl Account {
+    /// Whether the current account uses a ChatGPT login.
     pub fn is_chatgpt(&self) -> bool {
         self.kind.as_deref() == Some("chatgpt")
     }
 }
 
+/// Reads the current account without asking Codex to refresh its credential.
 pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
     let result = server.request("account/read", json!({ "refreshToken": false }), SHORT)?;
     let account = result.get("account").filter(|a| !a.is_null());
@@ -54,7 +60,9 @@ pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
 /// the refresh token is single-use and stays with the CLI, its only user.
 #[derive(Clone, PartialEq)]
 pub struct CliLogin {
+    /// Borrowed access token passed to app-server for the session.
     pub access_token: String,
+    /// Codex account identifier that accompanies the borrowed token.
     pub account_id: String,
 }
 
@@ -86,7 +94,13 @@ pub fn read_cli_login(home: &Path) -> Option<CliLogin> {
     if auth.get("auth_mode").and_then(Value::as_str) != Some("chatgpt") {
         return None;
     }
-    let token = |key: &str| auth["tokens"].get(key)?.as_str().map(str::to_owned);
+    let token = |key: &str| {
+        auth["tokens"]
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
     Some(CliLogin {
         access_token: token("access_token")?,
         account_id: token("account_id")?,
@@ -120,12 +134,18 @@ fn jwt_expiry(token: &str) -> Option<i64> {
 }
 
 impl CliLogin {
+    /// UTC expiry, in seconds since the Unix epoch, when the token declares one.
+    pub fn expiry(&self) -> Option<i64> {
+        jwt_expiry(&self.access_token)
+    }
+
     /// An unreadable expiry counts as valid: Codex then asks for a refresh itself.
     pub fn expires_within(&self, margin: Duration) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        jwt_expiry(&self.access_token).is_some_and(|exp| exp <= now + margin.as_secs() as i64)
+        self.expiry()
+            .is_some_and(|exp| exp <= now + margin.as_secs() as i64)
     }
 
     /// Answer to `account/chatgptAuthTokens/refresh`.
@@ -144,8 +164,21 @@ impl CliLogin {
 pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), ClientError> {
     let mut params = login.refreshed();
     params["type"] = json!("chatgptAuthTokens");
-    server.request("account/login/start", params, SHORT)?;
-    server.borrowed_login = true;
+    server
+        .request("account/login/start", params, SHORT)
+        .map_err(|error| match error {
+            ClientError::Rpc {
+                method,
+                code,
+                message,
+            } => ClientError::Rpc {
+                method,
+                code,
+                message: message.replace(&login.access_token, "[redacted]"),
+            },
+            other => other,
+        })?;
+    server.borrowed_login = Some(login.clone());
     Ok(())
 }
 
@@ -153,21 +186,35 @@ pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginPrompt {
     /// Open this URL; Codex listens on localhost for the OAuth callback.
-    Browser { url: String },
+    Browser {
+        /// Authorization URL to open on the machine running app-server.
+        url: String,
+    },
     /// Open `url` on any device and enter `code`.
-    DeviceCode { url: String, code: String },
+    DeviceCode {
+        /// Verification URL where the user enters the code.
+        url: String,
+        /// Device code to enter on the verification page.
+        code: String,
+    },
 }
 
+/// Sign-in failed before an authenticated account could be returned.
 #[derive(Debug, thiserror::Error)]
 pub enum LoginError {
+    /// The app-server exchange could not be completed.
     #[error(transparent)]
     Client(#[from] ClientError),
+    /// The app-server response did not contain the expected sign-in details.
     #[error("unexpected login answer: {0}")]
     Unexpected(String),
+    /// The server reported that sign-in could not finish.
     #[error("ChatGPT sign-in refused or interrupted: {0}")]
     Failed(String),
+    /// The user did not complete sign-in within the stated number of minutes.
     #[error("sign-in not finished after {0} min: cancelled")]
     TimedOut(u64),
+    /// Sign-in was cancelled by the caller.
     #[error("ChatGPT sign-in cancelled")]
     Cancelled,
 }
@@ -206,19 +253,36 @@ pub fn login_cancellable(
     } else {
         "chatgpt"
     };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(LoginError::Cancelled);
+    }
     let started = server.request("account/login/start", json!({ "type": kind }), SHORT)?;
-    let field = |key: &str| started.get(key).and_then(Value::as_str).map(str::to_owned);
-    let login_id = field("loginId").ok_or_else(|| LoginError::Unexpected(started.to_string()))?;
+    // Neither the callback state nor the one-time code belongs in an error or trace.
+    let field = |key: &str| {
+        started
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    let login_id =
+        field("loginId").ok_or_else(|| LoginError::Unexpected("missing login id".into()))?;
     let prompt = match (
         field("authUrl"),
         field("verificationUrl"),
         field("userCode"),
     ) {
-        (Some(url), _, _) if !device_code => LoginPrompt::Browser { url },
-        (_, Some(url), Some(code)) if device_code => LoginPrompt::DeviceCode { url, code },
-        _ => return Err(LoginError::Unexpected(started.to_string())),
+        (Some(url), _, _) if !device_code && url.starts_with("https://") => {
+            LoginPrompt::Browser { url }
+        }
+        (_, Some(url), Some(code)) if device_code && url.starts_with("https://") => {
+            LoginPrompt::DeviceCode { url, code }
+        }
+        _ => return Err(LoginError::Unexpected("invalid sign-in prompt".into())),
     };
-    show(&prompt);
+    if !cancelled.load(Ordering::Relaxed) {
+        show(&prompt);
+    }
 
     let deadline = Instant::now() + timeout;
     loop {
@@ -241,18 +305,30 @@ pub fn login_cancellable(
                 if method == "account/login/completed" =>
             {
                 let id = params.get("loginId").and_then(Value::as_str);
-                if id.is_some_and(|id| id != login_id) {
+                if id != Some(login_id.as_str()) {
                     continue;
                 }
                 if params.get("success").and_then(Value::as_bool) == Some(true) {
                     authorized();
-                    return Ok(account(server)?);
+                    let signed_in = account(server)?;
+                    if !signed_in.is_chatgpt() {
+                        return Err(LoginError::Failed(
+                            "Codex did not confirm a ChatGPT account".into(),
+                        ));
+                    }
+                    return Ok(signed_in);
                 }
                 let error = params
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown reason");
-                return Err(LoginError::Failed(error.to_owned()));
+                let error = match &prompt {
+                    LoginPrompt::Browser { url } => error.replace(url, "[redacted]"),
+                    LoginPrompt::DeviceCode { url, code } => {
+                        error.replace(url, "[redacted]").replace(code, "[redacted]")
+                    }
+                };
+                return Err(LoginError::Failed(error));
             }
             Some(Message::Request { id, method, .. }) => {
                 server.respond_error(
@@ -266,6 +342,7 @@ pub fn login_cancellable(
     }
 }
 
+/// Signs out the account managed by this app-server.
 pub fn logout(server: &mut AppServer) -> Result<(), ClientError> {
     server.request("account/logout", json!({}), SHORT)?;
     Ok(())

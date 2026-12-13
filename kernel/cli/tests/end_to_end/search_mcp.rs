@@ -226,17 +226,18 @@ fn test_authority() -> (orcharness_kernel::mcp::Tls, Arc<rustls::ServerConfig>) 
         .unwrap()
         .signed_by(&key, &issuer)
         .unwrap();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![leaf.der().clone()],
-        rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-    )
-    .unwrap();
+    // Match the MCP client's TLS provider without requiring AWS-LC for the fixture.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
     let client = orcharness_kernel::mcp::Tls::trusting(vec![root]).unwrap();
     (client, Arc::new(server))
 }
@@ -1125,4 +1126,62 @@ fn a_search_matches_parameters_and_prefixes_and_a_server_search_never_comes_back
     // A server that lists no tool: an empty result, not a ZeroDivisionError.
     assert_eq!(result["nowhere"], json!([]), "{result}");
     harness.close_task(task).unwrap();
+}
+
+#[test]
+fn mcp_search_splits_acronyms_and_unicode_and_ranks_matches_by_field() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let root = repo(dir.path());
+    let tool = |name, description, parameter: &str| {
+        json!({"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": {(parameter): {"type": "string"}}}})
+    };
+    let listings = json!([
+        tool("needle", "unused", "option"),
+        tool("aardvark", "needle", "option"),
+        tool("abacus", "unused", "needle"),
+        tool("network", "unused", "HTTPServer"),
+        tool("state", "unused", "getÉtat"),
+        tool("compiler", "C++ compiler", "option"),
+    ]);
+    let server = fake_mcp_server_listing("fixture", None, listings, Arc::default());
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.mcp_servers = vec![orcharness_kernel::mcp::ServerSpec::parse(&server).unwrap()];
+    let approver = Arc::new(orcharness_kernel::permissions::StaticApprover(
+        Decision::Allow,
+    ));
+    let h = Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut task = h.create_task(&root, "mcp-word-boundaries", "HEAD").unwrap();
+    let mut engine = ScriptedEngine::from_cells(&[r#"
+import json
+def names(query, **options):
+    return [t['name'] for t in tools.search(query, **options)]
+print(json.dumps({
+    'acronym': names('server'), 'unicode': names('état'),
+    'punctuation': names('++'), 'unmatched': names('%%', server='fixture'),
+    'ranking': names('needle'),
+}))
+"#]);
+    h.run_turn(&mut task, "Search", &mut engine).unwrap();
+    let output: String = h
+        .journal()
+        .task_events(&task.id)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "kernel.output")
+        .filter_map(|e| e.payload["text"].as_str())
+        .collect();
+    let result: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        result,
+        json!({
+            "acronym": ["network"], "unicode": ["state"],
+            "punctuation": ["compiler"], "unmatched": [],
+            "ranking": ["needle", "aardvark", "abacus"],
+        })
+    );
+    h.close_task(task).unwrap();
 }

@@ -66,6 +66,7 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         runtime_dir: base.join("runtime"),
         scratch_dir: base.join("scratch"),
         denied_roots: vec![home.clone()],
+        extra_directories: Vec::new(),
         readable_roots: vec![],
         home: None,
         write_denied: vec![],
@@ -138,6 +139,136 @@ fn kernel_keeps_python_state_and_reports_errors_and_output() {
             .as_deref(),
         Some("20")
     );
+}
+
+/// Exercise the host reader with bounded Output frames from a synthetic producer.
+#[cfg(unix)]
+#[test]
+fn the_host_caps_protocol_output_in_the_journal_and_keeps_the_next_cell_intact() {
+    const FIXTURE_CELL: &str = "fixture_state = 41";
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    // Keep the interpreter's install prefix independent of the protected data folder.
+    let launcher = dir.path().join("fixture/bin/python");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    let python = python.to_str().unwrap().replace('\'', "'\\''");
+    // Install the fixture through the test's interpreter configuration. The normal
+    // kernel sender writes the synthetic frames to the protocol pipe, and both
+    // cells still execute with the real interpreter in the task's sandbox.
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$2" != "-B" ]; then
+    exec '{python}' "$@"
+fi
+exec '{python}' -I -B -X utf8 -c '
+import runpy
+import sys
+main = runpy.run_path(sys.argv[1])["main"]
+kernel = main.__globals__
+execute = kernel["_execute"]
+
+def execute_fixture(code, namespace):
+    if code == "{FIXTURE_CELL}":
+        exec_id = kernel["_state"]["exec_id"]
+        for index in range(18):
+            stream = "stdout" if index % 2 == 0 else "stderr"
+            text = ("x" if stream == "stdout" else "y") * (64 * 1024)
+            if index >= 16:
+                text = "outside fixture budget" + text
+            kernel["send"]({{"type": "output", "exec_id": exec_id, "stream": stream,
+                             "text": text}})
+    return execute(code, namespace)
+
+kernel["_execute"] = execute_fixture
+main()
+' "$5"
+"#
+    );
+    crate::executable_fixture::write(&launcher, &script, 0o755);
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.python = Some(launcher);
+    let harness = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness.create_task(&repo, "output-budget", "HEAD").unwrap();
+
+    let large = cell(&harness, &mut task, FIXTURE_CELL);
+    assert_eq!(large["status"], "ok", "{large}");
+    let ordinary = cell(
+        &harness,
+        &mut task,
+        "import sys\nprint(fixture_state + 1)\nprint('ordinary stderr', file=sys.stderr)",
+    );
+    assert_eq!(ordinary["status"], "ok", "{ordinary}");
+
+    let events = harness.journal().task_events(&task.id).unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "kernel.started").count(),
+        1,
+        "reuse the installed kernel after overflowing the host output budget",
+    );
+    let results: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "kernel.result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    // Both scripted turns use "cell-1". An output belongs to a turn as well as a call.
+    assert_ne!(results[0].turn, results[1].turn);
+    let output_for = |result: &orcharness_kernel::journal::Event| -> Vec<(&str, &str)> {
+        events
+            .iter()
+            .filter(|e| {
+                e.kind == "kernel.output"
+                    && e.turn == result.turn
+                    && e.payload["toolId"] == result.payload["toolId"]
+            })
+            .map(|e| {
+                (
+                    e.payload["stream"].as_str().unwrap(),
+                    e.payload["text"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let first = output_for(results[0]);
+    let marker = kernel::HOST_OUTPUT_TRUNCATION;
+    assert!(matches!(first.last(), Some(("stderr", text)) if *text == marker));
+    assert_eq!(first.iter().filter(|(_, text)| *text == marker).count(), 1);
+    let admitted = &first[..first.len() - 1];
+    let bytes: usize = admitted.iter().map(|(_, text)| text.len()).sum();
+    assert_eq!(bytes, 1024 * 1024);
+    assert!(bytes <= kernel::CELL_OUTPUT_LIMIT);
+    assert!(!admitted
+        .iter()
+        .any(|(_, text)| text.contains("outside fixture budget")));
+    for (stream, byte) in [("stdout", b'x'), ("stderr", b'y')] {
+        let chunks: Vec<_> = admitted
+            .iter()
+            .filter(|(name, _)| *name == stream)
+            .collect();
+        assert_eq!(
+            chunks.iter().map(|(_, text)| text.len()).sum::<usize>(),
+            bytes / 2
+        );
+        assert!(chunks
+            .iter()
+            .all(|(_, text)| text.bytes().all(|b| b == byte)));
+    }
+
+    let second = output_for(results[1]);
+    for (stream, expected) in [("stdout", "42\n"), ("stderr", "ordinary stderr\n")] {
+        let actual: String = second
+            .iter()
+            .filter(|(name, _)| *name == stream)
+            .map(|(_, text)| *text)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    harness.close_task(task).unwrap();
 }
 
 /// A command run without capture shows its output and errors in the cell's result, in
@@ -334,7 +465,13 @@ fn a_killed_kernel_says_whether_the_interrupt_was_raised() {
         let killed = outcome.killed.expect("a kill says why");
         assert_eq!(killed.interrupt_raised, raised, "{code}: {killed:?}");
         // Journal only: the model reads the outcome without it.
-        assert!(serde_json::to_value(&killed).unwrap()["stderrTail"].is_string());
+        let saved = serde_json::to_value(&killed).unwrap();
+        let stderr = saved["stderrTail"].as_str().unwrap();
+        assert_eq!(
+            stderr.contains("KeyboardInterrupt raised in cell"),
+            raised,
+            "{code}: {stderr:?}"
+        );
     }
 }
 
@@ -365,6 +502,112 @@ fn a_kernel_crash_is_reported_and_the_restart_budget_is_bounded() {
         assert_eq!(crash.status, Outcome::Crashed);
     }
     panic!("the restart after the third crash must be refused");
+}
+
+#[test]
+fn a_kernel_that_exits_between_cells_is_restarted_with_state_loss() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(10));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap().unwrap();
+    let monitor = kernel.interrupter();
+    let code = "import os, threading, time\nkept = 42\n\
+                def stop_between_cells():\n    while not os.path.exists('stop'):\n        time.sleep(0.01)\n    os._exit(3)\n\
+                threading.Thread(target=stop_between_cells, daemon=True).start()";
+    let first = kernel.exec(code, &mut Recorder::default()).unwrap();
+    assert_eq!(first.status, Outcome::Ok);
+    std::fs::write(env.worktree.join("stop"), "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while monitor.kernel_alive() {
+        assert!(std::time::Instant::now() < deadline, "kernel did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let restarted = kernel.ensure_started().unwrap().expect("a new kernel");
+    assert!(restarted.state_lost);
+    let next = kernel
+        .exec("'kept' in globals()", &mut Recorder::default())
+        .unwrap();
+    assert_eq!(next.status, Outcome::Ok);
+    assert_eq!(next.value.as_deref(), Some("False"));
+}
+
+#[test]
+fn write_file_follows_the_cell_working_directory_but_stays_in_the_worktree() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let root = repo(dir.path());
+    let h = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::default(),
+    );
+    let mut t = h.create_task(&root, "write-cwd", "HEAD").unwrap();
+    std::fs::create_dir(t.worktree.path.join("pkg")).unwrap();
+    std::fs::write(t.worktree.path.join("pkg/a.txt"), "existing\r\n").unwrap();
+    let written = cell(
+        &h,
+        &mut t,
+        "import os\nos.chdir('pkg')\norcharness.write_file('a.txt', 'x\\n')",
+    );
+    assert_eq!(written["status"], "ok", "{written}");
+    assert_eq!(
+        std::fs::read(t.worktree.path.join("pkg/a.txt")).unwrap(),
+        b"x\r\n"
+    );
+    assert!(!t.worktree.path.join("a.txt").exists());
+    let escaped = cell(
+        &h,
+        &mut t,
+        "orcharness.write_file('../../outside.txt', 'must be refused')",
+    );
+    assert_eq!(escaped["status"], "error", "{escaped}");
+    assert!(!t
+        .worktree
+        .path
+        .parent()
+        .unwrap()
+        .join("outside.txt")
+        .exists());
+    h.close_task(t).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_full_access_kernel_has_a_separate_session_and_git_auth_fails_without_a_prompt() {
+    let Some(python) = python() else { return };
+    let mut env = sandbox(python, Duration::from_secs(5));
+    env.config.sandboxed = false;
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let result = kernel.exec(r#"
+import os, subprocess, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class AuthRequired(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(401)
+        self.send_header('WWW-Authenticate', 'Basic realm="fixture"')
+        self.end_headers()
+with HTTPServer(('127.0.0.1', 0), AuthRequired) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        url = f'http://127.0.0.1:{server.server_port}/repo'
+        subprocess.run(['git', 'init', '-q'], env=env, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '--allow-empty', '-qm', 'init'], env=env, check=True)
+        result = subprocess.run(['git', '-c', 'credential.helper=', '-c', 'http.proxy=',
+                                 'push', url, 'HEAD'], env=env, capture_output=True, text=True, timeout=3)
+    finally:
+        server.shutdown()
+assert os.getsid(0) == os.getpid()
+assert os.environ['GIT_TERMINAL_PROMPT'] == '0'
+assert result.returncode != 0 and 'could not read Username' in result.stderr, result.stderr
+True
+"#, &mut Recorder::default()).unwrap();
+    assert_eq!(result.status, Outcome::Ok, "{result:?}");
+    assert_eq!(result.value.as_deref(), Some("True"));
 }
 
 #[test]
@@ -666,6 +909,139 @@ sorted(r.items())"#,
     harness.close_task(task).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn extra_directories_are_scoped_read_only_in_plan_and_bound_across_reopen() {
+    use orcharness_kernel::harness::{placement::Placement, Identity, RulesFor};
+    use std::fs;
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let project = repo(dir.path());
+    let other = repo(&dir.path().join("sibling"));
+    let canonical = orcharness_kernel_platform::canonicalize(&other).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let grants = harness
+        .extra_directories(&project, PermissionMode::Auto, &[alias, other.clone()])
+        .unwrap();
+    assert_eq!(grants.len(), 1);
+    let mut task = harness
+        .create_task_with_directories(
+            &project,
+            "extra",
+            Placement::Worktree,
+            PermissionMode::Auto,
+            Identity::default(),
+            grants,
+        )
+        .unwrap();
+    let events = harness.journal().task_events("extra").unwrap();
+    let created = &events
+        .iter()
+        .find(|e| e.kind == "task.created")
+        .unwrap()
+        .payload;
+    assert_eq!(created["extraDirectories"], json!([canonical]));
+    assert!(task
+        .project_context(RulesFor::Codex)
+        .unwrap()
+        .contains(canonical.to_str().unwrap()));
+    let write = |name: &str| {
+        format!(
+        "try:\n    open({:?}, 'w').write('direct')\n    result = 'written'\nexcept OSError:\n    result = 'denied'\nresult",
+        canonical.join(name).display().to_string()
+    )
+    };
+    let wrote = cell(&harness, &mut task, &write("first"));
+    assert_eq!(wrote["value"], "'written'", "{wrote}");
+    assert_eq!(fs::read_to_string(other.join("first")).unwrap(), "direct");
+    let config = fs::read(other.join(".git/config")).unwrap();
+    assert_eq!(
+        cell(&harness, &mut task, &write(".git/config"))["value"],
+        "'denied'"
+    );
+    assert_eq!(fs::read(other.join(".git/config")).unwrap(), config);
+    assert!(harness.set_mode(&mut task, PermissionMode::Full).is_err());
+    harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+    assert_eq!(
+        cell(&harness, &mut task, &write("in_plan"))["value"],
+        "'denied'"
+    );
+    let read = format!(
+        "open({:?}).read()",
+        canonical.join("first").display().to_string()
+    );
+    assert_eq!(cell(&harness, &mut task, &read)["value"], "'direct'");
+    harness.close_task(task).unwrap();
+    let mut separate = harness.create_task(&project, "no-grant", "HEAD").unwrap();
+    assert_eq!(
+        cell(&harness, &mut separate, &write("other_task"))["value"],
+        "'denied'"
+    );
+    harness.close_task(separate).unwrap();
+    let mut resumed = harness.reopen_task("extra").unwrap().task;
+    assert_eq!(
+        cell(&harness, &mut resumed, &write("still_in_plan"))["value"],
+        "'denied'"
+    );
+    harness
+        .set_mode(&mut resumed, PermissionMode::Auto)
+        .unwrap();
+    assert_eq!(
+        cell(&harness, &mut resumed, &write("again"))["value"],
+        "'written'"
+    );
+    harness.close_task(resumed).unwrap();
+    fs::rename(&other, other.with_file_name("previous")).unwrap();
+    fs::create_dir(&other).unwrap();
+    assert!(harness.reopen_task("extra").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn extra_directories_refuse_data_ancestors_aliases_and_unconfined_access() {
+    use std::fs;
+    let dir = tempdir();
+    let project = repo(dir.path());
+    let harness = harness(
+        dir.path(),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    );
+    let data = dir.path().join("data");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    for path in [
+        data.clone(),
+        data.join("journal.sqlite3"),
+        alias,
+        dir.path().to_owned(),
+        project.clone(),
+        project.join(".git"),
+        PathBuf::from("/"),
+        PathBuf::from("relative"),
+    ] {
+        assert!(
+            harness
+                .extra_directories(&project, PermissionMode::Auto, std::slice::from_ref(&path))
+                .is_err(),
+            "{path:?}"
+        );
+    }
+    let sibling = dir.path().join("sibling");
+    fs::create_dir(&sibling).unwrap();
+    assert!(harness
+        .extra_directories(&project, PermissionMode::Full, &[sibling])
+        .is_err());
+}
+
 /// A hidden file with another name in the home (a hard link of the SSH key) keeps the
 /// home hidden: made before the task, its kernel sentence says so; made after it, before
 /// the kernel starts, the launch hides the home anyway. Either way the key is never read
@@ -701,12 +1077,27 @@ fn a_hard_link_to_a_hidden_file_keeps_the_home_hidden() {
     let mut after = harness
         .create_task_with(&project, "after", "HEAD", PermissionMode::Auto, None)
         .unwrap();
-    assert!(after.kernel_config().home.is_some());
+    assert!(after
+        .kernel_config()
+        .home
+        .as_ref()
+        .unwrap()
+        .check()
+        .is_some());
     std::fs::hard_link(home.join(".ssh/id_ed25519"), home.join("lab/session")).unwrap();
     let mut before = harness
         .create_task_with(&project, "before", "HEAD", PermissionMode::Auto, None)
         .unwrap();
-    assert!(before.kernel_config().home.is_none());
+    // Keep the protected paths to check future grants, even with the home hidden.
+    for task in [&before, &after] {
+        assert!(task
+            .kernel_config()
+            .home
+            .as_ref()
+            .unwrap()
+            .check()
+            .is_none());
+    }
     let context = before
         .project_context(orcharness_kernel::harness::RulesFor::Codex)
         .unwrap();
@@ -1246,6 +1637,33 @@ fn a_task_in_a_folder_holding_the_data_directory_is_refused() {
         .create_task_in_folder(dir.path(), "around-1")
         .unwrap();
     harness.close_task(task).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_symlinked_xdg_data_parent_never_opens_the_real_storage_in_a_task() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let real = dir.path().join("storage");
+    let alias = dir.path().join("share");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(alias.join("orcharness")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    for (name, folder) in [("real", &real), ("alias", &alias)] {
+        let error = harness
+            .create_task_in_folder(folder, name)
+            .map(drop)
+            .unwrap_err();
+        assert!(error.to_string().contains("orcharness's data"), "{error}");
+        assert!(harness.journal().task_events(name).unwrap().is_empty());
+    }
 }
 
 /// Beneath or around the data directory, both ways: a repository whose `.git` holds the

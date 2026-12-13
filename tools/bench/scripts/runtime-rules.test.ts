@@ -99,6 +99,7 @@ test('orcharness-kernel programs outside Linux is a direct timed call, without s
     writeFileSync(join(dir, 'orcharness'), `#!/bin/sh\nexec /bin/sleep ${mark}\n`, { mode: 0o755 })
     const started = Date.now()
     expect(() => programs(join(dir, 'orcharness'), dir, env, 'darwin')).toThrow(`orcharness-kernel programs gave no answer within ${PROBE_MS / 1000} s`)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(PROBE_MS - 250)
     expect(Date.now() - started).toBeLessThan(PROBE_MS + 5000)
   } finally {
     Bun.spawnSync(['pkill', '-f', `sleep ${mark}`])

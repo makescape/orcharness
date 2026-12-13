@@ -97,6 +97,10 @@ fn contract() -> String {
     declare::<session::TaskView>(&cfg, &mut out);
     declare::<session::TurnTask>(&cfg, &mut out);
     declare::<session::SteerTurn>(&cfg, &mut out);
+    declare::<session::SideQuestionCall>(&cfg, &mut out);
+    declare::<session::SideQuestionAnswer>(&cfg, &mut out);
+    declare::<session::ProposedPlanDecision>(&cfg, &mut out);
+    declare::<session::ProposedPlanDecisionCall>(&cfg, &mut out);
     declare::<session::SteerStatus>(&cfg, &mut out);
     declare::<session::SteerResult>(&cfg, &mut out);
     declare::<session::SteeringCapabilities>(&cfg, &mut out);
@@ -107,6 +111,8 @@ fn contract() -> String {
     declare::<session::WorkerCapabilities>(&cfg, &mut out);
     declare::<session::SessionRetentionCapabilities>(&cfg, &mut out);
     declare::<session::StartRetention>(&cfg, &mut out);
+    declare::<session::StartDirectories>(&cfg, &mut out);
+    declare::<session::DirectoryCapabilities>(&cfg, &mut out);
     declare::<session::WorkerSession>(&cfg, &mut out);
     declare::<session::WorkerSessions>(&cfg, &mut out);
     declare::<session::InterruptAgent>(&cfg, &mut out);
@@ -125,6 +131,8 @@ fn contract() -> String {
         "{ type: \"sessionMetadataChanged\", taskId: string, seq: number, archived: boolean };\n\n",
     ));
     out.push_str("export type TranscriptChanged = { type: \"transcriptChanged\", taskId: string, seq: number, turn: number, reverted: boolean };\n\n");
+    declare::<session::CodeModeFields>(&cfg, &mut out);
+    declare::<session::CodeModeCapabilities>(&cfg, &mut out);
     declare::<session::Prepare>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
     declare::<session::GoalSet>(&cfg, &mut out);
@@ -140,6 +148,8 @@ fn contract() -> String {
     declare::<session::ImageInput>(&cfg, &mut out);
     declare::<session::OutputSchemaFields>(&cfg, &mut out);
     declare::<session::OutputSchemaCapabilities>(&cfg, &mut out);
+    declare::<session::TurnLimitFields>(&cfg, &mut out);
+    declare::<session::TurnLimitCapabilities>(&cfg, &mut out);
 
     section(&mut out, "approvals");
     declare::<session::ApprovalCapabilities>(&cfg, &mut out);
@@ -182,6 +192,7 @@ fn contract() -> String {
     declare::<accounts::UsageWindow>(&cfg, &mut out);
     declare::<accounts::ConfiguredView>(&cfg, &mut out);
     declare::<accounts::LoginEnd>(&cfg, &mut out);
+    declare::<accounts::LoginMethod>(&cfg, &mut out);
     declare::<accounts::DeviceCode>(&cfg, &mut out);
     declare::<accounts::TerminalLogin>(&cfg, &mut out);
     declare::<accounts::InstallProgress>(&cfg, &mut out);

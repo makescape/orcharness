@@ -3,15 +3,17 @@
 //! or nothing, and a file the user has changed there is never overwritten. That
 //! tree is read and written with the line endings of the user's git.
 
-use crate::command::{command_checkout, command_direct, failed, git_checkout, git_direct, run};
+use crate::command::{command_checkout, command_direct, git_checkout, git_direct, run};
+use crate::limits::{bounded_stdout, check_patch_size};
 use crate::GitError;
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// An application refused before the task's patch could land in the project.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
+    /// Git could not inspect the project or apply the patch.
     #[error(transparent)]
     Git(#[from] GitError),
     /// Files of the diff that already differ in the user's working tree.
@@ -20,6 +22,7 @@ pub enum ApplyError {
     /// The repository moved on since the task started.
     #[error("the project changed since the task started: {0}")]
     Conflict(String),
+    /// The patch touches paths reserved for task attachments.
     #[error("the change holds attachments reserved for the harness")]
     Attachments,
 }
@@ -63,6 +66,7 @@ fn dirty(repo: &Path, paths: &[String]) -> Result<Vec<String>, GitError> {
 }
 
 fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
+    check_patch_size(repo, from, to)?;
     // The prefixes are spelled out: `git apply` drops one segment, whatever
     // `diff.noprefix` or `diff.mnemonicPrefix` make `git diff` write.
     let mut args = vec![
@@ -74,15 +78,35 @@ fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
     ];
     args.extend(DIFF_OPTIONS);
     args.extend([from, to]);
-    let output = command_direct(repo)?
-        .args(&args)
-        .output()
-        .map_err(GitError::Spawn)?;
-    if !output.status.success() {
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        return Err(failed(&args, &output.stderr));
+    let (bytes, truncated) = bounded_stdout(command_direct(repo)?, &args, 64 * 1024 * 1024)?;
+    if truncated {
+        return Err(GitError::Failed {
+            command: "diff".into(),
+            stderr: "binary patch exceeds 64 MiB".into(),
+        });
     }
-    Ok(output.stdout)
+    Ok(bytes)
+}
+
+/// File summary and patch of a worker's change, with bounded output.
+pub fn worker_diff_preview(
+    repo: &Path,
+    from: &str,
+    to: &str,
+    limit: usize,
+) -> Result<(String, String, bool), GitError> {
+    check_patch_size(repo, from, to)?;
+    let mut args = vec!["diff", "--name-status"];
+    args.extend(DIFF_OPTIONS);
+    args.extend([from, to]);
+    let (files, files_cut) = bounded_stdout(command_direct(repo)?, &args, limit)?;
+    args.remove(1);
+    let (patch, patch_cut) = bounded_stdout(command_direct(repo)?, &args, limit)?;
+    Ok((
+        String::from_utf8_lossy(&files).into_owned(),
+        String::from_utf8_lossy(&patch).into_owned(),
+        files_cut || patch_cut,
+    ))
 }
 
 /// Trees used to reconcile an interrupted application. Only `paths` are
@@ -90,8 +114,11 @@ fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyImages {
+    /// Git tree ID for the compared paths before applying the patch.
     pub before: String,
+    /// Git tree ID for the compared paths after applying the patch.
     pub after: String,
+    /// Project-relative paths participating in the comparison.
     pub paths: Vec<String>,
 }
 
@@ -257,32 +284,14 @@ fn matches_image(
     let index = scratch.path().join("index");
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
     git_direct(repo, ["read-tree", tree], &env)?;
-    let mut tracked = vec!["ls-files".to_owned(), "-z".into(), "--".into()];
-    tracked.extend(paths.iter().map(|path| format!(":(literal){path}")));
-    let listed = git_direct(repo, &tracked, &env)?;
-    if !listed.is_empty() {
-        let mut refresh = vec!["update-index".to_owned(), "--refresh".into(), "--".into()];
-        for path in listed.split('\0').filter(|path| !path.is_empty()) {
-            match std::fs::symlink_metadata(repo.join(path)) {
-                Ok(_) => refresh.push(path.to_owned()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(GitError::Spawn(error).into()),
-            }
-        }
-        match run(reader(repo)?, &refresh, &env) {
-            Ok(_) => {}
-            Err(GitError::Failed { stderr, .. }) if stderr.is_empty() => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let mut args = vec![
-        "diff-files".to_owned(),
-        "--name-only".into(),
-        "-z".into(),
-        "--".into(),
-    ];
-    args.extend(paths.iter().map(|path| format!(":(literal){path}")));
-    if !run(reader(repo)?, &args, &env)?.is_empty() {
+    // update-index --refresh checks the entire index even with paths after
+    // "--". Compare the recorded tree to just the selected checkout paths.
+    // Seeding the private index also tracks additions absent from HEAD.
+    let mut diff = vec!["diff".to_owned(), "--name-only".into(), "-z".into()];
+    diff.extend(DIFF_OPTIONS.map(str::to_owned));
+    diff.extend([tree.to_owned(), "--".into()]);
+    diff.extend(paths.iter().map(|path| format!(":(literal){path}")));
+    if !run(reader(repo)?, &diff, &env)?.is_empty() {
         return Ok(false);
     }
     let mut args = vec![
@@ -432,6 +441,29 @@ mod tests {
             "bonjour\n"
         );
         assert!(!repo.join("new.txt").exists());
+    }
+
+    #[test]
+    fn apply_images_compare_only_the_touched_paths_with_unrelated_tracked_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let (base, commit) = side_commit(&repo, &[("result.txt", "accepted\n")]);
+        let images = prepare_apply(&repo, &base, &commit).unwrap();
+        std::fs::write(repo.join("README.md"), "staged edit\n").unwrap();
+        git(&repo, ["add", "--", "README.md"], &[]).unwrap();
+        std::fs::write(repo.join("README.md"), "working edit\n").unwrap();
+        let staged = git(&repo, ["write-tree"], &[]).unwrap();
+        assert!(matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        apply_changes(&repo, &base, &commit).unwrap();
+        assert!(matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert!(!matches_apply_image(&repo, &images.before, &images.paths).unwrap());
+        std::fs::write(repo.join("result.txt"), "rejected\n").unwrap();
+        assert!(!matches_apply_image(&repo, &images.after, &images.paths).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "working edit\n"
+        );
+        assert_eq!(git(&repo, ["write-tree"], &[]).unwrap(), staged);
     }
 
     #[test]

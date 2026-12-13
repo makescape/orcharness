@@ -579,3 +579,75 @@ fn wait_names_the_plan_a_resume_advances_beside_a_retired_one() {
         .unwrap();
     at.harness.close_task(task).unwrap();
 }
+
+#[test]
+fn a_mission_requires_an_operator_and_holds_when_process_stops_cannot_be_proven() {
+    use orcharness_kernel::flags::Flags;
+    use orcharness_kernel::harness::MissionOperatorDecision;
+
+    let Some(at) = crate::workers::setup_with(|config| {
+        config.flags = Flags::load(&config.data_dir, Some("missions"), &[]).unwrap();
+    }) else {
+        return;
+    };
+    let id = "mission-proof-held";
+    let mut task = coordinator(&at, id);
+    let node = json!({"id":"a","title":"A","prompt":"Write one file",
+        "done_when":"Review confirms the completed file", "touches":["a.txt"]});
+    let budget = json!({"tokens":10000,"microDollars":10000,"activeSeconds":120});
+    let proposal = json!({"tasks":[node], "budget":budget});
+    let invalid = json!({"tasks":[{"id":"a","title":"A","prompt":"No criteria"}], "budget":budget});
+    let mut engine = ScriptedEngine::new(vec![
+        tool("bad", "plan_tasks", invalid),
+        tool("propose", "plan_tasks", proposal.clone()),
+        tool("repeat", "plan_tasks", proposal),
+        tool(
+            "bypass",
+            "spawn_task",
+            json!({"title":"Other","prompt":"Write outside the plan"}),
+        ),
+    ]);
+    at.harness
+        .run_turn(&mut task, "Draft a mission", &mut engine)
+        .unwrap();
+    assert!(answer(&at.harness, id, "bad").contains("done_when"));
+    assert!(answer(&at.harness, id, "propose").contains("awaits an operator decision"));
+    assert!(answer(&at.harness, id, "bypass").contains("mission revision is open"));
+    let pending = at.harness.mission_state(id).unwrap();
+    assert_eq!(pending["state"], "awaiting_approval");
+    assert_eq!(pending["plan"]["base"], task.worktree.base);
+    assert_eq!(pending["plan"]["tasks"][0]["max_attempts"], 2);
+    assert_eq!(kinds(&at.harness, id, "mission.revision_proposed").len(), 1);
+    let decide = |revision: &Value, key, action| {
+        let call: MissionOperatorDecision = serde_json::from_value(json!({
+            "operator":"fixture-operator", "revision":revision, "idempotencyKey":key, "action":action
+        })).unwrap();
+        at.harness.decide_mission(id, call)
+    };
+    assert!(decide(&json!("stale"), "first", "approve").is_err());
+    let approve = decide(&pending["revision"], "first", "approve").unwrap();
+    assert_eq!(approve["state"], "held");
+    assert_eq!(approve["approved"], false);
+    assert!(approve["reason"].as_str().unwrap().contains("proves"));
+    assert_eq!(
+        decide(&pending["revision"], "first", "approve").unwrap(),
+        approve
+    );
+    assert!(decide(&pending["revision"], "first", "cancel").is_err());
+    let mut wait = ScriptedEngine::new(vec![tool("wait-held", "wait", json!({}))]);
+    at.harness
+        .run_turn(&mut task, "Read status", &mut wait)
+        .unwrap();
+    assert!(answer(&at.harness, id, "wait-held").contains("Mission is held"));
+    let cancelled = decide(&pending["revision"], "second", "cancel").unwrap();
+    assert_eq!(cancelled["state"], "cancelled");
+    assert_eq!(at.harness.mission_state(id).unwrap()["state"], "cancelled");
+    assert!(worker_tasks(&at.harness, id).is_empty());
+    assert!(kinds(&at.harness, id, "plan.attempt_intent").is_empty());
+    assert!(at.gate.cards().is_empty());
+    at.harness.close_task(task).unwrap();
+    let mut config = HarnessConfig::new(&at.data);
+    config.flags = Flags::load(&config.data_dir, Some("missions"), &[]).unwrap();
+    let reopened = Harness::open(config, at.gate.clone(), Arc::new(Collect::default())).unwrap();
+    assert_eq!(reopened.mission_state(id).unwrap()["state"], "cancelled");
+}

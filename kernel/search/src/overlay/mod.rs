@@ -57,13 +57,16 @@ fn bounded_start<T: Send + 'static>(
         .ok()
 }
 
+/// Paths that may differ from the indexed base tree.
 #[derive(Debug, Default)]
 pub struct Changes {
+    /// Repository-relative paths to scan directly for current content.
     pub paths: BTreeSet<String>,
     /// `watch` or `git`.
     pub from: &'static str,
 }
 
+/// Tracks worktree changes using a filesystem watcher with a Git fallback.
 pub struct Overlay {
     root: PathBuf,
     base: String,
@@ -88,6 +91,7 @@ impl Overlay {
         Self { root, base, watch }
     }
 
+    /// Whether the overlay has a filesystem watcher.
     pub fn watching(&self) -> bool {
         self.watch.is_some()
     }

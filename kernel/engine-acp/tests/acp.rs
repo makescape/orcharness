@@ -517,11 +517,20 @@ fn files_and_commands_of_the_agent_go_through_the_kernel_and_its_policy() {
         fake.answers("terminal/wait_for_exit")[0]["result"]["exitCode"],
         3
     );
-    let codes: Vec<String> = events(&harness, "acp-2", "kernel.exec")
+    let journal = harness.journal().task_events("acp-2").unwrap();
+    let codes: Vec<String> = journal
         .iter()
-        .map(|e| {
-            e["code"]
+        .filter(|event| event.kind == "kernel.exec")
+        .map(|event| {
+            event.payload["code"]
                 .as_str()
+                .or_else(|| {
+                    let seq = event.payload["requestSeq"].as_i64()?;
+                    let request = journal.iter().find(|row| row.seq == seq)?;
+                    assert_eq!(request.kind, "tool.requested");
+                    assert_eq!(request.payload["toolId"], event.payload["toolId"]);
+                    request.payload.pointer("/input/code")?.as_str()
+                })
                 .unwrap()
                 .lines()
                 .next()
@@ -629,11 +638,31 @@ fn the_model_and_plan_mode_go_to_the_session() {
         })
         .unwrap();
     harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
-    harness
+    let planned = harness
         .run_turn(&mut task, "Plan ahead", &mut engine)
         .unwrap();
+    let events = harness.journal().task_events(&task.id).unwrap();
+    let proposal = events
+        .iter()
+        .find(|event| event.kind == "plan.proposed")
+        .unwrap();
+    assert_eq!(proposal.turn, Some(planned.turn));
+    assert_eq!(proposal.payload["engine"], engine.id());
+    assert_eq!(proposal.payload["text"], "Bonjour.");
+    let approved = harness
+        .plan_decision_prompt(
+            &task.id,
+            proposal.payload["planId"].as_str().unwrap(),
+            PermissionMode::Auto,
+            None,
+        )
+        .unwrap();
     harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
-    harness.run_turn(&mut task, "Do it", &mut engine).unwrap();
+    harness.run_turn(&mut task, &approved, &mut engine).unwrap();
+    assert!(fake.received("session/prompt")[1]["prompt"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Bonjour."));
     let option = &fake.received("session/set_config_option")[0];
     assert_eq!(
         (option["configId"].clone(), option["value"].clone()),
@@ -645,6 +674,80 @@ fn the_model_and_plan_mode_go_to_the_session() {
         .map(|p| p["modeId"].clone())
         .collect();
     assert_eq!(modes, [json!("plan"), json!("build")]);
+}
+
+#[test]
+fn a_late_model_acknowledgement_is_not_a_refusal() {
+    let Some(mut fake) = Fake::new(&[("FAKE_MODELS", "1"), ("FAKE_HOLD_MODEL", "m2")]) else {
+        return;
+    };
+    fake.config.request_timeout = Duration::from_secs(2);
+    let mut engine = fake.engine(fake.dir.path());
+    engine.warm().unwrap();
+    engine
+        .set_model(&ModelChoice {
+            model: Some("m2".into()),
+            ..ModelChoice::default()
+        })
+        .unwrap();
+    let error = engine.start_turn("Do not send this").unwrap_err();
+    assert!(error.0.contains("timed out"), "{error}");
+    assert!(
+        !engine.model_refused(),
+        "a late reply was treated as a refusal"
+    );
+    assert!(fake.received("session/prompt").is_empty());
+    std::fs::write(fake.config.work_dir.join("fake.log.model-release"), "").unwrap();
+
+    engine.set_model(&ModelChoice::default()).unwrap();
+    engine.start_turn("On the default").unwrap();
+    while !matches!(
+        engine.next(None).unwrap(),
+        orcharness_kernel_core::engine::EngineStep::Done
+    ) {}
+    let log = fake.log();
+    let used: Vec<_> = log
+        .iter()
+        .filter_map(|line| line["prompt_model"].as_str())
+        .collect();
+    assert_eq!(used, ["m1"], "{log:?}");
+}
+
+#[test]
+fn the_default_is_restored_on_the_open_session_after_a_refusal() {
+    let Some(fake) = Fake::new(&[("FAKE_MODELS", "1"), ("FAKE_REFUSE_MODEL", "m3")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness
+        .create_task(&repo, "acp-model-default", "HEAD")
+        .unwrap();
+    let mut engine = fake.engine(&task.worktree.path);
+    let choice = |model: &str| ModelChoice {
+        model: Some(model.into()),
+        ..ModelChoice::default()
+    };
+    engine.set_model(&choice("m2")).unwrap();
+    harness.run_turn(&mut task, "On m2", &mut engine).unwrap();
+    engine.set_model(&choice("m3")).unwrap();
+    let error = harness
+        .run_turn(&mut task, "No m3", &mut engine)
+        .unwrap_err();
+    assert!(error.to_string().contains("model not available"), "{error}");
+    assert!(engine.model_refused());
+
+    engine.set_model(&ModelChoice::default()).unwrap();
+    harness
+        .run_turn(&mut task, "On the default", &mut engine)
+        .unwrap();
+    let log = fake.log();
+    let used: Vec<_> = log
+        .iter()
+        .filter_map(|line| line["prompt_model"].as_str())
+        .collect();
+    assert_eq!(used, ["m2", "m1"], "{log:?}");
+    assert_eq!(fake.received("session/new").len(), 1);
 }
 
 /// Under the engine sandbox the agent reaches no local port, but the bridge's pipes in

@@ -13,6 +13,7 @@ import _thread
 import ast
 import base64
 import codecs
+import errno
 import hashlib
 import importlib
 import importlib.machinery
@@ -377,12 +378,12 @@ _ROOT = os.getcwd()
 
 def _worktree_relative(path):
     """`/app/src/x.py` or `./src/x.py` -> `src/x.py` when it lies in the
-    worktree (task instructions often give absolute paths). Anything else is
-    sent as given, for the harness to refuse. Always with `/`: the harness
+    worktree (task instructions often give absolute paths). Paths outside it
+    stay absolute, for the harness to refuse. Always with `/`: the harness
     refuses `\\`, so that a protected path has a single spelling."""
-    path = os.fspath(path)
+    path = os.path.abspath(path)
     try:
-        relative = os.path.relpath(os.path.normpath(os.path.join(_ROOT, path)), _ROOT)
+        relative = os.path.relpath(path, _ROOT)
     except ValueError:  # Another drive on Windows: no relative path exists.
         return path
     if relative == "." or relative == ".." or relative.startswith(".." + os.sep):
@@ -484,7 +485,8 @@ class Host:
         An existing file whose lines all end with CRLF keeps CRLF endings."""
         path = _worktree_relative(path)
         text = str(text)
-        if "\r" not in text and _ends_lines_with_crlf(os.path.join(_ROOT, path)):
+        if ("\r" not in text and not os.path.isabs(path)
+                and _ends_lines_with_crlf(os.path.join(_ROOT, path))):
             text = text.replace("\n", "\r\n")
         return self.call("fs.write", path=path, text=text)
 
@@ -518,7 +520,7 @@ class Host:
             "max_results": int(max_results),
         }
         # The worktree itself (`/app`, `.`) is the default; a path inside it is sent relative.
-        if path is not None and os.path.normpath(os.path.join(_ROOT, os.fspath(path))) != _ROOT:
+        if path is not None and os.path.abspath(path) != _ROOT:
             params["path"] = _worktree_relative(path)
         return GrepResult(self.call("search.grep", **params))
 
@@ -1021,7 +1023,7 @@ class McpSearch(list):
             ranked = found[:1]
         else:
             ranked = _mcp_rank(tools, query) or _mcp_substring(tools, query)
-            if not ranked and scoped and tools:
+            if not ranked and scoped and tools and _mcp_words(query):
                 # One server's tools are few: show them all rather than nothing.
                 self.unmatched = True
                 ranked = sorted(tools, key=lambda item: (item[0], str(item[1].get("name"))))
@@ -1074,10 +1076,19 @@ def _mcp_stem(word):
 def _mcp_words(text):
     """Words split at case changes and non-alphanumerics (`listUserGroups` -> list, user,
     groups), accented letters kept, plus each camelCase word whole, stemmed."""
-    text = str(text or "")
-    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", split).lower())
-    words += [w.lower() for w in re.findall(r"[A-Za-z0-9]*[a-z0-9][A-Z][A-Za-z0-9]*", text)]
+    text = unicodedata.normalize("NFC", str(text or ""))
+    words = []
+    for word in re.findall(r"[^\W_]+", text):
+        start = 0
+        for i in range(1, len(word)):
+            previous, char = word[i - 1], word[i]
+            if char.isupper() and (previous.islower() or previous.isdigit()
+                    or (previous.isupper() and i + 1 < len(word) and word[i + 1].islower())):
+                words.append(word[start:i].lower())
+                start = i
+        if start:
+            words.append(word[start:].lower())
+        words.append(word.lower())
     return [_mcp_stem(word) for word in words]
 
 
@@ -1096,7 +1107,7 @@ def _mcp_rank(tools, query):
     by_path = lambda item: (item[0], str(item[1].get("name")))
     terms = _mcp_words(query)
     if not terms:
-        return sorted(tools, key=by_path)
+        return [] if query else sorted(tools, key=by_path)
     if not tools:
         return []
     fields = [{"name": _mcp_words(tool.get("name")), "server": _mcp_words(server),
@@ -1520,6 +1531,11 @@ class JobHandle:
         return f"JobHandle({self.id!r})"
 
 
+def _job_diagnostics(self, limit=20):
+    """Return job status and selected diagnostics by file, from the retained masked log."""
+    return self._host.call("rlm.job_tail", id=self.id, lines=limit, diagnostics=True)
+
+
 def _start_job(self, argv, *, timeout=600):
     if not isinstance(argv, (list, tuple)):
         raise TypeError("argv must be a list or tuple of arguments")
@@ -1548,22 +1564,46 @@ def _job(self, job_id):
 
 
 def _run_job(encoded, host):
+    import select
+
     # HOME is the job's scratch directory, unless the sandbox shows the user's home.
     scratch = os.environ.get("ORCHARNESS_KERNEL_SCRATCH", os.environ["HOME"])
     env = dict(os.environ, ORCHARNESS_KERNEL_JOB_SCRATCH=scratch)
-    proc = subprocess.Popen(json.loads(encoded), env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        proc = subprocess.Popen(json.loads(encoded), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as error:
+        if note := _resource_limit_note(error):
+            host.call("job.output", text=note + "\n")
+        raise
     decode = codecs.getincrementaldecoder("utf-8")(errors="replace")
     # Jobs have a bounded rolling log on the host. The ordinary cell cap would
     # stop sending here before the host ever saw the last lines.
     # Await each receipt: a fast writer cannot queue unbounded frames in the host.
     with proc.stdout:
         try:
-            while chunk := proc.stdout.read1(8192):
+            poll = select.poll()
+            poll.register(proc.stdout, select.POLLIN)
+            drain_until = None
+            while True:
+                if drain_until is None and proc.poll() is not None:
+                    # A descendant can keep the pipe open after the command exits.
+                    drain_until = time.monotonic() + 0.2
+                if drain_until is not None and time.monotonic() >= drain_until:
+                    break
+                if not poll.poll(50):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 8192)
+                if not chunk:
+                    break
                 host.call("job.output", text=decode.decode(chunk))
             if rest := decode.decode(b"", final=True):
                 host.call("job.output", text=rest)
-            return proc.wait()
+            status = proc.wait()
+            if status == -getattr(signal, "SIGXFSZ", 0) and status != 0:
+                if note := _resource_limit_note(OSError(errno.EFBIG, "")):
+                    host.call("job.output", text=note + "\n")
+            return status
         except KeyboardInterrupt:
             # Cancelled or timed out. Its pipe stays open: a command that prints while it
             # cleans up must not die of SIGPIPE.
@@ -1632,7 +1672,29 @@ def _format_error(error):
     tb = error.__traceback__
     while tb is not None and tb.tb_frame.f_code.co_filename != CELL:
         tb = tb.tb_next
-    return "".join(traceback.format_exception(type(error), error, tb)).rstrip()
+    text = "".join(traceback.format_exception(type(error), error, tb)).rstrip()
+    note = _resource_limit_note(error)
+    return text if not note else f"{text}\n{note}"
+
+
+def _resource_limit_note(error):
+    scope = os.environ.get("ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE")
+    if sys.platform != "linux" or scope not in ("cgroup", "uid"):
+        return None
+    import resource
+
+    if isinstance(error, OSError) and error.errno == errno.EFBIG:
+        limit, _ = resource.getrlimit(resource.RLIMIT_FSIZE)
+        return f"File size limit: each output file is capped at {limit} bytes."
+    if ((isinstance(error, OSError) and error.errno == errno.EAGAIN)
+            or (isinstance(error, RuntimeError) and str(error) == "can't start new thread")):
+        limit = os.environ["ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS"]
+        holder = "this kernel" if scope == "cgroup" else "the real user across all their processes"
+        if scope == "uid":
+            limit, _ = resource.getrlimit(resource.RLIMIT_NPROC)
+        return (f"If a process or thread could not start, the limit of {limit} tasks for "
+                f"{holder} may have been reached. Use fewer concurrent processes or threads.")
+    return None
 
 
 def _execute(code, namespace):
@@ -1696,6 +1758,7 @@ def _run(message, namespace):
 STATE_KEEP_OUT = frozenset(("orcharness", "HostError"))
 # Names listed in an answer; what a frame carries stays far under MAX_FRAME.
 STATE_NAMES = 500
+STATE_NAME_CHARS = 64
 _NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
 # The snapshot file: this line, then records `kind (m: module, v: value), name length
 # (u16), name, blob length (u64), blob`, little-endian. No pickle frames the records.
@@ -1741,6 +1804,16 @@ def _state_name(name):
             and name not in STATE_KEEP_OUT)
 
 
+def _state_display_name(name):
+    return name if len(name) <= STATE_NAME_CHARS else name[:STATE_NAME_CHARS] + "…"
+
+
+def _state_summary(names, skipped):
+    shown = [_state_display_name(name) for name in sorted(names)[:STATE_NAMES]]
+    failures = [dict(skip, name=_state_display_name(skip["name"])) for skip in skipped[:STATE_NAMES]]
+    return shown, failures
+
+
 def _defined_in_cell(value):
     # pickle saves a function or a class by reference: one a cell defined is not
     # found again in the kernel's module. The kernel's own classes are.
@@ -1757,6 +1830,29 @@ SIZED_ITEMS = 10000
 # The namespace of the last snapshot that went past the harness's time: not tried again
 # until a name is bound to another object.
 _slow_snapshot = None
+# The host tells us which candidate is durable. Keep its exact record order
+# even if later attempts failed after producing a file.
+_checkpoint_names = (None, ())
+_candidate_names = (None, ())
+
+
+def _report_removed(message, namespace):
+    global _checkpoint_names
+    previous = message.get("previous_sha256")
+    if previous is None:
+        return
+    if previous == _candidate_names[0]:
+        _checkpoint_names = _candidate_names
+    digest, names = _checkpoint_names
+    if previous != digest:
+        return
+    removed = bytearray((len(names) + 7) // 8)
+    for index, name in enumerate(names):
+        if name is not None and name not in namespace:
+            removed[index // 8] |= 1 << (index % 8)
+    removed = removed.rstrip(b"\0")
+    if removed:
+        send({"type": "snapshot_removed", "id": message["id"], "bits": removed.hex()})
 
 
 def _own_size(value):
@@ -1806,7 +1902,7 @@ def _size_hint(value):
 
 
 def _snapshot(message, namespace):
-    global _slow_snapshot
+    global _slow_snapshot, _candidate_names
     # `tools` is the kernel's own unless a cell bound the name to something else.
     names = [(name, value) for name, value in list(namespace.items())
              if _state_name(name) and not isinstance(value, McpCatalog)]
@@ -1880,8 +1976,11 @@ def _snapshot(message, namespace):
     budget = message.get("budget_ms")
     if budget is None or time.monotonic() - started <= int(budget) / 1000:
         _slow_snapshot = None
-    return {"saved": sorted(saved)[:STATE_NAMES], "skipped": skipped[:STATE_NAMES],
-            "bytes": out.used, "sha256": digest.hexdigest()}
+    sha256 = digest.hexdigest()
+    _candidate_names = (sha256, tuple(saved))
+    saved, skipped = _state_summary(saved, skipped)
+    return {"saved": saved, "skipped": skipped,
+            "bytes": out.used, "sha256": sha256}
 
 
 def _records(data):
@@ -1909,6 +2008,7 @@ def _records(data):
 
 
 def _restore(message, namespace):
+    global _checkpoint_names
     limit = int(message["limit"])
     path = message["path"]
     # Read once, then hashed and loaded from memory: what is checked is what is loaded.
@@ -1921,19 +2021,26 @@ def _restore(message, namespace):
         pass
     if len(data) > limit or hashlib.sha256(data).hexdigest() != message["sha256"]:
         return {"refused": True}
-    restored, failed = [], []
-    for module, name, blob in _records(data):
-        if not _state_name(name):
+    restored, failed = {}, []
+    records = _records(data)
+    excluded = bytes(message.get("excluded", ()))
+    names = [None] * len(records)
+    for index, (module, name, blob) in enumerate(records):
+        if (index // 8 < len(excluded) and excluded[index // 8] & (1 << (index % 8))
+                or not _state_name(name)):
             continue
         try:
             if module:
-                namespace[name] = importlib.import_module(str(blob, "utf-8"))
+                restored[name] = importlib.import_module(str(blob, "utf-8"))
             else:
-                namespace[name] = pickle.loads(blob)
-            restored.append(name)
-        except Exception:
+                restored[name] = pickle.loads(blob)
+            names[index] = name
+        except (Exception, SystemExit):
             failed.append({"name": name, "reason": "load_failed"})
-    return {"restored": sorted(restored)[:STATE_NAMES], "failed": failed[:STATE_NAMES]}
+    namespace.update(restored)
+    _checkpoint_names = (message["sha256"], tuple(names))
+    names, failures = _state_summary(restored, failed)
+    return {"restored": names, "failed": failures}
 
 
 def _state_operation(message, namespace):
@@ -1945,6 +2052,8 @@ def _state_operation(message, namespace):
             # `truncated`: what a `__reduce__` prints goes nowhere.
             _state.update(exec_id=message["id"], interrupt=None, output_bytes=0, truncated=True)
         try:
+            if snapshot:
+                _report_removed(message, namespace)
             reply.update((_snapshot if snapshot else _restore)(message, namespace))
         finally:
             with _state_lock:
@@ -2069,6 +2178,8 @@ def main():
         Host.run = _run_command
         Host.start_job = _start_job
         Host.job = _job
+        if "code_mode" in helpers:
+            JobHandle.diagnostics = _job_diagnostics
     if "goal" in helpers:
         host.goal = Goal(host)
     _prepare_images(host)

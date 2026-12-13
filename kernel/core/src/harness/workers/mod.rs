@@ -83,13 +83,16 @@ pub trait WorkerSource: Send + Sync {
 /// What a worker's session is told before its first message.
 #[derive(Debug, Clone)]
 pub struct WorkerStart {
+    /// Task ID of the coordinator that launched the worker.
     pub coordinator: String,
     /// Registry id.
     pub engine: String,
+    /// Effective model, effort and speed choices for the worker's engine.
     pub choice: ModelChoice,
     /// For the engine's instructions: [`crate::engine::WORKER_NOTE`], then the declared
     /// agent's own instructions.
     pub notes: String,
+    /// First user prompt assigned to the worker.
     pub prompt: String,
 }
 
@@ -109,8 +112,11 @@ pub enum WorkerState {
 /// A worker of a coordinator, as `worker.spawned` journaled it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRecord {
+    /// Identifier of the worker task.
     pub task: String,
+    /// Worker's label in the coordinator's journal.
     pub title: String,
+    /// Registry ID of the worker's selected engine.
     pub engine: String,
 }
 
@@ -191,8 +197,9 @@ impl Harness {
     }
 
     /// Stops every worker of `coordinator` whose session is open, when the coordinator
-    /// is interrupted, closed or deleted. Nothing of them is deleted: each stays a
-    /// session the user can resume, apply or delete. Returns the workers stopped.
+    /// is interrupted or deleted, or its plan is stopped. Closing the coordinator
+    /// leaves its workers running. Each stopped worker stays a session the user can
+    /// resume, apply or delete. Returns the workers stopped.
     pub fn stop_workers(
         &self,
         coordinator: &str,
@@ -202,6 +209,11 @@ impl Harness {
         let mut stopped = Vec::new();
         let mut journal_error = None;
         for worker in self.workers_of(coordinator)? {
+            // A mission attempt is retired only through its own stop proof.
+            #[cfg(feature = "orchestration")]
+            if self.is_mission_worker(&worker.task)? {
+                continue;
+            }
             if !matches!(
                 source.state(&worker.task),
                 WorkerState::Working | WorkerState::Idle

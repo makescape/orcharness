@@ -49,13 +49,17 @@ pub struct KernelLimits {
 /// A cap as chosen by the driver: this machine's default, none, or a value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Cap<T> {
+    /// Apply the standard limit for this environment.
     #[default]
     Default,
+    /// Disable this configurable limit.
     Off,
+    /// Use the supplied explicit limit.
     Set(T),
 }
 
 impl<T> Cap<T> {
+    /// Converts an explicit limit's value, preserving the default and off choices.
     pub fn map<U>(self, convert: impl FnOnce(T) -> U) -> Cap<U> {
         match self {
             Self::Default => Cap::Default,
@@ -74,6 +78,7 @@ impl<T> Cap<T> {
 }
 
 impl KernelLimits {
+    /// Memory and cell CPU limits both disabled.
     pub const NONE: Self = Self {
         memory: None,
         cell_cpu: None,
@@ -96,6 +101,7 @@ impl KernelLimits {
         }
     }
 
+    /// Whether both configurable limits are disabled.
     pub fn is_none(&self) -> bool {
         *self == Self::NONE
     }
@@ -120,12 +126,23 @@ pub fn default_memory() -> u64 {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitsReport {
+    /// Configured combined memory limit, in bytes.
     pub memory_bytes: Option<u64>,
+    /// Configured per-cell CPU time limit, in milliseconds.
     pub cell_cpu_ms: Option<u64>,
     /// `job` (Windows job object), `cgroup` (Linux cgroup v2) or `watch`
     /// (sampled every 25 ms during a cell, the kernel stopped beyond); `None`
     /// without caps.
     pub held_by: Option<&'static str>,
+    /// Upper bound on Linux tasks (threads and processes), when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_tasks: Option<u64>,
+    /// Per-kernel cgroup or the real user's Linux process limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_held_by: Option<&'static str>,
+    /// Upper bound on the size of any file written by the kernel on Linux.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
     /// Why a stronger means was not taken, or why a cap is not held: never silent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -135,10 +152,22 @@ pub struct LimitsReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Breach {
+    /// Kernel or child allocation hit the memory limit.
     #[serde(rename_all = "camelCase")]
-    Memory { limit_bytes: u64, used_bytes: u64 },
+    Memory {
+        /// Configured memory ceiling in bytes.
+        limit_bytes: u64,
+        /// Memory observed at or after the refusal, in bytes.
+        used_bytes: u64,
+    },
+    /// The current cell reached its CPU time budget.
     #[serde(rename_all = "camelCase")]
-    Cpu { limit_ms: u64, used_ms: u64 },
+    Cpu {
+        /// Configured cell CPU time ceiling in milliseconds.
+        limit_ms: u64,
+        /// CPU time measured across the cell's processes, in milliseconds.
+        used_ms: u64,
+    },
 }
 
 /// Whether the cell's processes survived the breach.
@@ -264,25 +293,28 @@ pub(crate) struct Setup {
     pub(crate) limits: KernelLimits,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup: Option<linux::Cgroup>,
+    #[cfg(target_os = "linux")]
+    cap_linux_resources: bool,
     #[cfg(windows)]
     pub(crate) job: String,
     pub(crate) note: Option<String>,
 }
 
 impl Setup {
-    pub(crate) fn prepare(limits: KernelLimits) -> Self {
+    pub(crate) fn prepare(limits: KernelLimits, _cap_linux_resources: bool) -> Self {
         #[cfg(target_os = "linux")]
         {
-            let (cgroup, note) = match limits.is_none() {
+            let (cgroup, note) = match limits.is_none() && !_cap_linux_resources {
                 true => (None, None),
-                false => match linux::Cgroup::create(limits.memory) {
-                    Ok(cgroup) => (Some(cgroup), None),
+                false => match linux::Cgroup::create(limits.memory, _cap_linux_resources) {
+                    Ok((cgroup, note)) => (Some(cgroup), note),
                     Err(reason) => (None, Some(reason)),
                 },
             };
             Self {
                 limits,
                 cgroup,
+                cap_linux_resources: _cap_linux_resources,
                 note,
             }
         }
@@ -312,8 +344,56 @@ impl Setup {
         self.cgroup.as_ref().map(linux::Cgroup::procs)
     }
 
+    #[cfg(target_os = "linux")]
+    fn process_cap(&self) -> Option<(&'static str, u64)> {
+        if !self.cap_linux_resources {
+            None
+        } else if self.cgroup.as_ref().is_some_and(|group| group.holds_tasks) {
+            Some(("cgroup", linux::CGROUP_TASKS))
+        } else {
+            Some(("uid", linux::UID_TASKS))
+        }
+    }
+
+    /// The launcher can fail to fork before Python can explain an EAGAIN.
+    pub(crate) fn launch_diagnostic(&self, detail: String) -> String {
+        #[cfg(target_os = "linux")]
+        if detail.contains(&format!("(os error {})", libc::EAGAIN))
+            || detail.ends_with(": Resource temporarily unavailable")
+            || detail.ends_with("RuntimeError: can't start new thread")
+        {
+            if let Some((scope, maximum)) = self.process_cap() {
+                let limit = if scope == "uid" {
+                    "RLIMIT_NPROC shared by all processes and threads of the real user"
+                } else {
+                    "pids.max for this kernel's cgroup"
+                };
+                return format!(
+                    "{detail}. The launcher may have reached {limit} (at most {maximum} tasks). \
+                     Reduce concurrent processes or threads."
+                );
+            }
+        }
+        detail
+    }
+
     /// Hands what the launch needs to the command (Windows: the job's caps).
     pub(crate) fn apply(&self, command: &mut std::process::Command) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            const SCOPE: &str = "ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE";
+            if let Some((scope, maximum)) = self.process_cap() {
+                let uid_fallback = scope == "uid";
+                command
+                    .env(SCOPE, scope)
+                    .env("ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS", maximum.to_string());
+                // SAFETY: this callback only calls async-signal-safe libc functions.
+                unsafe { command.pre_exec(move || linux::set_child_limits(uid_fallback)) };
+            } else {
+                command.env_remove(SCOPE);
+            }
+        }
         #[cfg(windows)]
         if !self.limits.is_none() {
             orcharness_kernel_sandbox::appcontainer::limit_job(
@@ -322,7 +402,7 @@ impl Setup {
                 self.limits.memory,
             );
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = command;
     }
 
@@ -339,8 +419,19 @@ impl Setup {
             cell_cpu_ms: limits.cell_cpu.map(|cpu| cpu.as_millis() as u64),
             held_by: None,
             note: self.note.clone(),
+            ..LimitsReport::default()
         };
-        if limits.is_none() {
+        #[cfg(target_os = "linux")]
+        let owns_cgroup = self.cgroup.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let owns_cgroup = false;
+        #[cfg(target_os = "linux")]
+        if let Some((holder, maximum)) = self.process_cap() {
+            report.process_tasks = Some(maximum);
+            report.process_held_by = Some(holder);
+            report.file_bytes = Some(linux::FILE_BYTES);
+        }
+        if limits.is_none() && !owns_cgroup {
             return (None, report);
         }
         let (meter, held_by): (Box<dyn Meter>, &'static str) = match self.meter(pid) {
@@ -370,7 +461,14 @@ impl Setup {
     #[cfg(target_os = "linux")]
     fn meter(self, pid: u32) -> Result<(Box<dyn Meter>, &'static str), String> {
         Ok(match self.cgroup {
-            Some(cgroup) => (Box::new(linux::CgroupMeter::new(cgroup, pid)), "cgroup"),
+            Some(cgroup) => (
+                Box::new(linux::CgroupMeter::new(
+                    cgroup,
+                    pid,
+                    self.limits.memory.is_some(),
+                )),
+                "cgroup",
+            ),
             None => (Box::new(linux::TreeMeter::new(pid)), "watch"),
         })
     }
@@ -393,6 +491,27 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fork_refused_before_python_starts_names_the_shared_cap_only_when_applied() {
+        let mut setup = Setup::prepare(KernelLimits::NONE, false);
+        for reason in [
+            format!("fork: {}", std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            "bwrap: Creating new namespace failed: Resource temporarily unavailable".into(),
+            "RuntimeError: can't start new thread".into(),
+        ] {
+            setup.cap_linux_resources = false;
+            assert_eq!(setup.launch_diagnostic(reason.clone()), reason);
+            setup.cap_linux_resources = true;
+            let detail = setup.launch_diagnostic(reason.clone());
+            assert!(detail.starts_with(&reason));
+            assert!(detail.contains("RLIMIT_NPROC shared"));
+            assert!(detail.contains(&linux::UID_TASKS.to_string()));
+        }
+        let other = format!("exec: {}", std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(setup.launch_diagnostic(other.clone()), other);
+    }
 
     #[test]
     fn the_defaults_fit_the_machine_and_a_container_gets_none() {

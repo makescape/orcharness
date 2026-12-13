@@ -9,9 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Latest failures kept in a report.
 const MAX_FAILURES: usize = 100;
 
+/// Success and failure counts for completed work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Count {
+    /// Completed items with a successful outcome.
     pub ok: u32,
+    /// Completed items with a failed outcome.
     pub failed: u32,
 }
 
@@ -25,28 +28,41 @@ impl Count {
     }
 }
 
+/// One recent failure selected from the journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Failure {
+    /// Sequence number of the source event.
     pub seq: i64,
+    /// Timestamp of the failure in Unix milliseconds.
     pub ts_ms: i64,
+    /// Task associated with the failure.
     pub task_id: String,
+    /// Turn associated with the failure, if any.
     pub turn: Option<u32>,
+    /// Journal event kind that reported the failure.
     pub kind: String,
+    /// Display diagnostic extracted from the event payload.
     pub detail: String,
 }
 
+/// Aggregate operational outcomes and recent failure details from the journal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcomes {
+    /// Distinct tasks represented in the selected events.
     pub tasks: usize,
+    /// Successful and failed completed turns.
     pub turns: Count,
     /// Turns the app stopped before they ended: neither a success nor a failure.
     pub interrupted: u32,
+    /// Successful and failed kernel cell executions.
     pub cells: Count,
+    /// Successful and failed sub-agent runs.
     pub agents: Count,
     /// Sub-agents with a start and no end: still running, or cut by the app stopping.
     pub unfinished: u32,
+    /// Recorded tool or permission refusals.
     pub denied: u32,
     /// Newest first.
     pub failures: Vec<Failure>,

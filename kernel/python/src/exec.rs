@@ -3,9 +3,11 @@
 use crate::limits::After;
 use crate::{
     Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
-    KillDiagnostic, LimitsReport, Outcome,
+    KillDiagnostic, LimitsReport, Outcome, CELL_OUTPUT_LIMIT,
 };
-use orcharness_kernel_frames::{self as protocol, ExecStatus, FrameError, FromKernel, ToKernel};
+use orcharness_kernel_frames::{
+    self as protocol, ExecStatus, FrameError, FromKernel, Stream, ToKernel,
+};
 use orcharness_kernel_sandbox as sandbox;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
@@ -37,6 +39,7 @@ impl Kernel {
         protocol::write_frame(&mut *writer, message)
     }
 
+    /// Current trimmed tail of the kernel process's diagnostic output.
     pub fn stderr(&self) -> String {
         self.stderr_tail
             .lock()
@@ -44,13 +47,14 @@ impl Kernel {
             .unwrap_or_default()
     }
 
-    /// False once killed, or stopped by its watcher for a cap even between cells.
+    /// False once killed, its channel closes, or it is stopped for a cap.
     pub fn is_alive(&self) -> bool {
         self.alive
+            && self.open.load(Ordering::SeqCst)
             && self
                 .watch
                 .as_ref()
-                .is_none_or(|watch| watch.stopped().is_none())
+                .is_none_or(|watch| !watch.stop_observed())
     }
 
     /// Started and not killed by orcharness, whatever happened since.
@@ -79,6 +83,7 @@ impl Kernel {
             .or_else(|| self.watch.as_ref()?.stopped().map(|(_, breach)| breach))
     }
 
+    /// Shares the current kernel's interrupt controls with another thread.
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle {
             writer: Arc::clone(&self.writer),
@@ -88,6 +93,7 @@ impl Kernel {
         }
     }
 
+    /// Runs one cell and dispatches its output and host calls until a result or terminal failure.
     pub fn exec(
         &mut self,
         code: &str,
@@ -115,6 +121,9 @@ impl Kernel {
             // Stopped for a cap since `ensure_started`: the cell did not run.
             if let Some((_, breach)) = self.watch.as_ref().and_then(|w| w.stopped()) {
                 return Ok(self.over(breach, After::StoppedBefore, started));
+            }
+            if matches!(error, FrameError::Io(_)) {
+                self.kill();
             }
             return Err(error.into());
         }
@@ -163,6 +172,7 @@ impl Kernel {
         // The CPU cap the cell went over, once interrupted for it.
         let mut over_cpu: Option<Breach> = None;
         let elapsed = || started.elapsed().as_millis() as u64;
+        let mut output_remaining = Some(CELL_OUTPUT_LIMIT);
         loop {
             if handler.cancelled() {
                 self.kill();
@@ -188,7 +198,7 @@ impl Kernel {
                     stream,
                     text,
                 })) if exec_id == id => {
-                    handler.on_output(stream, &text);
+                    forward_output(&mut output_remaining, handler, stream, &text);
                 }
                 Ok(Event::Frame(FromKernel::HostCall {
                     id: call,
@@ -312,9 +322,8 @@ impl Kernel {
                         };
                         (breach, after)
                     });
-                    let stopped = stopped
-                        .or_else(|| Some((watch?.stopped_by_system()?, After::Stopped)))
-                        .or_else(|| over_cpu.map(|breach| (breach, After::Stopped)));
+                    let stopped =
+                        stopped.or_else(|| over_cpu.map(|breach| (breach, After::Stopped)));
                     if let Some((breach, after)) = stopped {
                         return Ok(self.over(breach, after, started));
                     }
@@ -381,6 +390,7 @@ impl Kernel {
         }
     }
 
+    /// Requests a graceful process exit and reaps the kernel, stopping it if necessary.
     pub fn shutdown(mut self) {
         // No kill of the watcher's own once the child may be reaped below.
         if let Some(watch) = &mut self.watch {
@@ -406,6 +416,7 @@ impl Kernel {
             return;
         }
         self.alive = false;
+        self.open.store(false, Ordering::SeqCst);
         // The watcher first: no kill of its own once the child may be reaped.
         let watch = self.watch.take().map(|mut watch| {
             watch.stop();
@@ -424,6 +435,63 @@ impl Kernel {
         drop(watch);
         sandbox::release(&self.profile);
     }
+}
+
+fn forward_output(
+    remaining: &mut Option<usize>,
+    handler: &mut dyn ExecHandler,
+    stream: Stream,
+    text: &str,
+) {
+    if let Some(room) = remaining {
+        if text.len() <= *room {
+            *room -= text.len();
+            handler.on_output(stream, text);
+        } else {
+            *remaining = None;
+            handler.on_output_truncated();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn host_output_uses_one_byte_budget_for_both_streams() {
+    #[derive(Default)]
+    struct Output(Vec<(Stream, String)>, usize);
+    impl ExecHandler for Output {
+        fn on_output(&mut self, stream: Stream, text: &str) {
+            self.0.push((stream, text.into()));
+        }
+        fn on_output_truncated(&mut self) {
+            self.1 += 1;
+        }
+        fn on_host_call(
+            &mut self,
+            _: &str,
+            _: &serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+    }
+    let mut handler = Output::default();
+    let mut remaining = Some(6);
+    for (stream, text) in [
+        (Stream::Stdout, "été"),
+        (Stream::Stderr, "\n"),
+        (Stream::Stdout, "x"),
+        (Stream::Stderr, "y"),
+    ] {
+        forward_output(&mut remaining, &mut handler, stream, text);
+    }
+    assert_eq!(
+        handler.0,
+        [
+            (Stream::Stdout, "été".into()),
+            (Stream::Stderr, "\n".into())
+        ]
+    );
+    assert_eq!(handler.1, 1);
 }
 
 impl Drop for Kernel {

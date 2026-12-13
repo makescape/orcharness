@@ -3,6 +3,7 @@
 use crate::journal::Event;
 use std::collections::BTreeSet;
 
+/// Effective revert and redo state reconstructed from a task's journal.
 #[derive(Default)]
 pub struct TurnEdits {
     reverted: BTreeSet<u32>,
@@ -11,6 +12,7 @@ pub struct TurnEdits {
 }
 
 impl TurnEdits {
+    /// Replays turn edit records to recover which turns are currently reverted.
     pub fn read(events: &[Event]) -> Self {
         let mut edits = Self::default();
         for event in events {
@@ -36,12 +38,14 @@ impl TurnEdits {
         edits
     }
 
+    /// Next reverted turn eligible for redo and its saved checkpoint reference.
     pub fn redo(&self) -> Option<(u32, &str)> {
         self.redo
             .last()
             .map(|(turn, backup)| (*turn, backup.as_str()))
     }
 
+    /// Whether the turn has been reverted and has not since been redone.
     pub fn is_reverted(&self, turn: u32) -> bool {
         self.reverted.contains(&turn)
     }

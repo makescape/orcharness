@@ -189,6 +189,7 @@ mod tests {
             "engine.codex.usage",
             "engine.claude.usage",
             "engine.openrouter.usage",
+            "engine.grok.usage",
             "engine.opencode.usage",
         ];
         if cfg!(feature = "agy") {
@@ -221,7 +222,10 @@ mod tests {
         if cfg!(feature = "agy") {
             assert_eq!(providers.pop(), Some("agy"));
         }
-        assert_eq!(providers, ["chatgpt", "claude", "openrouter", "opencode"]);
+        assert_eq!(
+            providers,
+            ["chatgpt", "claude", "openrouter", "grok", "opencode"]
+        );
         let mut events = others.to_vec();
         events.push(event(
             DAY_MS,
@@ -273,7 +277,8 @@ mod tests {
                 json!({ "engine": "orcharness-opencode" }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode, ..] = &summarize(&events, 120)[..] else {
+        let [chatgpt, claude, _openrouter, _grok, opencode, ..] = &summarize(&events, 120)[..]
+        else {
             panic!("one row per engine of the registry");
         };
         assert_eq!((claude.days[0].day, claude.days[0].turns), (1, 1));
@@ -289,6 +294,19 @@ mod tests {
         let events = [
             event(0, "a", "engine.codex.usage", codex(10)),
             event(0, "a", "engine.codex.usage", codex(30)),
+            event(0, "g", "turn.started", json!({"engine":"orcharness-grok"})),
+            event(
+                0,
+                "g",
+                "engine.grok.usage",
+                json!({"usage":{"totalTokens":15}}),
+            ),
+            event(
+                0,
+                "g",
+                "engine.grok.usage",
+                json!({"usage":{"totalTokens":5}}),
+            ),
             event(
                 0,
                 "a",
@@ -308,11 +326,15 @@ mod tests {
                 json!({ "measured": true, "usage": { "totalTokens": 9 } }),
             ),
         ];
-        let [chatgpt, claude, _openrouter, opencode, ..] = &summarize(&events, 0)[..] else {
+        let [chatgpt, claude, _openrouter, grok, opencode, ..] = &summarize(&events, 0)[..] else {
             panic!("one row per engine of the registry");
         };
         assert_eq!(chatgpt.days[0].tokens, 30);
         assert_eq!(claude.days[0].tokens, 12);
+        assert_eq!(
+            (grok.provider, grok.tasks, grok.days[0].tokens),
+            ("grok", 1, 20)
+        );
         assert_eq!(opencode.days[0].tokens, 9);
     }
 }

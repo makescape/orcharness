@@ -11,15 +11,20 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+/// Format version written into the index metadata.
 pub const VERSION: u32 = 1;
 const ENTRY: usize = 16;
 
+/// An index could not be opened or validated.
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
+    /// An index file operation failed.
     #[error("index: {0}")]
     Io(#[from] std::io::Error),
+    /// The published index data did not satisfy the format's invariants.
     #[error("damaged index: {0}")]
     Corrupt(String),
+    /// The stored format version differs from the supported version.
     #[error("index of another version ({0}), to rebuild")]
     Version(u32),
 }
@@ -28,14 +33,19 @@ fn corrupt(message: impl Into<String>) -> FormatError {
     FormatError::Corrupt(message.into())
 }
 
+/// Header data validated before an index is used for search.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Meta {
+    /// On-disk index format version.
     pub version: u32,
+    /// Full Git commit ID whose regular files the index represents.
     pub commit: String,
+    /// Number of regular-file paths in the indexed tree.
     pub files: usize,
     /// Files with postings (text, not too large).
     pub indexed: usize,
+    /// Total text bytes read into the index.
     pub text_bytes: u64,
 }
 
@@ -48,6 +58,7 @@ pub struct List {
 }
 
 impl List {
+    /// Appends the next ascending file identifier to the compressed posting list.
     pub fn push(&mut self, id: u32) {
         let mut delta = id - self.last;
         while delta >= 0x80 {
@@ -105,7 +116,9 @@ pub fn write(
     Ok(())
 }
 
+/// Read-only index of a Git tree backed by memory-mapped posting files.
 pub struct Index {
+    /// Version, commit and corpus totals from the validated metadata.
     pub meta: Meta,
     /// Paths of the commit, sorted: file id = position.
     pub files: Vec<String>,
@@ -121,6 +134,7 @@ fn map(path: &Path) -> std::io::Result<Mmap> {
 }
 
 impl Index {
+    /// Opens the published index files and checks their version and structure.
     pub fn open(dir: &Path) -> Result<Self, FormatError> {
         let meta: Meta = serde_json::from_slice(&std::fs::read(dir.join("meta.json"))?)
             .map_err(|e| corrupt(format!("meta.json: {e}")))?;

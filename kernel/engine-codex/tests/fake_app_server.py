@@ -49,6 +49,7 @@ FAKE_ECHO_LOGIN=1  a borrowed login (`chatgptAuthTokens`) is refused with its to
                    and the token is written on stderr as a diagnostic
 FAKE_VERSION=x     version announced in `initialize` (default 0.164.0)
 FAKE_MODELS=fail   `debug models` fails
+FAKE_CONFIGURED_MODEL, FAKE_CONFIGURED_EFFORT synthetic effective settings returned by `thread/read`
 FAKE_CODE=...      code of the run_code call (default: an addition)
 FAKE_WEB_BAD=1    search returns malformed output
 FAKE_WEB_MCP_KEEP=...  named search server ignores the CLI disable override
@@ -81,6 +82,7 @@ interrupts = {}
 stopped_workers = {}
 abandoned = set()
 web_search = 'web_search="live"' in sys.argv
+side_question = not web_search and 'sandbox_mode="read-only"' in sys.argv
 
 
 def log(entry):
@@ -155,6 +157,9 @@ def account():
 
 
 def tool_list():
+    if side_question:
+        tools = [] if not os.environ.get("FAKE_WEB_TOOL") else [{"type": "function", "name": os.environ["FAKE_WEB_TOOL"]}]
+        return {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": tools}
     if web_search:
         functions = [
             {"type": "function", "name": name}
@@ -186,6 +191,12 @@ def run_turn(thread_id, turn_id, prompt):
     if raw_events and not tools_sent and os.environ.get("FAKE_TOOLS", "ok") != "none":
         tools_sent = True
         send({"method": "rawResponseItem/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": tool_list()}})
+    if side_question:
+        send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
+              "item": {"type": "agentMessage", "id": "m1", "text": "Side answer fixture"}}})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if web_search:
         if os.environ.get("FAKE_WEB_TOOL"):
             return
@@ -213,6 +224,33 @@ def run_turn(thread_id, turn_id, prompt):
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
     mode = os.environ.get("FAKE_TURN", "tool")
+    if mode == "checklist":
+        for update in [
+            {"threadId": thread_id, "turnId": "old-turn", "explanation": None,
+             "plan": [{"step": "Stale", "status": "inProgress"}]},
+            {"threadId": thread_id, "turnId": turn_id, "explanation": "Start",
+             "plan": [{"step": "Read logs", "status": "pending"}, {"step": "Check retries", "status": "inProgress"}]},
+            {"threadId": thread_id, "turnId": turn_id, "explanation": None,
+             "plan": [{"step": "Read logs", "status": "completed"}, {"step": "Check retries", "status": "completed"}]},
+        ]:
+            send({"method": "turn/plan/updated", "params": update})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
+    if mode == "parallel_tools":
+        context = {"threadId": thread_id, "turnId": turn_id}
+        for call in ("first", "second"):
+            waiting[call] = [threading.Event(), None]
+            send({"id": call, "method": "item/tool/call", "params": {
+                **context, "callId": call, "tool": "run_code", "arguments": {"code": "print(1)"}}})
+        send({"method": "item/agentMessage/delta", "params": {**context, "delta": "Waiting"}})
+        for call in ("first", "second"):
+            if not waiting[call][0].wait(10):
+                raise SystemExit(f"no answer to {call}")
+            log({call: waiting.pop(call)[1]["result"]["success"]})
+        send({"method": "turn/completed", "params": {"threadId": thread_id,
+              "turn": {"id": turn_id, "status": "completed", "items": []}}})
+        return
     if mode == "structured":
         context = {"threadId": thread_id, "turnId": turn_id}
         send({"method": "item/agentMessage/delta", "params": {
@@ -336,8 +374,12 @@ def run_turn(thread_id, turn_id, prompt):
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
-    if mode == "fail_once" and turns_started == 1:
-        error = {"message": "stream ended before the response completed", "codexErrorInfo": "other"}
+    if mode in ("fail_once", "timeout_once", "overflow_once") and turns_started == 1:
+        error = {
+            "fail_once": {"message": "stream ended before the response completed", "codexErrorInfo": "other"},
+            "timeout_once": {"message": "request timed out"},
+            "overflow_once": {"message": "context window full", "codexErrorInfo": "contextWindowExceeded"},
+        }[mode]
         send({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id,
               "willRetry": False, "error": error}})
         send({"method": "turn/completed", "params": {"threadId": thread_id,
@@ -358,6 +400,8 @@ def run_turn(thread_id, turn_id, prompt):
             log({"tool_answers": [item.get("text") for item in tool["result"]["contentItems"]]})
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
               "item": {"type": "agentMessage", "id": f"m{turns_started}", "text": f"{calls} calls made."}}})
+        if os.environ.get("FAKE_TOOL_USAGE") == "1":
+            send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
@@ -408,7 +452,9 @@ def debug_models():
         sys.stderr.write("catalog unavailable\n")
         raise SystemExit(1)
     print(json.dumps({"models": [
-        {"slug": "gpt-test", "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh"},
+        {"slug": "gpt-test", "display_name": "Test", "visibility": "list",
+         "context_window": 272000, "max_context_window": 872000, "effective_context_window_percent": 95,
+         "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh"},
         {"slug": "gpt-mini", "multi_agent_version": "v1"},
     ]}))
 
@@ -436,6 +482,8 @@ def main():
     if sys.argv[1:3] == ["debug", "models"]:
         debug_models()
         return
+    if os.environ.get("FAKE_TURN") == "stdout_banner":
+        print("Update available" + "x" * 250 + "TRUNCATED", flush=True)
     log({"argv": sys.argv[1:], "codex_home": os.environ.get("CODEX_HOME")})
     if os.environ.get("FAKE_LIFETIME"):
         threading.Timer(float(os.environ["FAKE_LIFETIME"]), lambda: os._exit(7)).start()
@@ -476,15 +524,15 @@ def main():
             kept = keep_login()
             signed_in = kept is None
             send({"method": "account/login/completed", "params": {"loginId": "L1", "success": kept is None, "error": kept}})
-        elif method == "config/read" and web_search:
+        elif method == "config/read" and (web_search or side_question):
             servers = search_mcp_servers()
             log({"search_mcp_servers": servers})
             send({"id": request_id, "result": {"config": {
-                "web_search": "live", "sandbox_mode": "read-only",
+                "web_search": "live" if web_search else "disabled", "sandbox_mode": "read-only",
                 "approval_policy": "never", "mcp_servers": servers,
             }}})
         elif method == "thread/start":
-            if web_search and any(server["enabled"] for server in search_mcp_servers().values()):
+            if (web_search or side_question) and any(server["enabled"] for server in search_mcp_servers().values()):
                 send({"id": request_id, "error": {"code": -32603, "message": "MCP server still enabled"}})
                 continue
             raw_events = params.get("experimentalRawEvents") is True
@@ -493,9 +541,15 @@ def main():
             threads_started += 1
             current_thread = f"T{threads_started}"
             result = {"thread": {"id": current_thread}}
+            if model := os.environ.get("FAKE_THREAD_MODEL"):
+                result["model"] = model
             if os.environ.get("FAKE_TURN") == "plan":
                 result["model"] = "codex-fake"
             send({"id": request_id, "result": result})
+        elif method == "thread/read" and os.environ.get("FAKE_CONFIGURED_MODEL"):
+            send({"id": request_id, "result": {"thread": {"id": current_thread,
+                  "model": os.environ["FAKE_CONFIGURED_MODEL"],
+                  "reasoningEffort": os.environ.get("FAKE_CONFIGURED_EFFORT")}}})
         elif method == "turn/start":
             strict = os.environ.get("FAKE_STRICT") == "1"
             if strict and pending_requests():
@@ -509,6 +563,9 @@ def main():
             interrupts[turn_id] = threading.Event()
             stopped_workers[turn_id] = threading.Event()
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
+            if os.environ.get("FAKE_CONFIGURED_MODEL"):
+                send({"method": "turn/started", "params": {"threadId": current_thread,
+                      "turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
             threading.Thread(target=run_turn, args=(current_thread, turn_id, prompt), daemon=True).start()
         elif method == "turn/steer":

@@ -21,27 +21,36 @@ use std::time::{Duration, Instant};
 pub const BRANCH_PREFIX: &str = "orcharness/";
 const SLUG_LIMIT: usize = 64;
 
+/// Publication failed before creating or pushing the requested branch.
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
+    /// A local Git command or object check failed.
     #[error(transparent)]
     Git(#[from] GitError),
     #[error(
         "branch name refused ({0}): letters, digits, \".\", \"_\" and \"-\", 64 at most, \
          without \"..\", without \".\" or \"-\" at the start, nor \".\" or \".lock\" at the end"
     )]
+    /// The requested branch slug must be changed before publication.
     InvalidBranch(String),
+    /// The requested ref already exists in the local repository.
     #[error("branch {0} already exists in the project: choose another name")]
     LocalBranchExists(String),
+    /// The requested ref already exists on the remote named `origin`.
     #[error("branch {0} already exists on origin: choose another name")]
     RemoteBranchExists(String),
     #[error(
         "the project has no \"origin\" remote: add it (git remote add origin ...), then try again"
     )]
+    /// The repository has no remote named `origin`.
     NoOrigin,
+    /// A noninteractive query of the remote failed.
     #[error("origin unreachable: {0}")]
     Remote(String),
+    /// The remote exchange or `git push` failed.
     #[error("git push refused: {0}")]
     Push(String),
+    /// The Git command did not finish within its time budget, in seconds.
     #[error("{0} did not answer in {1} s")]
     Timeout(String, u64),
     #[error(
@@ -51,6 +60,7 @@ pub enum PublishError {
          or publish with your own git",
         .0.join(", ")
     )]
+    /// Repository-local settings specify programs Git would run during publication.
     RepositoryPrograms(Vec<String>),
 }
 
@@ -94,6 +104,7 @@ pub fn slug_for_task(task_id: &str) -> String {
     }
 }
 
+/// Builds the full branch ref for a slug already checked by [`validate_slug`].
 pub fn branch_ref(slug: &str) -> String {
     format!("refs/heads/{BRANCH_PREFIX}{slug}")
 }
@@ -275,6 +286,7 @@ pub fn changed_files(repo: &Path, base: &str, commit: &str) -> Result<Vec<String
 /// A path the change adds or modifies, and the object it publishes there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedEntry {
+    /// Path relative to the root of the published tree.
     pub path: String,
     /// `100644`, `100755`, `120000` (a link: its target is the blob), `160000` (a submodule).
     pub mode: String,

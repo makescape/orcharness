@@ -67,15 +67,20 @@ fn read_file_beneath(
 /// What a directory holds, as the listing finds it: a link is never opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
+    /// Directory entry that can be listed separately.
     Dir,
+    /// Entry representing a regular file.
     File,
     /// A symbolic link, or under Windows any reparse point (junction included).
     Link,
 }
 
+/// One name and type returned from a bounded task directory listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
+    /// Name of the entry relative to the directory listed.
     pub name: String,
+    /// Type reported by the filesystem without following links.
     pub kind: EntryKind,
 }
 

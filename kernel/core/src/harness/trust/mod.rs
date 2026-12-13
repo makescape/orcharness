@@ -45,7 +45,9 @@ pub enum TaskTrust {
 pub enum Settled {
     /// The project declares nothing: there was nothing to ask.
     Nothing,
+    /// The user approved the project declarations as observed.
     Trusted,
+    /// The user declined to trust the declarations.
     Declined,
 }
 
@@ -63,16 +65,21 @@ pub enum TrustState {
     Changed,
 }
 
+/// Snapshot of current declarations and the user's recorded project trust decision.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectTrust {
+    /// Resolved project directory that scopes this trust record.
     pub project: String,
+    /// Trust state after comparing the stored decision with the current declarations.
     pub state: TrustState,
     /// As read now.
     pub declarations: Vec<Declaration>,
+    /// Declarations the scanner found but could not read.
     pub skipped: Vec<SkippedDeclaration>,
     /// As the user trusted them; empty without a decision.
     pub trusted: Vec<Declaration>,
+    /// Unix milliseconds of the saved trust decision, when present.
     pub decided_at_ms: Option<i64>,
     /// The project's folder is still there.
     pub present: bool,
@@ -357,15 +364,9 @@ impl Harness {
             TaskTrust::Open => false,
             TaskTrust::Unread => self
                 .journal
-                .task_events(&task.id)?
-                .iter()
-                .rev()
-                .find_map(|e| match e.kind.as_str() {
-                    "project.trust_declined" => Some(true),
-                    "project.trusted" => Some(false),
-                    _ => None,
-                })
-                .unwrap_or(false),
+                .task_kinds(&[&task.id], &["project.trust_declined", "project.trusted"])?
+                .last()
+                .is_some_and(|event| event.kind == "project.trust_declined"),
         })
     }
 }

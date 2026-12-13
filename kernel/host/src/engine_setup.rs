@@ -5,8 +5,8 @@
 //! only lists the connections (`harness_account`) and removes one.
 //!
 //! On an SSH machine the same calls run there (`rpc`), but no terminal opens on it: the
-//! machine writes its login script and returns its path, and the window opens a terminal
-//! on the PC that runs it through the user's own `ssh -t` (`connection_login_terminal`).
+//! machine returns a single-use login command, and the window runs it in the user's
+//! own `ssh -t` terminal. The launched agent receives the service's environment.
 use crate::engines::EngineChoice;
 use crate::HarnessHost;
 use orcharness_kernel_engine_acp::AcpConfig;
@@ -15,6 +15,11 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 pub use orcharness_rpc::accounts::TerminalLogin;
+
+#[cfg(unix)]
+mod remote;
+#[cfg(unix)]
+pub use remote::run_terminal_login;
 
 impl HarnessHost {
     /// Installs the pinned program of `engine` and returns once it is over. One
@@ -65,9 +70,19 @@ impl HarnessHost {
         self.engine_login_terminal_with(engine, orcharness_kernel_platform::terminal::open_script)
     }
 
-    /// Writes the login script of an ACP agent without opening anything: on an SSH machine,
-    /// whose terminal is the PC's, the window runs `script` through `ssh -t`.
+    /// Hands the login to an SSH terminal on this machine.
     pub fn engine_login_script(&self, engine: EngineChoice) -> Result<TerminalLogin, String> {
+        #[cfg(unix)]
+        {
+            let ready = self.ready_ref()?;
+            let agent = engine.agent_setup()?;
+            let command = AcpConfig::new(agent, &ready.data_dir)
+                .terminal_login_command()
+                .map_err(|e| e.to_string())?;
+            let helper = std::env::current_exe().map_err(|e| e.to_string())?;
+            remote::prepare(&command, &helper).map_err(|e| e.to_string())
+        }
+        #[cfg(not(unix))]
         self.engine_login_terminal_with(engine, |_| Ok(None))
     }
 

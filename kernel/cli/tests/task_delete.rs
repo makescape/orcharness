@@ -24,6 +24,43 @@ fn deleting_an_unknown_task_is_an_error() {
 }
 
 #[test]
+fn task_mutations_refuse_the_daemons_instance_lock() {
+    use orcharness_kernel_host::daemon::{instance, local};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let shared = local::hold_in_process(data).unwrap().unwrap();
+    let result = delete(data, "busy-1");
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("daemon or another harness holds"));
+    shared.unlock().unwrap();
+    let held = instance::try_hold(&local::lock(data)).unwrap().unwrap();
+    for action in [
+        &["delete", "busy-1"][..],
+        &["restore", "busy-1", "base"][..],
+        &["fork", "busy-1", "base"][..],
+        &["rebase", "busy-1"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+            .arg("task")
+            .args(action)
+            .arg("--data")
+            .arg(data)
+            .env("ORCHARNESS_KERNEL_SANDBOX", "none")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{action:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("daemon or another harness holds"),
+            "{action:?}: {output:?}"
+        );
+    }
+    held.unlock().unwrap();
+    let next = delete(data, "busy-1");
+    assert!(String::from_utf8_lossy(&next.stderr).contains("busy-1 is not in the journal"));
+}
+
+#[test]
 fn task_delete_refuses_an_open_turn_and_removes_a_finished_task() {
     if orcharness_kernel::sandbox::testing::backend_or_skip().is_none() {
         return;

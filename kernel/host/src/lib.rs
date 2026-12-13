@@ -28,9 +28,12 @@
 //! - [`rpc`]: the same surface as JSON lines, for `orcharness-kernel-server` and `orcharness-kerneld`
 //! - [`daemon`]: those daemons, their socket, gate and clients (DEV-ESC-46)
 
+#![deny(missing_docs)]
+
 pub mod logins;
 mod reads;
 mod sessions;
+mod side_question;
 mod web;
 
 /// Install the machine-side web services. The core still enforces the task flag.
@@ -71,6 +74,10 @@ pub mod install;
 mod mail;
 pub mod maintenance;
 pub mod mcp;
+#[cfg(all(feature = "orchestration", target_os = "linux"))]
+pub mod mission_checks;
+#[cfg(feature = "orchestration")]
+mod mission_reconciliation;
 pub mod model_catalog;
 pub mod modules;
 pub mod places;
@@ -104,6 +111,9 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 struct Ready {
+    /// Dropping the host disconnects the reconciliation thread, even if a client holds the hub.
+    #[cfg(feature = "orchestration")]
+    mission_wake: Option<Arc<std::sync::mpsc::SyncSender<()>>>,
     reset: Arc<reset::gate::Machine>,
     reset_data_dir: PathBuf,
     harness: Arc<Harness>,
@@ -140,11 +150,41 @@ struct Ready {
 pub struct HarnessHost(Result<Ready, String>);
 
 impl HarnessHost {
+    /// Opens the host at this data directory and retains initialization errors for status.
     pub fn open(data_dir: PathBuf) -> Self {
-        Self(Self::ready(data_dir))
+        Self(Self::ready(data_dir, |_| {}))
     }
 
-    fn ready(data_dir: PathBuf) -> Result<Ready, String> {
+    /// Embedders can install an executor that supplies both full stop proof
+    /// and enforced mission budgets. The local daemon does not install one.
+    #[cfg(feature = "orchestration")]
+    pub fn open_with_mission_executor(
+        data_dir: PathBuf,
+        executor: Arc<dyn orcharness_kernel_core::harness::MissionExecutor>,
+    ) -> Self {
+        Self(Self::ready(data_dir, |config| {
+            config.mission_executor = Some(executor)
+        }))
+    }
+
+    /// Request reconciliation after an embedded executor durably records a report,
+    /// answer, or stop proof outside the harness journal. Wakes are coalesced and
+    /// the request has no effect when mission execution is disabled.
+    #[cfg(feature = "orchestration")]
+    pub fn notify_mission_reconciliation(&self) {
+        if let Ok(Ready {
+            mission_wake: Some(wake),
+            ..
+        }) = &self.0
+        {
+            let _ = wake.try_send(());
+        }
+    }
+
+    fn ready(
+        data_dir: PathBuf,
+        configure: impl FnOnce(&mut HarnessConfig),
+    ) -> Result<Ready, String> {
         let opened_data_dir = data_dir.clone();
         // Serialize opening against reset before recreating an original path.
         if let Some(parent) = data_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -187,6 +227,8 @@ impl HarnessHost {
         config.flags = flags.clone();
         config.standby_engines = engines::STANDBY;
         configure_web(&mut config);
+        config.native_session_cleanup =
+            Some(orcharness_kernel_engine_acp::opencode::cleanup_sessions);
         // The user's rules of this machine, besides each project's: the file each agent
         // reads natively for that engine, else orcharness's.
         config.user_rules = orcharness_kernel_core::harness::user_rules_path();
@@ -227,6 +269,7 @@ impl HarnessHost {
         config.mcp_credentials = Some(Arc::new(mcp::McpVault(
             providers::vault::Vault::for_machine(&data_dir),
         )));
+        configure(&mut config);
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
         // Preseeded orcharness configuration now has its journal; claim it only after
@@ -285,12 +328,23 @@ impl HarnessHost {
         }
         let harness = Arc::new(harness);
         reset.register(&harness, &approver);
+        #[cfg(feature = "orchestration")]
+        let mission_wake = if harness.mission_execution_enabled() {
+            Some(
+                mission_reconciliation::start(&harness, &reset, &hub)
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
         let held = Arc::new(Mutex::default());
         let postman = mail::Postman::new(&harness, &reset.sessions, &reset, Arc::clone(&held));
         // What a killed harness left prepared and never used: gone before anything lists it.
         let prepared = Arc::new(prepare::Book::open(&data_dir));
         prepare::sweep(&harness, &data_dir, &prepared);
         Ok(Ready {
+            #[cfg(feature = "orchestration")]
+            mission_wake,
             harness,
             hub,
             approver,

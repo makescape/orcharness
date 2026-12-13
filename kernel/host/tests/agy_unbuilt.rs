@@ -12,6 +12,25 @@ use orcharness_kernel_host::HarnessHost;
 use serde_json::{json, Value};
 use std::path::Path;
 
+fn pathext_with_cmd(extensions: Option<&str>) -> String {
+    let extensions = extensions.unwrap_or(".COM;.EXE;.BAT;.CMD");
+    if extensions
+        .split(';')
+        .any(|ext| ext.eq_ignore_ascii_case(".cmd"))
+    {
+        extensions.to_owned()
+    } else {
+        format!("{extensions};.CMD")
+    }
+}
+
+#[test]
+fn the_windows_witness_keeps_higher_priority_executable_extensions() {
+    assert_eq!(pathext_with_cmd(None), ".COM;.EXE;.BAT;.CMD");
+    assert_eq!(pathext_with_cmd(Some(".EXE;.BAT")), ".EXE;.BAT;.CMD");
+    assert_eq!(pathext_with_cmd(Some(".EXE;.cmd")), ".EXE;.cmd");
+}
+
 #[test]
 fn agy_is_unknown_everywhere_and_never_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -26,15 +45,16 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     assert_eq!(std::env::temp_dir(), temporary);
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    // Next to the fake, which finds it from its own path: no path is written into the
-    // script, and no variable is needed, which the engines' allowlist would drop.
+    // Both the executable and a symlink to it must write to the same witness, even
+    // with an empty PATH. The engines' environment filter can drop variables.
     let marker = bin.join("agy-ran");
     #[cfg(unix)]
     let agy = {
         let agy = bin.join("agy");
+        let witness = marker.to_string_lossy().replace('\'', "'\\''");
         executable_fixture::write(
             &agy,
-            "#!/bin/sh\necho \"$@\" >> \"$(dirname -- \"$0\")/agy-ran\"\necho 'agy 1.5.16'\n",
+            format!("#!/bin/sh\necho \"$@\" >> '{witness}'\necho 'agy 1.5.16'\n"),
             0o755,
         );
         agy
@@ -42,19 +62,30 @@ fn agy_is_unknown_everywhere_and_never_runs() {
     #[cfg(windows)]
     let agy = {
         // Found by its extension: the discovery reads `PATHEXT`.
-        let extensions = std::env::var("PATHEXT").unwrap_or_default();
-        if !extensions
-            .split(';')
-            .any(|e| e.eq_ignore_ascii_case(".cmd"))
-        {
-            std::env::set_var("PATHEXT", format!("{extensions};.CMD"));
-        }
+        let extensions = std::env::var("PATHEXT").ok();
+        std::env::set_var("PATHEXT", pathext_with_cmd(extensions.as_deref()));
         let agy = bin.join("agy.cmd");
-        std::fs::write(&agy, "@echo %* >> \"%~dp0agy-ran\"\r\n@echo agy 1.5.16\r\n").unwrap();
+        let witness = marker.to_string_lossy().replace('%', "%%");
+        std::fs::write(
+            &agy,
+            format!("@echo %* >> \"{witness}\"\r\n@echo agy 1.5.16\r\n"),
+        )
+        .unwrap();
         agy
     };
     // The witness works here (no `noexec` mount, a script that runs): run once, it leaves
     // the marker, removed before the calls.
+    #[cfg(unix)]
+    let ran = {
+        let link = dir.path().join("agy-link");
+        std::os::unix::fs::symlink(&agy, &link).unwrap();
+        std::process::Command::new(link)
+            .env("PATH", "")
+            .arg("--version")
+            .output()
+            .unwrap()
+    };
+    #[cfg(windows)]
     let ran = std::process::Command::new(&agy)
         .arg("--version")
         .output()

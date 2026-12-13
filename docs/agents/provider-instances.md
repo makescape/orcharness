@@ -101,7 +101,10 @@ remain those of orcharness, whatever the instance: sandbox, `engine_env`, isolat
 - **Codex, subscription**: a per-instance managed `CODEX_HOME`, signed in outside the sandbox in that home, which
   keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login passes
   only its access token (`chatgptAuthTokens`), never a copy of `auth.json` (clarified 08/11/2026). We **do not copy**
-  T3's own OAuth (`managed`): orcharness never holds a refresh token. The CLI login becomes borrowed instance `codex-cli`.
+  T3's own OAuth (`managed`): orcharness never holds a Codex refresh token. The CLI login becomes borrowed instance `codex-cli`.
+- **Grok subscription** uses `grok-cli` for the official CLI login and `grok` for the default account.
+  Each managed account owns a separate device grant in `grok-home/<account>/`.
+  Device codes use the same RPC as ChatGPT. See [the driver decision and renewal rules](engine-accounts.md).
 - **API key** (Anthropic, OpenAI): a driver that declares it accepts it as an instance method. That instance is billed
   to the API, and the card and selector say so. This decision **replaces** "never an API key" for Claude. It does not
   lift the ban on reading or using Claude Code's OAuth token, or on `setup-token` or `CLAUDE_CODE_OAUTH_TOKEN`.
@@ -220,7 +223,8 @@ the same name, removal during sign-in or a turn, secret rotation and absence of 
   gives `<driver>-cli`, every other value `<driver>-<account>`. Availability covers undeclared method, undeclared
   borrowed home, undeclared variable, malformed variable, home outside data, missing folder for a non-default
   instance, and disabled instance. Sign-in remains account reading.
-- `InstanceSpec` on each `ENGINES` entry: Claude (`claude-home`, borrowed CLI), Codex (`codex-home`, borrowed CLI) and
+- `InstanceSpec` on each `ENGINES` entry: Claude (`claude-home`, borrowed CLI), Codex (`codex-home`, borrowed CLI),
+  Grok (`grok-home/default`, borrowed CLI) and
   every ACP agent (`acp/<id>`, `agent-providers`).
 - Read: `harness_provider_instances` (RPC), and `loadProviderInstances(host)` in the console, which returns
   `null` for an older `orcharness-kernel-server`. The command is not in `STARTS_WORK`: it is a read, and the import write is only

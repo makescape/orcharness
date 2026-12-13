@@ -12,6 +12,11 @@ use crate::taint::TaintSource;
 use orcharness_kernel_python::ExecOutcome;
 use serde_json::{json, Value};
 
+pub(super) enum CellCode<'a> {
+    Inline(&'a str),
+    Requested { code: &'a str, seq: i64 },
+}
+
 impl Harness {
     pub(super) fn run_code(
         &self,
@@ -21,7 +26,14 @@ impl Harness {
         messages: Option<&mut super::messages::ExplicitMessages>,
         engine: Option<&dyn crate::engine::Engine>,
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
-        self.run_code_for_turn(task, None, tool_id, code, messages, engine)
+        self.run_code_for_turn(
+            task,
+            None,
+            tool_id,
+            CellCode::Inline(code),
+            messages,
+            engine,
+        )
     }
 
     pub(super) fn run_code_for_turn(
@@ -29,7 +41,7 @@ impl Harness {
         task: &mut Task,
         user_turn: Option<u32>,
         tool_id: &str,
-        code: &str,
+        code: CellCode<'_>,
         mut messages: Option<&mut super::messages::ExplicitMessages>,
         engine: Option<&dyn crate::engine::Engine>,
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
@@ -56,12 +68,13 @@ impl Harness {
                 serde_json::to_value(&start).unwrap_or(Value::Null),
             )?;
         }
-        self.record(
-            &task.id,
-            Some(turn),
-            "kernel.exec",
-            json!({ "toolId": tool_id, "code": code }),
-        )?;
+        let (code, payload) = match code {
+            CellCode::Inline(code) => (code, json!({"toolId": tool_id, "code": code})),
+            CellCode::Requested { code, seq } => {
+                (code, json!({"toolId": tool_id, "requestSeq": seq}))
+            }
+        };
+        self.record(&task.id, Some(turn), "kernel.exec", payload)?;
         // Before it runs: a host call of this very cell may already be an exit.
         let named: Vec<TaintSource> = crate::taint::named_secret_files(code)
             .into_iter()
@@ -81,6 +94,7 @@ impl Harness {
         let host_command = task.host_command_available(task.mode) && engine.is_some();
         let mut handler = TurnHandler {
             host_command,
+            extra_directories: task.kernel.config.extra_directories.clone(),
             harness: self,
             task_id: task.id.clone(),
             turn,
@@ -90,6 +104,8 @@ impl Harness {
             placement: &task.worktree,
             held: &task.held,
             output: String::new(),
+            journal_output_bytes: 0,
+            output_truncated: false,
             failure: None,
             search: task.search.as_ref(),
             mcp: task.mcp.as_mut(),

@@ -2,6 +2,37 @@
 
 ## Session context
 
+The last request and the accumulated task budget are separate readings. For the direct Grok,
+OpenRouter and OpenAI-compatible drivers, `engine.<id>.usage` carries the selected model ID and
+its positive catalog `contextWindow` when available. `usage.totalTokens` keeps its incremental
+accounting meaning. When several updates describe one request, `usage.requestTokens` gives the
+latest request size if it differs from the increment. A client can also match the same model
+in `harness_models` by its exact ID for a restored session. A catalog size is an estimate of
+the effective window. A session reading takes precedence.
+
+The Grok subscription route sends the conversation's random, in-memory identifier as
+[`x-grok-conv-id`](https://docs.grok.com/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
+Retries and tool continuations reuse that value. It contains no local identifier and is
+never added to requests to a compatible endpoint. The provider can still evict a cache entry.
+
+Grok subscription models use `info.context_window` from the exact entry in the CLI model
+cache. `context_windows` lists alternatives. Never select its largest entry by default.
+Missing or inconsistent metadata leaves the window unknown. No catalog lookup starts a
+model turn. OpenRouter uses `context_length` and compatible endpoints use the declared
+`contextTokens` when present. These values only affect reporting.
+
+A task-scoped, multi-kind `harness_journal` view can fill the latest Grok report's
+missing `contextWindow` from the local model cache. This is a catalog estimate.
+The preceding budget entry must match the request's task, turn, engine, token
+increment and sole model. This view does not change the stored events, fetch
+models or require an active login. The model picker and new requests still
+require sign-in.
+
+The Bash session journal exposes the last model request separately from its per-turn
+token and cache totals. Codex reports the last request and its window, Claude reports
+the model's context limit alongside the last request, and Grok reads its isolated CLI
+catalog. A missing limit stays unknown even if the request size is known.
+
 `context-usage.ts` reads the size of the last prompt from the journal, never the cumulative total. Claude: at the
 end of every turn, including failures (07/11/2026), the engine requests `get_context_usage` (control protocol, no inference,
 the CLI's `/context`) and journals `engine.claude.context`, without `gridRows`; during a turn, `engine.claude.request`

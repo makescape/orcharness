@@ -9,7 +9,7 @@ use super::gate::{Gate, Reservation, BUSY};
 use super::outbox::Outbox;
 use super::STARTS_WORK;
 use crate::reset::UpdateReservation;
-use crate::rpc::{dispatch, dispatch_client, Request, Response};
+use crate::rpc::{dispatch_client, dispatch_on_connection, Request, Response};
 use crate::HarnessHost;
 use orcharness_rpc::methods::{
     SERVER_METHODS, SERVER_SHUTDOWN, SERVER_SHUTDOWN_FOR_UPDATE, SERVER_VERSION, SUBSCRIBE,
@@ -26,6 +26,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,9 +94,12 @@ impl<W: Write> Write for Watched<W> {
     }
 }
 
+/// Serves one harness to daemon clients and coordinates shutdown.
 pub struct Daemon {
     host: HarnessHost,
     gate: Gate,
+    /// Claimed in wire order, before a reset can be passed to another thread.
+    resetting: std::sync::Mutex<bool>,
     /// Answered to `server_version`: the build, so a newer window may replace it.
     version: String,
     /// Removed at shutdown, so the next start does not find a dead socket. `None`
@@ -109,6 +113,7 @@ pub struct Daemon {
 pub(crate) fn exit_after_cleanups() -> ! {
     use orcharness_kernel_core::mcp::{finish_cleanups, EXIT_CLEANUP_LIMIT};
     finish_cleanups(EXIT_CLEANUP_LIMIT);
+    crate::reset::gate::release_on_exit();
     std::process::exit(0);
 }
 
@@ -135,10 +140,12 @@ pub fn outbox_of(stream: &UnixStream) -> std::io::Result<Outbox> {
 }
 
 impl Daemon {
+    /// Creates a daemon for this host and records the socket it owns.
     pub fn new(host: HarnessHost, version: String, socket: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             host,
             gate: Gate::default(),
+            resetting: std::sync::Mutex::default(),
             version,
             socket: Some(socket),
         })
@@ -149,6 +156,7 @@ impl Daemon {
         Arc::new(Self {
             host,
             gate: Gate::default(),
+            resetting: std::sync::Mutex::default(),
             version,
             socket: None,
         })
@@ -173,7 +181,11 @@ impl Daemon {
         let output = Watched::spawn(output, WRITE_TIMEOUT, || std::process::exit(1));
         let out = Outbox::spawn(output, STDIO_QUEUE, || std::process::exit(1));
         self.read(input, &out, &Arc::new(client));
-        Ok(())
+        // EOF stops this dedicated daemon, including the Python installer.
+        self.host
+            .ready_ref()?
+            .reset
+            .stop_python(Instant::now() + PYTHON_STOP_WAIT)
     }
 
     /// Serves every client until the process ends.
@@ -204,15 +216,37 @@ impl Daemon {
         out: &Outbox,
         client: &Arc<crate::reset::gate::Client>,
     ) {
+        let disconnected = Arc::new(AtomicBool::new(false));
         for line in BufReader::new(input).lines() {
-            let Ok(line) = line else { return };
+            let Ok(line) = line else { break };
             let Ok(request) = serde_json::from_str::<Request>(&line) else {
                 continue;
             };
+            if request.method == "harness_factory_reset" {
+                let mut busy = self.resetting.lock().unwrap_or_else(|p| p.into_inner());
+                if *busy {
+                    // Queue the refusal here, before the successful reset can
+                    // flush this connection and terminate all worker threads.
+                    out.send(&Response::of(
+                        request.id,
+                        Err("a reset is already running".into()),
+                    ));
+                    continue;
+                }
+                *busy = true;
+            }
             // A call may wait on an engine: it never blocks the next one.
             let (daemon, out) = (Arc::clone(self), out.clone());
             let client = Arc::clone(client);
-            std::thread::spawn(move || daemon.handle(&out, request, &client));
+            let disconnected = disconnected.clone();
+            std::thread::spawn(move || daemon.handle(&out, request, &client, disconnected));
+        }
+        disconnected.store(true, Ordering::SeqCst);
+        self.host.cancel_disconnected_logins(&disconnected);
+        if let Ok(ready) = self.host.ready_ref() {
+            ready
+                .hub
+                .unsubscribe(std::ptr::from_ref(client.as_ref()) as usize);
         }
     }
 
@@ -222,7 +256,13 @@ impl Daemon {
         }
     }
 
-    fn handle(&self, out: &Outbox, request: Request, client: &crate::reset::gate::Client) {
+    fn handle(
+        &self,
+        out: &Outbox,
+        request: Request,
+        client: &crate::reset::gate::Client,
+        disconnected: Arc<AtomicBool>,
+    ) {
         let outcome = match request.method.as_str() {
             SERVER_VERSION => Ok(json!(self.version)),
             SERVER_METHODS => Ok(orcharness_rpc::methods::declared()),
@@ -233,32 +273,40 @@ impl Daemon {
                 let params = if request.params.is_null() {
                     Ok(orcharness_rpc::session::SessionList::default())
                 } else {
-                    serde_json::from_value(request.params)
-                        .map_err(|e| format!("invalid subscription parameters: {e}"))
+                    serde_json::from_value(request.params).map_err(crate::rpc::invalid_params)
                 };
                 params.and_then(|params| {
-                    self.host
+                    let client_key = std::ptr::from_ref(client) as usize;
+                    let connection = Arc::clone(&disconnected);
+                    let result = self
+                        .host
                         .subscribe_with_archived(
-                            std::ptr::from_ref(client) as usize,
+                            client_key,
                             params.include_archived.unwrap_or_default(),
                             move |update| {
-                                sink.send(&Event {
-                                    event: json!(update),
-                                })
+                                !connection.load(Ordering::SeqCst)
+                                    && sink.send(&Event {
+                                        event: json!(update),
+                                    })
                             },
                         )
                         .and_then(|snapshot| {
                             serde_json::to_value(snapshot).map_err(|e| e.to_string())
-                        })
+                        });
+                    if disconnected.load(Ordering::SeqCst) {
+                        if let Ok(ready) = self.host.ready_ref() {
+                            ready.hub.unsubscribe(client_key);
+                        }
+                    }
+                    result
                 })
             }
             SERVER_SHUTDOWN => self.shutdown(out, request.id, false),
             SERVER_SHUTDOWN_FOR_UPDATE => self.shutdown(out, request.id, true),
             "harness_factory_reset" => return self.factory_reset(out, request, client),
-            method if STARTS_WORK.contains(&method) => self
-                .gate
-                .enter()
-                .and_then(|_work| dispatch(&self.host, method, request.params)),
+            method if STARTS_WORK.contains(&method) => self.gate.enter().and_then(|_work| {
+                dispatch_on_connection(&self.host, method, request.params, Some(disconnected))
+            }),
             method => dispatch_client(&self.host, method, request.params, client),
         };
         out.send(&Response::of(request.id, outcome));
@@ -269,6 +317,7 @@ impl Daemon {
         let outcome = self
             .reset(request.params, client)
             .and_then(|(report, _reservation)| {
+                let _reset = self.resetting.lock().unwrap_or_else(|p| p.into_inner());
                 if !out.send(&Response::of(request.id, Ok(report))) || !out.flush(FLUSH_TIMEOUT) {
                     return Err(
                         "reset done but answer not sent: restart orcharness to go on".into(),
@@ -278,6 +327,7 @@ impl Daemon {
                 exit_after_cleanups();
             });
         out.send(&Response::of(request.id, outcome));
+        *self.resetting.lock().unwrap_or_else(|p| p.into_inner()) = false;
     }
 
     fn reset(
@@ -343,6 +393,167 @@ impl Daemon {
 mod shutdown_tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_closing_the_client_that_started_a_provider_login_cancels_it() {
+        let root = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(root.path().join("data"));
+        *host.ready_ref().unwrap().reset_login.lock().unwrap() = Some(|_, login| {
+            login.set_device_code("https://accounts.x.ai/device", "TEST-123");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !login.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(login.is_cancelled());
+            login.set_url("https://accounts.x.ai/late");
+            assert!(login.url().is_none());
+            Ok(crate::accounts::LoginEnd::Cancelled)
+        });
+        let daemon = Daemon::new(host, "test".into(), root.path().join("test.sock"));
+        let open = || {
+            let (server, window) = UnixStream::pair().unwrap();
+            let client = daemon.host.ready_ref().unwrap().reset.client().unwrap();
+            let server_daemon = daemon.clone();
+            let reading = std::thread::spawn(move || server_daemon.serve(server, Arc::new(client)));
+            (window, reading)
+        };
+        let (mut owner, reading) = open();
+        let params = json!({"provider":"grok","loginMethod":"device"});
+        writeln!(
+            owner,
+            "{}",
+            json!({"id":1, "method":"harness_login", "params":params})
+        )
+        .unwrap();
+        let code = || {
+            daemon
+                .host
+                .login_device_code("grok", &Default::default())
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while code().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "login never published the device code"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (other, second) = open();
+        drop(other);
+        second.join().unwrap();
+        assert!(code().is_some());
+        drop(owner);
+        reading.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while daemon.host.provider_busy("grok").unwrap() {
+            assert!(
+                Instant::now() < deadline,
+                "orphan login kept its reservation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(code().is_none());
+        // A request thread may run only after the connection already closed.
+        let result = dispatch_on_connection(
+            &daemon.host,
+            "harness_login",
+            params,
+            Some(Arc::new(AtomicBool::new(true))),
+        )
+        .unwrap();
+        assert_eq!(result, json!("cancelled"));
+        assert!(!daemon.host.provider_busy("grok").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_client_during_mcp_login_releases_its_callback_port() {
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let authorization = TcpListener::bind("127.0.0.1:0").unwrap();
+        let callback = TcpListener::bind("127.0.0.1:0").unwrap();
+        let callback_address = callback.local_addr().unwrap();
+        drop(callback);
+        let base = format!("http://{}", authorization.local_addr().unwrap());
+        host.add_mcp_server(
+            "slow",
+            &json!({
+                "type": "remote",
+                "url": format!("{base}/mcp"),
+                "oauth": {
+                    "client_id": "synthetic",
+                    "callback_port": callback_address.port(),
+                    "auth_server_metadata_url": format!("{base}/metadata"),
+                },
+            }),
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(host, "test".into(), dir.path().join("test.sock"));
+        let client = daemon.host.ready_ref().unwrap().reset.client().unwrap();
+        let (server, mut window) = UnixStream::pair().unwrap();
+        let daemon_server = daemon.clone();
+        let reading = std::thread::spawn(move || daemon_server.serve(server, Arc::new(client)));
+        writeln!(
+            window,
+            "{}",
+            json!({
+                "id": 1, "method": "harness_mcp_login", "params": { "name": "slow" },
+            })
+        )
+        .unwrap();
+
+        authorization.set_nonblocking(true).unwrap();
+        let accept = |until| loop {
+            match authorization.accept() {
+                Ok((stream, _)) => break Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("fake OAuth server: {error}"),
+            }
+            if Instant::now() >= until {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut probe = accept(Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(
+            TcpListener::bind(callback_address).is_err(),
+            "the start owns the callback port"
+        );
+        drop(window);
+        reading.join().unwrap();
+
+        // Let an uncancellable start finish discovery. Its callback would stay bound.
+        let _ = probe.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        drop(probe);
+        if let Some(mut metadata) = accept(Instant::now() + Duration::from_millis(500)) {
+            let body = json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "response_types_supported": ["code"],
+            })
+            .to_string();
+            let _ = write!(metadata,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while TcpListener::bind(callback_address).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the disconnected client's callback is still bound"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -549,6 +760,7 @@ mod tests {
                         params: json!({"provider": "claude"}),
                     },
                     &client,
+                    Arc::new(AtomicBool::new(false)),
                 );
             });
             let deadline = Instant::now() + Duration::from_secs(5);

@@ -75,6 +75,80 @@ fn text(output: &Output) -> String {
 }
 
 #[test]
+fn read_grants_distinguish_case_sensitive_directories() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileCaseSensitiveInfo, SetFileInformationByHandle, FILE_ADD_SUBDIRECTORY,
+        FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_WRITE_ATTRIBUTES,
+    };
+
+    let dirs = layout();
+    let sibling = dirs._root.path().join("sibling");
+    let repos = dirs._root.path().join("repos");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::create_dir(&repos).unwrap();
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&repos)
+        .unwrap();
+    let info = FILE_CASE_SENSITIVE_INFO { Flags: 1 };
+    // SAFETY: the directory handle and the input buffer live until the call returns.
+    let enabled = unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if enabled == 0 {
+        orcharness_kernel_sandbox::testing::skip(format!(
+            "case-sensitive directories unavailable: {}",
+            std::io::Error::last_os_error()
+        ));
+        return;
+    }
+
+    let roots = [repos.join("Repo"), repos.join("repo")];
+    for (index, root) in roots.iter().enumerate() {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join("fixture.txt"), index.to_string()).unwrap();
+    }
+    // Build both commands first so both read grants are in place when either runs.
+    let commands = [&dirs.task, &sibling]
+        .into_iter()
+        .enumerate()
+        .map(|(index, work)| {
+            let own = roots[index].join("fixture.txt");
+            let peer = roots[1 - index].join("fixture.txt");
+            let script = format!(
+                "Write-Output ([IO.File]::ReadAllText('{own}')); \
+             try {{ [IO.File]::ReadAllText('{peer}') }} catch {{ 'denied' }}",
+                own = own.display(),
+                peer = peer.display(),
+            );
+            sandboxed(
+                POWERSHELL,
+                &["-NoProfile", "-Command", &script],
+                &profile(&[work], &[&roots[index]], Services::None),
+                work,
+            )
+        })
+        .collect::<Vec<_>>();
+    for (index, mut child) in commands.into_iter().enumerate() {
+        let output = child.output().unwrap();
+        let out = text(&output);
+        assert!(output.status.success(), "{out}");
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            [index.to_string(), "denied".to_owned()]
+        );
+    }
+}
+
+#[test]
 fn a_child_reaches_its_paths_and_nothing_else() {
     let dirs = layout();
     let profile = profile(&[&dirs.task], &[&dirs.shared], Services::None);

@@ -182,10 +182,13 @@ its exact version and `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1`:
 
 ```sh
 cargo test -p orcharness-kernel-engine-codex --test contract
-cargo test -p orcharness-kernel-engine-claude --test contract --test sdk_contract   # bridge built first
+ORCHARNESS_KERNEL_CLAUDE_SDK="$PWD/kernel/claude-sdk/dist/orcharness-kernel-claude-sdk" \
+  cargo test -p orcharness-kernel-engine-claude --test contract --test sdk_contract
 cargo test -p orcharness-kernel-engine-acp --test opencode
 ```
 
+Build the bridge first. A checkout's test executable is under `target/debug/deps`,
+so it cannot discover the bridge in `kernel/claude-sdk/dist` beside itself.
 The tests are `#![cfg(unix)]`. A pass is evidence for that version on that platform only: to adopt it, follow the
 revalidation order in [engine programs](engine-programs.md) (embedded compatibility manifest first, then the version
 constant and its package checksums in this repository), then rerun the contract tests at the new pin. Nothing changes

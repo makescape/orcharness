@@ -18,6 +18,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds a connection, keep-alive included; longer than a full long poll.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Bound local endpoint backed by a read-only journal and its transcripts.
 pub struct Server {
     listener: Listener,
     path: PathBuf,
@@ -43,6 +44,7 @@ pub fn bind(data_dir: &Path, socket: Option<&Path>) -> Result<Server, ApiError> 
 }
 
 impl Server {
+    /// Path of the socket or pipe opened by [`bind`].
     pub fn path(&self) -> &Path {
         &self.path
     }

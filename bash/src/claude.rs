@@ -1144,6 +1144,26 @@ mod tests {
     }
 
     #[test]
+    fn code_mode_changes_the_existing_mcp_bash_tool_only() {
+        let mut cfg = crate::agent::tests::code_config();
+        cfg.view_media = false;
+        let tools = mcp_tools(&cfg);
+        assert_eq!(tools.as_array().unwrap().len(), 1);
+        assert_eq!(tools[0]["name"], "bash");
+        assert_eq!(
+            tools[0]["inputSchema"]["required"],
+            json!(["code", "description"])
+        );
+        assert!(
+            tools[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("JavaScript")
+        );
+        assert!(same_tools(&json!([TOOL]), &allowed(false)));
+    }
+
+    #[test]
     fn view_media_is_listed_allowed_and_checked_only_when_enabled() {
         let a = args("m", Path::new("/s"), 1, None, None, true);
         let at = a.iter().position(|x| x == "--allowedTools").unwrap() + 1;

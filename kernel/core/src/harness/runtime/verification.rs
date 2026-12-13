@@ -5,19 +5,27 @@ use crate::engine::{Engine, EngineError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// How the runtime evaluated completion of a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionStatus {
+    /// The declared checks or review verified the candidate.
     Verified,
+    /// Neither the checks nor the review confirmed the candidate.
     Unverified,
+    /// The runtime ran out of allowed correction attempts.
     CorrectionsExhausted,
+    /// A check or reviewer indicated that a human decision is needed.
     NeedsHuman,
 }
 
+/// Named Python check evaluated during turn verification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationCheck {
+    /// Display name included with the check result.
     pub name: String,
+    /// Python source evaluated in the verification kernel.
     pub code: String,
 }
 

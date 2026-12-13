@@ -4,6 +4,8 @@
 //! without following a link ([`beneath`]), the PATH of the user's login
 //! shell, which an app started from the desktop lacks ([`shell_path`]), and a
 //! terminal window for a script that needs a TTY ([`terminal`]).
+#![deny(missing_docs)]
+
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -127,7 +129,19 @@ pub fn default_data_dir() -> PathBuf {
         root.push(r"\orcharness");
         PathBuf::from(root)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .unwrap_or_else(|| {
+                home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".local/share")
+            })
+            .join("orcharness")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     home_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("Library/Application Support/orcharness")
@@ -214,12 +228,19 @@ pub fn physical_memory() -> Option<u64> {
 /// Broken-down local time, with its offset from UTC in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalTime {
+    /// Full calendar year in the local time zone.
     pub year: i32,
+    /// Calendar month numbered from January as 1.
     pub month: u32,
+    /// Day of the month, starting at 1.
     pub day: u32,
+    /// Hour on the local 24-hour clock.
     pub hour: u32,
+    /// Minute within the local hour.
     pub minute: u32,
+    /// Second within the local minute.
     pub second: u32,
+    /// Offset added to UTC to obtain this local time, including daylight saving.
     pub offset_seconds: i32,
 }
 
@@ -250,6 +271,36 @@ pub fn local_time() -> LocalTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_uses_only_an_absolute_xdg_data_home() {
+        const CHILD: &str = "ORCHARNESS_TEST_XDG_EXPECTED";
+        if let Some(expected) = std::env::var_os(CHILD) {
+            assert_eq!(default_data_dir(), PathBuf::from(expected));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let share = home.path().join("custom");
+        let fallback = home.path().join(".local/share/orcharness");
+        for (xdg, expected) in [
+            (share.as_path(), share.join("orcharness")),
+            (Path::new("relative"), fallback.clone()),
+            (Path::new(""), fallback),
+        ] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::linux_default_uses_only_an_absolute_xdg_data_home",
+                ])
+                .env(CHILD, expected)
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", xdg)
+                .status()
+                .unwrap();
+            assert!(result.success());
+        }
+    }
 
     /// A child keeps the mask of the thread that started it; after the reset, it takes its
     /// signals again. Each half runs in a thread of its own: the mask is per thread.

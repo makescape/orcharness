@@ -58,6 +58,103 @@ job.id
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_finished_command_returns_while_a_descendant_still_holds_its_pipe() {
+    let Some(_) = python() else { return };
+    let dir = tempdir();
+    let h = harness_with_flags(dir.path(), &[], Arc::default());
+    let root = repo(dir.path());
+    let mut t = h.create_task(&root, "job-open-pipe", "HEAD").unwrap();
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+job = orcharness.run(['sh', '-c', 'sleep 30 & echo started'], timeout=10)
+done = job.wait(4)
+done['status'], done.get('exitCode'), job.output()
+"#,
+    );
+    assert_eq!(result["value"], "('succeeded', 0, 'started')", "{result}");
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn job_timeouts_round_positive_fractions_up_to_seconds() {
+    let Some(_) = python() else { return };
+    let dir = tempdir();
+    let h = harness_with_flags(dir.path(), &[], Arc::default());
+    let root = repo(dir.path());
+    let mut t = h
+        .create_task(&root, "job-fractional-timeout", "HEAD")
+        .unwrap();
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+first = orcharness.run('true', timeout=1.5).wait()
+second = orcharness.start_job(['/bin/sh', '-c', 'true'], timeout=2.1).wait()
+first['status'], second['status']
+"#,
+    );
+    assert_eq!(result["value"], "('succeeded', 'succeeded')", "{result}");
+    let timeouts: Vec<_> = h
+        .journal()
+        .task_events(&t.id)
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind == "kernel.job_started")
+        .map(|event| event.payload["timeout"].as_u64().unwrap())
+        .collect();
+    assert_eq!(timeouts, [2, 3]);
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn job_kernels_use_the_task_startup_window_and_name_a_startup_timeout() {
+    let Some(python) = python() else { return };
+    if orcharness_kernel::sandbox::unwrapped() {
+        return;
+    }
+    let dir = tempdir();
+    let root = repo(dir.path());
+    let wrapper = dir.path().join("fixture/bin/python");
+    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    let quoted = python.to_string_lossy().replace('\'', "'\"'\"'");
+    crate::executable_fixture::write(
+        &wrapper, format!(
+            "#!/bin/sh\ncase \"$TMPDIR\" in\n */jobs/1-1) exec /bin/sleep 30 ;;\n */jobs/1-2) /bin/sleep 5.2 ;;\nesac\nexec '{quoted}' \"$@\"\n"
+        ), 0o755,
+    );
+    let mut config = orcharness_kernel::HarnessConfig::new(dir.path().join("data"));
+    config.python = Some(wrapper);
+    let approver = Arc::new(orcharness_kernel::permissions::StaticApprover(
+        orcharness_kernel::permissions::Decision::Allow,
+    ));
+    let h =
+        orcharness_kernel::Harness::open(config, approver, Arc::new(Collect::default())).unwrap();
+    let mut t = h.create_task(&root, "job-startup-timeout", "HEAD").unwrap();
+    let result = cell(
+        &h,
+        &mut t,
+        r#"
+short = orcharness.run('true', timeout=1)
+long = orcharness.run('true', timeout=12)
+first = short.wait(4)
+second = long.wait(10)
+first['status'], first.get('error'), second['status']
+"#,
+    );
+    assert_eq!(
+        result["value"],
+        "('launch_failed', 'The job kernel did not start in time. The command did not run.', 'succeeded')",
+        "{result}"
+    );
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn harness_with_short_cells(dir: &Path) -> orcharness_kernel::Harness {
     use orcharness_kernel::permissions::{Decision, StaticApprover};
     use orcharness_kernel::{Harness, HarnessConfig};
@@ -306,7 +403,10 @@ fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
     h.set_mode(&mut t2, PermissionMode::Full).unwrap();
     let results = Arc::new(Mutex::new(Vec::new()));
     let mut engine = Recording(
-        ScriptedEngine::from_cells(&["orcharness.run('true', timeout=30)"]),
+        ScriptedEngine::from_cells(&[
+            "orcharness.run('true', timeout=30)",
+            "orcharness.run('true', timeout=30)",
+        ]),
         Arc::clone(&results),
     );
     h.run_turn(&mut t2, "Run once", &mut engine).unwrap();
@@ -315,6 +415,8 @@ fn the_wait_reminder_is_english_and_skipped_after_a_cell_that_waited() {
         results[0].contains("Use `job.wait()` to wait for a command to end"),
         "{results:?}"
     );
+    assert_eq!(results.len(), 2);
+    assert!(!results[1].contains("Use `job.wait()` to wait for a command to end"));
     drop(results);
     h.close_task(t).unwrap();
     h.close_task(t2).unwrap();
@@ -357,6 +459,51 @@ time.sleep(1)  # `other` ends meanwhile; reading its status would tell its end.
         .map(|event| event.payload["ids"].clone())
         .collect();
     assert_eq!(noticed, [json!(["1-2"])]);
+    h.close_task(t).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_allowed_cell_keeps_one_source_and_cannot_authorize_its_background_command() {
+    use orcharness_kernel::permissions::{Decision, Rule, StaticApprover};
+    use orcharness_kernel::{Harness, HarnessConfig};
+
+    let Some(_) = python() else { return };
+    let dir = tempdir();
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config
+        .policy
+        .rules
+        .insert("host:rlm.job_start".into(), Rule::Deny);
+    let h = Harness::open(
+        config,
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let root = repo(dir.path());
+    let mut t = h
+        .create_task(&root, "job-separate-approval", "HEAD")
+        .unwrap();
+    let code = "orcharness.run('/bin/true', timeout=20)";
+    let mut engine = ScriptedEngine::from_cells(&[code]);
+    assert_eq!(
+        h.run_turn(&mut t, "Run a command", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+    let events = h.journal().task_events(&t.id).unwrap();
+    let source = events.iter().find(|e| e.kind == "tool.requested").unwrap();
+    assert_eq!(source.payload["input"]["code"], code);
+    let execution = events.iter().find(|e| e.kind == "kernel.exec").unwrap();
+    assert_eq!(execution.payload["toolId"], source.payload["toolId"]);
+    assert_eq!(execution.payload["requestSeq"], source.seq);
+    assert!(execution.payload.get("code").is_none());
+    assert!(events.iter().any(|e| e.kind == "permission.decided"
+        && e.payload["key"] == "host:rlm.job_start"
+        && e.payload["decision"]["decision"] == "deny"));
+    assert!(!events.iter().any(|e| e.kind == "kernel.job_started"));
     h.close_task(t).unwrap();
 }
 
@@ -753,4 +900,86 @@ fn a_cell_past_the_time_limit_names_what_was_lost_and_how_to_run_longer() {
     }
     assert!(t.worktree.path.join("written.txt").exists());
     h.close_task(t).unwrap();
+}
+
+/// Invoked explicitly with Bun installed. This keeps the Rust-only suite standalone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires Bun to read the sandboxed kernel's fixture journal"]
+fn the_job_measurement_matches_a_real_fixture_journal() {
+    use orcharness_kernel::permissions::Decision;
+    use orcharness_kernel::{Harness, HarnessConfig};
+
+    assert!(
+        python().is_some(),
+        "the fixture requires real sandboxed Python"
+    );
+    let directory = tempdir();
+    let data = directory.path().join("data");
+    let h = Harness::open(
+        HarnessConfig::new(data.clone()),
+        Arc::new(orcharness_kernel::permissions::StaticApprover(
+            Decision::Allow,
+        )),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let root = repo(directory.path());
+    let mut task = h.create_task(&root, "jobs-report-fixture", "HEAD").unwrap();
+    let mut engine = ScriptedEngine::from_cells(&[
+        "import time
+job = orcharness.run('/bin/true', timeout=20)
+assert job.wait(5)['status'] == 'succeeded'
+orcharness.run('/bin/true', timeout=20)
+time.sleep(1)",
+        "assert 2 + 2 == 4",
+    ]);
+    // Add an unrelated permission card without changing the jobs' mode.
+    let mut card =
+        ScriptedEngine::from_cells(&["orcharness.write_file('.github/report-fixture.txt', 'ok')"]);
+    h.run_turn(&mut task, "Run two fixture commands", &mut engine)
+        .unwrap();
+    h.run_turn(&mut task, "Request one protected write", &mut card)
+        .unwrap();
+    h.close_task(task).unwrap();
+    let events = h.journal().task_events("jobs-report-fixture").unwrap();
+    let durations: Vec<u64> = events
+        .iter()
+        .filter(|e| e.kind == "kernel.job_finished")
+        .map(|e| e.payload["durationMs"].as_u64().unwrap())
+        .collect();
+    assert_eq!(durations.len(), 2);
+    drop(h);
+
+    let journal = data.join("journal.sqlite3");
+    let before = std::fs::read(&journal).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/bench/scripts/jobs-report.ts");
+    let output = std::process::Command::new("bun")
+        .arg(script)
+        .arg(&journal)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let measured = &report[0]["tasks"][0];
+    assert_eq!(measured["taskId"], "jobs-report-fixture");
+    assert_eq!(measured["cells"], 3);
+    assert_eq!(measured["cellsWithStarts"], 1);
+    assert_eq!(measured["sameCellWaited"], 1);
+    assert_eq!(measured["sameCellWaitConfirmed"], 1);
+    assert_eq!(measured["sameCellWaitedShare"], 0.5);
+    assert_eq!(measured["jobsStarted"], 2);
+    assert_eq!(
+        measured["jobDurationMs"]["total"],
+        durations.iter().sum::<u64>()
+    );
+    assert_eq!(measured["sameCellWaitedDurationMs"]["total"], durations[0]);
+    assert_eq!(measured["permissionCards"], 1);
+    assert_eq!(measured["jobStartCards"], 0);
+    assert_eq!(std::fs::read(journal).unwrap(), before);
 }

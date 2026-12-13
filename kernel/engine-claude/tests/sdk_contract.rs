@@ -47,4 +47,18 @@ fn sdk_bridge_preserves_the_signed_out_control_contract() {
     assert_eq!(init["bridgeVersion"], sdk::PROTOCOL_VERSION);
     assert_eq!(init["sdkVersion"], sdk::version().unwrap());
     assert_eq!(init["account"]["tokenSource"], "none");
+    // Exercise both an explicit window and removal of session overrides
+    // without sending a user message or writing a provider configuration.
+    for (enabled, window) in [(Some(false), None), (None, Some(500000)), (None, None)] {
+        process
+            .control(
+                json!({"subtype":"apply_flag_settings","settings":{
+                    "autoCompactEnabled":enabled,"autoCompactWindow":window,
+                    "precomputeCompactionEnabled":enabled,"idleCompaction":enabled
+                }}),
+                Duration::from_secs(30),
+                &mut |_, _| Ok(false),
+            )
+            .unwrap();
+    }
 }

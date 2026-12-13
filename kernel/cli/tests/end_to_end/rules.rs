@@ -144,7 +144,20 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     let python = harness.kernel_python().unwrap().note().unwrap();
     let kernel =
         PermissionMode::Plan.kernel_note(Confinement::Sandbox, task.kernel_config().home.is_some());
-    let context = format!("{kernel}\n\n{python}\n\n{block}");
+    let visibility = if cfg!(target_os = "linux") {
+        let parent = task
+            .project_context(orcharness_kernel::harness::RulesFor::Codex)
+            .unwrap();
+        let note = parent
+            .split("\n\n")
+            .find(|p| p.starts_with("The Linux sandbox may hide other Orcharness worktrees"))
+            .unwrap();
+        assert!(note.contains("do not prune"));
+        format!("{note}\n\n")
+    } else {
+        String::new()
+    };
+    let context = format!("{kernel}\n\n{visibility}{python}\n\n{block}");
     assert_eq!(
         heard,
         [

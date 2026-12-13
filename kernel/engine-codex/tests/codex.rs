@@ -3,7 +3,7 @@
 #![cfg(unix)]
 #[path = "../../cli/tests/support/executable.rs"]
 mod executable_fixture;
-use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+use orcharness_kernel_core::permissions::{Decision, PermissionMode, StaticApprover};
 use orcharness_kernel_core::{Harness, HarnessConfig, NullSink};
 use orcharness_kernel_engine_codex::auth::{self, LoginPrompt};
 use orcharness_kernel_engine_codex::engine::CodexEngine;
@@ -69,6 +69,8 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_TOOLS",
     "FAKE_VERSION",
     "FAKE_MODELS",
+    "FAKE_CONFIGURED_MODEL",
+    "FAKE_CONFIGURED_EFFORT",
     "FAKE_CODE",
     "FAKE_CALLS",
     "FAKE_LIFETIME",
@@ -79,6 +81,240 @@ const FAKE_VARS: &[&str] = &[
 
 // The fake is configured through process env vars: run these tests one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn harness(fake: &Fake) -> Harness {
+    Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+#[test]
+fn codex_context_limits_are_thread_scoped_and_effort_only_keeps_the_thread() {
+    use orcharness_kernel_core::engine::{AutoCompact, Engine, ModelChoice, ModelContext};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1")]) else {
+        return;
+    };
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(fake.dir.path().to_owned());
+    let mut choice = ModelChoice {
+        model: Some("gpt-test".into()),
+        model_context: ModelContext {
+            window: Some(872000),
+            auto_compact: AutoCompact::Percent(80),
+        },
+        ..Default::default()
+    };
+    engine.set_model(&choice).unwrap();
+    engine.warm().unwrap();
+    let start = fake.received("thread/start");
+    let params = &start["params"];
+    assert_eq!(params["config"]["model_context_window"], 872000);
+    assert_eq!(params["config"]["model_auto_compact_token_limit"], 662720);
+    assert_eq!(params["model"], "gpt-test");
+    assert_eq!(params["experimentalRawEvents"], true);
+    choice.effort = Some("low".into());
+    assert!(!engine.needs_context_restart(&choice));
+    engine.set_model(&choice).unwrap();
+    choice.model_context.window = Some(272000);
+    assert!(engine.needs_context_restart(&choice));
+    assert!(engine.set_model(&choice).is_err());
+    assert_eq!(sent(&fake, "thread/start").len(), 1);
+    assert!(sent(&fake, "turn/start").is_empty());
+}
+
+#[test]
+fn a_named_codex_model_is_journaled_with_the_settings_reported_by_the_app_server() {
+    use orcharness_kernel_core::engine::{Engine, ModelChoice};
+    use serde_json::json;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_CONFIGURED_MODEL", "confirmed-model"),
+        ("FAKE_CONFIGURED_EFFORT", "high"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "codex-confirmed-model", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    engine
+        .set_model(&ModelChoice {
+            model_context: Default::default(),
+            model: Some("requested-alias".into()),
+            effort: Some("xhigh".into()),
+            fast: Some("priority".into()),
+        })
+        .unwrap();
+    task.await_model_selection();
+    harness
+        .run_turn(&mut task, "One turn on a named model", &mut engine)
+        .unwrap();
+    let selected: Vec<_> = harness
+        .journal()
+        .task_events(&task.id)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "task.model_selected")
+        .map(|event| event.payload)
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            json!({"engine": "codex", "model": "confirmed-model", "effort": "high", "fast": "priority"})
+        ],
+    );
+    assert_eq!(
+        fake.received("turn/start")["params"]["model"],
+        "requested-alias"
+    );
+    assert_eq!(fake.received("thread/read")["params"]["threadId"], "T1");
+}
+
+#[test]
+fn overlapping_codex_tool_calls_both_receive_answers() {
+    use orcharness_kernel_core::engine::{Engine, EngineStep, ToolResult};
+    use serde_json::json;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "parallel_tools")]) else {
+        return;
+    };
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("Do it").unwrap();
+    let first = loop {
+        match engine.next(None).unwrap() {
+            EngineStep::UseTool { id, .. } => break id,
+            EngineStep::Done => panic!("missing first request"),
+            _ => {}
+        }
+    };
+    assert_eq!(first, "first");
+    // Let the server's second request reach the adapter before answering the first.
+    assert!(matches!(
+        engine.next(None).unwrap(),
+        EngineStep::Delta { .. }
+    ));
+    let mut answer = Some(ToolResult::Completed {
+        id: first,
+        output: json!({"status": "ok", "stdout": "1"}),
+        images: Vec::new(),
+    });
+    while !matches!(engine.next(answer.take()).unwrap(), EngineStep::Done) {}
+    let log = fake.log();
+    assert!(log.iter().any(|e| e["first"] == true));
+    assert!(log.iter().any(|e| e["second"] == false));
+}
+
+#[test]
+fn a_stdout_banner_does_not_close_the_app_server() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "stdout_banner")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-banner", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Do it", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+}
+
+#[test]
+fn a_provider_timeout_without_error_info_is_retried() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "timeout_once")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-timeout", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Do it", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+    let events = harness.journal().events("codex-timeout", 0, 1000).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "runtime.turn_continued" && e.payload["cause"] == "connection"));
+}
+
+#[test]
+fn context_overflow_puts_the_next_codex_turn_on_a_new_thread() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "overflow_once")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness
+        .create_task(&repo, "codex-overflow", "HEAD")
+        .unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    assert!(harness
+        .run_turn(&mut task, "Do it", &mut engine)
+        .unwrap_err()
+        .to_string()
+        .contains("context window full"));
+    let first = engine.thread_id().unwrap().to_owned();
+    assert_eq!(
+        harness
+            .run_turn(&mut task, "Try again", &mut engine)
+            .unwrap()
+            .executed,
+        1
+    );
+    assert_ne!(engine.thread_id(), Some(first.as_str()));
+}
+
+#[test]
+fn each_codex_plan_update_from_the_current_turn_is_journaled() {
+    use serde_json::json;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "checklist")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-todo", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Plan the work", &mut engine)
+        .unwrap();
+    let events = harness.journal().events("codex-todo", 0, 1000).unwrap();
+    let todos: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "engine.codex.todo")
+        .map(|e| &e.payload["todos"])
+        .collect();
+    assert_eq!(
+        todos,
+        [
+            &json!([{"activeForm": "Read logs", "content": "Read logs", "status": "pending"}, {"activeForm": "Check retries", "content": "Check retries", "status": "in_progress"}]),
+            &json!([{"activeForm": "Read logs", "content": "Read logs", "status": "completed"}, {"activeForm": "Check retries", "content": "Check retries", "status": "completed"}]),
+        ]
+    );
+}
 
 #[test]
 fn steering_sends_text_to_the_same_codex_thread_and_turn() {
@@ -281,6 +517,37 @@ fn a_signed_in_home_never_touches_the_cli_login() {
 }
 
 const GIVEN_TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.fake";
+
+#[test]
+fn a_managed_chatgpt_session_has_only_the_access_token_in_its_runtime_home() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+        return;
+    };
+    fake.config.credentials_store = Some("file".into());
+    let managed = fake.config.codex_home.clone();
+    orcharness_kernel_platform::private_dir(&managed).unwrap();
+    let path = managed.join("auth.json");
+    let original = serde_json::json!({"auth_mode":"chatgpt","tokens":{
+        "account_id":"managed", "access_token":GIVEN_TOKEN, "refresh_token":"unused-synthetic-refresh"
+    }}).to_string();
+    std::fs::write(&path, &original).unwrap();
+    fake.config.cli_home = Some(fake.dir.path().join("unrelated-user"));
+    let _engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    let start = &fake.log()[0];
+    let runtime = PathBuf::from(start["codex_home"].as_str().unwrap());
+    assert!(!path.starts_with(&runtime));
+    assert!(!runtime.join("auth.json").exists());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let params = &fake.received("account/login/start")["params"];
+    assert_eq!(params["type"], "chatgptAuthTokens");
+    assert_eq!(params["chatgptAccountId"], "managed");
+    assert!(params["accessToken"] == GIVEN_TOKEN);
+    assert!(!params.to_string().contains("unused-synthetic-refresh"));
+}
 
 fn given_login() -> auth::CliLogin {
     auth::CliLogin {
@@ -1770,7 +2037,7 @@ fn codex_relays_plan_questions_and_stores_only_the_completed_plan() {
     let log = fake.log();
     assert!(log.iter().any(|entry| entry["secret_answer"]
         == json!({
-            "id": 91, "result": {"answers": {}}
+            "id": 91, "error": {"code": -32602, "message": "No supported questions were supplied"}
         })));
     assert!(log.iter().any(|entry| entry["question_answer"]
         == json!({
@@ -1807,6 +2074,21 @@ fn codex_relays_plan_questions_and_stores_only_the_completed_plan() {
             .payload["text"],
         "# Final plan"
     );
+    let proposal = events
+        .iter()
+        .find(|event| event.kind == "plan.proposed")
+        .unwrap();
+    assert_eq!(proposal.turn, Some(1));
+    assert_eq!(proposal.payload["engine"], "codex");
+    assert_eq!(proposal.payload["text"], "# Final plan");
+    assert_eq!(
+        proposal.payload["revision"],
+        events
+            .iter()
+            .find(|event| event.kind == "turn.finished")
+            .unwrap()
+            .payload["checkpoint"]
+    );
     let path =
         orcharness_kernel_store::transcript::path(harness.transcripts().dir(), &task.id).unwrap();
     let transcript = std::fs::read_to_string(path).unwrap();
@@ -1823,4 +2105,46 @@ fn codex_relays_plan_questions_and_stores_only_the_completed_plan() {
         [json!([{"type": "plan", "text": "# Final plan"}])]
     );
     harness.close_task(task).unwrap();
+}
+
+#[test]
+fn codex_gets_an_explicit_refusal_when_no_client_answers_a_question() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "plan")]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = Harness::open(
+        HarnessConfig::new(fake.dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task(&repo, "codex-unanswered", "HEAD")
+        .unwrap();
+    harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    harness
+        .run_turn(&mut task, "Make a plan", &mut engine)
+        .unwrap();
+    let log = fake.log();
+    let reply = log
+        .iter()
+        .find_map(|frame| frame.get("question_answer"))
+        .unwrap();
+    assert_eq!(reply["error"]["code"], -32000);
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("did not answer"));
+    let events = harness.journal().task_events(&task.id).unwrap();
+    assert!(events.iter().any(
+        |e| e.kind == "question.unanswered" && e.payload["reason"] == reply["error"]["message"]
+    ));
+    assert!(!events.iter().any(|e| e.kind == "question.answered"));
 }

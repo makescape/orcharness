@@ -28,6 +28,17 @@ pub(super) fn project(emit: &Emit) -> Vec<Entry> {
         "engine.claude.thinking_resumed" => {
             vec![emit.notice("Reasoning resumed after a cut.".into())]
         }
+        "engine.claude.steering_undelivered" => {
+            vec![emit.notice("Claude Code did not deliver the steering message.".into())]
+        }
+        "engine.claude.model_ran" if p["notice"] == true => vec![emit.notice_as(
+            "engine.model_mismatch",
+            format!(
+                "Claude ran {}. The model catalog advertised {}.",
+                str_of(p, "model"),
+                str_of(p, "advertised")
+            ),
+        )],
         "engine.codex.todo" => {
             let id = format!("codex-todo-{}", emit.event.seq);
             vec![

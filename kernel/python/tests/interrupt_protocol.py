@@ -104,6 +104,9 @@ class WireKernel:
 
     def interrupt_active(self, code):
         self.start("print('cell active')\n" + code)
+        self.interrupt_on_marker()
+
+    def interrupt_on_marker(self):
         marker = self.receive(2)
         assert marker['type'] == 'output' and 'cell active' in marker['text'], marker
         assert marker['exec_id'] == self.id, marker
@@ -187,9 +190,10 @@ class InterruptProtocol(unittest.TestCase):
     def test_one_interrupt_raises_once(self):
         # The kernel repeats SIGINT until the cell has its KeyboardInterrupt: never a second one.
         kernel = self.fixture('default')
-        kernel.interrupt_active(
-            'import time\ntry:\n    time.sleep(15)\nexcept KeyboardInterrupt:\n    pass\n'
+        kernel.start(
+            'import time\ntry:\n    print("cell active")\n    time.sleep(15)\nexcept KeyboardInterrupt:\n    pass\n'
             'time.sleep(0.3)\n"survived"')
+        kernel.interrupt_on_marker()
         result = kernel.result(2)
         self.assertEqual((result['status'], result['value']), ('ok', "'survived'"), result)
 

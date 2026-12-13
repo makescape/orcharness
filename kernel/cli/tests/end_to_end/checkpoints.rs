@@ -251,6 +251,11 @@ fn a_fork_starts_from_a_checkpoint_with_a_recap_and_leaves_its_source_alone() {
     );
 
     let created = &events(&harness, "fork-1", "task.created")[0];
+    assert_eq!(
+        events(&harness, "src-1", "task.created")[0]["branch"],
+        "main"
+    );
+    assert!(created.get("branch").is_none());
     assert_eq!(created["forkedFrom"]["task"], "src-1");
     assert_eq!(created["forkedFrom"]["turn"], 1);
     assert_eq!(created["forkedFrom"]["recap"], recap.as_str());

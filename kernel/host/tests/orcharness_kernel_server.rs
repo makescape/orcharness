@@ -114,6 +114,10 @@ fn agent(dir: &Path, python: &Path, canary: &Path) -> PathBuf {
 }
 
 fn spawn(home: &Path, agent: &Path, sandbox: Option<&str>) -> Server {
+    spawn_with(home, agent, sandbox, &[])
+}
+
+fn spawn_with(home: &Path, agent: &Path, sandbox: Option<&str>, env: &[(&str, &str)]) -> Server {
     let log = std::fs::File::create(home.join("server.log")).unwrap();
     let mut command = Command::new(SERVER);
     command
@@ -121,6 +125,7 @@ fn spawn(home: &Path, agent: &Path, sandbox: Option<&str>) -> Server {
         .env("HOME", home)
         .env("ORCHARNESS_KERNEL_OPENCODE", agent)
         .env_remove("ORCHARNESS_KERNEL_SANDBOX")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
@@ -136,6 +141,76 @@ fn spawn(home: &Path, agent: &Path, sandbox: Option<&str>) -> Server {
         UnixStream::connect(&socket).is_ok()
     });
     server
+}
+
+#[test]
+fn remote_acp_login_inherits_only_the_services_allowed_variables_in_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home(dir.path(), "home", false);
+    let agent = dir.path().join("opencode");
+    executable_fixture::write(
+        &agent,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$HTTPS_PROXY\" \"$CURL_CA_BUNDLE\" \"$NODE_OPTIONS\" \"$TERM\"\n",
+        0o755,
+    );
+    for (node_options, passed) in [
+        ("--use-system-ca", "--use-system-ca"),
+        ("--use-system-ca --require /synthetic-preload", ""),
+    ] {
+        let proxy = "https://proxy.invalid:443";
+        let ca = "/fake/ca bundle";
+        let server = spawn_with(
+            &home,
+            &agent,
+            Some("host"),
+            &[
+                ("HTTPS_PROXY", proxy),
+                ("CURL_CA_BUNDLE", ca),
+                ("NODE_OPTIONS", node_options),
+            ],
+        );
+        let window = connect(&server);
+        let offer = || {
+            window
+                .call(
+                    "harness_engine_login_terminal",
+                    json!({"engine": "opencode"}),
+                )
+                .unwrap()
+        };
+        let first = offer();
+        let second = offer();
+        assert_ne!(first["script"], second["script"]);
+        for login in [first, second] {
+            let script = login["script"].as_str().unwrap();
+            let contents = std::fs::read_to_string(script).unwrap();
+            for value in [proxy, ca, node_options] {
+                assert!(!contents.contains(value) && !login.to_string().contains(value));
+            }
+            let terminal = || {
+                Command::new("/bin/sh")
+                    .arg(script)
+                    .env_clear()
+                    .env("TERM", "vt100")
+                    .output()
+                    .unwrap()
+            };
+            let out = terminal();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(
+                stdout.lines().collect::<Vec<_>>(),
+                ["auth login --standalone", proxy, ca, passed, "vt100"]
+            );
+            assert!(!terminal().status.success(), "login must only run once");
+        }
+        window.call("server_shutdown", Value::Null).unwrap();
+        drop((window, server));
+    }
 }
 
 fn connect(server: &Server) -> Connection {

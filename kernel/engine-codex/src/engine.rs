@@ -20,6 +20,7 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Function name announced to Codex for running a Python cell.
 pub const TOOL_NAME: &str = "run_code";
 
 pub use orcharness_kernel_core::engine::{
@@ -27,6 +28,7 @@ pub use orcharness_kernel_core::engine::{
     TOOL_DESCRIPTION,
 };
 
+/// Builds the dynamic tool declaration for the enabled kernel helpers.
 pub fn tool_spec(capabilities: &Capabilities) -> Value {
     json!({
         "type": "function",
@@ -105,9 +107,13 @@ fn read_search_config(
         .map_err(err)
 }
 
-fn search_mcp_servers(response: &Value) -> Result<Option<&Map<String, Value>>, EngineError> {
+fn search_mcp_servers(
+    response: &Value,
+    allow_web_search: bool,
+) -> Result<Option<&Map<String, Value>>, EngineError> {
     let config = &response["config"];
-    if config["web_search"] != "live"
+    let mode = if allow_web_search { "live" } else { "disabled" };
+    if config["web_search"] != mode
         || config["sandbox_mode"] != "read-only"
         || config["approval_policy"] != "never"
     {
@@ -153,8 +159,13 @@ fn search_mcp_error(names: &[String], error: EngineError) -> EngineError {
     ))
 }
 
-fn verify_search_config(response: &Value, names: &[String]) -> Result<(), EngineError> {
-    let servers = search_mcp_servers(response).map_err(|error| search_mcp_error(names, error))?;
+fn verify_search_config(
+    response: &Value,
+    names: &[String],
+    allow_web_search: bool,
+) -> Result<(), EngineError> {
+    let servers = search_mcp_servers(response, allow_web_search)
+        .map_err(|error| search_mcp_error(names, error))?;
     let unconfirmed = servers
         .into_iter()
         .flatten()
@@ -185,7 +196,7 @@ pub(crate) fn web_search_config(
     mut config: CodexConfig,
     search: &WebSearchSandbox,
 ) -> Result<CodexConfig, EngineError> {
-    if config.gateway.is_some() {
+    if search.allow_web_search && config.gateway.is_some() {
         return Err(EngineError(
             "this Codex provider offers no native search".into(),
         ));
@@ -199,6 +210,7 @@ pub(crate) fn web_search_config(
     Ok(config)
 }
 
+/// Codex engine that drives app-server threads and dispatches their dynamic tool calls.
 pub struct CodexEngine {
     runtime: bool,
     runtime_path: Option<PathBuf>,
@@ -220,6 +232,7 @@ pub struct CodexEngine {
     quota_warned: std::collections::HashMap<String, (Option<i64>, i64)>,
     /// Why the provider refused the failed turn ([`crate::refusal::classify`]).
     refusal: Option<orcharness_kernel_core::refusal::Refusal>,
+    context_overflow: bool,
     /// The turn timeout, counted from `turn/start` or the last tool result sent back.
     deadline: Option<Instant>,
     /// [`orcharness_kernel_core::engine::ACTIVITY_WINDOW`]; zero for an engine bounded by a
@@ -235,6 +248,9 @@ pub struct CodexEngine {
     tools: Option<ToolSet>,
     /// Sent with the next `turn/start`.
     turn_model: ModelChoice,
+    /// A named setting to verify when app-server has acknowledged the next prompt.
+    check_model_choice: bool,
+    confirmed_turn_model: Option<ModelChoice>,
     /// Model of the thread, as `thread/start` answered it: a collaboration mode names one.
     thread_model: Option<String>,
     plan: bool,
@@ -251,6 +267,7 @@ pub struct CodexEngine {
     images: Vec<ToolImage>,
     output_schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
     structured_reply: Option<String>,
+    /// Authentication metadata read when connecting the app-server.
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
     pub version: Option<String>,
@@ -268,6 +285,7 @@ impl CodexEngine {
         Self::connect_until(config, turn_timeout, None)
     }
 
+    /// Connects and initializes app-server, optionally bounded by the overall agent deadline.
     pub fn connect_until(
         config: CodexConfig,
         turn_timeout: Duration,
@@ -283,6 +301,7 @@ impl CodexEngine {
         search: Option<WebSearchSandbox>,
     ) -> Result<Self, EngineError> {
         orcharness_kernel_sandbox::require().map_err(err)?;
+        let config = config.for_turn().map_err(err)?;
         // Its turn timeout is then the sub-call's own deadline: activity never extends it.
         let activity_window = match deadline {
             Some(_) => Duration::ZERO,
@@ -318,7 +337,7 @@ impl CodexEngine {
             // Discovery uses only the config API. Close that process before
             // starting the one that can handle a search thread.
             let response = read_search_config(&mut server, &cwd, config.request_timeout)?;
-            let mcp_names: Vec<_> = search_mcp_servers(&response)?
+            let mcp_names: Vec<_> = search_mcp_servers(&response, sandbox.allow_web_search)?
                 .into_iter()
                 .flat_map(Map::keys)
                 .cloned()
@@ -355,6 +374,8 @@ impl CodexEngine {
             config,
             server,
             turn_model: ModelChoice::default(),
+            check_model_choice: false,
+            confirmed_turn_model: None,
             thread_model: None,
             plan: false,
             turn_tokens: Vec::new(),
@@ -375,6 +396,7 @@ impl CodexEngine {
             rate_limits: None,
             quota_warned: Default::default(),
             refusal: None,
+            context_overflow: false,
             deadline: None,
             activity_window,
             last_activity: None,
@@ -385,6 +407,7 @@ impl CodexEngine {
         })
     }
 
+    /// Connects a dedicated, sandboxed web-search session under the provided deadline.
     pub fn connect_web_search(
         config: CodexConfig,
         worktree: &Path,
@@ -398,6 +421,25 @@ impl CodexEngine {
             deadline.remaining().map_err(err)?,
             Some(deadline.clone()),
             Some(search),
+        )
+    }
+
+    /// Connect a tool-free ephemeral thread in its own sandbox, with tracing off.
+    pub fn connect_side_question(
+        config: CodexConfig,
+        worktree: &Path,
+        data_dir: &Path,
+        deadline: &AgentDeadline,
+    ) -> Result<Self, EngineError> {
+        let scope = WebSearchSandbox::for_side_question(worktree, data_dir)?;
+        let mut config = web_search_config(config, &scope)?;
+        config.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);
+        config.trace = false;
+        Self::connect_session(
+            config,
+            deadline.remaining().map_err(err)?,
+            Some(deadline.clone()),
+            Some(scope),
         )
     }
 
@@ -415,6 +457,7 @@ impl CodexEngine {
         }
     }
 
+    /// Previously loaded or started app-server thread ID, if any.
     pub fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }
@@ -433,14 +476,23 @@ impl CodexEngine {
         if let Some(search) = &self.web_search {
             let config = read_search_config(&mut self.server, cwd, self.config.request_timeout)
                 .map_err(|error| search_mcp_error(&search.mcp_names, error))?;
-            verify_search_config(&config, &search.mcp_names)?;
+            verify_search_config(&config, &search.mcp_names, search._sandbox.allow_web_search)?;
             params["dynamicTools"] = json!([]);
             params["approvalPolicy"] = json!("never");
-            params["developerInstructions"] =
-                json!("You perform a single public web search and return structured results.");
+            params["developerInstructions"] = if search._sandbox.allow_web_search {
+                json!("You perform a single public web search and return structured results.")
+            } else {
+                json!(orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS)
+            };
         }
-        if self.runtime {
-            params["config"] = json!({"model_auto_compact_token_limit":i64::MAX});
+        let context = self.config.context_config(&self.turn_model, self.runtime)?;
+        if !self.turn_model.model_context.is_default() {
+            if let Some(model) = &self.turn_model.model {
+                params["model"] = json!(model);
+            }
+        }
+        if context != json!({}) {
+            params["config"] = context;
         }
         let result = self
             .server
@@ -572,6 +624,21 @@ impl CodexEngine {
                     "Codex called a tool forbidden during the web search: {tool}"
                 )))
             }
+            Message::Request { id, method, .. }
+                if self.pending_call.is_some()
+                    && matches!(
+                        method.as_str(),
+                        "item/tool/call" | "item/tool/requestUserInput"
+                    ) =>
+            {
+                let result = if method == "item/tool/call" {
+                    dynamic_response(false, "Another request is still waiting for a response.")
+                } else {
+                    json!({ "answers": {} })
+                };
+                self.server.respond(&id, result).map_err(err)?;
+                Ok(None)
+            }
             Message::Request { id, method, params } if method == "item/tool/requestUserInput" => {
                 let questions = params["questions"].as_array().and_then(|items| {
                     let questions = items
@@ -584,7 +651,7 @@ impl CodexEngine {
                 });
                 let Some(questions) = questions else {
                     self.server
-                        .respond(&id, json!({ "answers": {} }))
+                        .respond_error(&id, -32602, "No supported questions were supplied")
                         .map_err(err)?;
                     return Ok(None);
                 };
@@ -641,8 +708,20 @@ impl CodexEngine {
             Message::Request { id, method, .. }
                 if method == "account/chatgptAuthTokens/refresh" =>
             {
-                match self.config.renew_cli_login() {
-                    Ok(login) => self.server.respond(&id, login.refreshed()),
+                let refreshed = self
+                    .server
+                    .borrowed_login
+                    .as_ref()
+                    .ok_or_else(|| "No external Codex login to renew".to_owned())
+                    .and_then(|previous| {
+                        self.config.renew_for(previous).map_err(|e| e.to_string())
+                    });
+                match refreshed {
+                    Ok(login) => {
+                        let reply = login.refreshed();
+                        self.server.borrowed_login = Some(login);
+                        self.server.respond(&id, reply)
+                    }
                     Err(e) => self.server.respond_error(&id, -32000, &e.to_string()),
                 }
                 .map_err(err)?;
@@ -656,8 +735,10 @@ impl CodexEngine {
                 let item = &params["item"];
                 // Full Responses sends its tool definitions separately from input
                 // items. Also check attempted calls in raw events on that transport.
-                if self.web_search.is_some() {
-                    if let Some(tool) = forbidden_search_call(item) {
+                if let Some(search) = &self.web_search {
+                    if let Some(tool) =
+                        forbidden_search_call(item, search._sandbox.allow_web_search)
+                    {
                         return Err(self.refuse_tools(format!(
                             "Codex called a tool forbidden during the web search: {tool}"
                         )));
@@ -666,8 +747,12 @@ impl CodexEngine {
                 let Some(tools) = ToolSet::from_item(item) else {
                     return Ok(self.trace(method, params));
                 };
-                let checked = if self.web_search.is_some() {
-                    tools.check_web_search()
+                let checked = if let Some(search) = &self.web_search {
+                    if search._sandbox.allow_web_search {
+                        tools.check_web_search()
+                    } else {
+                        tools.check_side_question()
+                    }
                 } else {
                     let native: Vec<String> = self
                         .config
@@ -687,6 +772,17 @@ impl CodexEngine {
                 }))
             }
             Message::Notification { method, params } => Ok(match method.as_str() {
+                "turn/started"
+                    if self.check_model_choice
+                        && self.turn_id.is_some()
+                        && params["turn"]["id"].as_str() == self.turn_id.as_deref()
+                        && params["threadId"].as_str() == self.thread_id.as_deref() =>
+                {
+                    self.check_model_choice = false;
+                    self.confirmed_turn_model = self
+                        .read_configured_model(params["threadId"].as_str().expect("checked above"));
+                    None
+                }
                 "turn/plan/updated"
                     if self.web_search.is_none()
                         && self.thread_id.is_some()
@@ -799,11 +895,13 @@ impl CodexEngine {
                             return Err(EngineError("Codex turn interrupted".into()))
                         }
                         _ => {
+                            let error = &turn["error"];
+                            self.context_overflow = crate::refusal::context_overflow(error);
+                            self.refusal = (!self.context_overflow)
+                                .then(|| crate::refusal::classify(error, self.rate_limits.as_ref()))
+                                .flatten();
                             let detail =
                                 turn.get("error").map(Value::to_string).unwrap_or_default();
-                            self.refusal = turn.get("error").and_then(|error| {
-                                crate::refusal::classify(error, self.rate_limits.as_ref())
-                            });
                             return Err(EngineError(format!("Codex turn failed {detail}")));
                         }
                     }
@@ -867,7 +965,7 @@ impl CodexEngine {
     }
 }
 
-fn forbidden_search_call(item: &Value) -> Option<String> {
+fn forbidden_search_call(item: &Value, allow_web_search: bool) -> Option<String> {
     let kind = item["type"].as_str()?;
     match kind {
         "function_call" | "custom_tool_call" => {
@@ -876,10 +974,13 @@ fn forbidden_search_call(item: &Value) -> Option<String> {
                 Some(namespace) => format!("{namespace}.{name}"),
                 None => name.to_owned(),
             };
-            (kind != "function_call" || !INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
-                .then_some(tool)
+            (!allow_web_search
+                || kind != "function_call"
+                || !INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
+            .then_some(tool)
         }
         "tool_search_call" | "mcp_call" | "local_shell_call" => Some(kind.to_owned()),
+        "web_search_call" if !allow_web_search => Some(kind.to_owned()),
         _ => None,
     }
 }
@@ -1051,7 +1152,7 @@ impl PendingCall {
     fn abort(self, server: &mut AppServer) {
         let _ = match self {
             Self::Tool(id) => server.respond(&id, dynamic_response(false, "Operation aborted")),
-            Self::Question(id) => server.respond(&id, json!({ "answers": {} })),
+            Self::Question(id) => server.respond_error(&id, -32000, "Operation aborted"),
         };
     }
 }
@@ -1138,7 +1239,14 @@ impl Engine for CodexEngine {
     }
 
     fn exited(&mut self) -> Option<orcharness_kernel_core::engine::EngineExit> {
-        self.server.exit()
+        self.server.exit().or_else(|| {
+            self.context_overflow.then(|| {
+                orcharness_kernel_core::engine::EngineExit::stopped(
+                    "Codex context window exceeded",
+                    true,
+                )
+            })
+        })
     }
 
     fn abandon_turn(&mut self, _reason: &str) {
@@ -1208,9 +1316,36 @@ impl Engine for CodexEngine {
         StoppedUsage { report, complete }
     }
 
+    fn auto_compact(&self) -> orcharness_kernel_core::engine::AutoCompact {
+        self.turn_model.model_context.auto_compact
+    }
+
+    fn needs_context_restart(&self, choice: &ModelChoice) -> bool {
+        self.thread_id.is_some()
+            && (self.turn_model.model_context != choice.model_context
+                || (!choice.model_context.is_default() && self.turn_model.model != choice.model))
+    }
+
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
+        if self.needs_context_restart(choice) {
+            return Err(EngineError(
+                "Codex context limits require a new thread with a recap".into(),
+            ));
+        }
+        if *choice != self.turn_model && !choice.model_context.is_default() {
+            self.config.context_config(choice, self.runtime)?;
+        }
         self.turn_model = choice.clone();
+        self.check_model_choice = self.web_search.is_none() && *choice != ModelChoice::default();
         Ok(())
+    }
+
+    fn confirms_model_in_turn(&self) -> bool {
+        true
+    }
+
+    fn confirmed_model_for_turn(&self) -> Option<ModelChoice> {
+        self.confirmed_turn_model.clone()
     }
 
     /// The thread of the task (`thread/start`), which the first turn otherwise opens: the
@@ -1255,18 +1390,35 @@ impl Engine for CodexEngine {
     }
 
     fn start_turn(&mut self, consigne: &str) -> Result<(), EngineError> {
+        self.dispatch_turn(consigne, &mut || Ok(()))
+    }
+
+    fn dispatch_turn(
+        &mut self,
+        consigne: &str,
+        before_send: &mut dyn FnMut() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.confirmed_turn_model = None;
         if self.output_schema.is_some() && self.plan {
             return Err(EngineError(
                 "outputSchema is unavailable in Plan mode".into(),
             ));
         }
         self.turn_completed = false;
+        if self.context_overflow {
+            self.reset_context()?;
+            self.context_overflow = false;
+        }
         self.refusal = None;
         self.structured_reply = None;
         let images = std::mem::take(&mut self.images);
         let thread = self.ensure_thread()?;
         let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
-        if self.web_search.is_some() {
+        if self
+            .web_search
+            .as_ref()
+            .is_some_and(|scope| scope._sandbox.allow_web_search)
+        {
             params["outputSchema"] = json!({
                 "type": "object",
                 "properties": {
@@ -1313,6 +1465,7 @@ impl Engine for CodexEngine {
             let mode = if self.plan { "plan" } else { "default" };
             params["collaborationMode"] = json!({ "mode": mode, "settings": settings });
         }
+        before_send()?;
         let result = self
             .server
             .request("turn/start", params, self.config.request_timeout)
@@ -1376,6 +1529,35 @@ impl Engine for CodexEngine {
 }
 
 impl CodexEngine {
+    /// `turn/start` validates the overrides but its reply has no model. Once the turn
+    /// starts, read the loaded thread's applied settings.
+    /// These are the app-server's configuration, not provider execution telemetry.
+    fn read_configured_model(&mut self, thread: &str) -> Option<ModelChoice> {
+        let response = self
+            .server
+            .request(
+                "thread/read",
+                json!({"threadId": thread, "includeTurns": false}),
+                self.config.request_timeout,
+            )
+            .ok()?;
+        let current = &response["thread"];
+        if current["id"] != thread {
+            return None;
+        }
+        let model = current["model"]
+            .as_str()
+            .filter(|model| !model.is_empty())?;
+        Some(ModelChoice {
+            model_context: self.turn_model.model_context,
+            model: Some(model.to_owned()),
+            effort: current["reasoningEffort"].as_str().map(str::to_owned),
+            // `serviceTier` is an explicit persistent override accepted by
+            // `turn/start`, but is not part of the thread/read summary.
+            fast: self.turn_model.fast.clone(),
+        })
+    }
+
     fn steer(&mut self, text: &str) -> SteeringResult {
         use super::client::ClientError;
         let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id) else {
@@ -1412,22 +1594,24 @@ impl CodexEngine {
             // A sub-agent or a card can take minutes: the limit is on the engine's own time.
             self.last_activity = None;
             self.deadline = Some(Instant::now() + self.turn_timeout);
-            let (id, reply) = match pending {
-                PendingCall::Tool(id) => (id, tool_response(&result)),
-                PendingCall::Question(id) => {
-                    let answers: serde_json::Map<String, Value> = match result {
-                        ToolResult::Completed { output, .. } => output["answers"]
+            match pending {
+                PendingCall::Tool(id) => self.server.respond(&id, tool_response(&result)),
+                PendingCall::Question(id) => match result {
+                    ToolResult::Completed { output, .. } => {
+                        let answers: serde_json::Map<String, Value> = output["answers"]
                             .as_object()
                             .into_iter()
                             .flatten()
                             .map(|(key, values)| (key.clone(), json!({ "answers": values })))
-                            .collect(),
-                        ToolResult::Denied { .. } => Default::default(),
-                    };
-                    (id, json!({ "answers": answers }))
-                }
-            };
-            self.server.respond(&id, reply).map_err(err)?;
+                            .collect();
+                        self.server.respond(&id, json!({ "answers": answers }))
+                    }
+                    ToolResult::Denied { reason, .. } => {
+                        self.server.respond_error(&id, -32000, &reason)
+                    }
+                },
+            }
+            .map_err(err)?;
         }
         loop {
             guard()?;
@@ -1851,6 +2035,31 @@ mod tests {
         extra_tool: &str,
         user_input: &str,
     ) -> Option<(Result<String, EngineError>, Vec<Value>)> {
+        let (result, frames) = fake_isolated(keep, extra_tool, user_input, true)?;
+        let observed = frames
+            .into_iter()
+            .filter_map(|frame| {
+                if frame["received"]["method"] == "thread/start" {
+                    return Some(json!("thread/start"));
+                }
+                frame.get("search_mcp_servers").map(|servers| {
+                    json!([
+                        servers["fixture"]["enabled"],
+                        servers["two.words"]["enabled"]
+                    ])
+                })
+            })
+            .collect();
+        Some((result, observed))
+    }
+
+    #[cfg(unix)]
+    fn fake_isolated(
+        keep: &str,
+        extra_tool: &str,
+        user_input: &str,
+        allow_web_search: bool,
+    ) -> Option<(Result<String, EngineError>, Vec<Value>)> {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
             || orcharness_kernel_sandbox::unwrapped()
         {
@@ -1883,7 +2092,8 @@ mod tests {
         std::fs::write(&config_file, original).unwrap();
         let timeout = Duration::from_secs(5);
         let deadline = AgentDeadline::with_timeout(timeout, Default::default());
-        let search = WebSearchSandbox::new(dir.path(), &dir.path().join("data")).unwrap();
+        let mut search = WebSearchSandbox::new(dir.path(), &dir.path().join("data")).unwrap();
+        search.allow_web_search = allow_web_search;
         let mut engine =
             CodexEngine::connect_session(config, timeout, Some(deadline), Some(search)).unwrap();
         let result = engine.start_turn("test search").and_then(|()| {
@@ -1907,22 +2117,44 @@ mod tests {
             }),
             "the auxiliary must never answer a user input request"
         );
-        let observed = frames
+        let frames = frames
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter_map(|frame| {
-                if frame["received"]["method"] == "thread/start" {
-                    return Some(json!("thread/start"));
-                }
-                frame.get("search_mcp_servers").map(|servers| {
-                    json!([
-                        servers["fixture"]["enabled"],
-                        servers["two.words"]["enabled"]
-                    ])
-                })
-            })
             .collect();
-        Some((result, observed))
+        Some((result, frames))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_side_question_has_an_ephemeral_thread_with_no_project_or_tools() {
+        let Some((answer, frames)) = fake_isolated("", "", "", false) else {
+            return;
+        };
+        assert_eq!(answer.unwrap(), "Side answer fixture");
+        let thread = frames
+            .iter()
+            .find(|frame| frame["received"]["method"] == "thread/start")
+            .unwrap();
+        let params = &thread["received"]["params"];
+        assert_eq!(params["ephemeral"], true);
+        assert_eq!(params["dynamicTools"], json!([]));
+        assert_eq!(params["environments"], json!([]));
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "read-only");
+        assert!(frames
+            .iter()
+            .all(|frame| frame["received"]["method"] != "thread/resume"));
+        let turn = frames
+            .iter()
+            .find(|frame| frame["received"]["method"] == "turn/start")
+            .unwrap();
+        assert!(turn["received"]["params"]["outputSchema"].is_null());
+
+        let (answer, _) = fake_isolated("", "run_code", "", false).unwrap();
+        assert!(answer
+            .unwrap_err()
+            .0
+            .contains("exposes a tool during the side question"));
     }
 
     #[cfg(unix)]
@@ -1988,19 +2220,19 @@ mod tests {
             "web_search": "live", "sandbox_mode": "read-only", "approval_policy": "never",
             "mcp_servers": { "fixture": { "enabled": false } },
         }});
-        assert!(verify_search_config(&config, &[]).is_ok());
+        assert!(verify_search_config(&config, &[], true).is_ok());
         config["config"]["mcp_servers"]["fixture"] = json!({});
-        assert!(verify_search_config(&config, &[])
+        assert!(verify_search_config(&config, &[], true)
             .unwrap_err()
             .0
             .contains("fixture"));
         config["config"]["mcp_servers"] = json!({});
-        assert!(verify_search_config(&config, &["fixture".into()])
+        assert!(verify_search_config(&config, &["fixture".into()], true)
             .unwrap_err()
             .0
             .contains("fixture"));
         config["config"]["sandbox_mode"] = json!("workspace-write");
-        assert!(verify_search_config(&config, &[])
+        assert!(verify_search_config(&config, &[], true)
             .unwrap_err()
             .0
             .contains("isolated"));

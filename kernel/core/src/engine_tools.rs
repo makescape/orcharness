@@ -14,11 +14,13 @@ pub const WAIT_TOOL: &str = "wait";
 pub const RESULT_TOOL: &str = "result";
 /// Declares a plan: workers and their dependencies (DEV-ESC-72).
 pub const PLAN_TOOL: &str = "plan_tasks";
+/// Names of the dynamic tools that manage this task's workers.
 pub const WORKER_TOOLS: [&str; 4] = [SPAWN_TASK_TOOL, PLAN_TOOL, WAIT_TOOL, RESULT_TOOL];
 
 /// Workers of one coordinator working at once, and over its whole life: each one
 /// keeps a worktree until the user deletes it.
 pub const MAX_RUNNING_WORKERS: usize = 4;
+/// Maximum workers one coordinator may start over its lifetime.
 pub const MAX_WORKERS: usize = 8;
 /// Longest `wait`, in seconds: the model then decides to wait again or not.
 pub const MAX_WAIT_SECS: u64 = 600;
@@ -29,8 +31,11 @@ pub(crate) const ORCHESTRATION_MATRIX: &str = "Choose the smallest justified orc
 /// One tool of the engine: what `tools/list` (MCP) or `dynamicTools` (Codex) give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
+    /// Name the model supplies when calling the tool.
     pub name: String,
+    /// Description of the tool's purpose and expected use.
     pub description: String,
+    /// JSON schema for tool-call arguments.
     pub input_schema: Value,
 }
 
@@ -54,12 +59,24 @@ impl Capabilities {
             });
             tools.push(ToolSpec {
                 name: PLAN_TOOL.into(),
-                description: PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string()),
-                input_schema: plan_input_schema(self.agent_engines),
+                description: if self.missions {
+                    "Propose a mission for operator review. Include completion criteria, affected paths and a shared budget. This call admits no worker.".into()
+                } else {
+                    PLAN_DESCRIPTION.replace("{max}", &MAX_WORKERS.to_string())
+                },
+                input_schema: if self.missions {
+                    mission_input_schema(self.agent_engines)
+                } else {
+                    plan_input_schema(self.agent_engines)
+                },
             });
             tools.push(ToolSpec {
                 name: WAIT_TOOL.into(),
-                description: WAIT_DESCRIPTION.replace("{max}", &MAX_WAIT_SECS.to_string()),
+                description: if self.missions {
+                    "Read the current mission state and the reason it is held.".into()
+                } else {
+                    WAIT_DESCRIPTION.replace("{max}", &MAX_WAIT_SECS.to_string())
+                },
                 input_schema: wait_input_schema(),
             });
             tools.push(ToolSpec {
@@ -82,6 +99,7 @@ impl Capabilities {
     }
 }
 
+/// Description sent to the model for the background worker tool.
 pub const SPAWN_TASK_DESCRIPTION: &str = "Starts a worker: another agent that changes files in its own copy of \
 this repository (a git worktree started from `base`, by default your working directory as it is now). It works in \
 the background, as a session the user sees, and this call returns its task id at once. Nothing it writes reaches the \
@@ -113,6 +131,10 @@ sees and can answer. Use them when the user asks for workers or when a change ha
 declared `agent` allowed to write. At most 4 work at once and 8 in all, and a worker cannot start workers. You cannot \
 approve what a worker asks: when `wait` says one waits for the user, tell the user. What workers change stays in \
 their worktrees until the user applies it to the project.";
+
+/// Added to a coordinator's instructions only when the mission flag is on.
+pub(crate) const MISSION_INSTRUCTIONS: &str =
+    "Use `plan_tasks` to propose a mission with completion criteria and a budget. A proposal does not start any workers. While its revision is open, `wait` reads its status and `spawn_task` is unavailable. Only the operator can decide on a proposed revision. Report a hold when the harness cannot prove the required isolation and process shutdown.";
 
 /// Note for a worker, ahead of the instructions of its task.
 pub const WORKER_NOTE: &str = "You are a worker: a coordinating agent gave you this task and reads your report \
@@ -166,6 +188,35 @@ pub fn plan_input_schema(engines: &[&str]) -> Value {
         "required": ["tasks"],
         "additionalProperties": false,
     })
+}
+
+fn mission_input_schema(engines: &[&str]) -> Value {
+    let mut schema = plan_input_schema(engines);
+    let node = &mut schema["properties"]["tasks"]["items"];
+    node["properties"]["checks"] = json!({"type": "array", "items": {"type": "string"}, "description": "Approved check identifiers only."});
+    node["properties"]["verify"] = json!({
+        "type": "string", "enum": ["checks", "review"],
+        "description": "Use checks with at least one approved check. By default, review also requires an independent verdict on done_when."
+    });
+    node["properties"]["done_when"] =
+        json!({"type": "string", "description": "Observable completion criteria."});
+    node["properties"]["touches"] = json!({"type": "array", "items": {"type": "string"}, "description": "Normalized repository-relative paths."});
+    node["properties"]["max_attempts"] = json!({"type": "integer", "minimum": 1, "maximum": 3});
+    node["required"] = json!(["id", "title", "prompt", "done_when"]);
+    schema["properties"]["final_checks"] = json!({"type": "array", "items": {"type": "string"}, "description": "Approved checks of the integrated candidate."});
+    schema["properties"]["note"] = json!({"type": "string"});
+    schema["properties"]["deadline_secs"] = json!({"type": "integer", "minimum": 1});
+    schema["properties"]["unattended"] = json!({"type": "boolean"});
+    schema["properties"]["budget"] = json!({
+        "type":"object", "required":["tokens","microDollars","activeSeconds"], "additionalProperties": false,
+        "properties":{
+            "tokens":{"type":"integer","minimum":1},
+            "microDollars":{"type":"integer","minimum":1},
+            "activeSeconds":{"type":"integer","minimum":1}
+        }
+    });
+    schema["required"] = json!(["tasks", "budget"]);
+    schema
 }
 
 fn wait_input_schema() -> Value {
@@ -263,6 +314,32 @@ mod tests {
         assert!(!delegates.offers("spawn_task") && !delegates.offers("wait"));
         assert!(both.offers("result") && both.offers("plan_tasks") && !both.offers("rm"));
         assert!(!delegates.offers("plan_tasks"));
+    }
+
+    #[test]
+    fn only_a_mission_plan_offers_checks_or_independent_review() {
+        for missions in [false, true] {
+            let plan = Capabilities {
+                workers: true,
+                missions,
+                ..Capabilities::default()
+            }
+            .tools()
+            .into_iter()
+            .find(|tool| tool.name == PLAN_TOOL)
+            .unwrap();
+            let node = &plan.input_schema["properties"]["tasks"]["items"];
+            let mode = node["properties"].get("verify");
+            if missions {
+                assert_eq!(mode.unwrap()["enum"], json!(["checks", "review"]));
+                assert!(!node["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("verify")));
+            } else {
+                assert!(mode.is_none());
+            }
+        }
     }
 
     #[test]

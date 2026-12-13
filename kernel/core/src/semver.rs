@@ -15,8 +15,11 @@
 /// the manifest, as in T3 Code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
+    /// Major component of the parsed engine version.
     pub major: u64,
+    /// Minor component of the parsed engine version.
     pub minor: u64,
+    /// Patch component of the parsed engine version.
     pub patch: u64,
 }
 

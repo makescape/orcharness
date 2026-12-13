@@ -23,6 +23,8 @@ impl Harness {
     /// failed halfway can be asked again, and asking twice changes nothing.
     pub fn delete_task(&self, task_id: &str) -> Result<(), HarnessError> {
         git::validate_task_id(task_id)?;
+        #[cfg(feature = "orchestration")]
+        self.guard_mission_deletion(task_id)?;
         let initial = self.journal.task_events(task_id)?;
         let original = initial.iter().find(|event| event.kind == "task.created");
         // A concurrent application in another host uses this same project lock.
@@ -47,7 +49,6 @@ impl Harness {
                 "the task changed during the deletion; try again".into(),
             ));
         }
-        super::assembly_recovery::ensure_resolved(&events)?;
         match super::apply::pending_apply(&events) {
             Ok(Some(_)) => {
                 return Err(HarnessError::Apply(
@@ -98,6 +99,9 @@ impl Harness {
             remove_dir(&dir)?;
         }
         self.transcripts.remove(task_id)?;
+        // A project-less session's files must survive an early refusal (such as
+        // an interrupted apply). Keep the journal until its folder is removed.
+        remove_dir(&data.join(super::placement::SESSIONS).join(task_id))?;
         // Its usage outlives it, counted from its events as the transaction that deletes
         // them reads them, a report appended since `events` included: the usage page
         // counts it neither twice nor never (`usage_summary`).
@@ -490,6 +494,29 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].payload["deletedTask"], "gone-7");
         assert!(!retained[0].payload.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn a_task_held_by_a_retired_assembly_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness(dir.path());
+        worked(&harness, dir.path(), "legacy-assembly", 0.1);
+        harness
+            .record("legacy-assembly", None, "plan.assembly_intent", json!({}))
+            .unwrap();
+        let events = harness.journal().task_events("legacy-assembly").unwrap();
+        assert!(super::super::assembly_recovery::assembly_recovery_needed(
+            &events
+        ));
+
+        harness.delete_task("legacy-assembly").unwrap();
+
+        assert!(harness
+            .journal()
+            .task_events("legacy-assembly")
+            .unwrap()
+            .is_empty());
+        assert!(traces(dir.path(), "legacy-assembly").is_empty());
     }
 
     #[test]

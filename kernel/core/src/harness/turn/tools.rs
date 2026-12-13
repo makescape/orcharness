@@ -1,5 +1,5 @@
 //! Tool authorization and dispatch, shared by every task-loop cycle.
-use super::super::{Harness, HarnessError, Task};
+use super::super::{hooks::ToolSite, Harness, HarnessError, Task};
 use crate::engine::{ToolResult, DELEGATE_TOOL};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ impl Harness {
     ) -> Result<(ToolResult, Option<HarnessError>), HarnessError> {
         let turn = task.turn;
         let mut stopped = None;
-        self.record(
+        let requested = self.record(
             &task.id,
             Some(turn),
             "tool.requested",
@@ -50,7 +50,15 @@ impl Harness {
         let authorized_mode = task.mode();
         // The user's `PreToolUse` guards first, as in Claude Code: their refusal stands.
         let cwd = task.worktree.path.join(&task.rules.dir);
-        let decision = match self.guard_tool(&task.id, turn, &cwd, &request, Some(&id))? {
+        let hook_site = ToolSite {
+            task_id: &task.id,
+            turn,
+            cwd: &cwd,
+            protected: [&task.worktree.path, &task.worktree.repo, &task.scratch],
+            control: Some(&task.turn_control),
+            tool_use_id: Some(&id),
+        };
+        let decision = match self.guard_tool(hook_site, &request)? {
             Some(refusal) => refusal,
             None => self.authorize(
                 &task.id,
@@ -58,6 +66,7 @@ impl Harness {
                 authorized_mode,
                 task.taint.sources(),
                 request,
+                Some(&requested),
             )?,
         };
         #[cfg(feature = "orchestration")]
@@ -116,7 +125,33 @@ impl Harness {
                 }
                 match (name.as_str(), input.get("code").and_then(Value::as_str)) {
                     ("run_code", Some(code)) => {
-                        let (output, images) = self.run_code(task, &id, code, messages, engine)?;
+                        let (output, images) = self.run_code_for_turn(
+                            task,
+                            None,
+                            &id,
+                            super::super::cell::CellCode::Requested {
+                                code,
+                                seq: requested.seq,
+                            },
+                            messages,
+                            engine,
+                        )?;
+                        self.observe_tool(
+                            ToolSite {
+                                task_id: &task.id,
+                                turn,
+                                cwd: &cwd,
+                                protected: [
+                                    &task.worktree.path,
+                                    &task.worktree.repo,
+                                    &task.scratch,
+                                ],
+                                control: Some(&task.turn_control),
+                                tool_use_id: Some(&id),
+                            },
+                            "run_code",
+                            output["status"] == "ok",
+                        );
                         ToolResult::Completed { id, output, images }
                     }
                     ("run_code", None) => ToolResult::Denied {
@@ -137,6 +172,8 @@ impl Harness {
                             images: Vec::new(),
                         }
                     }
+                    #[cfg(feature = "orchestration")]
+                    ("report", _) => self.submit_worker_report(task, id, input, engine)?,
                     #[cfg(feature = "orchestration")]
                     (tool, _)
                         if task.workers.is_some()

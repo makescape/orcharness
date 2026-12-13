@@ -58,14 +58,18 @@ pub struct PublishRequest {
 /// Where `gh` is: on the login PATH, or given (tests, another caller).
 #[derive(Debug, Clone)]
 pub enum GhProgram {
+    /// Resolve the GitHub CLI from the user's login-shell PATH.
     LoginPath,
+    /// Use the executable at the explicitly supplied path.
     At(PathBuf),
+    /// Skip attempts to open a draft through the GitHub CLI.
     Absent,
 }
 
 /// The outside programs publishing reaches and how long each may take.
 #[derive(Debug, Clone)]
 pub struct PublishTools {
+    /// How to find `gh` when draft creation is requested.
     pub gh: GhProgram,
     /// Per network command (`ls-remote`, `push`, each `gh` call) and for `commit-tree`.
     pub timeout: Duration,
@@ -100,11 +104,18 @@ impl GhProgram {
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum PullRequest {
     /// Opened as a draft by the user's `gh`.
-    Draft { url: String },
+    Draft {
+        /// URL of the draft pull request returned by the host.
+        url: String,
+    },
     /// The platform's page to open one.
-    Compare { url: String },
+    Compare {
+        /// Comparison URL where the user can open a pull request.
+        url: String,
+    },
 }
 
+/// Result of publishing the task checkpoint as a new project branch.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Published {
@@ -112,11 +123,13 @@ pub struct Published {
     pub branch: String,
     /// The one commit pushed: the checkpoint's tree, the base as its only parent.
     pub commit: String,
+    /// Starting commit used as the published commit's only parent.
     pub base: String,
     /// The checkpoint it was made from (never pushed).
     pub checkpoint: String,
     /// `origin`'s URL without any userinfo.
     pub remote: String,
+    /// Project-relative paths changed by the published commit.
     pub files: Vec<String>,
     /// `None` for a host orcharness does not know: not an error.
     pub pull_request: Option<PullRequest>,

@@ -17,6 +17,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 const STDERR_TAIL: usize = 16 * 1024;
+/// A full queue applies backpressure to the kernel's frame pipe.
+const FRAME_QUEUE_LIMIT: usize = 8;
+
+pub(super) struct Events {
+    received: mpsc::Receiver<Event>,
+    slots: mpsc::SyncSender<()>,
+}
+
+impl Events {
+    pub(super) fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Event, mpsc::RecvTimeoutError> {
+        let event = self.received.recv_timeout(timeout);
+        if matches!(event, Ok(Event::Frame(_))) {
+            let _ = self.slots.try_send(());
+        }
+        event
+    }
+}
+
+/// The watcher sends limit notifications even when the protocol reader is
+/// waiting for the host to free a slot.
+fn event_channel() -> (mpsc::Sender<Event>, Events, mpsc::Receiver<()>) {
+    let (sender, received) = mpsc::channel();
+    let (slots, reader_slots) = mpsc::sync_channel(FRAME_QUEUE_LIMIT);
+    for _ in 0..FRAME_QUEUE_LIMIT {
+        slots.try_send(()).expect("a new frame slot");
+    }
+    (sender, Events { received, slots }, reader_slots)
+}
 
 fn install_script(runtime_dir: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(runtime_dir)?;
@@ -81,9 +112,13 @@ struct Launched {
 }
 
 impl Kernel {
+    /// Starts the configured Python process and waits for its ready frame.
     pub fn spawn(config: &KernelConfig) -> Result<Self, KernelError> {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut setup = Setup::prepare(config.limits);
+        let mut setup = Setup::prepare(
+            config.limits,
+            cfg!(target_os = "linux") && config.sandboxed && !sandbox::unwrapped(),
+        );
         let launched = match Self::launch(config, &setup) {
             // Moving into a cgroup created for it may still be refused (a
             // delegation without the parent's `cgroup.procs`): the caps fall
@@ -128,13 +163,13 @@ impl Kernel {
                 }
             });
         }
-        let (sender, events) = mpsc::channel();
+        let (sender, events, slots) = event_channel();
         let watcher = sender.clone();
         let open = Arc::new(AtomicBool::new(true));
         let reader_open = Arc::clone(&open);
         std::thread::spawn(move || {
             let mut reader = from_kernel_r;
-            loop {
+            while slots.recv().is_ok() {
                 match protocol::read_frame::<_, FromKernel>(&mut reader) {
                     Ok(Some(frame)) => {
                         if sender.send(Event::Frame(frame)).is_err() {
@@ -210,11 +245,12 @@ impl Kernel {
             }
             Ok(Event::Closed(reason)) => {
                 kernel.kill();
-                Err(KernelError::Handshake(format!(
+                let detail = format!(
                     "{} {}",
                     reason.unwrap_or_else(|| "channel closed".into()),
                     kernel.stderr()
-                )))
+                );
+                Err(KernelError::Handshake(setup.launch_diagnostic(detail)))
             }
             Ok(Event::Limit { .. }) => {
                 kernel.kill();
@@ -222,14 +258,14 @@ impl Kernel {
             }
             Err(_) => {
                 kernel.kill();
-                Err(KernelError::Handshake("start timed out".into()))
+                Err(KernelError::StartupTimeout)
             }
         }
     }
 
     /// Starts the process, with its caps (`setup`), and hands down the channel.
     fn launch(config: &KernelConfig, setup: &Setup) -> Result<Launched, KernelError> {
-        let config = &with_home_checked(config);
+        let config = &with_home_checked(config)?;
         let script = install_script(&config.runtime_dir).map_err(KernelError::Spawn)?;
         // Outside the sandbox, the task's own environment over orcharness's: what the
         // kernel installs never reaches the one every task shares.
@@ -242,7 +278,7 @@ impl Kernel {
             _ => config.python.clone(),
         };
         std::fs::create_dir_all(&config.scratch_dir).map_err(KernelError::Spawn)?;
-        let (writable, worktree) = match config.read_only {
+        let (mut writable, worktree) = match config.read_only {
             true => (
                 vec![config.scratch_dir.clone()],
                 Some(config.worktree.clone()),
@@ -252,12 +288,21 @@ impl Kernel {
                 None,
             ),
         };
+        let extra = config
+            .extra_directories
+            .iter()
+            .map(|dir| dir.path().to_path_buf());
+        if !config.read_only {
+            writable.extend(extra.clone());
+        }
         let profile = SandboxProfile {
             writable,
             writable_siblings: Vec::new(),
             write_denied: config.write_denied.clone(),
             git_protected: if config.git_protected {
-                vec![config.worktree.clone()]
+                std::iter::once(config.worktree.clone())
+                    .chain(extra.clone())
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -266,6 +311,7 @@ impl Kernel {
             readable: [config.runtime_dir.clone()]
                 .into_iter()
                 .chain(worktree)
+                .chain(extra.filter(|_| config.read_only))
                 .chain(python_prefix(&python))
                 .chain(config.readable_roots.iter().cloned())
                 .chain(config.home.iter().map(|home| home.path.clone()))
@@ -346,6 +392,8 @@ impl Kernel {
         // runs in its cgroup, and so does everything it starts.
         #[cfg(target_os = "linux")]
         let cgroup = setup.cgroup_procs();
+        #[cfg(unix)]
+        let sandboxed = config.sandboxed;
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         #[cfg(unix)]
         unsafe {
@@ -357,7 +405,13 @@ impl Kernel {
                     return Err(std::io::Error::last_os_error());
                 }
                 // Own process group: a kill reaches whatever the cell spawned.
-                if libc::setpgid(0, 0) < 0 {
+                // In Full access, also detach from the user's controlling terminal.
+                let grouped = if sandboxed {
+                    libc::setpgid(0, 0)
+                } else {
+                    libc::setsid()
+                };
+                if grouped < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 #[cfg(target_os = "linux")]
@@ -393,11 +447,44 @@ impl Kernel {
 /// `config` as this launch runs it: its home checked now ([`crate::HomeAccess::check`]), the
 /// targets of the links in its hidden paths denied too; or, when the check fails (a
 /// hidden file has another name), the home denied whole for this launch, as before
-/// issue #179, its `HOME` the scratch directory.
-fn with_home_checked(config: &KernelConfig) -> KernelConfig {
+/// issue #179, its `HOME` the scratch directory. An explicit grant with an
+/// alias of a protected file refuses the launch.
+fn with_home_checked(config: &KernelConfig) -> Result<KernelConfig, KernelError> {
     let mut config = config.clone();
+    for grant in &config.extra_directories {
+        if !config.sandboxed {
+            return Err(SandboxError::Grant(
+                grant.path().into(),
+                "extra directories require confinement".into(),
+            )
+            .into());
+        }
+        grant
+            .verify()
+            .map_err(|error| SandboxError::Grant(grant.path().into(), error.to_string()))?;
+    }
+    if !config.sandboxed {
+        return Ok(config);
+    }
     if let Some(home) = config.home.take() {
-        match home.check() {
+        let roots = [&config.worktree, &config.scratch_dir, &config.runtime_dir]
+            .into_iter()
+            .chain(&config.readable_roots)
+            .chain(&config.tool_dirs)
+            .chain(&config.retained_outputs)
+            .map(PathBuf::as_path)
+            .chain(
+                config
+                    .extra_directories
+                    .iter()
+                    .map(crate::DirectoryGrant::path),
+            );
+        match home.check_for_launch(roots).map_err(|error| {
+            SandboxError::Grant(
+                config.worktree.clone(),
+                format!("checking explicit grants against protected files: {error}"),
+            )
+        })? {
             Some(targets) => {
                 config.denied_roots.extend(targets);
                 config.home = Some(home);
@@ -405,7 +492,7 @@ fn with_home_checked(config: &KernelConfig) -> KernelConfig {
             None => config.denied_roots.push(home.path),
         }
     }
-    config
+    Ok(config)
 }
 
 /// Windows names a variable without regard to ASCII case (`Path` is `PATH`), as
@@ -464,9 +551,23 @@ fn set_environment(
         }
     };
     if !config.sandboxed {
-        // A terminal of the user, without what belongs to the engines.
+        // Keep the user's environment without engine variables or interactive prompts.
         command.env("PATH", kernel_path(python, &config.tool_dirs, &[path()]));
         withhold_engine_variables(command);
+        let refuse = if cfg!(windows) {
+            "false"
+        } else {
+            "/usr/bin/false"
+        };
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", refuse)
+            .env("SSH_ASKPASS", refuse)
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_EDITOR", refuse)
+            .env("EDITOR", refuse)
+            .env("DEBIAN_FRONTEND", "noninteractive");
     } else if unwrapped {
         // The container or the host is the sandbox: cells inherit the image's
         // environment (PATH, CARGO_HOME, JAVA_HOME…) like a shell in it would, but
@@ -582,6 +683,7 @@ mod tests {
             runtime_dir: dir.path().join("runtime"),
             scratch_dir: dir.path().join("home"),
             denied_roots: Vec::new(),
+            extra_directories: Vec::new(),
             readable_roots: Vec::new(),
             home: None,
             write_denied: Vec::new(),
@@ -675,5 +777,42 @@ mod tests {
         for name in ["PATH", "HOME", "USERPROFILE", "GITHUB_TOKEN"] {
             assert!(!is_engine_variable(std::ffi::OsStr::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn protocol_frames_have_a_fixed_number_of_slots_and_limits_can_still_wake_the_host() {
+        let (sender, events, slots) = event_channel();
+        let frame = || {
+            Event::Frame(FromKernel::Ready {
+                protocol: protocol::PROTOCOL_VERSION,
+                python: "3.14".into(),
+                pid: 1,
+            })
+        };
+        for _ in 0..FRAME_QUEUE_LIMIT {
+            slots.try_recv().unwrap();
+            sender.send(frame()).unwrap();
+        }
+        assert!(matches!(slots.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        sender
+            .send(Event::Limit {
+                exec_id: 1,
+                breach: crate::Breach::Cpu {
+                    limit_ms: 10,
+                    used_ms: 20,
+                },
+            })
+            .unwrap();
+        for _ in 0..FRAME_QUEUE_LIMIT {
+            assert!(matches!(
+                events.recv_timeout(std::time::Duration::ZERO),
+                Ok(Event::Frame(_))
+            ));
+        }
+        assert!(matches!(
+            events.recv_timeout(std::time::Duration::ZERO),
+            Ok(Event::Limit { .. })
+        ));
+        assert_eq!(slots.try_iter().count(), FRAME_QUEUE_LIMIT);
     }
 }

@@ -39,7 +39,42 @@ pub(crate) struct Machine {
     state: Mutex<State>,
     wake: Condvar,
     pub(crate) sessions: crate::workers::Sessions,
-    process_lock: Mutex<Option<std::fs::File>>,
+    process_lock: Mutex<Option<ProcessLock>>,
+}
+
+struct ProcessLock {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        // Unlink only our own inode, while the file is still locked.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(held), Ok(named)) = (self.file.metadata(), self.path.symlink_metadata()) {
+                if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (&self.file, &self.path);
+    }
+}
+
+/// A dedicated daemon terminates all its threads together. In particular,
+/// process::exit does not run the drop handlers of their host references.
+pub(crate) fn release_on_exit() {
+    let machines = MACHINES.lock().unwrap_or_else(|p| p.into_inner());
+    for machine in machines.values().filter_map(Weak::upgrade) {
+        machine
+            .process_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
 }
 
 pub(crate) struct Work(Arc<Machine>);
@@ -136,7 +171,7 @@ impl Machine {
                     .truncate(false)
                     .write(true),
             )
-            .open(path);
+            .open(&path);
             // A parent that cannot be written: the host opens all the same, without
             // the lock, and a reset is refused (`attached`).
             let file = match file {
@@ -147,7 +182,7 @@ impl Machine {
                 }
             };
             file.try_lock().map_err(|e| e.to_string())?;
-            *held = Some(file);
+            *held = Some(ProcessLock { file, path });
             #[cfg(unix)]
             super::remove_stale_host_locks(data);
         }

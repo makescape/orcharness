@@ -50,9 +50,9 @@ its own, otherwise the first in the registry).
 The **CLI account** (`cli`, "Compte du CLI" (CLI account), request of 06/11/2026, based on T3 Code) replaces the rule
 "escape does not borrow the login from `~/.claude`": Claude Code runs there with its default configuration, without
 `CLAUDE_CONFIG_DIR` and with the real HOME, with the same isolation flags as every orcharness session
-(`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--no-session-persistence` (the other accounts
-keep a task's sessions, [task-runtime.md](task-runtime.md#history-and-resume)),
-`--disable-slash-commands`, `CLAUDE*` and `ANTHROPIC*` variables removed). Listed only if `claude auth status` says
+(`--setting-sources=`, `--safe-mode`, `--strict-mcp-config`, `--tools ""`, `--disable-slash-commands`,
+`CLAUDE*` and `ANTHROPIC*` variables removed). It uses `--no-session-persistence` whenever it runs
+in the user's own `~/.claude`. Listed only if `claude auth status` says
 it is signed in; orcharness does not sign it in or out, writes nothing in `~/.claude`, and its menu only keeps
 "Actualiser" (Refresh).
 Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.claude.json` with their sibling files
@@ -83,9 +83,14 @@ expire (the restarted engine would try once more), so the two checks of one mess
 renewal at most. The check after a failed turn and the next message's first check are apart by the user: that one tries
 again. A check that finds a usable token clears the failure. A process whose token
 is no longer the current one (compared in memory with what its environment carries, never shown) is stopped as a cap
-with `CLI_TOKEN_STALE`, and the host starts a new one on the current token, with a summary of the turns
-([engine-restarts.md](engine-restarts.md)): the CLI account keeps no session on disk (`keeps_sessions`), so there is
-no `--resume` to go on in. A turn refused that way fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
+with `CLI_TOKEN_STALE`. With token-only confinement and a verified CLI identity, Orcharness keeps the
+conversation in a private account directory under `claude-cli`. The host restarts on the renewed
+token and resumes the same session ID. It verifies the CLI identity and the current token again
+before launching a native session. If the identity changed, the host withholds both native history
+and its recap until the original CLI sign-in is restored or the operator explicitly switches accounts.
+The journal keeps a local account binding derived from the status, with no address or token. The
+existing secret policy still prevents native resume after a task saw a secret. A turn refused
+because its process was already using an old token fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
 renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne"), never as signed out. That diagnostic
 promises nothing: the host's own restart notice says what follows, and the `orcharness` CLI command, which keeps
 its engine and stops at the first failure, restarts nothing. To word it, the failed turn never renews: it runs while a
@@ -94,9 +99,10 @@ different usable token there says `CLI_TOKEN_STALE`, even after a failed renewal
 clears the failure). Otherwise, after a failed renewal, it reports that renewal's error (`CLI_RENEW_FAILED` and its
 instruction), which also covers an expired token left unchanged in the file. The failed turn is not replayed. "no Claude account
 signed in" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really gone, with no renewal failure
-kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. Measured on Linux with a fake Claude
-Code (`tests/cli_token.rs`, `a_token_the_cli_renewed_while_claude_ran_restarts_it_on_the_current_one`); not measured
-on Windows. On macOS
+kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. A Linux daemon test with
+a fake CLI verifies renewal, native resume, credential isolation and refusal when the subscription
+changes (`kernel/host/tests/claude_resume.rs`). Windows is covered by the same token-only rule.
+On macOS
 nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
 
 The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
@@ -143,30 +149,94 @@ on their own login, by design, as Codex's renewal always was:
 Everything else stays in the sandbox: from the CLI binary, the status reads of orcharness's own accounts and Codex's
 app-server for its own home, its sign-in included (Linux and macOS); and every engine.
 
-**ChatGPT's sign-in, by entry point** (02/12/2026):
+**Grok subscription** (DEV-TOAUTH-2 to 5, 12/12/2026)
+
+Kernel runs the existing direct chat-completions driver against the fixed Grok CLI
+proxy. It reuses the provider-instance model of
+[T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-grok.md)
+and the device flow and proxy contract in
+[Hermes](https://github.com/NousResearch/hermes-agent/blob/main/hermes_cli/auth_xai.py).
+T3 uses the Cursor SDK for Grok Build. Here the task still runs through the
+Kernel tool and permission boundary. Bash retains its own Grok CLI driver.
+
+| Route considered | Isolation and RPC | Maintenance and account support |
+|---|---|---|
+| OpenCode ACP | Uses the existing agent profile and provider terminal. OpenCode owns the connection. | Low driver cost. No mapping between a Grok CLI subscription and the managed or borrowed accounts of Kernel. |
+| Grok CLI as a new Kernel engine | Would require a tested engine profile and a tool protocol that delegates every action to Kernel. Compatibility with that profile is unproven. | A second subprocess contract for login, tools, streaming and cancellation. The Bash adapter has a different tool contract. |
+| Direct driver (selected) | Only the host sees the credential. The daemon offers `harness_account`, `harness_login`, device-code reads and cancellation alongside Codex and Claude. | Reuses the tool loop, streaming and reporting. Maintains the device flow, proxy headers and a versioned model list. No key field, custom endpoint or optional API billing. |
+
+With CLI 1.0.106 the developer model listing succeeded, but the older
+`grok-build` model returned HTTP 404 on the proxy. The default reported by
+`grok models`, `grok-4.7-build-fast`, completed a short signed-in stream on
+`https://cli-chat-proxy.grok.com/v1/chat/completions`. The catalog in
+`kernel/host/src/engines/openrouter/grok.rs` uses that CLI's four names.
+This result establishes the default model only. Recheck the list and headers
+when the CLI changes.
+
+- `grok-cli` borrows the current valid OIDC credential in `~/.grok/auth.json`.
+  The official CLI owns renewal. The host checks the issuer, client, expiry
+  and file permissions and reads only the access value into the request.
+  If it expires, reconnect the CLI or explicitly sign in with a device code.
+- `grok` uses its managed login first. Only the absence of that login permits
+  CLI fallback. A broken or quarantined grant stops there. A named account
+  always uses its own directory. Removing an account removes its metadata and
+  credentials while retaining its lock inode.
+- Choose `loginMethod: "device"` for provider `grok`. The daemon discovers
+  the token endpoint from the pinned issuer, publishes a verification page
+  and a one-time code together, and polls until success, cancellation or expiry.
+  It stores each grant atomically under `grok-home/<account>/` (0700 directory,
+  0600 file on Unix). The data directory is excluded from task access. A reset
+  clears these accounts and leaves the borrowed CLI account untouched.
+- The host serializes managed renewal across processes, re-reads the grant
+  after locking and renews before expiry. A 401 before streaming permits
+  one additional attempt with a replacement credential. An invalid grant
+  discards the refresh credential and requires sign-in. Redirects and custom
+  proxies are disabled. The host never sends a refresh token to the model.
+
+**ChatGPT sign-in** (DEV-TOAUTH-6, 11/12/2026)
+
+Orcharness uses the [Codex CLI path in T3 Code](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/CodexCliAuth.ts).
+The official [app-server account methods](https://developers.openai.com/codex/app-server/)
+already own the browser callback, device authorization and token exchange. This keeps
+one credential owner per account and avoids implementing a second OAuth client.
+Claude Code likewise handles its own login, with a final `auth status` check.
 - `orcharness-kernel login --engine codex` (CLI binary): app-server under the engine profile on Linux and macOS (flag
   `engine.sandbox`, on by default), without one on Windows. By device code on Linux (`auth::DEVICE_CODE_ONLY`), where the profile listens on no port so the
   browser's localhost callback never comes back, and wherever `--device` is given; elsewhere the browser and its
   localhost callback. The URL and code are printed.
-- `harness_login` (RPC, `accounts::login_chatgpt` in `orcharness-kernel-host`): app-server without an engine profile on every
-  platform (above). By device code on Linux too, the same rule (before 02/12/2026 it used the browser and its localhost
-  callback there); elsewhere the browser and its localhost callback. The URL and the code to type are read with
+- A local daemon advertises `loginMethods: ["browser", "device"]` for Codex in `harness_engines`.
+  `harness_login` accepts `provider: "chatgpt"`, an optional `account` and an optional
+  `loginMethod`. An explicit browser flow uses the official helper on that machine,
+  including Linux. The device flow opens no browser. Omitting the method preserves
+  the platform default (device on Linux, browser elsewhere). The SSH server only
+  accepts explicit `device` for ChatGPT. The URL and the code to type are read with
   `harness_login_device_code` (same params as `harness_login_url`: `provider`, optional `account`), which answers `null`
   until app-server gave them, then `{ "url": "...", "code": "..." }` until ChatGPT authorizes the sign-in
   (`account/login/completed`): the code and the link are spent then and both reads answer `null`, while the account
   stays reserved for the checks that follow. `harness_login_url` keeps answering the bare URL, the device code's one
-  included. Outside Linux `harness_login_device_code` stays `null`. **Client prerequisite**: a client must call
-  `harness_login_device_code` and show the code; one that reads only `harness_login_url` (any protocol 2 client
-  written before 02/12/2026) shows the verification page without its code and cannot finish a Linux sign-in. No client
-  in this repository calls it; orcli and the desktop app have to.
+  included. Both reads project one prompt. Cancellation clears it immediately.
+  A successful notification must carry the active login ID. A final `account/read`
+  must confirm a ChatGPT account before the client sees a successful sign-in.
+- The daemon binds a pending provider sign-in to the connection that started it.
+  When that client disconnects, it cancels that attempt and clears its prompt.
+  A second client closing has no effect on the first. The account stays reserved
+  while the provider finishes cancellation.
 
-**Where Codex keeps a orcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
+**Where Codex keeps an Orcharness account's login** (`cli_auth_credentials_store`, `CodexConfig::isolated`): `file`
 on Linux and Windows, `auth.json` in the account's `CODEX_HOME` (a folder private to the user); `keyring` on macOS. The
 sandboxed app-server that runs the turns reaches no system keyring on Linux (the engine profile grants neither the D-Bus
 session bus nor `/run/user`; measured by a review with Codex 0.171.0 under `--landlock-only`: `login status` failed
 with `failed to load CLI auth from keyring … Operation not permitted`, and reached `Not logged in` with `file`) nor on
 Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier build left in the keyring is not
 migrated, since the sandbox could never use it; sign that account in again.
+
+On file-backed ChatGPT accounts the CLI owns the private credential file. The daemon
+checks the file after sign-in and restricts it to the user (0600 on Unix). The Kernel
+turn uses a separate `engine/` home with ephemeral credentials. Only the access token
+and account ID cross the app-server connection. The refresh token stays with Codex in
+the parent home, outside the turn's grants. The official CLI refresh runs on the host.
+Orcharness serializes refreshes across processes, rechecks the credential after locking
+and refuses a different account. This lock coordinates Orcharness callers only.
 Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
 the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
 `orcharness-kernel login` alone says "Already logged in to ChatGPT through the Codex CLI". To get A back, sign the managed account

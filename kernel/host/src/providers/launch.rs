@@ -17,11 +17,13 @@ use std::sync::MutexGuard;
 /// read from the vault at every start of its engine ([`Bound::identity`]).
 #[derive(Debug, Clone)]
 pub struct Bound {
+    /// Instance identifier recorded for the task's engine launch.
     pub id: InstanceId,
     /// The account it is in the engine's book; for an instance billed to the API, its
     /// own id, which no book holds: an older app reading the journal finds no such
     /// account and refuses, never running the task on the default subscription.
     pub account: AccountId,
+    /// Provider settings resolved for this launch.
     pub entry: Instance,
     /// Its own home, for an instance that is not an account of the engine's book.
     pub home: Option<PathBuf>,
@@ -232,6 +234,22 @@ impl HarnessHost {
         let (_held, book) = self.book()?;
         let entry = entry_of(&book, engine, &id)?;
         bind_entry(&data_dir, engine, id, entry)
+    }
+
+    pub(crate) fn bind_instance_read_only(
+        &self,
+        engine: EngineChoice,
+        instance: Option<&InstanceId>,
+        account: &AccountId,
+    ) -> Result<Bound, String> {
+        let ready = self.ready_ref()?;
+        let _held = ready.providers.lock().map_err(|error| error.to_string())?;
+        let book = store::load(&ready.data_dir)?;
+        let id = instance
+            .cloned()
+            .unwrap_or_else(|| super::instance_of(engine, account));
+        let entry = entry_of(&book, engine, &id)?;
+        bind_entry(&ready.data_dir, engine, id, entry)
     }
 
     /// The catalog of `engine` on `instance`: an instance billed to the API lists it
@@ -515,6 +533,7 @@ mod tests {
                         review: None,
                         request_review: false,
                         output_schema: None,
+                        limits: Default::default(),
                         consigne: "x".into(),
                         attachments: Vec::new(),
                         images: Vec::new(),

@@ -328,7 +328,7 @@ def jwt_expiry(token: str) -> int | None:
         exp = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"]
     except (IndexError, ValueError, KeyError, TypeError):
         return None
-    return exp if isinstance(exp, int) else None
+    return exp if type(exp) is int and -(2**63) <= exp < 2**63 else None
 
 
 def claude_secrets(key_env: str, get_env) -> list[str]:
@@ -930,9 +930,9 @@ exit 0
             }
         # The ChatGPT token expired before the run ended: nothing could renew it, so the trial
         # measured the credential, not the arm (decisive.py counts it invalid).
-        expiry = getattr(self, "_codex_expiry", None)
-        if expiry is not None:
-            worktree_meta["credentialExpired"] = expiry <= getattr(self, "_run_ended", time.time())
+        if hasattr(self, "_codex_expiry"):
+            expiry = self._codex_expiry
+            worktree_meta["credentialExpired"] = expiry is None or expiry <= getattr(self, "_run_ended", time.time())
         if not journal.is_file():
             if worktree_meta:
                 context.metadata = worktree_meta

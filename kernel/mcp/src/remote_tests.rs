@@ -1262,6 +1262,176 @@ fn two_concurrent_refreshes_keep_the_fresh_credential() {
     assert_eq!(refreshes, 1);
 }
 
+#[derive(Debug)]
+struct FileLocked {
+    data: Arc<Memory>,
+    lock: std::path::PathBuf,
+}
+
+impl CredentialStore for FileLocked {
+    fn get(&self, reference: &str) -> Result<Option<String>, String> {
+        self.data.get(reference)
+    }
+
+    fn put(&self, reference: &str, value: &str) -> Result<(), String> {
+        self.data.put(reference, value)
+    }
+
+    fn remove(&self, reference: &str) -> Result<bool, String> {
+        self.data.remove(reference)
+    }
+
+    fn lock_file(&self, _reference: &str) -> Result<Option<std::fs::File>, String> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.lock)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[test]
+fn refresh_uses_a_file_lock_across_independent_handles_and_reuses_the_winner() {
+    let gate = Arc::new(Gate::default());
+    let (port, log) = protected(
+        As {
+            rotate: true,
+            gate: Some(gate.clone()),
+            ..As::default()
+        },
+        Arc::default(),
+    );
+    let lock = tempfile::NamedTempFile::new().unwrap();
+    let data = Arc::new(Memory::default());
+    stored(&data, "docs", port, "access-old-0123456789", 5_000);
+    let start = || {
+        let store = Arc::new(FileLocked {
+            data: data.clone(),
+            lock: lock.path().to_path_buf(),
+        });
+        std::thread::spawn(move || {
+            let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store);
+            hub.tools(Some("docs"), &|| false)
+        })
+    };
+    let reference = credential_reference(&spec("docs", port));
+    lock.as_file().try_lock().unwrap();
+    let first = start();
+    until(|| {
+        crate::oauth::waits(&reference)
+            || log.lock().unwrap().iter().any(|r| r.path() == "/as/token")
+    });
+    assert!(log.lock().unwrap().iter().all(|r| r.path() != "/as/token"));
+    lock.as_file().unlock().unwrap();
+    gate.arrived();
+    let second = start();
+    until(|| crate::oauth::waits(&reference) || second.is_finished());
+    gate.release();
+    first.join().unwrap().unwrap();
+    second.join().unwrap().unwrap();
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path() == "/as/token")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn refresh_interrupted_after_send_still_saves_the_rotated_token() {
+    let gate = Arc::new(Gate::default());
+    let valid = Arc::new(Mutex::new(Vec::new()));
+    let (port, log) = protected(
+        As {
+            rotate: true,
+            gate: Some(gate.clone()),
+            ..As::default()
+        },
+        valid.clone(),
+    );
+    let store = Arc::new(Memory::default());
+    stored(&store, "docs", port, "access-old-0123456789", 5_000);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refreshing = {
+        let stopped = stopped.clone();
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store);
+            let result = hub.tools(Some("docs"), &|| stopped.load(Ordering::SeqCst));
+            (hub, result)
+        })
+    };
+    gate.arrived();
+    stopped.store(true, Ordering::SeqCst);
+    let (mut hub, result) = refreshing.join().unwrap();
+    assert!(result.unwrap_err().contains("interrupted"));
+    gate.release();
+    // The provider spent the original token even though the caller already stopped.
+    until(|| !valid.lock().unwrap().is_empty());
+    hub.tools(Some("docs"), &|| false).unwrap();
+    assert!(store.dump().contains("access-rotated-1"));
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path() == "/as/token")
+            .count(),
+        1
+    );
+}
+
+#[derive(Debug, Default)]
+struct PutFailsOnce {
+    inner: Memory,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl CredentialStore for PutFailsOnce {
+    fn get(&self, reference: &str) -> Result<Option<String>, String> {
+        self.inner.get(reference)
+    }
+
+    fn put(&self, reference: &str, value: &str) -> Result<(), String> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err("synthetic vault write failure".into());
+        }
+        self.inner.put(reference, value)
+    }
+
+    fn remove(&self, reference: &str) -> Result<bool, String> {
+        self.inner.remove(reference)
+    }
+}
+
+#[test]
+fn refresh_with_a_failed_save_keeps_the_connection_and_retries_the_save() {
+    let (port, log) = protected(
+        As {
+            rotate: true,
+            ..As::default()
+        },
+        Arc::default(),
+    );
+    let store = Arc::new(PutFailsOnce::default());
+    stored(&store.inner, "docs", port, "access-old-0123456789", 5_000);
+    store.fail.store(true, Ordering::SeqCst);
+    let mut hub = quick_hub(vec![spec("docs", port)]).with_credentials(store.clone());
+    hub.tools(Some("docs"), &|| false).unwrap();
+    hub.call("docs", "t", json!({}), &|| false).unwrap();
+    assert!(store.inner.dump().contains("access-rotated-1"));
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path() == "/as/token")
+            .count(),
+        1
+    );
+}
+
 /// A client that sends its request head slowly to the callback is cut by the login's
 /// cancel and by its deadline, never held 5 s per read.
 #[test]

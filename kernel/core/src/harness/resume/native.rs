@@ -7,11 +7,15 @@ use super::super::{Harness, HarnessError};
 use crate::engine::Engine;
 use orcharness_kernel_store::journal::Event;
 use serde_json::json;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub type NativeSessionCleanup = fn(&Path, &str, &BTreeSet<&str>) -> Result<(), String>;
 
 /// The session a task last ran in on one engine, as the journal names it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeSession {
+    /// Provider session ID needed to resume the conversation.
     pub id: String,
     /// The most its usage said that session cost (`sessionUsd` of an ACP agent,
     /// `sessionCostUsd` of Claude Code, in `engine.<id>.usage`).
@@ -50,7 +54,9 @@ pub fn native_resume_barred(events: &[Event]) -> bool {
 /// ([`native_resume_barred`]), or once something ended its sessions ([`ENDS_SESSIONS`]):
 /// a session journaled before that never counts again, even journaled anew after it.
 pub fn native_session(events: &[Event], engine: &str) -> Option<NativeSession> {
-    if native_resume_barred(events) {
+    if native_resume_barred(events)
+        || crate::harness::checkpoints::pending_restore(events).is_some()
+    {
         return None;
     }
     let (opened, usage) = (
@@ -114,15 +120,19 @@ impl Harness {
             return Ok(());
         };
         // Once per session id: one journaled before a restore never comes back after it.
-        let events = self.journal.task_events(task_id)?;
         let kind = format!("engine.{}.session", engine.id());
-        if events
+        if self
+            .journal
+            .task_kinds(&[task_id], &[&kind])?
             .iter()
-            .any(|e| e.kind == kind && e.payload["sessionId"] == session.as_str())
+            .any(|e| e.payload["sessionId"] == session.as_str())
         {
             return Ok(());
         }
         let mut payload = json!({ "sessionId": session });
+        if let Some(identity) = engine.native_session_identity() {
+            payload["accountBinding"] = json!(identity);
+        }
         // Its cost baseline, so that a resume finds it even before its next usage.
         if let Some(usd) = engine.session_cost() {
             payload["sessionUsd"] = json!(usd);
@@ -156,13 +166,25 @@ impl Harness {
         task_id: &str,
         events: &[Event],
     ) -> Result<(), HarnessError> {
-        let sessions = events
-            .iter()
-            .filter(|e| e.kind.starts_with("engine.") && e.kind.ends_with(".session"));
-        for event in sessions {
+        let mut stored = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let cleanup = self
+            .config
+            .native_session_cleanup
+            .filter(|_| native_resume_barred(events));
+        let sessions = events.iter().filter_map(|event| {
+            let engine = event
+                .kind
+                .strip_prefix("engine.")?
+                .strip_suffix(".session")?;
+            Some((engine, event))
+        });
+        for (engine, event) in sessions {
             let Some(session) = event.payload["sessionId"].as_str() else {
                 continue;
             };
+            if cleanup.is_some() {
+                stored.entry(engine).or_default().insert(session);
+            }
             let caches = event.payload["caches"].as_array().into_iter().flatten();
             for path in caches.filter_map(|p| p.as_str()) {
                 super::super::runtime::delete_session_files(
@@ -171,6 +193,12 @@ impl Harness {
                     PathBuf::from(path),
                     session.to_owned(),
                 )?;
+            }
+        }
+        if let Some(cleanup) = cleanup {
+            for (engine, ids) in stored {
+                cleanup(&self.config.data_dir, engine, &ids)
+                    .map_err(|error| std::io::Error::other(format!("{engine}: {error}")))?;
             }
         }
         Ok(())

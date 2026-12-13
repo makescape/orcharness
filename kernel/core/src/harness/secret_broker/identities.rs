@@ -221,6 +221,7 @@ impl HeaderTemplate {
 }
 
 impl Identities {
+    /// Parses the identity configuration and validates its version and entries.
     pub fn parse(text: &str) -> Result<Self, String> {
         let raw: RawFile =
             serde_json::from_str(text).map_err(|e| format!("{FILE} is not valid: {e}"))?;
@@ -283,10 +284,12 @@ impl Identities {
         Self::parse(&text)
     }
 
+    /// Finds a configured identity by the name accepted by the secret broker.
     pub fn get(&self, name: &str) -> Option<&Identity> {
         self.0.iter().find(|identity| identity.name == name)
     }
 
+    /// Lists configured identity names without loading any credential values.
     pub fn names(&self) -> Vec<&str> {
         self.0
             .iter()

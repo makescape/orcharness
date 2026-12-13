@@ -61,15 +61,32 @@ mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
+#[cfg(feature = "orchestration")]
+mod mission;
+#[cfg(feature = "orchestration")]
+pub use mission::{
+    MissionAmounts, MissionAttempt, MissionBudgetPolicy, MissionCandidate, MissionCheck,
+    MissionCheckDefinition, MissionCheckRequest, MissionCheckpoint, MissionContinuation,
+    MissionCoordinatorTurn, MissionDecisionAnswer, MissionDecisionReceipt, MissionDecisionResult,
+    MissionDecisionTopic, MissionDecisionTurn, MissionEvidenceBinding, MissionExecutor,
+    MissionFinding, MissionFindingSeverity, MissionLimits, MissionOutcome, MissionQuestionContext,
+    MissionReport, MissionReview, MissionReviewLimits, MissionReviewObjective, MissionReviewPoll,
+    MissionReviewRequest, MissionReviewTarget, MissionReviewer, MissionStopProof, MissionVerdict,
+    MissionVerification, MissionVerificationPolicy, MissionWorkerReport,
+    OperatorDecision as MissionOperatorDecision,
+};
 mod outputs;
 pub mod placement;
 mod places;
 #[cfg(feature = "orchestration")]
 mod plan;
+mod plan_approval;
 mod publish;
 mod python;
 mod rebase;
 mod resume;
+mod retention;
+pub use retention::WorktreeRelease;
 mod rlm;
 mod rules;
 mod runtime;
@@ -81,6 +98,8 @@ mod secret_broker;
 mod secret_watch;
 mod secrets;
 mod session_metadata;
+mod side_question;
+pub use side_question::side_question_identity;
 mod shown;
 mod sink;
 mod steering;
@@ -172,6 +191,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Owns task configuration and shared state for journals, permissions and runtimes.
 pub struct Harness {
     config: HarnessConfig,
     /// Shared with a rebuild of the Python environment on its own thread.
@@ -198,6 +218,7 @@ pub struct Harness {
 }
 
 impl Harness {
+    /// Opens the private data directory and journal, and validates shared settings.
     pub fn open(
         mut config: HarnessConfig,
         approver: Arc<dyn Approver>,
@@ -237,6 +258,7 @@ impl Harness {
         })
     }
 
+    /// Access to the journal used for this harness's tasks.
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -246,6 +268,7 @@ impl Harness {
         &self.transcripts
     }
 
+    /// Reports the detected interpreter, sandbox backend and data path.
     pub fn status(&self) -> HarnessStatus {
         HarnessStatus {
             // Shown, not chosen: no digest of the managed environment per status.
@@ -263,6 +286,31 @@ impl Harness {
         self.grants
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Announces the observed Claude cache prefix before the host changes the chosen model.
+    pub fn note_claude_model_change(
+        &self,
+        task_id: &str,
+        next_model: &str,
+    ) -> Result<(), HarnessError> {
+        let estimate = self
+            .cache_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .claude_model_change(task_id, next_model);
+        if let Some((from, tokens)) = estimate {
+            self.record(
+                task_id,
+                None,
+                "cache.model_change",
+                serde_json::json!({
+                    "engine": "claude", "fromModel": from, "toModel": next_model,
+                    "estimatedUncachedTokens": tokens,
+                }),
+            )?;
+        }
+        Ok(())
     }
 
     /// Write-before-publish: an event that failed to commit is never shown.

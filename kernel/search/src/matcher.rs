@@ -7,14 +7,18 @@ use regex::bytes::{Regex, RegexBuilder};
 /// Compiled programs stay small whatever the pattern.
 const REGEX_SIZE_LIMIT: usize = 8 * 1024 * 1024;
 
+/// Compiled line matcher and the pattern properties used by the index planner.
 pub struct Matcher {
+    /// Bounded byte regex used for exact matching after file selection.
     pub regex: Regex,
     /// The pattern actually compiled (literal escaped, word bounds added).
     pub pattern: String,
+    /// Whether the matcher ignores case for this search.
     pub ignore_case: bool,
 }
 
 impl Matcher {
+    /// Builds the regex using the request's literal, word-boundary and case options.
     pub fn new(request: &GrepRequest) -> Result<Self, RequestError> {
         let mut pattern = if request.literal {
             regex::escape(&request.pattern)

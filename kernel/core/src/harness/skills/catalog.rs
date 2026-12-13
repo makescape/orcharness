@@ -30,6 +30,7 @@ const CHANGED: &str =
 they are as follows, and replace the earlier list:";
 const REMOVED: &str = "No skill is available any more: the skills listed earlier no longer apply.";
 
+/// Source of an available skill declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillOrigin {
@@ -37,22 +38,27 @@ pub enum SkillOrigin {
     User,
     /// The task's folder, trusted by the user (DEV-ESC-62).
     Project,
+    /// Skill shipped in the task's bound orchestration system.
     System,
 }
 
 /// One skill as the model and the journal know it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Skill {
+    /// Name accepted by skill invocations.
     pub name: String,
+    /// Short description from the skill front matter.
     pub description: String,
     /// Its folder: relative to the task's folder with `/`, or absolute for the user's.
     pub path: String,
+    /// Source that supplied the skill.
     pub origin: SkillOrigin,
     /// Left out of the model's list, and never loaded by it: the user's `/skill:name` only.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disable_model_invocation: bool,
     /// Of every file of its folder, as in a declaration.
     pub sha256: String,
+    /// Number of files included in the skill's declaration digest.
     pub files: usize,
     /// Where its folder is read from, without following a link.
     #[serde(skip)]
@@ -66,21 +72,27 @@ pub struct Skill {
 /// A skill's files with their digests, relative to its folder.
 type Listing = Vec<(String, String)>;
 
-/// A skill there but not loaded, and why, for the user.
+/// Why a skill was adjusted or could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillWarning {
+    /// Path of the skill that could not be loaded.
     pub path: String,
+    /// Reason the candidate was withheld.
     pub reason: String,
 }
 
+/// Available skills and discovery diagnostics for a task.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Skills {
+    /// Resolved skills visible under the current configuration.
     pub skills: Vec<Skill>,
+    /// Located skills that did not satisfy the loader's requirements.
     pub warnings: Vec<SkillWarning>,
     /// For the model; `None` without any skill.
     block: Option<String>,
     /// Bytes of the list in the block.
     pub bytes: usize,
+    /// Whether the list given to the model reached its text bound.
     pub truncated: bool,
 }
 
@@ -130,7 +142,13 @@ impl Skills {
         let mut skills: Vec<Skill> = Vec::new();
         for candidate in candidates {
             let skill = match read(&candidate) {
-                Ok(read) => read.skill,
+                Ok(read) => {
+                    warnings.extend(read.warnings.into_iter().map(|reason| SkillWarning {
+                        path: read.skill.path.clone(),
+                        reason,
+                    }));
+                    read.skill
+                }
                 Err(reason) => {
                     warnings.push(SkillWarning {
                         path: candidate.path,
@@ -244,6 +262,7 @@ impl Skills {
         self.block.as_deref()
     }
 
+    /// Whether no skills or discovery warnings are present.
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty() && self.warnings.is_empty()
     }
@@ -454,6 +473,7 @@ struct Read {
     skill: Skill,
     text: String,
     files: Vec<(String, String)>,
+    warnings: Vec<String>,
 }
 
 /// The skill `candidate` read whole, with its `SKILL.md` and its files; why not, for
@@ -479,7 +499,7 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
     }
     let text = String::from_utf8(data).map_err(|_| "SKILL.md is not UTF-8".to_owned())?;
     let name = folder.rsplit('/').next().unwrap_or(folder);
-    let front = frontmatter::parse(&text, name)?;
+    let (front, warnings) = frontmatter::parse_with_warnings(&text, name)?;
     let skill = Skill {
         name: front.name,
         description: front.description,
@@ -492,7 +512,12 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
         folder: folder.clone(),
         captured: None,
     };
-    Ok(Read { skill, text, files })
+    Ok(Read {
+        skill,
+        text,
+        files,
+        warnings,
+    })
 }
 
 /// How deep the folder holding `folder`'s skills is: 0 at the root, 2 for `a/b/.claude/skills/x`.
@@ -520,6 +545,41 @@ mod tests {
 
     fn skill_md(name: &str, description: &str) -> String {
         format!("---\nname: {name}\ndescription: {description}\n---\n# {name}\n\nDo it well.\n")
+    }
+
+    #[test]
+    fn compatible_headers_keep_their_declared_names_and_cut_long_descriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "other-folder/SKILL.md",
+            &skill_md("declared", &"é".repeat(1500)),
+        );
+        write(
+            root,
+            "nameless/SKILL.md",
+            "---\ndescription: required name missing\n---\n",
+        );
+        let skills = Skills::resolve(root, &[], &[root], &[]);
+        assert_eq!(skills.skills.len(), 1);
+        let skill = &skills.skills[0];
+        assert_eq!(skill.name, "declared");
+        assert_eq!(skill.description, "é".repeat(1024));
+        assert!(skills.open("declared").unwrap().0["content"]
+            .as_str()
+            .unwrap()
+            .contains(&"é".repeat(1500)));
+        for expected in [
+            "differs from its folder",
+            "longer than 1024",
+            "name is missing",
+        ] {
+            assert!(
+                skills.warnings.iter().any(|w| w.reason.contains(expected)),
+                "{expected}"
+            );
+        }
     }
 
     fn names(skills: &Skills) -> Vec<(&str, &str)> {

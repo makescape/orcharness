@@ -16,20 +16,28 @@ const PROMPT_CHARS: usize = 100_000;
 /// masked then escaped ([`shown::line`]); `name` is what [`Harness::mcp_prompt`] takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpPromptView {
+    /// Redacted display name of the server that announced this prompt.
     pub server: String,
+    /// Prompt name as shown to the client.
     pub name: String,
     /// `server:prompt`, each part's characters other than ASCII letters, digits, `_` and
     /// `-` turned into `_` ([`crate::mcp_permissions::prompt_command`]), from the name as
     /// shown: what is masked there is masked here too.
     pub command: String,
+    /// Optional description announced by the server, after masking.
     pub description: Option<String>,
+    /// Arguments declared by the server for this prompt.
     pub arguments: Vec<McpPromptArgument>,
 }
 
+/// Argument metadata for a catalogued MCP prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpPromptArgument {
+    /// Argument name to show in the prompt form.
     pub name: String,
+    /// Optional argument help from the server.
     pub description: Option<String>,
+    /// Whether the server requires the argument.
     pub required: bool,
 }
 

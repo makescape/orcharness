@@ -22,6 +22,7 @@ struct PendingQuestion {
     deadline: Instant,
 }
 
+/// Turns synchronous permission decisions into cards and questions for a client.
 pub struct UiApprover {
     hub: Arc<Hub>,
     timeout: Duration,
@@ -30,6 +31,7 @@ pub struct UiApprover {
 }
 
 impl UiApprover {
+    /// Sets up an approver that publishes to the hub and bounds the wait for each answer.
     pub fn new(hub: Arc<Hub>, timeout: Duration) -> Self {
         Self {
             hub,
@@ -58,6 +60,7 @@ impl UiApprover {
         cards
     }
 
+    /// Reads the full payload of a card while its decision is pending.
     pub fn card_payload(&self, card_id: &str) -> Result<CardPayload, String> {
         self.pending()
             .get(card_id)
@@ -66,6 +69,7 @@ impl UiApprover {
             .ok_or_else(|| "card already handled or unknown".into())
     }
 
+    /// Delivers a decision to the worker waiting on this card.
     pub fn answer(&self, card_id: &str, answer: Answer) -> Result<(), String> {
         let mut pending = self.pending();
         let card = pending
@@ -91,6 +95,7 @@ impl UiApprover {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Lists unanswered questions for a client that subscribes late.
     pub fn waiting_questions(&self) -> Vec<QuestionRequest> {
         let now = Instant::now();
         let mut questions: Vec<_> = self
@@ -103,6 +108,7 @@ impl UiApprover {
         questions
     }
 
+    /// Sends the answers to the call waiting on this question ID.
     pub fn answer_question(&self, id: &str, answers: QuestionAnswers) -> Result<(), String> {
         let mut pending = self.questions();
         let unknown = || format!("question {id} already handled or unknown");
@@ -204,6 +210,9 @@ impl Approver for UiApprover {
     }
 
     fn ask(&self, request: &QuestionRequest, cancelled: &dyn Fn() -> bool) -> QuestionAnswers {
+        if !self.hub.has_subscribers() {
+            return QuestionAnswers::new();
+        }
         let (reply, answers) = mpsc::channel();
         let deadline = Instant::now() + self.timeout;
         {
@@ -225,7 +234,7 @@ impl Approver for UiApprover {
         });
         let answers = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if cancelled() || remaining.is_zero() {
+            if cancelled() || remaining.is_zero() || !self.hub.has_subscribers() {
                 break QuestionAnswers::new();
             }
             match answers.recv_timeout(remaining.min(Duration::from_millis(100))) {
@@ -430,5 +439,42 @@ mod tests {
             Update::QuestionClosed { .. }
         ));
         assert!(turn.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_question_without_a_subscribed_client_does_not_wait_for_a_timeout() {
+        let hub = Arc::new(Hub::default());
+        let approver = Arc::new(UiApprover::new(hub, Duration::from_secs(2)));
+        let (send, receive) = mpsc::channel();
+        let turn = thread::spawn(move || {
+            send.send(approver.ask(&question(), &|| false)).unwrap();
+        });
+        assert!(receive
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap()
+            .is_empty());
+        turn.join().unwrap();
+    }
+
+    #[test]
+    fn the_last_client_disconnect_dismisses_its_waiting_question() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe_as(1, move |update| send.send(update).is_ok());
+        let approver = Arc::new(UiApprover::new(Arc::clone(&hub), Duration::from_secs(2)));
+        let (answer, done) = mpsc::channel();
+        let turn = thread::spawn(move || {
+            answer.send(approver.ask(&question(), &|| false)).unwrap();
+        });
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Update::Question { .. }
+        ));
+        hub.unsubscribe(1);
+        assert!(done
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap()
+            .is_empty());
+        turn.join().unwrap();
     }
 }

@@ -25,18 +25,19 @@ impl Harness {
         self.jobs_flag() && jobs::supported()
     }
 
+    /// Checks whether a completed background command can wake this task under its current preferences.
     pub fn rlm_wake_pending(&self, task: &str) -> Result<bool, HarnessError> {
         if !self.jobs_flag() || !self.job_wake_allowed(task)? {
             return Ok(false);
         }
-        Ok(!pending_jobs(&self.journal().task_events(task)?, true).is_empty())
+        Ok(!pending_jobs(&self.rlm_job_events(task)?, true).is_empty())
     }
 
     pub(super) fn rlm_job_prompt(&self, task: &str) -> Result<(Vec<String>, String), HarnessError> {
         if !self.jobs_flag() {
             return Ok(Default::default());
         }
-        let events = self.journal().task_events(task)?;
+        let events = self.rlm_job_events(task)?;
         let pending = pending_jobs(&events, false);
         if pending.is_empty() {
             return Ok(Default::default());
@@ -45,6 +46,25 @@ impl Harness {
             pending,
             "[Orcharness background commands finished]\n",
         ))
+    }
+
+    fn rlm_job_events(&self, task: &str) -> Result<Vec<Event>, HarnessError> {
+        Ok(self.journal().task_kinds(
+            &[task],
+            &[
+                "turn.prompt_accepted",
+                "turn.finished",
+                "turn.started",
+                "turn.queued_by_user",
+                "turn.redo_expired",
+                "mail.wake",
+                "mail.wake_held",
+                "kernel.jobs_noticed",
+                "host.result",
+                "kernel.job_finished",
+                "checkpoint.restored",
+            ],
+        )?)
     }
 
     /// The commands that ended while the turn went on, told with the result of the cell
@@ -58,7 +78,7 @@ impl Harness {
         if !self.jobs_flag() {
             return Ok(None);
         }
-        let events = self.journal().task_events(task)?;
+        let events = self.rlm_job_events(task)?;
         let (ids, note) = finished_note(
             pending_jobs(&events, false),
             "[orcharness] Background commands finished:\n",
@@ -91,8 +111,13 @@ fn finished_note(pending: Vec<&Event>, title: &str) -> (Vec<String>, String) {
                 .map(|code| format!(" (exit {code})"))
                 .unwrap_or_default()
                 + &stopped_by(&event.payload["limit"]);
+            note.push_str(&format!("- {id}: {status}{exit}. "));
+            if let Some(error) = event.payload["error"].as_str() {
+                note.push_str(error);
+                note.push(' ');
+            }
             note.push_str(&format!(
-                "- {id}: {status}{exit}. To inspect retained output, use orcharness.job({id:?}).tail().\n"
+                "To inspect retained output, use orcharness.job({id:?}).tail().\n"
             ));
         }
     }
@@ -171,6 +196,7 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
 }
 
 impl Task {
+    /// Whether any of the task's background jobs are still active.
     pub fn has_rlm_jobs(&self) -> bool {
         self.rlm.jobs.active()
     }

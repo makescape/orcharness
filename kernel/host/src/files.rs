@@ -83,6 +83,7 @@ pub(crate) fn is_git_dir(name: &str) -> bool {
     name.eq_ignore_ascii_case(".git")
 }
 
+/// Reads a supported task file within the worktree, with the display size limit.
 pub fn read_task_file(journal: &Journal, task_id: &str, asked: &str) -> Result<TaskFile, String> {
     let (worktree, repo) = task_folder(journal, task_id)?;
     let path = relative_path(asked, &[&worktree, &repo])

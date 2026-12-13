@@ -22,9 +22,12 @@ pub enum Tls {
     Roots(Arc<ClientConfig>),
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    // Explicit: rustls may be built with another provider in the same binary.
-    Arc::new(rustls::crypto::ring::default_provider())
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    // Select ring explicitly so the MCP crate can still build without AWS-LC and
+    // its CMake/NASM toolchain. This provider uses classical key exchange.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
 }
 
 fn finish(mut config: ClientConfig) -> Arc<ClientConfig> {

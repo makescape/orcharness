@@ -9,10 +9,14 @@ use orcharness_kernel_core::engine::EngineError;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Account and quota details from a Claude Code session probe.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccountProbe {
+    /// Account address reported by the probe, when available.
     pub email: Option<String>,
+    /// Organization name or identifier reported by the probe.
     pub organization: Option<String>,
+    /// Subscription plan reported by the probe.
     pub subscription: Option<String>,
     /// The quota windows by name (`five_hour`, `seven_day`…), `utilization` in
     /// percent. `None` when Claude Code has none to give (`rate_limits_available`

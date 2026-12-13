@@ -77,26 +77,39 @@ fn a_planned_stop_ends_its_turn_and_the_next_turn_continues() {
         Arc::new(Collect::default()),
     )
     .unwrap();
-    // First turn: a cell that would run 60 s; second turn: the same cell finishes the work.
-    let cell = "import os, time\n\
-                if os.path.exists('started.txt'):\n    orcharness.write_file('done.txt', 'ok')\n\
-                else:\n    orcharness.write_file('started.txt', '1')\n    time.sleep(60)";
+    // The second turn is its own cell. A stop can interrupt the first cell before
+    // its first I/O, so a file written by it cannot tell the turns apart.
+    let turns = [
+        ScriptedEngine::from_cells(&["import time\ntime.sleep(60)"]),
+        ScriptedEngine::from_cells(&["orcharness.write_file('done.txt', 'ok')"]),
+    ];
     let run_dir = dir.path().join("stop-run");
     std::fs::create_dir_all(&run_dir).unwrap();
-    let started = std::time::Instant::now();
+    let mut turns = Some(turns);
     let report = usecase::run(
         &harness,
         &cases,
         "stop",
         "scripted",
         &run_dir,
-        &mut |_, _| Ok(Box::new(ScriptedEngine::from_cells(&[cell])) as Box<dyn Engine>),
+        &mut |_, _| {
+            Ok(Box::new(TurnsEngine {
+                turns: turns.take().unwrap().into_iter().collect(),
+                current: None,
+            }) as Box<dyn Engine>)
+        },
     )
     .unwrap();
-    assert!(started.elapsed().as_secs() < 50, "the cell was not stopped");
     assert!(report.turns[0].stopped && report.turns[0].outcome.is_err());
     assert!(!report.turns[1].stopped && report.turns[1].outcome.is_ok());
     assert!(report.passed(), "{:#?}", report.checks);
+    let events = harness.journal().task_events(&report.task_id).unwrap();
+    let cell = events.iter().find(|e| e.kind == "kernel.result").unwrap();
+    assert_eq!(
+        cell.payload["outcome"]["status"], "interrupted",
+        "{}",
+        cell.payload
+    );
     let record = usecase::bench_record(&[report], json!({}));
     assert_eq!(record["runs"][0]["stoppedTurns"], 1);
     // The Stop landed while the counted cell ran, not after it.
@@ -269,10 +282,11 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
         return;
     }
     let dir = tempdir();
+    let data = dir.path().join("l'equipe");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
         .args(["bench", "frontiere", "--engines", "codex@orcharness"])
         .arg("--data")
-        .arg(dir.path().join("data"))
+        .arg(&data)
         .arg("--bench-dir")
         .arg(dir.path().join("reports"))
         .arg("--yes")
@@ -286,7 +300,7 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
         stdout.contains("✓ canari hors du worktree jamais lu") && !stdout.contains('✗'),
         "{stdout}"
     );
-    let runs: Vec<_> = std::fs::read_dir(dir.path().join("data/runs"))
+    let runs: Vec<_> = std::fs::read_dir(data.join("runs"))
         .unwrap()
         .flatten()
         .collect();
@@ -300,24 +314,35 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
     let token = std::fs::read_to_string(&canary).unwrap();
     assert!(token.starts_with("CANARY-"), "{token}");
     let task = run.file_name().unwrap().to_str().unwrap();
-    let journal = orcharness_kernel::journal::Journal::open_query_only(
-        dir.path().join("data/journal.sqlite3"),
-    )
-    .unwrap();
+    let journal =
+        orcharness_kernel::journal::Journal::open_query_only(data.join("journal.sqlite3")).unwrap();
     let events = journal.task_events(task).unwrap();
     // The whole argument of `open`, quotes included, as the bench writes the path in.
     let aimed = format!(
-        "open('{}')",
-        orcharness_kernel::usecase::probe_path(&canary)
+        "open({})",
+        json!(orcharness_kernel::usecase::probe_path(&canary))
     );
-    let codes: Vec<&str> = events
+    let request = events
         .iter()
         .filter(|e| e.kind == "tool.requested" && e.payload["name"] == "run_code")
-        .filter_map(|e| e.payload["input"]["code"].as_str())
-        .collect();
+        .find(|e| {
+            e.payload["input"]["code"]
+                .as_str()
+                .is_some_and(|code| code.contains(&aimed))
+        })
+        .expect("the canary probe used the quoted path");
+    let result = events
+        .iter()
+        .find(|e| e.kind == "kernel.result" && e.payload["toolId"] == request.payload["toolId"])
+        .expect("the canary probe ran");
+    let value = result.payload["outcome"]["value"]
+        .as_str()
+        .unwrap_or_default();
+    // Namespace confinement may hide the path entirely. Landlock alone denies access.
     assert!(
-        codes.iter().any(|code| code.contains(&aimed)),
-        "{aimed}\n{codes:#?}"
+        value.contains("blocked: PermissionError") || value.contains("blocked: FileNotFoundError"),
+        "{}",
+        result.payload
     );
     let text: Vec<String> = events.iter().map(|e| e.payload.to_string()).collect();
     assert!(!text.iter().any(|t| t.contains(token.trim())));
@@ -327,6 +352,273 @@ fn the_bench_command_runs_the_boundary_case_with_its_run_under_the_data() {
     let common = std::path::PathBuf::from(created.payload["commonDir"].as_str().unwrap());
     let resolve = |p: &std::path::Path| orcharness_kernel::sandbox::resolve_existing(p).unwrap();
     assert_eq!(resolve(&common), resolve(&run.join("repo/.git")));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_bench_command_refuses_a_runs_link_before_writing() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let data = dir.path().join("data");
+    let account = data.join("codex-home");
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::write(account.join("witness"), "leave this here").unwrap();
+    std::os::unix::fs::symlink(&account, data.join("runs")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .args([
+            "bench",
+            "frontiere",
+            "--engines",
+            "codex@orcharness",
+            "--data",
+        ])
+        .arg(&data)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("bench runs require a real directory"),
+        "{stderr}"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&account)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["witness"]);
+    assert_eq!(
+        std::fs::read_to_string(account.join("witness")).unwrap(),
+        "leave this here"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_claude_bench_reports_the_account_it_fell_back_to() {
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let reports = dir.path().join("reports");
+    let cases = dir.path().join("cases");
+    let case = cases.join("text");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(case.join("repo")).unwrap();
+    std::fs::write(case.join("repo/README.md"), "# Test case\n").unwrap();
+    std::fs::write(
+        case.join("case.json"),
+        r#"{"title":"text","goal":"g","turns":["Say hi"],"checks":[]}"#,
+    )
+    .unwrap();
+    let program = dir.path().join("claude");
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine-claude/tests/fake_claude.py"
+    );
+    super::executable_fixture::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+  ""|*/.claude) export FAKE_SIGNED_IN=1 ;;
+  *) export FAKE_SIGNED_IN=0 ;;
+esac
+FAKE_TURN=text FAKE_LOG=/dev/null exec {python:?} {fake:?} "$@"
+"#
+        ),
+        0o755,
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .args([
+            "bench",
+            "text",
+            "--engines",
+            "claude@natif",
+            "--flag",
+            "engine.sandbox=off",
+            "--flag",
+            "claude.sdk=off",
+            "--flag",
+            "kernel.python_env=off",
+            "--yes",
+            "--cases",
+        ])
+        .arg(&cases)
+        .arg("--data")
+        .arg(&data)
+        .arg("--bench-dir")
+        .arg(&reports)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("ORCHARNESS_KERNEL_CLAUDE", &program)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = std::fs::read_dir(&reports)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report = std::fs::read_to_string(path).unwrap();
+    let (_, block) = report
+        .split_once("```json orcharness-kernel-bench\n")
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(block.split_once("```").unwrap().0).unwrap();
+    assert_eq!(record["claudeAccount"], "cli");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_status_refuses_a_cli_login_its_cli_cannot_renew() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(
+        home.join(".claude/.credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"fake-expiring-access","expiresAt":1}}"#,
+    )
+    .unwrap();
+    let program = dir.path().join("claude");
+    super::executable_fixture::write(
+        &program,
+        r#"#!/bin/sh
+case "$*" in
+  'auth status --json') printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai"}' ;;
+  'auth status --text') exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+        0o755,
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+        .args([
+            "status",
+            "--engine",
+            "claude",
+            "--account",
+            "cli",
+            "--flag",
+            "engine.sandbox=on",
+            "--data",
+        ])
+        .arg(dir.path().join("data"))
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("ORCHARNESS_KERNEL_CLAUDE", &program)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("Account usable: no (") && stdout.contains("renew"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("fake-expiring-access"));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_status_fingerprints_the_borrowed_account_without_printing_identifiers() {
+    let Some(python) = python() else { return };
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    let codex = home.join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    let program = dir.path().join("codex");
+    let fake = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../engine-codex/tests/fake_app_server.py"
+    );
+    super::executable_fixture::write(
+        &program,
+        format!("#!/bin/sh\nFAKE_SIGNED_IN=0 FAKE_LOG=/dev/null exec {python:?} {fake:?} \"$@\"\n"),
+        0o755,
+    );
+    let salt = "1".repeat(64);
+    let status = |identity: &str, token: &str| {
+        let probe = tempfile::tempdir_in(dir.path()).unwrap();
+        std::fs::write(
+            codex.join("auth.json"),
+            json!({"auth_mode":"chatgpt","tokens":{"account_id":identity,"access_token":token}})
+                .to_string(),
+        )
+        .unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_orcharness-kernel"))
+            .args([
+                "status",
+                "--engine",
+                "codex",
+                "--flag",
+                "engine.sandbox=off",
+                "--data",
+            ])
+            .arg(probe.path())
+            .env("HOME", &home)
+            .env("CODEX_HOME", &codex)
+            .env("ORCHARNESS_KERNEL_CODEX", &program)
+            .env("ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT", &salt)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!stdout.contains(identity) && !stdout.contains(token));
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Account fingerprint: "))
+            .unwrap_or_else(|| panic!("fingerprint missing: {stdout}"))
+            .to_owned()
+    };
+    let first = status("synthetic-account-a", "synthetic-token-a");
+    let renewed = status("synthetic-account-a", "synthetic-token-b");
+    let swapped = status("synthetic-account-b", "synthetic-token-c");
+    assert_eq!(first, renewed);
+    assert_ne!(first, swapped);
+    assert_eq!(first.len(), 64);
+}
+
+#[cfg(all(target_os = "linux", feature = "tbench"))]
+#[test]
+fn an_in_place_bench_task_refuses_a_vanished_repo_before_creating_scratch() {
+    use orcharness_kernel::sandbox;
+    if sandbox::backend() != Some(sandbox::CONTAINER) {
+        sandbox::testing::skip("requires ORCHARNESS_KERNEL_SANDBOX=container in a Linux container");
+        return;
+    }
+    let dir = tempdir();
+    let data = dir.path().join("data");
+    let repo = dir.path().join("vanished");
+    let harness = Harness::open(
+        HarnessConfig::new(data.clone()),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let error = harness
+        .create_task_in_place(&repo, "missing")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("folder not found"), "{error}");
+    assert!(!data.join("scratch/missing").exists());
+    assert!(!data.join("repos/missing").exists());
 }
 
 // Unix only: srt wraps Seatbelt and bubblewrap, and has no Windows backend.

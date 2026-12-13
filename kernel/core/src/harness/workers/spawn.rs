@@ -8,10 +8,22 @@ use crate::harness::{Harness, HarnessError, Identity, Task};
 use crate::taint::TaintSource;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Shown to the user in the sidebar: a few words.
 const TITLE_LIMIT: usize = 80;
+
+fn worker_id(coordinator: &str, number: usize) -> String {
+    let suffix = format!("-w{number}");
+    let room = 64 - suffix.len();
+    if coordinator.len() <= room {
+        return format!("{coordinator}{suffix}");
+    }
+    let digest = format!("{:x}", Sha256::digest(coordinator.as_bytes()));
+    let prefix = &coordinator[..room - 17];
+    format!("{prefix}-{}{suffix}", &digest[..16])
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +106,25 @@ impl Harness {
     ) -> Result<(String, Vec<TaintSource>), Refusal> {
         let spawn: Spawn = serde_json::from_value(input.clone())
             .map_err(|e| Refusal::Model(format!("spawn_task: invalid input: {e}")))?;
+        let lock = self
+            .missions_enabled()
+            .then(|| super::super::plan::run::coordinator_lock(&task.id));
+        let _coordinator = lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let _file = if lock.is_some() {
+            let file =
+                super::super::plan::run::coordinator_file_lock(&self.config.data_dir, &task.id)
+                    .map_err(Refusal::Model)?;
+            if self.mission_open(&task.id)? {
+                return Err(Refusal::Model(
+                    "spawn_task is unavailable while a mission revision is open".into(),
+                ));
+            }
+            Some(file)
+        } else {
+            None
+        };
         let started = self.start_worker(task, turn, tool_id, &spawn, None)?;
         if started.stopped {
             return Err(Refusal::Model(format!(
@@ -178,13 +209,17 @@ the user resumes them.",
         let base = match &spawn.base {
             Some(base) => checked_base(base).map_err(Refusal::Model)?,
             // The coordinator's folder as it is now, its last changes included.
-            None => task
-                .worktree
-                .freeze_now(
-                    &format!("orcharness {} · base of a worker", task.id),
-                    &task.scratch,
-                )
-                .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?,
+            None => {
+                task.worktree
+                    .check_worker_snapshot_size()
+                    .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?;
+                task.worktree
+                    .freeze_now(
+                        &format!("orcharness {} · base of a worker", task.id),
+                        &task.scratch,
+                    )
+                    .map_err(|e| Refusal::Model(format!("spawn_task: {e}")))?
+            }
         };
         let mut worker = json!({
             "coordinator": task.id, "title": title, "engine": launch.engine,
@@ -298,7 +333,7 @@ the user resumes them.",
         let spawned = self.workers_of(&task.id)?;
         let first = spawned.len() + 1;
         for next in first..=first + MAX_SKIPPED {
-            let id = format!("{}-w{next}", task.id);
+            let id = worker_id(&task.id, next);
             // Taken by a worker journaled already: after a step over, numbers and count part.
             if spawned.iter().any(|w| w.task == id) {
                 continue;
@@ -482,6 +517,7 @@ outside the isolated kernel of this session, so no worker of it starts from here
         None if agent.runs_on.inherit => inherit(task, &agent.runs_on.engine, source),
         None => (
             ModelChoice {
+                model_context: Default::default(),
                 model: agent.runs_on.model.clone(),
                 effort: agent.runs_on.effort.clone(),
                 fast: None,

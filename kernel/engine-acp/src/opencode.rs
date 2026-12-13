@@ -43,6 +43,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod cleanup;
+pub use cleanup::cleanup_sessions;
 /// The version its contract test validated (`tests/opencode.rs`).
 pub const OPENCODE_VERSION: &str = "2.5.1";
 
@@ -247,6 +249,7 @@ pub static CONTRACT: Contract = Contract::new(
         #[cfg(feature = "agy")]
         contract_source!("src/native/turn.rs"),
         contract_source!("src/opencode.rs"),
+        contract_source!("src/opencode/cleanup.rs"),
         contract_source!("src/opencode-read.ts"),
         contract_source!("src/rpc.rs"),
         contract_source!("src/setup.rs"),
@@ -261,9 +264,26 @@ pub fn parse_providers(bytes: &[u8]) -> Result<Vec<AuthProvider>, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("OpenCode connection list unreadable: {e}"))
 }
 
+/// OpenCode Zen's small free catalog appears before the account is connected.
+/// Those requests failed with "Free usage limit reached" while OpenCode's built-in
+/// tools were denied (#107, OpenCode 2.4.5). Keep kernel permissions and offer Zen
+/// once the agent reports a connection.
+pub fn usable_models(
+    mut models: Vec<orcharness_kernel_core::engine::ModelInfo>,
+    providers: &[AuthProvider],
+) -> Vec<orcharness_kernel_core::engine::ModelInfo> {
+    if !providers
+        .iter()
+        .any(|provider| provider.id == "opencode" && !provider.connections.is_empty())
+    {
+        models.retain(|model| !model.id.starts_with("opencode/"));
+    }
+    models
+}
+
 /// `models --standalone`: one `provider/model` per line, the providers it reaches. Not
 /// `opencode` (OpenCode Zen): its free models refuse every request without a connection
-/// (« Free usage limit reached », measured on 2.2.6 the 08/11/2026), so only a connection
+/// with the built-in tools denied (#107), so only a connection
 /// makes it usable, and `auth list` shows it then.
 pub fn configured_providers(bytes: &[u8]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
@@ -297,6 +317,7 @@ pub fn permissions() -> Value {
 /// OpenCode's own agents a session could switch to, or that its `subagent` tool starts:
 /// removed. Its hidden agents stay, which name and compact the session.
 pub const REMOVED_AGENTS: &[&str] = &["build", "plan", "general", "explore"];
+/// OpenCode's internal agents retained for titles, summaries and compaction.
 pub const HIDDEN_AGENTS: &[&str] = &["title", "summary", "compaction"];
 
 /// `OPENCODE_CONFIG_CONTENT`: orcharness's agent by default, nothing of OpenCode's own

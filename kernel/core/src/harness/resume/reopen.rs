@@ -12,7 +12,9 @@ use orcharness_kernel_store::journal::Event;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+/// Reopened task and the journal recap prepared for the engine.
 pub struct Reopened {
+    /// Task state reconstructed from the existing folder and journal.
     pub task: Task,
     /// For the engine's instructions: what the earlier turns asked and answered.
     pub recap: String,
@@ -73,6 +75,7 @@ impl Harness {
                 HarnessError::Reopen(format!("{task_id} is missing from the journal"))
             })?;
         let p = &created.payload;
+        let extra = Held::restore_extra_directories(p)?;
         let system = self.reopen_system(task_id, p)?;
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
         if p["inPlace"].as_bool() == Some(true) && git_dir.is_none() {
@@ -115,24 +118,46 @@ impl Harness {
         // `task.created.base`, unless a rebase moved it since.
         field("base")?;
         let base = crate::harness::rebase::task_base(&events).unwrap_or_default();
-        let worktree = match git_dir {
+        let mut worktree = match git_dir {
             Some(git_dir) => Worktree::reopen_in_place(
                 &PathBuf::from(field("worktree")?),
                 &PathBuf::from(git_dir),
                 task_id,
                 &base,
             )?,
-            None => Worktree::reopen(
-                &PathBuf::from(field("repo")?),
-                &PathBuf::from(field("worktree")?),
+            None => self.reopen_linked_worktree(
                 task_id,
+                &PathBuf::from(field("repo")?),
+                &folder,
                 &base,
+                &events,
             )?,
         };
         let scratch = self.scratch(task_id)?;
+        let recovered;
+        let events = if let Some(intent) = crate::harness::checkpoints::pending_restore(&events) {
+            let project = (worktree.repo != worktree.path).then_some(&worktree.repo);
+            let lock = project
+                .map(|repo| super::super::apply::project_lock(repo))
+                .transpose()?;
+            let _project = lock
+                .as_ref()
+                .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+            let _project_file = project
+                .map(|repo| super::super::apply::project_file_lock(repo))
+                .transpose()?;
+            self.recover_checkpoint_restore(task_id, &worktree, &scratch, &intent.payload)?;
+            recovered = self.journal.task_events(task_id)?;
+            if let Some(base) = crate::harness::rebase::task_base(&recovered) {
+                worktree.base = base;
+            }
+            &recovered
+        } else {
+            &events
+        };
         let turn = events.iter().filter_map(|e| e.turn).max().unwrap_or(0);
         // The app stopped mid-turn: that turn is closed in the journal before the next one.
-        if let Some(cut) = unfinished_turn(&events) {
+        if let Some(cut) = unfinished_turn(events) {
             self.record(
                 task_id,
                 Some(cut),
@@ -143,16 +168,19 @@ impl Harness {
         // Journaled as given to the engine: the journal says what the model was told.
         // In place: one snapshot of what the folder holds, and `PLACEMENT` held until the
         // kernel is built and the mark narrowed. Refused before anything is journaled.
-        let placement = git_dir.map(|_| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
-        let held = match git_dir {
+        let placement = (git_dir.is_some() || !extra.is_empty())
+            .then(|| PLACEMENT.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut held = match git_dir {
             Some(_) => self.held_git_dirs(&worktree.path)?,
             None => Held::default(),
         };
+        held.extra = extra;
+        self.hold_extra_directories(&worktree.repo, mode, &mut held, false)?;
         held.refuse(kernel_confined(mode))?;
-        self.recover_rlm_jobs(task_id, &events)?;
-        let handoff = pending_engine_handoff(&events);
+        self.recover_rlm_jobs(task_id, events)?;
+        let handoff = pending_engine_handoff(events);
         let recap = handoff.map_or_else(
-            || recap(&events),
+            || recap(events),
             |text| text.replacen(LIVE_KERNEL_NOTE, NEW_KERNEL_NOTE, 1),
         );
         self.record(
@@ -164,7 +192,7 @@ impl Harness {
         // Read again: the engine starts over with the rules as they are now.
         let dir = p["rules"]["dir"].as_str().unwrap_or_default();
         let rules = Rules::read(&worktree.path, dir, &user);
-        if !rules.same_as(journaled_rules(&events)) {
+        if !rules.same_as(journaled_rules(events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
         let mut task =
@@ -178,20 +206,33 @@ impl Harness {
         }
         drop(placement);
         task.rules = rules;
+        task.advertised_capabilities = super::capabilities::previous(events);
+        task.refresh_capabilities = true;
         task.system = system;
         // What the earlier turns read stays in the recap and the worktree.
-        task.taint = crate::harness::taint::Taint::journaled(&events);
+        task.taint = crate::harness::taint::Taint::journaled(events);
         if !task.taint.sources().is_empty() {
             task.kernel.discard_state();
+        } else {
+            let exclusions = events
+                .iter()
+                .rev()
+                .filter(|event| event.kind == "kernel.snapshot")
+                .take_while(|event| !event.payload["error"].is_null())
+                .filter_map(|event| {
+                    serde_json::from_value(event.payload["exclusions"].clone()).ok()
+                })
+                .collect();
+            task.kernel.recover_snapshot_exclusions(exclusions);
         }
         // Its budget and what it spent go on from where they were.
-        task.spend = crate::harness::budget::Spend::journaled(&events);
+        task.spend = crate::harness::budget::Spend::journaled(events);
         // A worker stays one, so it never starts workers of its own.
         task.coordinator = super::super::workers::journaled_coordinator(p);
         task.engine = engine;
         self.guard_skills(&mut task);
         // Resolved again, against what the engine of the session last got.
-        self.take_skills(&mut task, journaled_skills(&events), false)?;
+        self.take_skills(&mut task, journaled_skills(events), false)?;
         Ok(Reopened { task, recap })
     }
 }
@@ -206,7 +247,7 @@ fn journaled_skills(events: &[Event]) -> &serde_json::Value {
 }
 
 /// The engine that ran the task last: engines sign their events (`engine.<name>.…`).
-fn last_engine(events: &[Event]) -> Option<&str> {
+pub(in crate::harness) fn last_engine(events: &[Event]) -> Option<&str> {
     events.iter().rev().find_map(|e| {
         if e.kind == "task.engine_changed" {
             return e.payload["to"].as_str();
@@ -386,6 +427,145 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn reopening_reports_a_changed_capability_once_in_the_next_prompt() {
+        use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
+
+        #[derive(Default)]
+        struct RecordingEngine(Vec<String>);
+
+        impl Engine for RecordingEngine {
+            fn name(&self) -> &str {
+                "recording fixture"
+            }
+
+            fn start_turn(&mut self, prompt: &str) -> Result<(), EngineError> {
+                self.0.push(prompt.to_owned());
+                Ok(())
+            }
+
+            fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+                Ok(EngineStep::Done)
+            }
+        }
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let open = |web| {
+            let mut config = HarnessConfig::new(data.clone());
+            config.flags = crate::flags::Flags::load(&data, Some(web), &[]).unwrap();
+            Harness::open(
+                config,
+                Arc::new(StaticApprover(Decision::Allow)),
+                Arc::new(NullSink),
+            )
+            .unwrap()
+        };
+        let mut engine = RecordingEngine::default();
+        let original = open("web.access=off");
+        let mut task = original
+            .create_task_in_folder(&project, "changed-caps")
+            .unwrap();
+        original
+            .run_turn(&mut task, "Do we have public web access?", &mut engine)
+            .unwrap();
+        original.close_task(task).unwrap();
+        drop(original);
+
+        let updated = open("web.access=on");
+        let mut task = updated.reopen_task("changed-caps").unwrap().task;
+        let mode_note = task.mode().engine_note();
+        task.add_note(mode_note.to_owned());
+        updated
+            .run_turn(&mut task, "Check the current capabilities.", &mut engine)
+            .unwrap();
+        updated
+            .run_turn(&mut task, "Continue this session.", &mut engine)
+            .unwrap();
+        updated.close_task(task).unwrap();
+
+        let mut task = updated.reopen_task("changed-caps").unwrap().task;
+        updated
+            .run_turn(&mut task, "Continue the reopened session.", &mut engine)
+            .unwrap();
+        updated.close_task(task).unwrap();
+
+        let messages: Vec<_> = engine
+            .0
+            .iter()
+            .filter(|prompt| prompt.contains("Harness capabilities changed"))
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("orcharness.web_search"));
+        assert!(messages[0].contains(mode_note));
+        assert!(messages[0].ends_with("Check the current capabilities."));
+    }
+
+    #[test]
+    fn a_rejected_task_creation_removes_its_worktree_and_fork_ref() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let data = dir.path().join("data");
+        let harness = Harness::open(
+            HarnessConfig::new(data.clone()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        harness.create_task(&repo, "source", "HEAD").unwrap();
+        let db = rusqlite::Connection::open(data.join("journal.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_task BEFORE INSERT ON events
+             WHEN NEW.kind = 'task.created' AND NEW.task_id IN ('failed', 'failed-fork')
+             BEGIN SELECT RAISE(FAIL, 'injected task.created refusal'); END;",
+        )
+        .unwrap();
+        for error in [
+            harness.create_task(&repo, "failed", "HEAD").err(),
+            harness.fork_task("source", "base", "failed-fork").err(),
+        ] {
+            assert!(error
+                .unwrap()
+                .to_string()
+                .contains("injected task.created refusal"));
+        }
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let list = git(&["worktree", "list", "--porcelain"]);
+        assert!(
+            list.contains("/source") || list.contains("\\source"),
+            "{list}"
+        );
+        for id in ["failed", "failed-fork"] {
+            assert!(!data.join("worktrees").join(id).exists(), "{id} remains");
+            assert!(!list.contains(id), "{list}");
+            assert!(harness.journal.task_events(id).unwrap().is_empty());
+        }
+        assert!(git(&["for-each-ref", "refs/orcharness/checkpoints/failed-fork"]).is_empty());
+        db.execute_batch("DROP TRIGGER reject_task").unwrap();
+        harness.create_task(&repo, "failed", "HEAD").unwrap();
+        harness.fork_task("source", "base", "failed-fork").unwrap();
+    }
+
+    #[test]
     fn a_turn_cut_off_by_a_stop_is_closed_in_the_journal_on_reopening() {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
             || orcharness_kernel_python::find_python().is_none()
@@ -467,6 +647,39 @@ mod tests {
 
     fn resolved(path: &Path) -> PathBuf {
         orcharness_kernel_platform::canonicalize(path).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_context_explains_hidden_worktrees_only_in_a_confined_worktree() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = repo(dir.path());
+        let folder = dir.path().join("plain");
+        std::fs::create_dir(&folder).unwrap();
+        let harness = open_in(dir.path());
+        let task = harness
+            .create_task(&project, "context-worktree", "HEAD")
+            .unwrap();
+        let context = task
+            .project_context(crate::harness::rules::RulesFor::Other)
+            .unwrap();
+        assert!(context.contains("may hide other Orcharness worktrees"));
+        assert!(context.contains("prunable even when they still exist"));
+        harness.close_task(task).unwrap();
+
+        let task = harness
+            .create_task_in_folder(&folder, "context-folder")
+            .unwrap();
+        let context = task
+            .project_context(crate::harness::rules::RulesFor::Other)
+            .unwrap();
+        assert!(!context.contains("prunable"), "{context}");
+        harness.close_task(task).unwrap();
     }
 
     /// A folder that holds the repository of a worktree task opens: the confined kernel
@@ -1786,6 +1999,155 @@ mod tests {
             .0
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_variable_stays_deleted_after_failed_turn_and_close_saves() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let id = "state-delete";
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        turn(&harness, &mut task, "x = 41\ny = 42");
+        let snapshot = snapshot_of(dir.path(), id);
+        let before = std::fs::read(&snapshot).unwrap();
+        let scratch = task.kernel.config.scratch_dir.clone();
+        std::fs::create_dir(scratch.join(".orcharness-snapshot")).unwrap();
+        turn(&harness, &mut task, "del x");
+        harness.close_task(task).unwrap();
+        let events = harness.journal().task_events(id).unwrap();
+        let saves: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "kernel.snapshot")
+            .map(|event| &event.payload)
+            .collect();
+        assert_eq!(saves.len(), 3);
+        assert_eq!(saves[0]["saved"], json!(["x", "y"]));
+        assert_eq!(saves[1]["error"], "failed");
+        assert!(saves[1]["exclusions"].is_object());
+        assert_eq!(saves[2]["error"], "failed");
+        assert!(saves[2]["exclusions"].is_null());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task(id).unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "('x' in globals(), y)", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "(False, 42)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_host_saves_accumulate_removals_until_a_new_snapshot() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let id = "state-delete-two";
+        let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+        turn(&harness, &mut task, "x = 41\ny = 42\nz = 43");
+        let snapshot = snapshot_of(dir.path(), id);
+        let before = std::fs::read(&snapshot).unwrap();
+        let part = snapshot.with_file_name("snapshot.part");
+        std::fs::create_dir(&part).unwrap();
+        // The kernel writes two candidates, but the host keeps the original.
+        turn(&harness, &mut task, "del x");
+        turn(&harness, &mut task, "del y");
+        harness.close_task(task).unwrap();
+        let events = harness.journal().task_events(id).unwrap();
+        let failures: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "kernel.snapshot" && event.payload["error"] == "failed")
+            .map(|event| &event.payload)
+            .collect();
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures[0]["saved"], json!(["y", "z"]));
+        assert_eq!(failures[1]["saved"], json!(["z"]));
+        assert!(failures[0]["exclusions"].is_object());
+        assert!(failures[1]["exclusions"].is_object());
+        assert!(failures[2]["exclusions"].is_null());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task(id).unwrap().task;
+        let (output, _) = harness
+            .run_code(
+                &mut task,
+                "t-1",
+                "('x' in globals(), 'y' in globals(), z)",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(output["value"], "(False, False, 43)");
+
+        // Recreate the original payload to exercise reuse of the same hash.
+        std::fs::remove_dir(part).unwrap();
+        turn(&harness, &mut task, "del z\nx = 41\ny = 42\nz = 43");
+        harness.close_task(task).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task(id).unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "(x, y, z)", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "(41, 42, 43)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_restore_file_leaves_the_snapshot_available_for_a_later_reopen() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let mut task = harness
+            .create_task(&repo, "state-exchange", "HEAD")
+            .unwrap();
+        turn(&harness, &mut task, "x = 41");
+        harness.close_task(task).unwrap();
+        let snapshot = snapshot_of(dir.path(), "state-exchange");
+        let bytes = std::fs::read(&snapshot).unwrap();
+
+        let mut task = harness.reopen_task("state-exchange").unwrap().task;
+        let obstacle = task.kernel.config.scratch_dir.join(".orcharness-restore");
+        std::fs::create_dir_all(&obstacle).unwrap();
+        let output = first_cell(&harness, &mut task);
+        assert_eq!(output["value"], "False");
+        assert!(output["variablesRestored"]
+            .as_str()
+            .unwrap()
+            .contains("filesystem error"));
+        turn(&harness, &mut task, "x = 99");
+        harness.close_task(task).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), bytes);
+        std::fs::remove_dir(&obstacle).unwrap();
+
+        let mut task = harness.reopen_task("state-exchange").unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "read-x", "x", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "41");
+        harness.close_task(task).unwrap();
+    }
+
     /// A secret the harness knows, read without naming its file (as `load_dotenv()`
     /// does: nothing taints the task), is never written to disk: the snapshot holding
     /// it is not kept and the one before is removed.
@@ -1836,19 +2198,20 @@ mod tests {
         let repo = repo(dir.path());
         let harness = open_timed(dir.path(), std::time::Duration::from_secs(2));
         let mut task = harness.create_task(&repo, "slow-1", "HEAD").unwrap();
-        turn(&harness, &mut task, "x = 41");
+        turn(&harness, &mut task, "x = 41\ndiscarded = 17");
         let snapshot = snapshot_of(dir.path(), "slow-1");
         let before = std::fs::read(&snapshot).unwrap();
         // Pickling it takes 6 s, whatever interrupts it.
         turn(
             &harness,
             &mut task,
-            "import time\nclass Slow:\n    def __reduce__(self):\n        end = time.monotonic() + 6\n        \
+            "del discarded\nimport time\nclass Slow:\n    def __reduce__(self):\n        end = time.monotonic() + 6\n        \
              while time.monotonic() < end:\n            try:\n                time.sleep(end - time.monotonic())\n            \
              except KeyboardInterrupt:\n                pass\n        return (int, ())\nslow = Slow()",
         );
         let events = harness.journal().task_events("slow-1").unwrap();
         assert_eq!(last(&events, "kernel.snapshot")["error"], "timed_out");
+        assert!(last(&events, "kernel.snapshot")["exclusions"].is_object());
         assert_eq!(std::fs::read(&snapshot).unwrap(), before);
         // The snapshot ends in the kernel, then the next cell runs in it.
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -1867,8 +2230,23 @@ mod tests {
         let events = harness.journal().task_events("slow-1").unwrap();
         let again = last(&events, "kernel.snapshot");
         assert_eq!(again["error"], "timed_out");
+        assert!(again["exclusions"].is_null());
         assert!(again["durationMs"].as_u64().unwrap() < 1000, "{again}");
         assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+        drop(harness);
+
+        let harness = open_harness(dir.path());
+        let mut task = harness.reopen_task("slow-1").unwrap().task;
+        let (output, _) = harness
+            .run_code(
+                &mut task,
+                "t-1",
+                "(x, 'discarded' in globals())",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(output["value"], "(41, False)");
     }
 
     /// A restore that takes longer than a cell may kills that new kernel: a clean one

@@ -112,8 +112,34 @@ OpenCode's own server and was refused here (« ne se prépare pas d’avance »)
 
 `harness_prepare` takes the fields of `harness_start` that make the task, and no message (`Prepare` in
 `orcharness-rpc`): `taskId`, `repo`, `engine`, `account`, `instance`, `placement`, `permissionMode`, `workers`,
-`system`, `systemDigest`, `runtime`, and the composer's `model`, `effort`, `fast`. It answers the task's view, in state
+`system`, `systemDigest`, `runtime`, and the composer's `model`, `effort`, `fast` and optional `modelContext`. It answers the task's view, in state
 `starting`; a `status` update says `idle` once it is ready, or `failed` with the reason.
+
+Only send `modelContext` for a model whose `harness_models` row offers controls.
+The same object travels with prepare, start, resume and send. For example,
+`{"window":500000,"autoCompact":{"percent":80}}` requests a listed nominal
+window in tokens and compaction at 80% of usable context. Omit the window to
+keep the model default. The other policies are `"auto"`, `"off"` where supported
+and `{"tokens":200000}`. The pending turn and the confirmed model selection
+carry the limits. Older clients omit the object and retain engine defaults.
+
+The `contextWindows` list names selectable sizes. `autoCompact` names the control.
+
+- `thread` uses Codex thread configuration. Apply any reserved percentage before
+  deriving a token threshold. A changed window or threshold opens a new thread
+  with a bounded journal recap in the same task and kernel. Keep the old engine
+  until the replacement starts. A change to effort alone keeps the thread.
+- `sdk` uses Claude Code's session settings for automatic, off or a compaction
+  window of 100000 to 1000000 tokens. It does not change model capacity.
+- `history` uses the selected Grok window as a local budget. The driver sends
+  `reasoning_effort` only for an explicitly selected catalog level. At the start
+  of the next turn it reduces completed history at 70% by default, using the
+  last request's token count. It retains instructions and recent excerpts of
+  user messages and final answers, omitting whole tool exchanges. No extra
+  inference is issued. An overflow can still trigger emergency recovery.
+
+With `runtime.context`, the runtime alone decides when to compact Claude or
+Codex history. Manual compaction stays separate from the automatic threshold.
 
 Then `harness_start` with the same `taskId` and its message, exactly as before. The harness decides by itself:
 

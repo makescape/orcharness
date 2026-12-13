@@ -76,6 +76,9 @@ pub enum ToKernel {
         /// How long the harness waits for it: a snapshot that took longer is not
         /// tried again by the kernel until a name is bound to another object.
         budget_ms: u64,
+        /// Hash of the preceding durable snapshot, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_sha256: Option<String>,
     },
     /// Right after `ready`: load the snapshot the harness copied to `path`, only if its
     /// bytes hash to `sha256`. Answered by [`FromKernel::Restored`].
@@ -88,6 +91,9 @@ pub enum ToKernel {
         sha256: String,
         /// Most bytes the file may hold.
         limit: u64,
+        /// Bitmap of records deliberately deleted since this snapshot was written.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excluded: Vec<u8>,
     },
     /// Asks the kernel to exit cleanly.
     Shutdown,
@@ -190,6 +196,13 @@ pub enum FromKernel {
         error: Option<String>,
         /// How long it ran.
         duration_ms: u64,
+    },
+    /// Missing records of the preceding snapshot, reported before serialization.
+    SnapshotRemoved {
+        /// The snapshot request.
+        id: u64,
+        /// Hex-encoded bitmap in the preceding snapshot's record order.
+        bits: String,
     },
     /// The answer to [`ToKernel::Snapshot`]. `failed`: nothing was written.
     Saved {

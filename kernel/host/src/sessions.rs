@@ -84,6 +84,7 @@ pub const USER_STOP: &str = "stopped by the user";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
     Deletion,
+    ReleaseWorktree,
     /// Back to a checkpoint (DEV-ESC-81): its folder is being rewritten.
     Restore,
     Compact,
@@ -109,6 +110,7 @@ impl Hold {
     pub(crate) fn refusal(self, task_id: &str) -> String {
         match self {
             Self::Deletion => format!("task {task_id} is being deleted"),
+            Self::ReleaseWorktree => format!("task {task_id} is releasing its worktree"),
             Self::Restore => {
                 format!("task {task_id} is going back to a checkpoint: try again in a moment")
             }
@@ -158,6 +160,7 @@ impl Drop for Held<'_> {
 
 impl HarnessHost {
     #[cfg(feature = "orchestration")]
+    /// Lists sessions belonging to this orchestration worker source, including retained tasks.
     pub fn worker_sessions(
         &self,
         task_id: &str,
@@ -252,6 +255,7 @@ impl HarnessHost {
     }
 
     #[cfg(not(feature = "orchestration"))]
+    /// Reports that this daemon cannot list writing workers.
     pub fn worker_sessions(
         &self,
         _task_id: &str,
@@ -260,6 +264,7 @@ impl HarnessHost {
     }
 
     #[cfg(feature = "orchestration")]
+    /// Returns the task's current orchestration plan and each step's state.
     pub fn plan_state(
         &self,
         task_id: &str,
@@ -352,6 +357,7 @@ impl HarnessHost {
     }
 
     #[cfg(not(feature = "orchestration"))]
+    /// Reports that this daemon cannot inspect an orchestration plan.
     pub fn plan_state(
         &self,
         _task_id: &str,
@@ -360,6 +366,7 @@ impl HarnessHost {
     }
 
     #[cfg(feature = "orchestration")]
+    /// Applies a pause, resume or stop to a task's durable orchestration plan.
     pub fn plan_control(
         &self,
         task_id: &str,
@@ -392,6 +399,7 @@ impl HarnessHost {
     }
 
     #[cfg(not(feature = "orchestration"))]
+    /// Rejects plan changes on a daemon built without orchestration.
     pub fn plan_control(
         &self,
         _task_id: &str,
@@ -432,6 +440,7 @@ impl HarnessHost {
         Ok(goal)
     }
 
+    /// Pauses, resumes or otherwise controls the task's stored goal.
     pub fn goal_control(
         &self,
         task_id: &str,
@@ -458,6 +467,7 @@ impl HarnessHost {
         Ok(goal)
     }
 
+    /// Returns the goal and its progress recorded for this task.
     pub fn goal_get(
         &self,
         task_id: &str,
@@ -583,6 +593,8 @@ impl HarnessHost {
             None,
             &[],
             false,
+            &[],
+            false,
         )
     }
 
@@ -602,6 +614,8 @@ impl HarnessHost {
         system_digest: Option<&str>,
         mcp_disabled: &[String],
         ephemeral: bool,
+        directories: &[PathBuf],
+        code_mode: bool,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         turn.check_output_schema(engine.id(), permission_mode, ready.harness.goal_enabled())?;
@@ -609,6 +623,13 @@ impl HarnessHost {
         if ephemeral && workers {
             return Err("ephemeral sessions cannot start writing workers".into());
         }
+        if !directories.is_empty() && (workers || system.is_some() || engine.is_native()) {
+            return Err("Additional directories require a non-native session without workers or an orchestration system".into());
+        }
+        let directories = ready
+            .harness
+            .extra_directories(repo, permission_mode, directories)
+            .map_err(|error| error.to_string())?;
         let wanted = New {
             task_id: &task_id,
             repo,
@@ -617,6 +638,7 @@ impl HarnessHost {
             instance: instance.as_ref(),
             expected,
             workers,
+            code_mode,
             system,
             system_digest,
         };
@@ -635,6 +657,7 @@ impl HarnessHost {
                 self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
             let Some(prepared) = prepared else {
                 spec.mcp_disabled = mcp_disabled.to_vec();
+                spec.extra_directories = directories;
                 if ephemeral {
                     ready
                         .harness
@@ -664,7 +687,7 @@ impl HarnessHost {
             };
             // Set up ahead for exactly this (`harness_prepare`): only the turn is left to
             // run. Another mode comes with it, as with any later message.
-            let serves = prepared.serves(&print, turn.model.as_ref());
+            let serves = directories.is_empty() && prepared.serves(&print, turn.model.as_ref());
             if let Some(session) = sessions.get(&task_id).filter(|_| serves) {
                 if prepared.mode != permission_mode {
                     turn.permission_mode = Some(permission_mode);
@@ -699,6 +722,7 @@ impl HarnessHost {
     ) -> Result<(Spec, crate::prepare::Print), String> {
         let ready = self.ready_ref()?;
         let engine = new.engine;
+        check_code_mode(&ready.harness, engine, new.code_mode)?;
         self.refuse_held(new.task_id)?;
         self.refuse_during_update(engine.id())?;
         // Sandbox before anything: no worktree, no engine without it.
@@ -737,7 +761,8 @@ impl HarnessHost {
                 .as_ref()
                 .map(|system| system.binding().digest.as_str()),
             runtime,
-        );
+        )
+        .with_code_mode(new.code_mode);
         let workers = new
             .workers
             .then(|| self.host_workers(Some((engine, bound.clone()))))
@@ -750,6 +775,7 @@ impl HarnessHost {
             bound,
             data_dir: ready.data_dir.clone(),
             flags: ready.flags.clone(),
+            code_mode: new.code_mode,
             origin: Origin::New,
             permission_mode,
             reopen_mode: None,
@@ -759,6 +785,7 @@ impl HarnessHost {
             postman: Some(Arc::clone(&ready.postman)),
             updates: Arc::clone(&ready.updates),
             mcp_disabled: Vec::new(),
+            extra_directories: Vec::new(),
         };
         Ok((spec, print))
     }
@@ -799,6 +826,40 @@ impl HarnessHost {
         runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
         model: Option<orcharness_kernel_core::engine::ModelChoice>,
     ) -> Result<TaskView, String> {
+        self.prepare_with_code_mode(
+            task_id,
+            repo,
+            engine,
+            account,
+            instance,
+            expected,
+            permission_mode,
+            workers,
+            system,
+            system_digest,
+            runtime,
+            model,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_code_mode(
+        &self,
+        task_id: String,
+        repo: &Path,
+        engine: EngineChoice,
+        account: AccountId,
+        instance: Option<InstanceId>,
+        expected: workspace::Placement,
+        permission_mode: PermissionMode,
+        workers: bool,
+        system: Option<&str>,
+        system_digest: Option<&str>,
+        runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
+        model: Option<orcharness_kernel_core::engine::ModelChoice>,
+        code_mode: bool,
+    ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let wanted = New {
@@ -809,6 +870,7 @@ impl HarnessHost {
             instance: instance.as_ref(),
             expected,
             workers,
+            code_mode,
             system,
             system_digest,
         };
@@ -879,9 +941,9 @@ impl HarnessHost {
     /// A prepared task has no turn to add to: its first message is `start`'s.
     fn refuse_prepared(&self, task_id: &str) -> Result<(), String> {
         if self.ready_ref()?.prepared.hides(task_id) {
-            return Err(format!(
-                "task {task_id} is prepared, not started: its first message goes through harness_start"
-            ));
+            return Err(
+                "this task is prepared: send its first message through harness_start".into(),
+            );
         }
         Ok(())
     }
@@ -901,7 +963,9 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
     ) -> Result<TaskView, String> {
-        self.resume_keyed(task_id, engine, account, instance, turn, workers, None)
+        self.resume_keyed(
+            task_id, engine, account, instance, turn, workers, None, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -914,8 +978,10 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
         identity: Option<&crate::attachments::RequestIdentity>,
+        code_mode: bool,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
+        check_code_mode(&ready.harness, engine, code_mode)?;
         check_existing_output_schema(&ready.harness, &task_id, &turn, engine.id())?;
         let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
@@ -1026,6 +1092,7 @@ impl HarnessHost {
                 bound,
                 data_dir: ready.data_dir.clone(),
                 flags: ready.flags.clone(),
+                code_mode,
                 origin: Origin::Reopen,
                 system: None,
                 permission_mode: PermissionMode::default(),
@@ -1035,6 +1102,7 @@ impl HarnessHost {
                 postman: Some(Arc::clone(&ready.postman)),
                 updates: Arc::clone(&ready.updates),
                 mcp_disabled: Vec::new(),
+                extra_directories: Vec::new(),
             },
             turn,
             identity,
@@ -1092,6 +1160,7 @@ impl HarnessHost {
         publish(&self.ready_ref()?.harness)
     }
 
+    /// Sets the display title in durable session metadata.
     pub fn set_session_title(&self, task_id: &str, title: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1102,6 +1171,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Changes whether this session appears as archived.
     pub fn set_session_archived(&self, task_id: &str, archived: bool) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1112,6 +1182,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Requests context compaction on an idle session.
     pub fn compact(&self, task_id: &str) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1223,6 +1294,7 @@ impl HarnessHost {
         Ok(act(session))
     }
 
+    /// Admits a user message on an open task without an idempotency key.
     pub fn send(&self, task_id: &str, turn: Turn) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
@@ -1235,6 +1307,23 @@ impl HarnessHost {
         check_existing_output_schema(&ready.harness, task_id, &turn, session.view().engine)?;
         self.refuse_during_update(session.view().engine)?;
         session.send(turn)
+    }
+
+    pub(crate) fn decide_plan(
+        &self,
+        call: &orcharness_rpc::session::ProposedPlanDecisionCall,
+        mode: PermissionMode,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let sessions = self.sessions()?;
+        self.refuse_held(&call.task_id)?;
+        self.refuse_prepared(&call.task_id)?;
+        let session = sessions
+            .get(&call.task_id)
+            .ok_or_else(|| format!("task {} unknown in this app window", call.task_id))?;
+        self.refuse_during_update(session.view().engine)?;
+        session.decide_plan(call, mode)
     }
 
     pub(crate) fn send_keyed(
@@ -1366,6 +1455,7 @@ impl HarnessHost {
         admitted
     }
 
+    /// Interrupts a named delegated agent, leaving the owning task open.
     pub fn interrupt_agent(
         &self,
         task_id: &str,
@@ -1412,6 +1502,7 @@ impl HarnessHost {
         })
     }
 
+    /// Admits a user shell command on the session's kernel under its normal policy.
     pub fn user_shell(
         &self,
         task_id: &str,
@@ -1431,6 +1522,7 @@ impl HarnessHost {
             .map_err(|_| "the task closed during the command".to_string())?
     }
 
+    /// Passes a steering message to the active engine when it supports steering.
     pub fn steer(
         &self,
         task_id: &str,
@@ -1486,12 +1578,45 @@ impl HarnessHost {
         if ready.harness.journal().is_ephemeral(task_id) {
             return self.close_ephemeral(task_id);
         }
+        #[cfg(feature = "orchestration")]
+        if ready.harness.missions_enabled() {
+            self.with_session(task_id, |_| ())?;
+            ready
+                .harness
+                .pause_mission_on_close(task_id)
+                .map_err(|e| e.to_string())?;
+        }
         let closed = self.with_session(task_id, |s| {
             s.interrupt();
             s.close();
         });
         ready.approver.deny_task(task_id, "the task was closed");
         closed
+    }
+
+    /// Preview or release a stopped task's checkout while holding exclusive access.
+    pub fn release_worktree(
+        &self,
+        task_id: &str,
+        preview: bool,
+    ) -> Result<orcharness_kernel_core::harness::WorktreeRelease, String> {
+        use orcharness_kernel_core::harness::WorktreeRelease;
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut open = false;
+        let _held = self.hold(task_id, Hold::ReleaseWorktree, |session| {
+            open = session.is_some_and(|session| !session.stopped());
+            Ok(())
+        })?;
+        if open || ready.prepared.hides(task_id) {
+            return Ok(WorktreeRelease::Retained {
+                reason: "close the session before releasing its worktree".into(),
+            });
+        }
+        ready
+            .harness
+            .release_worktree(task_id, preview)
+            .map_err(|error| error.to_string())
     }
 
     /// Stops the task if it runs, then removes all of it. A request the engine
@@ -1502,6 +1627,11 @@ impl HarnessHost {
         if ready.harness.journal().is_ephemeral(task_id) {
             return self.close_ephemeral(task_id);
         }
+        #[cfg(feature = "orchestration")]
+        ready
+            .harness
+            .guard_mission_deletion(task_id)
+            .map_err(|e| e.to_string())?;
         // Prepared and not used yet: its engine may still be starting, which its own
         // removal waits for. Claimed meanwhile, it is left to the deletion below.
         if ready.prepared.hides(task_id) {
@@ -1529,7 +1659,6 @@ impl HarnessHost {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        workspace::remove_session_folder(&ready.data_dir, task_id)?;
         ready
             .harness
             .delete_task(task_id)
@@ -1576,6 +1705,7 @@ impl HarnessHost {
         }
     }
 
+    /// Resolves a pending approval card in the task.
     pub fn answer(
         &self,
         card_id: &str,
@@ -1586,6 +1716,7 @@ impl HarnessHost {
         ready.approver.answer(card_id, answer)
     }
 
+    /// Submits the answer to a pending question in the task.
     pub fn answer_question(
         &self,
         id: &str,
@@ -1606,8 +1737,20 @@ struct New<'a> {
     instance: Option<&'a InstanceId>,
     expected: workspace::Placement,
     workers: bool,
+    code_mode: bool,
     system: Option<&'a str>,
     system_digest: Option<&'a str>,
+}
+
+fn check_code_mode(
+    harness: &orcharness_kernel_core::Harness,
+    engine: EngineChoice,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled && (!harness.jobs_enabled() || engine.is_native()) {
+        return Err("Code Mode needs a Kernel engine with sandboxed background jobs".into());
+    }
+    Ok(())
 }
 
 fn check_existing_output_schema(
@@ -1777,6 +1920,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn code_mode_fails_closed_before_a_provider_is_selected_without_kernel_jobs() {
+        use orcharness_kernel_core::harness::{HarnessConfig, NullSink};
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.flags = config
+            .flags
+            .without(orcharness_kernel_core::flags::Flag::KernelJobs);
+        let deny = Decision::Deny {
+            reason: "Fixture has no approvals".into(),
+        };
+        let harness = orcharness_kernel_core::Harness::open(
+            config,
+            Arc::new(StaticApprover(deny)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let log = dir.path().join("unused");
+        let engine = crate::engines::scripted("text", &log);
+        check_code_mode(&harness, engine, false).unwrap();
+        assert!(check_code_mode(&harness, engine, true)
+            .unwrap_err()
+            .contains("background jobs"));
+        assert!(!log.exists());
+    }
+
+    #[test]
     fn publication_holds_only_its_task_until_the_operation_finishes() {
         use std::sync::mpsc;
         let dir = tempfile::tempdir().unwrap();
@@ -1800,6 +1970,7 @@ mod tests {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: "suite".into(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -1835,6 +2006,44 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_deletion_keeps_the_project_less_sessions_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let task = "pending-apply";
+        let folder = workspace::session_folder(dir.path(), task).unwrap();
+        std::fs::write(folder.join("keep.txt"), "keep contents").unwrap();
+        let journal = host.ready_ref().unwrap().harness.journal();
+        journal
+            .append(
+                task,
+                None,
+                "task.created",
+                serde_json::json!({
+                    "repo": folder, "inPlace": true
+                }),
+            )
+            .unwrap();
+        journal
+            .append(
+                task,
+                None,
+                "task.apply_intent",
+                serde_json::json!({
+                    "from": "a", "to": "b"
+                }),
+            )
+            .unwrap();
+
+        let refusal = host.delete(task).unwrap_err();
+        assert!(refusal.contains("apply"), "{refusal}");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("keep.txt")).unwrap(),
+            "keep contents"
+        );
+        assert_eq!(journal.task_events(task).unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_task_being_deleted_cannot_start_or_come_back() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
@@ -1844,6 +2053,7 @@ mod tests {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: "suite".into(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -2004,6 +2214,7 @@ mod tests {
                     review: None,
                     request_review: false,
                     output_schema: None,
+                    limits: Default::default(),
                     consigne: "suite".into(),
                     attachments: Vec::new(),
                     images: Vec::new(),
@@ -2066,6 +2277,7 @@ mod tests {
                             review: None,
                             request_review: false,
                             output_schema: None,
+                            limits: Default::default(),
                             consigne: "suite".into(),
                             attachments: Vec::new(),
                             images: Vec::new(),

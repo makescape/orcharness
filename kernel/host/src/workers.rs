@@ -93,6 +93,7 @@ impl WorkerSource for HostWorkers {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: start.prompt.clone(),
             attachments: Vec::new(),
             images: Vec::new(),
@@ -111,6 +112,7 @@ impl WorkerSource for HostWorkers {
                 bound,
                 data_dir: self.data_dir.clone(),
                 flags: self.flags.clone(),
+                code_mode: false,
                 origin: Origin::Worker,
                 system: None,
                 placement: placement::Placement::Worktree,
@@ -124,6 +126,7 @@ impl WorkerSource for HostWorkers {
                 postman: Some(Arc::clone(&self.postman)),
                 updates: Arc::clone(&self.updates),
                 mcp_disabled: Vec::new(),
+                extra_directories: Vec::new(),
             },
             first,
         )?;

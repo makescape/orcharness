@@ -37,6 +37,7 @@ struct Silent {
     said: Vec<String>,
     until: Option<Instant>,
     stop: orcharness_kernel::engine::StopProbe,
+    waiting: Option<std::sync::mpsc::Sender<()>>,
     /// Two stops raised from inside this engine's wait, so the harness cannot see the first
     /// between two steps: the first, then, right after the probe saw it and before this
     /// engine returns, a second of another reason (a close overwriting the stop of a
@@ -58,6 +59,7 @@ impl Silent {
             said: said.iter().map(|s| (*s).to_owned()).collect(),
             until: None,
             stop: Default::default(),
+            waiting: None,
             restop: None,
         }
     }
@@ -91,6 +93,9 @@ impl Engine for Silent {
             return Ok(EngineStep::Say {
                 text: self.said.remove(0),
             });
+        }
+        if let Some(waiting) = self.waiting.take() {
+            waiting.send(()).unwrap();
         }
         if let Some(restop) = &self.restop {
             std::thread::sleep(Duration::from_millis(100));
@@ -183,12 +188,13 @@ fn a_stop_ends_a_turn_whose_engine_is_silent_and_the_reopened_task_takes_the_nex
 
 /// Sub-agents whose engines say a word, then fall silent; with a control, each stops it
 /// again under another reason once it saw the first stop.
-struct SilentAgents(
-    Option<(
+enum SilentAgents {
+    Waiting(std::sync::mpsc::Sender<()>),
+    Restop(
         orcharness_kernel::harness::TurnControl,
         Arc<std::sync::atomic::AtomicBool>,
-    )>,
-);
+    ),
+}
 
 impl orcharness_kernel::harness::AgentSource for SilentAgents {
     fn connect(
@@ -199,9 +205,14 @@ impl orcharness_kernel::harness::AgentSource for SilentAgents {
         _rules: Option<&str>,
     ) -> Result<Box<dyn Engine>, String> {
         let silent = Silent::saying(&["Half of the audit is done."]);
-        Ok(Box::new(match &self.0 {
-            Some((control, second)) => silent.stopped_twice(control.clone(), Arc::clone(second)),
-            None => silent,
+        Ok(Box::new(match self {
+            Self::Restop(control, second) => {
+                silent.stopped_twice(control.clone(), Arc::clone(second))
+            }
+            Self::Waiting(ready) => Silent {
+                waiting: Some(ready.clone()),
+                ..silent
+            },
         }))
     }
 
@@ -218,7 +229,8 @@ fn a_stop_reaches_a_silent_sub_agent_and_what_it_said_comes_back() {
     let mut task = harness
         .create_task_with(&repo, "stop-agents", "HEAD", PermissionMode::Full, None)
         .unwrap();
-    task.set_agents(Arc::new(SilentAgents(None)));
+    let (ready, waiting) = std::sync::mpsc::channel();
+    task.set_agents(Arc::new(SilentAgents::Waiting(ready)));
     let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
         id: "d1".into(),
         name: "delegate".into(),
@@ -227,7 +239,17 @@ fn a_stop_reaches_a_silent_sub_agent_and_what_it_said_comes_back() {
             { "engine": "silent", "title": "Revue", "prompt": "Relis" },
         ] }),
     }]);
-    let stop = stop_after(task.turn_control(), Duration::from_millis(300));
+    let control = task.turn_control();
+    let stop = std::thread::spawn(move || {
+        // Both engines must be waiting in next() after the harness recorded their words.
+        for _ in 0..2 {
+            waiting
+                .recv_timeout(LIFETIME)
+                .expect("a sub-agent never went silent");
+        }
+        control.stop("la session a été fermée");
+        Instant::now()
+    });
     let ran = harness.run_turn(&mut task, "Délègue", &mut engine);
     let after = since_stop(stop);
     assert!(after < PROMPTLY, "ended {after:?} after the stop");
@@ -473,10 +495,10 @@ fn a_second_stop_of_another_reason_still_reports_a_sub_agent_stopped() {
         )
         .unwrap();
     let second = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    task.set_agents(Arc::new(SilentAgents(Some((
+    task.set_agents(Arc::new(SilentAgents::Restop(
         task.turn_control(),
         Arc::clone(&second),
-    )))));
+    )));
     let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
         id: "d1".into(),
         name: "delegate".into(),

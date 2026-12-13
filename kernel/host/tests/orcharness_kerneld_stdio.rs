@@ -183,6 +183,11 @@ fn the_daemon_ends_with_its_standard_input() {
     let status = daemon.exit();
     assert!(status.success(), "{status}");
     daemon.ended.recv_timeout(WAIT).unwrap();
+    #[cfg(unix)]
+    assert!(!dir
+        .path()
+        .join(format!("data.reset-host-{}.lock", daemon.child.id()))
+        .exists());
     // The data are free again for a window's own harness.
     let deadline = Instant::now() + WAIT;
     while local::hold_in_process(&data).unwrap().is_none() {
@@ -199,6 +204,11 @@ fn an_idle_daemon_stops_when_asked_after_answering() {
     assert_eq!(daemon.call("server_shutdown", Value::Null), Ok(Value::Null));
     let status = daemon.exit();
     assert!(status.success(), "{status}");
+    #[cfg(unix)]
+    assert!(!dir
+        .path()
+        .join(format!("data.reset-host-{}.lock", daemon.child.id()))
+        .exists());
 }
 
 #[test]
@@ -223,6 +233,80 @@ fn a_second_daemon_on_the_same_data_is_refused() {
     assert!(error.contains("already open"), "{error}");
     // The first one never noticed.
     assert!(first.call("harness_status", Value::Null).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn losing_the_daemon_stops_pip_and_allows_the_next_preparation() {
+    use orcharness_kernel_core::flags::{write_file, Flag};
+    use orcharness_kernel_python::python_env::{prepare, Index, Recipe};
+    use std::fs;
+
+    for killed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = offline_data(dir.path());
+        write_file(&data, Flag::PythonEnv, Some(true)).unwrap();
+        let base = dir.path().join("python3.14");
+        let pid_file = dir.path().join("installer.pid");
+        let slow = dir.path().join("slow");
+        fs::write(&slow, "").unwrap();
+        executable_fixture::write(
+            &base,
+            r#"#!/bin/sh
+set -eu
+case "$3" in
+    -c) printf '%s\n' '{"implementation":"cpython","version":"3.14.0","minor":"3.14","machine":"test","inVenv":false}' ;;
+    venv) mkdir -p "$4/bin"; ln -s "$0" "$4/bin/python3" ;;
+    pip)
+        control=$(dirname "$(readlink "$0")")
+        if [ -e "$control/slow" ]; then
+            echo "$$" > "$control/pid.tmp"
+            mv "$control/pid.tmp" "$control/installer.pid"
+            exec sleep 15
+        fi
+        ;;
+    *) printf '[]\n' ;;
+esac
+"#,
+            0o700,
+        );
+        let mut command = Command::new(ORCHARNESS_KERNELD);
+        command
+            .env_remove("ORCHARNESS_KERNEL_PYTHON")
+            .env("PATH", dir.path())
+            .env("HOME", dir.path());
+        let mut daemon = Daemon::spawn(&data, command);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "fake installer was not started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = fs::read_to_string(pid_file).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let running = || fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z "));
+        assert!(running());
+        if killed {
+            daemon.child.kill().unwrap();
+        } else {
+            drop(daemon.input.0.lock().unwrap().take());
+        }
+        daemon.exit();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!running(), "pip survived daemon exit (killed={killed})");
+        fs::remove_file(slow).unwrap();
+        let recipe = Recipe {
+            lock: "",
+            packages: &[],
+            index: Index::Wheels(dir.path().into()),
+            timeout: Duration::from_secs(10),
+        };
+        let prepared = prepare(&data, &base, &recipe).unwrap();
+        assert!(prepared.installed && prepared.env.python.is_file());
+        orcharness_kernel_python::python_env::remove(&prepared.env.dir).unwrap();
+    }
 }
 
 #[cfg(unix)]
@@ -408,4 +492,184 @@ fn caller_schema_is_checked_before_work_and_applies_to_one_codex_turn() {
         .iter()
         .all(|params| params["outputSchema"] == schema));
     assert!(starts[4].get("outputSchema").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_official_device_login_is_separate_from_a_confined_managed_codex_conversation() {
+    use orcharness_kernel_core::flags::{write_file, Flag};
+    use orcharness_kernel_engine_codex::accounts::account_dir;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(python) = orcharness_kernel_python::find_python() else {
+        orcharness_kernel_sandbox::testing::skip("the fake app-server requires Python 3");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    write_file(&data, Flag::EngineSandbox, Some(true)).unwrap();
+    let home = dir.path().join("user");
+    fs::create_dir(&home).unwrap();
+    let private = home.join("fixture-private");
+    fs::write(&private, "private fixture").unwrap();
+    let program = dir.path().join("codex");
+    let script = include_str!("fixtures/device_codex.py")
+        .replace(
+            "@CODEX_VERSION@",
+            orcharness_kernel_engine_codex::CODEX_VERSION,
+        )
+        .replace("@PRIVATE_PATH@", private.to_str().unwrap());
+    executable_fixture::write(&program, format!("#!{}\n{script}", python.display()), 0o700);
+    let mut command = Command::new(ORCHARNESS_KERNELD);
+    command
+        .env("HOME", &home)
+        .env("ORCHARNESS_KERNEL_CODEX", &program);
+    let daemon = Daemon::spawn(&data, command);
+    let call = |method, params| daemon.call(method, params).unwrap();
+    let added = call(
+        "harness_engine_account_add",
+        json!({"engine":"codex","name":"Fixture"}),
+    );
+    let account = added["id"].as_str().unwrap();
+    let managed = account_dir(&data, account);
+    let login = json!({"provider":"chatgpt","account":account});
+    std::thread::scope(|scope| {
+        let login_request = login.clone();
+        let client = Arc::clone(&daemon.client);
+        let signing_in = scope.spawn(move || {
+            client.call(
+                "harness_login",
+                json!({
+                    "provider":login_request["provider"], "account":login_request["account"],
+                    "loginMethod":"device",
+                }),
+                CALL_LIMIT,
+            )
+        });
+        let until = Instant::now() + WAIT;
+        let code = loop {
+            if signing_in.is_finished() {
+                panic!(
+                    "device login returned before offering a code: {:?}",
+                    signing_in.join().unwrap()
+                );
+            }
+            let code = call("harness_login_device_code", login.clone());
+            if !code.is_null() {
+                break code;
+            }
+            assert!(
+                Instant::now() < until,
+                "the fake CLI never offered a device code"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            code,
+            json!({"url":"https://example.test/device","code":"FIXTURE-CODE"})
+        );
+        fs::write(managed.join("fixture-authorized"), "").unwrap();
+        assert_eq!(signing_in.join().unwrap().unwrap(), json!("connected"));
+    });
+    assert!(call("harness_login_device_code", login.clone()).is_null());
+    assert!(call("harness_login_url", login).is_null());
+    let credential_file = managed.join("auth.json");
+    assert_eq!(
+        fs::metadata(&credential_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let login_log = fs::read_to_string(managed.join("fixture-log.jsonl")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(login_log.trim()).unwrap(),
+        json!({"device":true,"host":true})
+    );
+    assert!(!home.join(".codex/auth.json").exists());
+
+    let task = "desk-device-login";
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let journal = || call("harness_journal", json!({"taskId":task,"limit":200}));
+    let wait = |count| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let events = journal();
+            let events = events.as_array().unwrap();
+            assert!(
+                !events.iter().any(|e| e["kind"] == "turn.failed"),
+                "the fake authenticated turn failed"
+            );
+            let snapshot = call("subscribe", Value::Null);
+            let idle = snapshot["tasks"].as_array().is_some_and(|tasks| {
+                tasks
+                    .iter()
+                    .any(|entry| entry["taskId"] == task && entry["state"] == "idle")
+            });
+            if idle
+                && events
+                    .iter()
+                    .filter(|e| e["kind"] == "turn.finished")
+                    .count()
+                    == count
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake authenticated turn never finished"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    call(
+        "harness_start",
+        json!({
+            "taskId":task, "repo":project, "placement":"folder", "engine":"codex",
+            "account":account, "permissionMode":"auto", "consigne":"First fixture message", "attachments":[],
+        }),
+    );
+    wait(1);
+    call(
+        "harness_send",
+        json!({
+            "taskId":task, "consigne":"Second fixture message", "attachments":[],
+        }),
+    );
+    wait(2);
+    let runtime = managed.join("engine");
+    assert!(!runtime.join("auth.json").exists());
+    let runtime_log = fs::read_to_string(runtime.join("fixture-log.jsonl")).unwrap();
+    let records: Vec<Value> = runtime_log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0],
+        json!({"access_only":true,"isolated":true,"ephemeral":true})
+    );
+    assert_eq!(records[1]["thread"], records[2]["thread"]);
+    assert_eq!(
+        records[2]["history"],
+        json!(["First fixture message", "Second fixture message"])
+    );
+    let events = journal().to_string();
+    let transcript = call("harness_transcript", json!({"taskId":task,"limit":100})).to_string();
+    assert!(transcript.contains("First fixture message; Second fixture message"));
+    for marker in [
+        "fixture-device-access",
+        "fixture-device-refresh",
+        "FIXTURE-CODE",
+    ] {
+        assert!(
+            !events.contains(marker)
+                && !transcript.contains(marker)
+                && !login_log.contains(marker)
+                && !runtime_log.contains(marker),
+            "private fixture value escaped"
+        );
+    }
 }

@@ -12,6 +12,7 @@ const MAX_FILES: usize = 256;
 const MAX_FILE: usize = 256 * 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Bounded snapshot of an orchestration package's regular files.
 pub struct Snapshot {
     files: BTreeMap<String, Vec<u8>>,
     bytes: usize,
@@ -48,10 +49,12 @@ impl Snapshot {
         Ok(snapshot)
     }
 
+    /// Reads and validates `system.json` against the captured files.
     pub fn manifest(&self) -> Result<Manifest, String> {
         Manifest::read(self)
     }
 
+    /// Returns the deterministic digest of the package paths and contents.
     pub fn digest(&self) -> String {
         let listing: Vec<_> = self
             .files
@@ -61,12 +64,14 @@ impl Snapshot {
         listing_digest(&listing)
     }
 
+    /// Iterates the immutable package files in sorted path order.
     pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.files
             .iter()
             .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
     }
 
+    /// Reads a named package file as UTF-8 text or returns a validation error.
     pub fn text(&self, path: &str) -> Result<&str, String> {
         let bytes = self
             .files

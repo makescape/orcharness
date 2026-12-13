@@ -3,7 +3,6 @@
 
 use crate::engines::EngineChoice;
 use crate::hub::TaskState;
-use crate::session::Session;
 use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
 use orcharness_kernel_core::engine::{Engine, ModelInfo};
 use orcharness_kernel_core::flags::Flag;
@@ -77,6 +76,7 @@ fn now_ms() -> i64 {
 }
 
 impl HarnessHost {
+    /// Returns host capabilities and whether the harness can run sessions.
     pub fn status(&self) -> api::StatusView {
         let ready = self.ready_ref().and_then(|ready| {
             orcharness_kernel_sandbox::require()
@@ -91,8 +91,13 @@ impl HarnessHost {
                 .then_some(1);
                 api::StatusView {
                     runtime_protocol: 1,
+                    kernel_state: Some(orcharness_kernel_python::StateStorage::read(
+                        &ready.data_dir,
+                    )),
                     review_protocol: REVIEW_PROTOCOL,
                     question_protocol: 1,
+                    side_question_protocol: Some(1),
+                    plan_decision_protocol: Some(1),
                     approvals: orcharness_rpc::session::ApprovalCapabilities {
                         card_payload_protocol: 1,
                         card_write_diff_protocol: 1,
@@ -113,8 +118,20 @@ impl HarnessHost {
                     output_schema: orcharness_rpc::session::OutputSchemaCapabilities {
                         output_schema_protocol: Some(1),
                     },
+                    turn_limits: orcharness_rpc::session::TurnLimitCapabilities {
+                        turn_limits_protocol: Some(1),
+                    },
+                    directories: orcharness_rpc::session::DirectoryCapabilities {
+                        extra_directories_protocol: (cfg!(unix)
+                            && orcharness_kernel_sandbox::host_reason().is_none()
+                            && orcharness_kernel_sandbox::backend().is_some_and(|backend| {
+                                backend != orcharness_kernel_sandbox::CONTAINER
+                            }))
+                        .then_some(1),
+                    },
                     agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
+                        model_ran_protocol: 1,
                         agent_interrupt_protocol: 1,
                     },
                     workers: orcharness_rpc::session::WorkerCapabilities {
@@ -128,10 +145,16 @@ impl HarnessHost {
                     session_metadata_protocol: 1,
                     idempotency_protocol: Some(1),
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
+                    missions_protocol: (cfg!(feature = "orchestration")
+                        && ready.flags.on(Flag::Missions))
+                    .then_some(1),
                     systems_protocol,
                     system_digest_protocol: systems_protocol,
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
+                    code_mode: orcharness_rpc::session::CodeModeCapabilities {
+                        code_mode_protocol: ready.harness.jobs_enabled().then_some(1),
+                    },
                     engine_switch_protocol: Some(1),
                     rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                     available: true,
@@ -149,8 +172,11 @@ impl HarnessHost {
             }
             Err(reason) => api::StatusView {
                 runtime_protocol: 1,
+                kernel_state: None,
                 review_protocol: REVIEW_PROTOCOL,
                 question_protocol: 1,
+                side_question_protocol: None,
+                plan_decision_protocol: None,
                 approvals: orcharness_rpc::session::ApprovalCapabilities {
                     card_payload_protocol: 1,
                     card_write_diff_protocol: 1,
@@ -167,8 +193,11 @@ impl HarnessHost {
                 output_schema: orcharness_rpc::session::OutputSchemaCapabilities {
                     output_schema_protocol: None,
                 },
+                turn_limits: Default::default(),
+                directories: Default::default(),
                 agents: orcharness_rpc::session::AgentCapabilities {
                     codex_checklist_protocol: 1,
+                    model_ran_protocol: 1,
                     agent_interrupt_protocol: 1,
                 },
                 workers: orcharness_rpc::session::WorkerCapabilities {
@@ -180,10 +209,12 @@ impl HarnessHost {
                 session_metadata_protocol: 1,
                 idempotency_protocol: None,
                 plan_control_protocol: None,
+                missions_protocol: None,
                 systems_protocol: None,
                 system_digest_protocol: None,
                 goal_protocol: None,
                 prepare_protocol: None,
+                code_mode: Default::default(),
                 engine_switch_protocol: None,
                 rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                 available: false,
@@ -199,6 +230,7 @@ impl HarnessHost {
         }
     }
 
+    /// Returns the folder in which the named task works.
     pub fn session_folder(&self, task_id: &str) -> Result<String, String> {
         let ready = self.ready_ref()?;
         let path = workspace::session_folder(&ready.data_dir, task_id)?;
@@ -277,6 +309,7 @@ impl HarnessHost {
         }))
     }
 
+    /// Subscribes the local client to updates and returns its current visible sessions.
     pub fn subscribe(
         &self,
         channel: impl Fn(hub::Update) -> bool + Send + 'static,
@@ -299,9 +332,12 @@ impl HarnessHost {
             .sessions()?
             .values()
             .filter(|session| !session.unclaimed() && !session.ephemeral())
-            .map(Session::view)
+            .map(|session| (session.view(), session.code_mode()))
             .collect();
-        let ids: Vec<_> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+        let ids: Vec<_> = tasks
+            .iter()
+            .map(|(task, _)| task.task_id.as_str())
+            .collect();
         let events = ready
             .harness
             .journal()
@@ -310,7 +346,7 @@ impl HarnessHost {
         let mut events = group_session_events(events);
         let tasks = tasks
             .into_iter()
-            .filter_map(|task| {
+            .filter_map(|(task, code_mode)| {
                 let metadata = events
                     .remove(&task.task_id)
                     .map_or_else(SessionMetadata::default, |events| {
@@ -318,6 +354,7 @@ impl HarnessHost {
                     });
                 (include_archived || !metadata.archived).then_some(SubscribedTask {
                     task,
+                    code_mode: code_mode.then_some(true),
                     title: metadata.title,
                     archived: metadata.archived,
                 })
@@ -332,6 +369,7 @@ impl HarnessHost {
         })
     }
 
+    /// Lists durable sessions, optionally including archived ones.
     pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<SessionListing>, String> {
         let ready = self.ready_ref()?;
         let engine_events: Vec<_> = EngineChoice::all()
@@ -472,14 +510,17 @@ impl HarnessHost {
         })
     }
 
+    /// Shows committed task changes from its recorded base to its latest checkpoint.
     pub fn changes(&self, task_id: &str) -> Result<changes::Changes, String> {
         changes::task_changes(self.ready_ref()?.harness.journal(), task_id)
     }
 
+    /// Reads a supported file under the task's worktree with the display limit.
     pub fn read_file(&self, task_id: &str, path: &str) -> Result<files::TaskFile, String> {
         files::read_task_file(self.ready_ref()?.harness.journal(), task_id, path)
     }
 
+    /// Lists a directory within the task's worktree.
     pub fn list_dir(&self, task_id: &str, path: &str) -> Result<explorer::TaskDir, String> {
         explorer::list_task_dir(self.ready_ref()?.harness.journal(), task_id, path)
     }

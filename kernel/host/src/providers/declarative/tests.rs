@@ -348,7 +348,7 @@ fn a_declarative_session_offers_its_own_driver_to_its_agents() {
     let agents = crate::engines::Agents::new(dir.path().to_path_buf(), flags, identity, engine);
     assert_eq!(
         agents.engines(),
-        ["codex", "claude", "openrouter", "opencode", DRIVER],
+        ["codex", "claude", "openrouter", "grok", "opencode", DRIVER],
         "its own driver, never a native engine"
     );
     let withheld: &[&str] = if cfg!(feature = "agy") { &["agy"] } else { &[] };
@@ -659,11 +659,15 @@ fn contract_a_turn_with_a_tool_call_against_the_mock() {
         }
     }
     assert_eq!(said, "done");
-    assert!(
-        kinds.iter().all(|kind| kind == "openai-compatible.usage"),
-        "{kinds:?}"
+    assert_eq!(
+        kinds,
+        [
+            "openai-compatible.usage",
+            "openai-compatible.response_usage",
+            "openai-compatible.usage",
+            "openai-compatible.response_usage",
+        ]
     );
-    assert_eq!(kinds.len(), 2);
     let second = seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(second.body["messages"][3]["tool_call_id"], "call-1");
 }

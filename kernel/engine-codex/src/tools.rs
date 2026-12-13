@@ -61,6 +61,7 @@ const SEARCH_INPUT_TOOLS: &[&str] = &[
     "request_user_input_async",
 ];
 
+/// Tool names exposed to the current Codex model, grouped by how it can call them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSet {
@@ -140,6 +141,21 @@ impl ToolSet {
                 "Codex exposes a tool forbidden during the web search: {}",
                 unexpected.join(", ")
             ))
+        }
+    }
+
+    /// Runtime scaffolding (clock and empty resource listings) can still be
+    /// advertised, but the isolated driver refuses every attempted invocation.
+    pub(crate) fn check_side_question(&self) -> Result<(), String> {
+        if self
+            .tools
+            .iter()
+            .all(|tool| INERT_WEB_SEARCH_TOOLS.contains(&tool.as_str()))
+            && self.code_mode.is_empty()
+        {
+            Ok(())
+        } else {
+            Err("Codex exposes a tool during the side question".into())
         }
     }
 

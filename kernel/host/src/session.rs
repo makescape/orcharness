@@ -8,11 +8,11 @@ use super::workspace::{self, Placement};
 use crate::engines::AccountId;
 use crate::providers::{self, InstanceId};
 use crate::workers::HostWorkers;
-use orcharness_kernel_core::engine::NO_GIT_NOTE;
+use orcharness_kernel_core::engine::{EngineError, NO_GIT_NOTE};
 use orcharness_kernel_core::flags::Flags;
 use orcharness_kernel_core::harness::{CheckpointRestored, Identity, Rebased, TurnEdit};
 use orcharness_kernel_core::permissions::PermissionMode;
-use orcharness_kernel_core::{Harness, Task};
+use orcharness_kernel_core::{Harness, HarnessError, Task};
 use orcharness_kernel_python::Interrupter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,27 +92,40 @@ enum TurnSource {
 /// was created by the harness for its coordinator ([`Spec::worker`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
+    /// Create a task before its first turn.
     New,
+    /// Reopen the task and worktree from its journal.
     Reopen,
+    /// Start a worker the coordinator has already placed.
     Worker,
 }
 
 /// A worker's task, as the harness created it, and what its engine reads first.
 pub struct Worker {
+    /// Task created by the coordinator, with its worktree and kernel settings.
     pub task: Task,
+    /// Instructions the worker receives before its first request.
     pub notes: String,
 }
 
 /// What a task needs to start.
 pub struct Spec {
+    /// Stable task identifier shared by the host and journal.
     pub task_id: String,
+    /// Project directory for new tasks and worker launches.
     pub repo: PathBuf,
+    /// Registry engine to connect for the first turn.
     pub engine: EngineChoice,
     /// The provider instance it runs on, bound and checked ready by the host: its
     /// account in the engine's book, or its own home and key.
     pub bound: providers::Bound,
+    /// Host data directory for journal, worktrees and engine programs.
     pub data_dir: PathBuf,
+    /// Effective flags for this session's runtime and capabilities.
     pub flags: Flags,
+    /// Applies to this opening only, including its prepared engine.
+    pub code_mode: bool,
+    /// Whether to create, reopen or attach to a worker's task.
     pub origin: Origin,
     /// For a new task; a reopened one follows its journal.
     pub placement: Placement,
@@ -124,6 +137,7 @@ pub struct Spec {
     pub reopen_mode: Option<PermissionMode>,
     /// For [`Origin::Worker`]: its task.
     pub worker: Option<Worker>,
+    /// Installed system revision applied to the session, when bound.
     pub system: Option<orcharness_kernel_core::harness::systems::BoundSystem>,
     /// Where its workers run, when the window turned them on (mode dev `workers`): the
     /// engine then gets `spawn_task`, `wait` and `result`, unless the task cannot have
@@ -135,6 +149,8 @@ pub struct Spec {
     /// The MCP servers `harness_start` names off (`mcpDisabled`): off before the engine
     /// starts, so that it gets no native tool of theirs.
     pub mcp_disabled: Vec<String>,
+    /// Explicit daemon-validated grants for a new session. Later turns use its journal.
+    pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
 }
 
 impl Spec {
@@ -188,6 +204,7 @@ struct Shared {
 
 #[derive(Default)]
 struct Admission {
+    code_mode: bool,
     queued: usize,
     mail_queued: bool,
     between_turns: bool,
@@ -308,6 +325,7 @@ impl Shared {
     }
 }
 
+/// Handle to one task thread and its current client view.
 pub struct Session {
     commands: Sender<Command>,
     shared: Arc<Shared>,
@@ -357,6 +375,7 @@ impl Session {
         }
     }
 
+    /// Starts a session thread and admits the first message without an idempotency key.
     pub fn spawn(
         harness: Arc<Harness>,
         hub: Arc<Hub>,
@@ -459,6 +478,7 @@ impl Session {
         {
             let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
             admission.ephemeral = ephemeral;
+            admission.code_mode = spec.code_mode;
             admission.job_wakes = !ephemeral && harness.jobs_enabled();
             admission.queued = 1;
             admission.prepared = prepared.is_some();
@@ -587,12 +607,17 @@ impl Session {
         })
     }
 
+    /// Clones the latest published state of the session.
     pub fn view(&self) -> TaskView {
         self.shared.view().clone()
     }
 
     pub(crate) fn ephemeral(&self) -> bool {
         self.admission().ephemeral
+    }
+
+    pub(crate) fn code_mode(&self) -> bool {
+        self.admission().code_mode
     }
 
     /// Prepared ahead ([`Self::prepare`]) and still waiting for its first message.
@@ -654,6 +679,42 @@ impl Session {
         identity: &crate::attachments::RequestIdentity,
     ) -> Result<(), String> {
         self.enqueue(turn, false, Some(identity))
+    }
+
+    pub(crate) fn decide_plan(
+        &self,
+        call: &orcharness_rpc::session::ProposedPlanDecisionCall,
+        mode: PermissionMode,
+    ) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+
+        let mut admission = self.admission();
+        let queue = self.queue.as_ref().ok_or("durable queue unavailable")?;
+        // RPC request keys are UTF-8. A separate digest prefix reserves this key for plan decisions.
+        let mut key = Sha256::new();
+        key.update(b"\xfforcharness-plan-decision\0");
+        key.update(format!("{}\0{}", call.task_id, call.plan_id));
+        let identity = crate::attachments::RequestIdentity {
+            key_digest: format!("{:x}", key.finalize()),
+            request_digest: format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(call).map_err(|error| error.to_string())?)
+            ),
+        };
+        if queue.lookup(&call.task_id, &identity)?.is_some() {
+            return Ok(());
+        }
+        let prompt = queue
+            .harness
+            .plan_decision_prompt(&call.task_id, &call.plan_id, mode, call.note.as_deref())
+            .map_err(|error| error.to_string())?;
+        let turn = Turn {
+            consigne: prompt,
+            permission_mode: Some(mode),
+            ..Turn::mail()
+        };
+        self.admit(&mut admission, turn, false, Some(&identity))
+            .map(drop)
     }
 
     pub(crate) fn deliver(&self) -> Result<(), String> {
@@ -831,6 +892,7 @@ impl Session {
             .is_some_and(Interrupter::kernel_alive)
     }
 
+    /// Requests orderly close on the task thread and blocks later automatic wakes.
     pub fn close(&self) {
         let mut admission = self
             .shared
@@ -1087,6 +1149,16 @@ fn run(
     };
     let mut worker_notes = None;
     let opened = match spec.origin {
+        Origin::New if !spec.extra_directories.is_empty() => harness
+            .create_task_with_directories(
+                &spec.repo,
+                &spec.task_id,
+                spec.placement,
+                spec.permission_mode,
+                identity,
+                std::mem::take(&mut spec.extra_directories),
+            )
+            .map(|task| (task, None)),
         Origin::New if spec.placement == Placement::Folder => harness
             .create_folder_with_system(
                 &spec.repo,
@@ -1130,6 +1202,12 @@ fn run(
             );
         }
     };
+    if spec.code_mode {
+        if let Err(error) = task.enable_code_mode() {
+            let _ = harness.close_task(task);
+            return shared.set(TaskState::Failed, Some(error));
+        }
+    }
     if let Err(error) = harness.configure_runtime(
         &mut task,
         orcharness_kernel_core::harness::RuntimeOptions::from_flags(&spec.flags),
@@ -1538,14 +1616,12 @@ fn run(
         });
         // An engine whose process ended is started again here, before the model is set
         // (DEV-ESC-100); a failed turn is never played again by itself.
-        let chosen = settled
+        let configured = settled
             .and_then(|()| review::configure(harness, &task, &mut turn))
-            .and_then(|()| engine.ready(harness, &mut task).map(drop))
-            // Journaled when the turn names one: a reopened session goes on with it.
-            .and_then(|()| engine.choose_model(harness, &mut task, turn.model.take()));
+            .and_then(|()| engine.ready(harness, &mut task).map(drop));
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
         // runs none.
-        let run = chosen.and_then(|()| goal_message(harness, &mut task, &mut turn));
+        let run = configured.and_then(|()| goal_message(harness, &mut task, &mut turn));
         if let (Ok(false), Some(id)) = (&run, admission_id.as_deref()) {
             // Settled without a turn: never replayed from the durable queue.
             if let Err(error) =
@@ -1587,7 +1663,7 @@ fn run(
             },
             (_, error) => error,
         };
-        // Its turn is journaled, started or failed: its staged bytes are no longer needed.
+        // Its dispatch or failure is journaled: its staged bytes are no longer needed.
         if let Some(id) = admission_id.as_deref() {
             queue::release(&spec.data_dir, &task.id, id);
         }
@@ -1790,29 +1866,29 @@ pub(crate) fn run_with_images(
     mut turn: Turn,
     admission_id: Option<&str>,
     automatic: bool,
-) -> Result<(), String> {
+) -> Result<(), HarnessError> {
     let images = std::mem::take(&mut turn.images);
     let output_schema = turn.output_schema.take().map(|schema| *schema);
+    let limits = turn.limits;
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
-    let prompt = turn.into_prompt(&task.worktree.path)?;
-    engine.attach_images(images).map_err(|e| e.to_string())?;
-    engine
-        .set_output_schema(output_schema)
-        .map_err(|e| e.to_string())?;
+    let prompt = turn.into_prompt(&task.worktree.path).map_err(EngineError)?;
+    engine.attach_images(images)?;
+    engine.set_output_schema(output_schema)?;
     let ran = if automatic {
         harness.run_automatic_turn(task, &prompt, engine)
     } else {
-        harness.run_admitted_turn_with_editor_prompt(
-            task,
-            &prompt,
-            engine,
-            admission_id,
-            editor_prompt.as_deref(),
-        )
+        task.with_turn_limits(limits.max_steps, limits.max_cost_usd, |task| {
+            harness.run_admitted_turn_with_editor_prompt(
+                task,
+                &prompt,
+                engine,
+                admission_id,
+                editor_prompt.as_deref(),
+            )
+        })
     }
-    .map(drop)
-    .map_err(|e| e.to_string());
-    engine.set_output_schema(None).map_err(|e| e.to_string())?;
+    .map(drop);
+    engine.set_output_schema(None)?;
     if ran.is_err() {
         let _ = engine.attach_images(Vec::new());
     }
@@ -2247,6 +2323,7 @@ mod prepared_tests {
             review: None,
             request_review: false,
             output_schema: None,
+            limits: Default::default(),
             consigne: consigne.into(),
             attachments: Vec::new(),
             images: Vec::new(),

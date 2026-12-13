@@ -233,6 +233,7 @@ impl HarnessHost {
         bound.recv().map_err(|e| e.to_string())?
     }
 
+    /// Runs the requested factory reset after reserving exclusive access to host data.
     pub fn factory_reset(&self, request: FactoryReset) -> Result<ResetReport, String> {
         self.reset_from_client(request, None)
     }

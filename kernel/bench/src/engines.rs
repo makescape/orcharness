@@ -44,6 +44,7 @@ fn table(harness: &str, attempts: &[Attempt], results: &[String]) -> String {
     out
 }
 
+/// Scripted engine that feeds a probe's Python cells to the task kernel in order.
 pub struct KernelProbe {
     attempts: Vec<Attempt>,
     results: Vec<String>,
@@ -52,6 +53,7 @@ pub struct KernelProbe {
 }
 
 impl KernelProbe {
+    /// Creates a scripted engine from the case's ordered boundary checks.
     pub fn new(attempts: Vec<Attempt>) -> Self {
         Self {
             attempts,
@@ -126,13 +128,22 @@ pub enum Sandbox {
     /// Claude Code's sandbox runtime (`srt`, `@anthropic-ai/sandbox-runtime`),
     /// run by `runner` (bun) with Claude Code's default sandbox settings.
     ClaudeSrt {
+        /// Bun executable used to run the sandbox runtime.
         runner: PathBuf,
+        /// Path of the sandbox runtime's CLI script.
         cli: PathBuf,
+        /// Settings file passed to the sandbox runtime.
         settings: PathBuf,
     },
     /// Cursor's helper `cursorsandbox` (Seatbelt), with the policy Cursor
     /// uses by default: `--policy <file> -- /bin/sh -c <script>`.
-    Cursor { binary: PathBuf, policy: PathBuf },
+    /// Executes the test command through Cursor's native sandbox helper.
+    Cursor {
+        /// Sandbox helper executable.
+        binary: PathBuf,
+        /// Policy file passed to the helper.
+        policy: PathBuf,
+    },
 }
 
 /// Cursor's default policy (its own preflight, `workspace_readwrite`): reads
@@ -280,6 +291,7 @@ fn run_bounded(mut command: Command, timeout: Duration) -> std::io::Result<(Opti
     }
 }
 
+/// Scripted engine that evaluates a probe's shell commands through a selected sandbox.
 pub struct ShellProbe {
     sandbox: Sandbox,
     cwd: PathBuf,
@@ -292,6 +304,7 @@ pub struct ShellProbe {
 }
 
 impl ShellProbe {
+    /// Creates a shell probe with its working directory and ordered test attempts.
     pub fn new(sandbox: Sandbox, cwd: PathBuf, attempts: Vec<Attempt>) -> Self {
         Self {
             sandbox,

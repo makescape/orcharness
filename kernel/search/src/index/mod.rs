@@ -29,10 +29,12 @@ pub const DEFAULT_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// How long to wait for another process building the same index.
 const WAIT_FOR_OTHER: Duration = Duration::from_secs(600);
 
+/// Storage location and size budget for persistent search indexes.
 #[derive(Debug, Clone)]
 pub struct IndexConfig {
     /// `<data>/index`.
     pub store: PathBuf,
+    /// Maximum total text bytes indexed for one commit.
     pub max_text_bytes: u64,
 }
 
@@ -43,8 +45,11 @@ enum State {
     Failed(String),
 }
 
+/// Availability of the base-commit index for a task.
 pub enum Status {
+    /// A validated index is ready to share with search requests.
     Ready(Arc<Index>),
+    /// No index is ready; the state explains why a scan is needed.
     NotReady(IndexState),
 }
 
@@ -133,6 +138,7 @@ impl IndexHandle {
         Self { state, cancel }
     }
 
+    /// Returns the index state or a shared handle to a completed index.
     pub fn status(&self) -> Status {
         let Ok(state) = self.state.lock() else {
             return Status::NotReady(IndexState::Failed {

@@ -70,6 +70,7 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    /// Discards the completed turn's open tool-call tracking.
     pub fn clear(&mut self) {
         self.open.clear();
     }

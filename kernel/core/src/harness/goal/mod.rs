@@ -24,6 +24,7 @@ const REASON_CHARS: usize = 500;
 /// What the model's claim keeps of its summary.
 const CLAIM_CHARS: usize = 2000;
 
+/// Bounds on wall time, token use and autonomous continuation turns for one goal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalLimits {
@@ -50,23 +51,33 @@ impl Default for GoalLimits {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalSpec {
+    /// User objective that persists across turns until the goal ends.
     pub objective: String,
     /// Commands run, in order, when the model claims the goal done.
     #[serde(default)]
     pub checks: Vec<String>,
+    /// Optional custom bounds used instead of the default limits.
     #[serde(default)]
     pub limits: Option<GoalLimits>,
 }
 
+/// Durable lifecycle state of a goal, replayed from the task journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalStatus {
+    /// The harness may keep scheduling turns for the goal.
     Active,
+    /// The user paused automatic continuation.
     Paused,
+    /// The goal is waiting for the user to clear a reported blocker.
     Blocked,
+    /// A goal limit or provider budget is stopping automatic continuation.
     BudgetLimited,
+    /// The harness accepted completion and the required checks.
     Completed,
+    /// The goal ended through the runtime's failure path.
     Error,
+    /// The user removed the goal from the task.
     Cleared,
 }
 
@@ -92,11 +103,15 @@ impl GoalStatus {
     }
 }
 
+/// Operator action for a goal already bound to the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalAction {
+    /// Pause autonomous turns for the current goal.
     Pause,
+    /// Resume an existing goal after pause or a resolvable blockage.
     Resume,
+    /// Remove the existing goal.
     Clear,
 }
 
@@ -104,15 +119,24 @@ pub enum GoalAction {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalState {
+    /// Journal identifier of the current goal.
     pub id: String,
+    /// The persisted user objective.
     pub objective: String,
+    /// Shell checks required when the model claims completion.
     pub checks: Vec<String>,
+    /// Effective autonomy, time and token limits applied to the goal.
     pub limits: GoalLimits,
+    /// Latest recorded lifecycle state.
     pub status: GoalStatus,
+    /// Operator-visible diagnostic attached to the latest state change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Count of autonomous turns admitted so far for the goal.
     pub continuations: u32,
+    /// Unix milliseconds when the goal was created.
     pub created_ms: i64,
+    /// Measured token usage charged to the goal.
     pub tokens_used: u64,
     #[serde(skip)]
     created_seq: i64,
@@ -262,6 +286,7 @@ pub enum GoalMessage {
 }
 
 impl GoalMessage {
+    /// Recognizes `/goal` commands and separates actions from objective text.
     pub fn parse(message: &str) -> Option<Self> {
         let rest = message.trim().strip_prefix("/goal")?;
         if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
@@ -335,10 +360,12 @@ fn cut(text: &str, chars: usize) -> String {
 }
 
 impl Harness {
+    /// Whether the harness enables the persistent goals feature.
     pub fn goal_enabled(&self) -> bool {
         self.config.flags.on(Flag::RuntimeGoal)
     }
 
+    /// Reads the current goal state by replaying the task journal.
     pub fn goal(&self, task_id: &str) -> Result<Option<GoalState>, HarnessError> {
         Ok(GoalState::fold(&self.journal.task_events(task_id)?))
     }

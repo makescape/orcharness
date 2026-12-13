@@ -419,6 +419,15 @@ class CodexRun(unittest.TestCase):
             orcharness.populate_context_post_run(context)
             self.assertIs(context.metadata["credentialExpired"], True)
 
+    def test_a_token_without_an_integer_expiry_invalidates_the_trial(self):
+        for payload in ("eyJleHAiOjEuNX0", "e30", "eyJleHAiOnRydWV9"):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                orcharness, _, _ = self.run_codex(tmp, json.dumps({"auth_mode": "chatgpt", "tokens": {
+                    "access_token": f"eyJhbGciOiJub25lIn0.{payload}.FAKE", "account_id": "acct-fake"}}))
+                context = types.SimpleNamespace()
+                orcharness.populate_context_post_run(context)
+                self.assertIs(context.metadata["credentialExpired"], True)
+
     def test_the_secret_file_is_removed_whatever_fails(self):
         class FailingRun(FakeEnvironment):
             async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):

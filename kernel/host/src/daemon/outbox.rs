@@ -13,6 +13,7 @@ enum Item {
 type Close = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
+/// Output queue for one daemon client, shared by responses and notifications.
 pub struct Outbox {
     queue: SyncSender<Item>,
     close: Close,

@@ -3,16 +3,20 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Maximum UTF-8 byte length of a search pattern.
 pub const MAX_PATTERN_BYTES: usize = 1024;
 /// Enough to show a whole function around its signature; the reply stays
 /// bounded by `MAX_REPLY_BYTES`.
 pub const MAX_CONTEXT: usize = 50;
+/// Matching-line limit when a request leaves it unset or supplies zero in JSON.
 pub const DEFAULT_MAX_RESULTS: usize = 200;
 /// Matching lines returned at most, like Cursor's 1000 occurrences.
 pub const MAX_RESULTS: usize = 1000;
+/// Maximum number of globs in each include or exclude list.
 pub const MAX_GLOBS: usize = 32;
 const MAX_GLOB_BYTES: usize = 256;
 
+/// An invalid search parameter, glob or regex.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct RequestError(pub String);
@@ -33,11 +37,14 @@ struct Params {
     max_results: usize,
 }
 
+/// Pattern, path scope, context and result bounds for one worktree search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepRequest {
+    /// Regex source, or search text when `literal` is enabled.
     pub pattern: String,
     /// Match the pattern as plain text.
     pub literal: bool,
+    /// Match without case distinctions.
     pub ignore_case: bool,
     /// Only whole words (`\b` on both sides).
     pub whole_word: bool,
@@ -47,8 +54,11 @@ pub struct GrepRequest {
     pub include: Vec<String>,
     /// Same globs; an exclusion wins over an inclusion.
     pub exclude: Vec<String>,
+    /// Number of context lines requested before each match.
     pub before: usize,
+    /// Number of context lines requested after each match.
     pub after: usize,
+    /// Maximum number of matching lines, excluding context.
     pub max_results: usize,
 }
 
@@ -71,6 +81,7 @@ pub fn validate_relative(path: &str) -> Result<(), RequestError> {
 }
 
 impl GrepRequest {
+    /// Creates a regex search with default bounds and no path restriction.
     pub fn new(pattern: impl Into<String>) -> Self {
         Self {
             pattern: pattern.into(),
@@ -86,6 +97,7 @@ impl GrepRequest {
         }
     }
 
+    /// Decodes kernel helper parameters, fills defaults and validates the request.
     pub fn from_json(params: &Value) -> Result<Self, RequestError> {
         let p: Params = serde_json::from_value(params.clone())
             .map_err(|e| fail(format!("invalid search parameters: {e}")))?;
@@ -112,6 +124,7 @@ impl GrepRequest {
         Ok(request)
     }
 
+    /// Checks limits and path syntax before compiling globs and the pattern.
     pub fn validate(&self) -> Result<(), RequestError> {
         // An empty pattern matches every line, as with `rg ''`: models use it
         // to print a file they are not sure exists.

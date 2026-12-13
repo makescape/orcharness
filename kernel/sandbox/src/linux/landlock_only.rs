@@ -210,6 +210,7 @@ pub(crate) fn probe() -> Result<(), String> {
 /// the probe that waits to be killed. Refused (a seccomp profile, a kernel without
 /// them): no fallback, rather than launches that would all fail.
 fn keeper_signals_a_child() -> Result<(), String> {
+    reset_sigchld();
     // SAFETY: the launcher has a single thread; the child only waits.
     let child = unsafe { libc::fork() };
     if child < 0 {
@@ -231,15 +232,18 @@ fn keeper_signals_a_child() -> Result<(), String> {
             Err(pidfd_refused("pidfd_send_signal"))
         }
     });
-    // SAFETY: our own child, killed whatever the pidfd did, then reaped; the pidfd closed.
+    // SAFETY: reset_sigchld keeps this child ours until the explicit wait even
+    // when the probe's caller ignored SIGCHLD.
     unsafe {
-        libc::kill(child, libc::SIGKILL);
-        libc::waitpid(child, std::ptr::null_mut(), 0);
+        if sent.is_err() {
+            libc::kill(child, libc::SIGKILL);
+        }
         if let Ok(pidfd) = pidfd {
             libc::close(pidfd);
         }
     }
-    sent
+    let waited = super::run::wait_child(child);
+    sent.and(waited.map(drop))
 }
 
 /// `pidfd_open(pid)`, or why not.
@@ -387,6 +391,15 @@ fn keep(plan: &Plan, filters: &[BpfProgram], launcher: libc::pid_t) -> i32 {
     }
     forward_signals(program);
     #[cfg(test)]
+    let kept = [pidfd, PAUSE_BEFORE_WAIT.load(Ordering::SeqCst)];
+    #[cfg(not(test))]
+    let kept = [pidfd];
+    quiet(&open_fds(), &kept);
+    if !kept.contains(&libc::STDERR_FILENO) {
+        // SAFETY: setup has finished. The keeper no longer writes diagnostics.
+        unsafe { libc::close(libc::STDERR_FILENO) };
+    }
+    #[cfg(test)]
     paused_before_wait(program);
     let ended = wait_program(program, || ORPHANED.load(Ordering::SeqCst));
     end_descendants();
@@ -404,7 +417,14 @@ fn paused_before_wait(program: libc::pid_t) {
         let pid = program.to_ne_bytes();
         // SAFETY: a write of a local buffer to a descriptor the test opened.
         unsafe { libc::write(fd, pid.as_ptr().cast(), pid.len()) };
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ORPHANED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launcher did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
@@ -444,15 +464,12 @@ fn start(plan: &Plan, filters: &[BpfProgram], keeper: libc::pid_t) -> i32 {
 /// an error once `stop` says so after a signal.
 fn wait_program(program: libc::pid_t, stop: impl Fn() -> bool) -> Result<libc::c_int, String> {
     loop {
-        let mut raw = 0;
-        // SAFETY: plain syscall.
-        let pid = unsafe { libc::waitpid(-1, &mut raw, 0) };
-        if pid == program {
-            return Ok(raw);
-        }
-        let error = std::io::Error::last_os_error();
-        if pid < 0 && error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("waiting for the program: {error}"));
+        match super::run::wait_and_disarm() {
+            Ok((pid, raw)) if pid == program => return Ok(raw),
+            Err(error) if error.kind() != std::io::ErrorKind::Interrupted => {
+                return Err(format!("waiting for the program: {error}"));
+            }
+            _ => {}
         }
         if stop() {
             return Err("launcher gone".into());
@@ -607,10 +624,10 @@ fn drop_capabilities() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Refuses `pidfd_open` to this process (all its threads) and what it starts.
-    fn pidfd_open_refused(all_threads: bool) {
+    /// Refuses one syscall to this isolated process and what it starts.
+    fn refuse_pidfd_call(syscall: libc::c_long, all_threads: bool) {
         use seccompiler::{SeccompAction, SeccompFilter};
-        let rules = [(libc::SYS_pidfd_open, Vec::new())].into_iter().collect();
+        let rules = [(syscall, Vec::new())].into_iter().collect();
         let filter = SeccompFilter::new(
             rules,
             SeccompAction::Allow,
@@ -651,10 +668,35 @@ mod tests {
             assert!(stdout.contains("1 passed"), "{stdout}");
             return;
         }
-        pidfd_open_refused(true);
+        refuse_pidfd_call(libc::SYS_pidfd_open, true);
         let refused = check().unwrap_err();
         println!("{refused}");
         assert!(refused.contains("pidfd_open refused"), "{refused}");
+    }
+
+    #[test]
+    fn without_pidfd_send_signal_the_partial_probe_names_the_refusal() {
+        const NAME: &str = "linux::landlock_only::tests::without_pidfd_send_signal_the_partial_probe_names_the_refusal";
+        if std::env::var_os(PIDFD_REFUSED_CHILD).is_none() {
+            if let Err(reason) = status() {
+                crate::testing::skip(reason);
+                return;
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(PIDFD_REFUSED_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        refuse_pidfd_call(libc::SYS_pidfd_send_signal, true);
+        let refused = keeper_signals_a_child().unwrap_err();
+        assert!(refused.contains("pidfd_send_signal refused"), "{refused}");
     }
 
     /// The keeper's own branch: `pidfd_open` refused after the program was forked. The
@@ -675,7 +717,7 @@ mod tests {
         if keeper == 0 {
             // SAFETY: plain syscall in the child: its stderr is the pipe.
             unsafe { libc::dup2(err_w.as_raw_fd(), 2) };
-            pidfd_open_refused(false);
+            refuse_pidfd_call(libc::SYS_pidfd_open, false);
             let mut plan = Plan::nothing(Services::None);
             plan.program = PathBuf::from("/bin/sleep");
             plan.args = vec![marker.clone().into()];

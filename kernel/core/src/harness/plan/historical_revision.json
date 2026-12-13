@@ -1,0 +1,197 @@
+[
+  {
+    "seq": 1,
+    "tsMs": 1797032895215,
+    "taskId": "co",
+    "turn": 1,
+    "kind": "plan.declared",
+    "payload": {
+      "automatic": {
+        "authority": "x",
+        "base": "b0",
+        "mode": "auto",
+        "routes": {
+          "a": "codex"
+        }
+      },
+      "nodes": [
+        {
+          "id": "a",
+          "prompt": "First",
+          "title": "A"
+        }
+      ],
+      "plan": "p1"
+    }
+  },
+  {
+    "seq": 2,
+    "tsMs": 1797032895215,
+    "taskId": "co",
+    "turn": 1,
+    "kind": "plan.attempt_intent",
+    "payload": {
+      "attempt": 1,
+      "node": "a",
+      "plan": "p1"
+    }
+  },
+  {
+    "seq": 3,
+    "tsMs": 1797032895215,
+    "taskId": "co",
+    "turn": 1,
+    "kind": "worker.spawned",
+    "payload": {
+      "attempt": 1,
+      "intentSeq": 2,
+      "node": "a",
+      "plan": "p1",
+      "task": "w-a"
+    }
+  },
+  {
+    "seq": 4,
+    "tsMs": 1797032895215,
+    "taskId": "co",
+    "turn": 1,
+    "kind": "plan.node",
+    "payload": {
+      "accepted": {
+        "attempt": 1,
+        "base": "b0",
+        "commit": "c1",
+        "intentSeq": 2,
+        "turn": 1
+      },
+      "node": "a",
+      "plan": "p1",
+      "state": "done",
+      "task": "w-a"
+    }
+  },
+  {
+    "seq": 5,
+    "tsMs": 1797032895216,
+    "taskId": "co",
+    "turn": 2,
+    "kind": "plan.revision_proposed",
+    "payload": {
+      "card": {
+        "groupable": false,
+        "id": "plan-revision:co:6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690",
+        "input": {
+          "proposal": {
+            "declarationSeq": 1,
+            "project": "/r",
+            "revision": {
+              "evidence": {
+                "checkpoint": "c1",
+                "intentSeq": 2,
+                "node": "a"
+              },
+              "expectedEvidence": "tests pass",
+              "plan": "p1",
+              "reason": "a missed a case",
+              "scope": "fix it",
+              "task": {
+                "after": [
+                  "a"
+                ],
+                "id": "fix",
+                "prompt": "Fix the missed case",
+                "title": "Fix"
+              }
+            },
+            "route": "codex"
+          },
+          "proposalId": "6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690"
+        },
+        "kind": "tool",
+        "name": "plan_tasks",
+        "summary": "Approuver ce nœud supplémentaire du plan",
+        "taskId": "co",
+        "turn": 2
+      },
+      "proposal": {
+        "declarationSeq": 1,
+        "project": "/r",
+        "revision": {
+          "evidence": {
+            "checkpoint": "c1",
+            "intentSeq": 2,
+            "node": "a"
+          },
+          "expectedEvidence": "tests pass",
+          "plan": "p1",
+          "reason": "a missed a case",
+          "scope": "fix it",
+          "task": {
+            "after": [
+              "a"
+            ],
+            "id": "fix",
+            "prompt": "Fix the missed case",
+            "title": "Fix"
+          }
+        },
+        "route": "codex"
+      },
+      "proposalId": "6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690"
+    }
+  },
+  {
+    "seq": 6,
+    "tsMs": 1797032895216,
+    "taskId": "co",
+    "turn": 2,
+    "kind": "permission.decided",
+    "payload": {
+      "by": "human",
+      "cardId": "plan-revision:co:6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690",
+      "decision": {
+        "decision": "allow"
+      },
+      "proposalId": "6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690",
+      "scope": "once"
+    }
+  },
+  {
+    "seq": 7,
+    "tsMs": 1797032895217,
+    "taskId": "co",
+    "turn": 2,
+    "kind": "plan.revised",
+    "payload": {
+      "cardId": "plan-revision:co:6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690",
+      "plan": "p1",
+      "proposalId": "6cfc9e6b7d66ae4954e47af57b3868b2f269dfbeb1407d86a77deb98fea48690"
+    }
+  },
+  {
+    "seq": 8,
+    "tsMs": 1797032895217,
+    "taskId": "co",
+    "turn": 2,
+    "kind": "plan.attempt_intent",
+    "payload": {
+      "attempt": 1,
+      "node": "fix",
+      "plan": "p1"
+    }
+  },
+  {
+    "seq": 9,
+    "tsMs": 1797032895217,
+    "taskId": "co",
+    "turn": 2,
+    "kind": "worker.spawned",
+    "payload": {
+      "attempt": 1,
+      "intentSeq": 8,
+      "node": "fix",
+      "plan": "p1",
+      "task": "w-fix"
+    }
+  }
+]

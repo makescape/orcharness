@@ -1,7 +1,7 @@
 import { query, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
-import { ASK_USER_QUESTION, createCanUseTool, type PermissionMode } from './permissions'
+import { ASK_USER_QUESTION, createCanUseTool, PLAN_ONLY_MESSAGE, PROPOSE_PLAN, PROPOSE_PLAN_ID, type PermissionMode } from './permissions'
 import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 import { kernelServer } from './kernel'
 
@@ -9,7 +9,7 @@ const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined
 let permissionMode: PermissionMode = 'default'
-let setPlanTool: ((enabled: boolean) => void) | undefined
+let kernelPlan = false
 let serial = 0
 let closing = false
 const pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
@@ -28,6 +28,9 @@ process.stderr.on('error', () => { lost = true })
 function send(value: unknown) { write(process.stdout, JSON.stringify(value) + '\n') }
 function reply(id: unknown, value: unknown) {
   send({ type: 'control_response', response: { subtype: 'success', request_id: id, response: value } })
+}
+class ModelSelectionRefused extends Error {
+  constructor(cause: unknown) { super(cause instanceof Error ? cause.message : String(cause)) }
 }
 function request(makeRequest: (id: string) => Record<string, unknown>): Promise<unknown> {
   const id = `sdk-${++serial}`
@@ -53,19 +56,14 @@ async function initialize() {
   }
   const { kernel, names } = kernelServer(response.result.tools, callTool, text => write(process.stderr, text))
   const kernelTools = new Set(names.map(name => `mcp__kernel__${name}`))
-  const plan = 'propose_plan'
-  const planId = `mcp__kernel__${plan}`
-  const planTool = kernel.instance.registerTool(plan, {
-    description: 'Show the final plan to the user. Call once at the end of a Plan turn, after any AskUserQuestion call.',
+  // Keep the advertised definitions stable across permission modes for the prompt cache.
+  kernel.instance.registerTool(PROPOSE_PLAN, {
+    description: 'Show the final plan to the user. Call once in Plan mode, after any AskUserQuestion call.',
     inputSchema: { plan: z.string().describe('The complete Markdown plan, starting with its title, without a greeting or closing remark.') },
-  }, arguments_ => callTool(plan, arguments_))
-  planTool.disable()
-  setPlanTool = enabled => {
-    // The MCP SDK sends a tool-list notification even when the requested state is already set.
-    if (planTool.enabled === enabled) return
-    if (enabled) { planTool.enable(); kernelTools.add(planId) }
-    else { planTool.disable(); kernelTools.delete(planId) }
-  }
+  }, arguments_ => kernelPlan
+    ? callTool(PROPOSE_PLAN, arguments_)
+    : { isError: true, content: [{ type: 'text', text: PLAN_ONLY_MESSAGE }] })
+  kernelTools.add(PROPOSE_PLAN_ID)
   session = query({ prompt: input, options: {
     pathToClaudeCodeExecutable: args.executable,
     cwd: process.cwd(),
@@ -84,7 +82,7 @@ async function initialize() {
     extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
     systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: createCanUseTool(kernelTools,
-      () => permissionMode, permission => request(() => permission)),
+      () => permissionMode, permission => request(() => permission), () => kernelPlan),
     stderr: text => write(process.stderr, text),
   } })
   const current = session
@@ -97,8 +95,10 @@ async function initialize() {
     else fatal(new Error('Claude Code ended the session'))
   })()
   const initialized = await current.initializationResult()
-  if (args.values.has('--effort')) await current.applyFlagSettings({ effortLevel: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).parse(args.values.get('--effort')) })
-  if (args.values.get('--fast-mode') === 'on') await current.applyFlagSettings({ fastMode: true })
+  try {
+    if (args.values.has('--effort')) await current.applyFlagSettings({ effortLevel: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).parse(args.values.get('--effort')) })
+    if (args.values.get('--fast-mode') === 'on') await current.applyFlagSettings({ fastMode: true })
+  } catch (error) { throw new ModelSelectionRefused(error) }
   return { ...initialized, bridgeVersion: VERSION, sdkVersion: SDK_VERSION }
 }
 async function control(frame: Message) {
@@ -114,10 +114,10 @@ async function control(frame: Message) {
       case 'set_model': await session.setModel(z.string().parse(req.model)); result = {}; break
       case 'set_permission_mode': {
         const mode = z.enum(['default', 'plan', 'auto']).parse(req.mode)
-        const kernelPlan = z.boolean().default(false).parse(req.kernelPlan)
+        const planning = z.boolean().default(false).parse(req.kernelPlan)
         await session.setPermissionMode(mode)
         permissionMode = mode
-        setPlanTool?.(kernelPlan)
+        kernelPlan = planning && mode === 'default'
         result = {}
         break
       }
@@ -125,7 +125,12 @@ async function control(frame: Message) {
         await session.applyFlagSettings(z.record(z.string(), z.unknown()).parse(req.settings)); result = {}; break
       case 'get_context_usage': result = await session.getContextUsage({ detail: 'summary' }); break
       case 'get_usage': result = await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }); break
-      case 'interrupt': result = await session.interrupt(); break
+      case 'interrupt': {
+        // The pinned SDK implements the wire option but omits it from Query's declaration.
+        const interrupt = session.interrupt as (options?: { cancelQueued?: boolean }) => ReturnType<Query['interrupt']>
+        result = await interrupt.call(session, { cancelQueued: req.cancel_queued === true })
+        break
+      }
       default: throw new Error(`Unsupported SDK bridge control: ${req.subtype}`)
     }
   }
@@ -139,6 +144,8 @@ const EXIT_GRACE_MS = 1000
 // EXIT_GRACE_MS and FLUSH_MS together stay within the host's own 2 s grace period.
 const FLUSH_MS = 700
 let finishing = false
+let shuttingDown = false
+const controls = new Set<Promise<void>>()
 /** The only way out: once, after every write drained (bounded), with the status set so far. */
 function finish() {
   if (finishing) return
@@ -158,7 +165,7 @@ function finish() {
     })
   })
 }
-function close() {
+function close(grace = EXIT_GRACE_MS) {
   if (closing) return
   closing = true
   input.close()
@@ -166,7 +173,21 @@ function close() {
   pending.clear()
   if (!session) return finish()
   session.close()
-  setTimeout(finish, EXIT_GRACE_MS)
+  setTimeout(finish, grace)
+}
+function shutdown() {
+  if (shuttingDown) return
+  shuttingDown = true
+  if (!session || controls.size === 0) return close()
+  // Earlier controls may still be waiting for prompts to reach the SDK. Let them reach
+  // Claude Code and settle, while retaining the shutdown bound if Claude Code is stuck.
+  const until = performance.now() + EXIT_GRACE_MS
+  const complete = () => {
+    clearTimeout(timer)
+    close(Math.max(0, until - performance.now()))
+  }
+  const timer = setTimeout(complete, EXIT_GRACE_MS)
+  void Promise.all(controls).then(complete)
 }
 function fatal(error: unknown) {
   write(process.stderr, `SDK bridge: ${error instanceof Error ? error.message : String(error)}\n`)
@@ -186,7 +207,9 @@ reader.on('line', line => {
       if (response.subtype === 'success') handler.resolve(response.response)
       else handler.reject(new Error(response.error ?? 'Host request failed'))
     } else if (frame.type === 'shutdown') {
-      close(); reader.close()
+      shutdown()
+    } else if (shuttingDown) {
+      return
     } else if (frame.type === 'user') {
       const user = userMessage.parse(frame.message)
       const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
@@ -194,14 +217,17 @@ reader.on('line', line => {
       const steering = frame.steer === true ? { priority: 'next' as const, client_composed: true as const } : {}
       input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid, ...steering })
     } else if (frame.type === 'control_request') {
-      void control(frame).catch(error => {
+      const active = control(frame).catch(error => {
         send({ type: 'control_response', response: { subtype: 'error', request_id: frame.request_id,
+          ...(error instanceof ModelSelectionRefused ? { errorKind: 'model_selection' } : {}),
           error: error instanceof Error ? error.message : String(error) } })
       })
+      controls.add(active)
+      void active.then(() => controls.delete(active))
     } else throw new Error(`Unsupported SDK frame: ${frame.type}`)
   } catch (error) { fatal(error) }
 })
 reader.on('error', fatal)
-reader.on('close', close)
+reader.on('close', shutdown)
 process.on('SIGTERM', () => { close(); finish() })
 process.on('SIGINT', () => { close(); finish() })

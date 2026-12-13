@@ -469,6 +469,8 @@ impl TestCa {
             .unwrap()
             .signed_by(&key, &issuer)
             .unwrap();
+        // Match the broker client's TLS provider without AWS-LC in core-only builds.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let server = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -1357,8 +1359,7 @@ fn engine_view(flags: &crate::flags::Flags) -> Value {
             .collect();
         out.push(json!({
             "grep": caps.grep, "mcp": caps.mcp, "agents": caps.agents, "workers": caps.workers,
-            // Matrix guidance is an intentional addition independent of the
-            // secrets flag; compare the remaining historical contract.
+            // The fixture includes the orchestration guidance verbatim.
             "instructions": historical(&caps.instructions())
                 .replace(crate::engine::MCP_INSTRUCTIONS, MCP_HISTORICAL),
             "toolDescription": caps.tool_description().replace(MCP_HELPERS, MCP_HISTORICAL_HELPERS),

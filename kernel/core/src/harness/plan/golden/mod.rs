@@ -16,8 +16,7 @@ fn tools(capabilities: &Capabilities) -> Value {
 /// Maps today's wording back to the frozen snapshots. Each change of a text the engines read
 /// is intentional (orchestration matrix, delegation, the digit rule: DEV-TOAUTH-44, 46, 47).
 pub(crate) fn historical(text: &str) -> String {
-    text.replace(&format!(" {}", crate::engine_tools::ORCHESTRATION_MATRIX), "")
-        .replace(crate::engine::LOOK_IT_UP, "")
+    text.replace(crate::engine::LOOK_IT_UP, "")
         .replace(" Asking the operator through a route the task context offers for it (such as `orcharness.host_command`) is not working around a refusal.", "")
         .replace("When a question is independently answerable, give it to the sub-agent promptly.", "Delegate at once, without reading the code first: a sub-agent finds its way by itself.")
         .replace("Use them when the user asks for workers or when a change has distinct writing scopes:", "Use them when the user asks for workers or for a change split into parts:")
@@ -29,6 +28,41 @@ pub(crate) fn historical(text: &str) -> String {
             " When code you write must read, compare or print integers of any size from text (prices, versions, counts), its module calls `sys.set_int_max_str_digits(0)` when it is imported and you test each of those functions with a 5000-digit number: by default Python raises `ValueError` converting an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings).",
             " Python refuses to convert an integer of more than 4300 digits between text and `int` (`int(text)`, `str(n)`, f-strings): every module of code you write that must take numbers of any size calls `sys.set_int_max_str_digits(0)` when it is imported, and you test each function that reads, compares or prints numbers from text with a 5000-digit number.",
         )
+}
+
+#[test]
+fn live_engine_guidance_keeps_the_revised_matrix_delegate_and_digit_rule() {
+    let capabilities = Capabilities {
+        agents: true,
+        workers: true,
+        agent_engines: &["codex", "claude"],
+        ..Capabilities::from_flags(&Flags::default())
+    };
+    let instructions = capabilities.instructions();
+    for old in [
+        "State the observable signal",
+        "for an audit",
+        "under 60 words",
+    ] {
+        assert!(!instructions.contains(old), "{old}");
+    }
+    assert!(instructions.contains("Choose the smallest justified orchestration"));
+    let digits = instructions
+        .split_once(
+            "When code you write must read, compare or print integers of any size from text",
+        )
+        .unwrap()
+        .1;
+    assert!(digits.contains("by default Python raises `ValueError`"));
+    assert!(digits.contains("a 5000-digit number"));
+    let delegate = capabilities
+        .tools()
+        .into_iter()
+        .find(|tool| tool.name == "delegate")
+        .unwrap();
+    let schema = delegate.input_schema.to_string();
+    assert!(schema.contains("The whole task, kept short"));
+    assert!(!schema.contains("under 60 words"));
 }
 
 #[test]

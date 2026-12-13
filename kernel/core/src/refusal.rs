@@ -12,23 +12,31 @@
 //!   Never retried and never relayed to a billed account without explicit consent.
 use serde_json::{json, Value};
 
+/// Provider or local-budget condition that prevented model execution.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refusal {
+    /// The provider reports exhausted quota for a usage window.
     Quota {
         /// The provider's name of the window (`seven_day`, `five_hour`, `codex-secondary`…).
         limit: Option<String>,
         /// When it reopens, if the provider said so.
         resets_at_ms: Option<i64>,
     },
+    /// The provider is throttling requests for a shorter interval.
     RateLimited {
+        /// Reported delay before retrying, in milliseconds.
         retry_after_ms: Option<i64>,
     },
+    /// The provider was unable to serve a request due to overload.
     Overloaded,
+    /// The provider could not be reached or the connection closed.
     Connection,
+    /// The account or task spending cap prevented the request.
     SpendCap,
 }
 
 impl Refusal {
+    /// Stable refusal kind written in the journal and protocol.
     pub fn kind(&self) -> &'static str {
         match self {
             Refusal::Quota { .. } => "quota",
@@ -47,6 +55,7 @@ impl Refusal {
         )
     }
 
+    /// Serializes the refusal kind and its available quota or retry metadata.
     pub fn payload(&self) -> Value {
         let mut payload = json!({ "kind": self.kind() });
         match self {
@@ -125,6 +134,10 @@ pub fn classify_text(detail: &str) -> Option<Refusal> {
     if has("connection error")
         || has("econnreset")
         || has("etimedout")
+        || has("timed out")
+        || has("timeout")
+        || has("enotfound")
+        || has("eai_again")
         || has("econnrefused")
         || has("fetch failed")
         || has("socket hang up")

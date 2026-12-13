@@ -2,6 +2,8 @@
 //! context, the redacted JSONL journal and the run's totals. A backend talks
 //! to the model and calls `Harness::bash` for each tool call.
 
+mod code_mode;
+
 use crate::sandbox::{self, Sandbox};
 use crate::{bash, context, meter::Meter, proxy};
 use serde_json::{Value, json};
@@ -63,6 +65,8 @@ pub struct Config {
     pub cache_history: bool,
     pub editable_context: bool,
     pub keep_outputs: bool,
+    /// Select from each command's masked capture before the model display cut.
+    pub code_mode: bool,
     /// PRD 07: a command still running after `async_after` goes on in the background (off: killed at the delay).
     pub background: bool,
     /// PRD 07: the second tool, `view_media`, is offered to the model.
@@ -130,7 +134,6 @@ impl Redactor {
         }
     }
 
-    #[cfg(feature = "api")]
     pub fn clean_payload(&self, value: &mut Value) {
         match value {
             Value::Array(values) => values.iter_mut().for_each(|v| self.clean_payload(v)),
@@ -179,6 +182,9 @@ impl Journal {
 const OUTPUT_QUOTA: usize = 64 * 1024 * 1024;
 
 pub fn tool_description(cfg: &Config) -> String {
+    if cfg.code_mode {
+        return code_mode::description(cfg);
+    }
     let after = if cfg.background {
         "A command still running after `async_after` seconds goes on in the background: \
          you get its pid and log file."
@@ -196,6 +202,9 @@ pub fn tool_description(cfg: &Config) -> String {
 }
 
 pub fn input_schema(cfg: &Config) -> Value {
+    if cfg.code_mode {
+        return code_mode::schema();
+    }
     json!({
         "type": "object",
         "properties": {
@@ -321,6 +330,19 @@ impl Harness<'_> {
         input: &Value,
         refuse: Option<&str>,
     ) -> Result<Option<(String, bool)>, String> {
+        if self.cfg.code_mode && refuse.is_none() {
+            return code_mode::execute(self, input);
+        }
+        Ok(self
+            .command(input, refuse)?
+            .map(|reply| (reply.output, reply.failed)))
+    }
+
+    fn command(
+        &mut self,
+        input: &Value,
+        refuse: Option<&str>,
+    ) -> Result<Option<code_mode::CommandReply>, String> {
         let cfg = self.cfg;
         if cfg
             .max_tool_calls
@@ -348,6 +370,7 @@ impl Harness<'_> {
                 ran
             }
         };
+        let captured_size = output.len();
         if let Some(text) = retained {
             if self.saved_bytes + text.len() <= OUTPUT_QUOTA {
                 // A failed write can still have left a partial file.
@@ -374,7 +397,13 @@ impl Harness<'_> {
                 }
             } else {
                 output.push_str("\n[session output quota reached]");
+                if cfg.code_mode {
+                    record["retained_output_error"] = json!("session output quota reached");
+                }
             }
+        }
+        if cfg.code_mode {
+            output.truncate(captured_size);
         }
         self.totals.tool_errors += is_error as u32;
         record["description"] = input["description"].clone();
@@ -385,8 +414,9 @@ impl Harness<'_> {
             record["call"] = json!(self.totals.tool_calls);
             record["preview"] = json!(output.chars().take(1024).collect::<String>());
         }
+        let reply = code_mode::CommandReply::new(output, is_error, &record, cfg.code_mode);
         self.write(record)?;
-        Ok(Some((output, is_error)))
+        Ok(Some(reply))
     }
 }
 
@@ -438,13 +468,22 @@ fn run_tool(
             if out.dropped > 0 {
                 clean.push_str(&redactor.apply(tail));
             }
-            let mut text = bash::truncate(&clean, out.dropped, cfg.max_output_bytes);
+            // A program selects from the masked capture, before the model display cut.
+            // Exit information never comes from parsing that text.
+            let mut text = if cfg.code_mode {
+                String::new()
+            } else {
+                bash::truncate(&clean, out.dropped, cfg.max_output_bytes)
+            };
+            if out.dropped > 0 {
+                clean.insert_str(gap, &bash::omission(out.dropped));
+            }
             let incomplete = "\n[capture ended before the output stream closed]";
-            if !out.complete {
+            if !out.complete && !cfg.code_mode {
                 text.push_str(incomplete);
             }
             // Said after the cut, so never lost; how to get more time when there is any.
-            if out.timed_out {
+            if out.timed_out && !cfg.code_mode {
                 text.push_str(&format!("\n[timed out after {secs}s"));
                 if secs < cfg.max_timeout {
                     let max = cfg.max_timeout;
@@ -454,7 +493,6 @@ fn run_tool(
                 }
                 text.push(']');
             }
-            let code = out.exit_code.map_or("none".into(), |c| c.to_string());
             let mut record = json!({
                 "command": command,
                 "exit_code": out.exit_code,
@@ -467,29 +505,37 @@ fn run_tool(
                 "async_after_asked": asked,
             });
             if let Some((pid, log)) = job {
-                text.push_str(&format!(
-                    "\n[still running after {secs}s, in the background: pid {pid}, log {log}. \
+                if cfg.code_mode {
+                    text = clean;
+                } else {
+                    text.push_str(&format!(
+                        "\n[still running after {secs}s, in the background: pid {pid}, log {log}. \
                      Read it with `tail {log}`, stop it with `kill -- -{pid}`]"
-                ));
+                    ));
+                }
                 (record["backgrounded"], record["pid"]) = (json!(true), json!(pid));
                 record["log"] = json!(log);
                 return (text, false, record, None);
             }
-            let retained = (retained || (cfg.keep_outputs && clean.len() > cfg.max_output_bytes))
-                .then(|| {
-                    if out.dropped > 0 {
-                        clean.insert_str(gap, &bash::omission(out.dropped));
-                    }
-                    if !out.complete {
-                        clean.push_str(incomplete);
-                    }
-                    clean
-                });
+            let keep = retained || (cfg.keep_outputs && clean.len() > cfg.max_output_bytes);
+            if cfg.code_mode {
+                text = if keep {
+                    clean.clone()
+                } else {
+                    std::mem::take(&mut clean)
+                };
+            } else {
+                let code = out.exit_code.map_or("none".into(), |c| c.to_string());
+                text.push_str(&format!("\n[exit code: {code}]"));
+            }
+            if keep && !out.complete {
+                clean.push_str(incomplete);
+            }
             (
-                format!("{text}\n[exit code: {code}]"),
+                text,
                 out.timed_out || out.exit_code != Some(0),
                 record,
-                retained,
+                keep.then_some(clean),
             )
         }
         Err(e) => (
@@ -704,6 +750,7 @@ pub mod tests {
             cache_history: false,
             editable_context: false,
             keep_outputs: false,
+            code_mode: false,
             background: true,
             view_media: true,
             trace: false,
@@ -722,6 +769,14 @@ pub mod tests {
             vec![],
         )
         .unwrap()
+    }
+
+    pub fn code_config() -> Config {
+        Config {
+            code_mode: true,
+            background: false,
+            ..cfg(false)
+        }
     }
 
     #[test]
@@ -745,6 +800,29 @@ pub mod tests {
 
     fn tool(cfg: &Config, input: Value) -> (String, bool, Value, Option<String>) {
         run_tool(cfg, &mut none_sandbox(), &input, &Redactor(vec![]), 1024)
+    }
+
+    #[test]
+    fn code_mode_sees_the_masked_middle_before_the_display_cut() {
+        let input = json!({"command": "printf '%0200d\\na.c:4:5: error: fixture-value\\n%0200d\\n' 0 0; exit 2", "description":"fixture"});
+        let mut cfg = cfg(false);
+        cfg.background = false;
+        let run = |cfg: &Config| {
+            run_tool(
+                cfg,
+                &mut none_sandbox(),
+                &input,
+                &Redactor::new(&["fixture-value"]),
+                1024,
+            )
+        };
+        let (ordinary, _, _, _) = run(&cfg);
+        assert!(ordinary.contains("bytes omitted") && !ordinary.contains("a.c:4"));
+        cfg.code_mode = true;
+        let (out, failed, record, kept) = run(&cfg);
+        assert!(failed && record["exit_code"] == 2 && kept.is_none());
+        assert!(out.contains("a.c:4:5: error: [REDACTED]"));
+        assert!(!out.contains("fixture-value") && !out.contains("[exit code:"));
     }
 
     #[test]

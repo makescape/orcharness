@@ -26,6 +26,19 @@ pub fn server_name(value: &str) -> Result<String, String> {
     }
 }
 
+/// A configured name or the ID returned by a listing.
+pub(crate) fn server_reference(value: &str) -> Result<String, String> {
+    if value.strip_prefix("mcp:").is_some_and(|digest| {
+        digest.len() == 40
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }) {
+        return Ok(value.to_owned());
+    }
+    server_name(value)
+}
+
 /// Where a user's server outside a task is declared, when a client picks it: one of the
 /// sources `harness_mcp_servers` lists for the user's own files.
 pub fn server_source(value: Option<String>) -> Result<Option<String>, String> {
@@ -56,12 +69,14 @@ pub fn folders(values: Vec<String>) -> Vec<PathBuf> {
 }
 
 impl HarnessHost {
+    /// Returns the display-safe MCP catalog and trust state for the requested folders.
     pub fn mcp_settings(&self, folders: &[PathBuf]) -> Result<McpSettings, String> {
         let harness = &self.ready_ref()?.harness;
         let folders: Vec<&Path> = folders.iter().map(PathBuf::as_path).collect();
         harness.mcp_settings(&folders).map_err(|e| e.to_string())
     }
 
+    /// Adds or replaces a server in the user-owned MCP configuration.
     pub fn add_mcp_server(&self, name: &str, config: &Value) -> Result<(), String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -69,11 +84,13 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Removes a user-declared server by its ID or configured name.
     pub fn remove_mcp_server(&self, name: &str) -> Result<(), String> {
         let harness = &self.ready_ref()?.harness;
         harness.remove_mcp_server(name).map_err(|e| e.to_string())
     }
 
+    /// Sets the persistent enabled state of a user-declared server.
     pub fn enable_mcp_server(&self, name: &str, enabled: bool) -> Result<(), String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -102,16 +119,21 @@ impl CredentialStore for McpVault {
     fn get(&self, reference: &str) -> Result<Option<String>, String> {
         Ok(self
             .0
-            .get(reference)?
+            .get_mcp_credential(reference)?
             .map(|value| value.expose().to_owned()))
     }
 
     fn put(&self, reference: &str, value: &str) -> Result<(), String> {
-        self.0.put(reference, &SecretValue::new(value.to_owned()))
+        self.0
+            .put_mcp_credential(reference, &SecretValue::new(value.to_owned()))
     }
 
     fn remove(&self, reference: &str) -> Result<bool, String> {
         self.0.remove(reference)
+    }
+
+    fn lock_file(&self, reference: &str) -> Result<Option<std::fs::File>, String> {
+        self.0.mcp_lock_file(reference).map(Some)
     }
 }
 
@@ -147,12 +169,14 @@ fn login(view: McpLoginView) -> McpLogin {
 }
 
 impl HarnessHost {
+    /// Returns the current MCP connection status for each server in a task.
     pub fn mcp_statuses(&self, task: &str) -> Result<Vec<McpServerStatus>, String> {
         let harness = &self.ready_ref()?.harness;
         let statuses = harness.mcp_statuses(task).map_err(|e| e.to_string())?;
         Ok(statuses
             .into_iter()
             .map(|s| McpServerStatus {
+                id: s.id,
                 name: s.name,
                 status: status(s.status),
             })
@@ -170,6 +194,7 @@ impl HarnessHost {
         ))
     }
 
+    /// Disables the server for this task and arranges to close its task connection.
     pub fn mcp_disconnect(&self, task: &str, name: &str) -> Result<McpStatus, String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -178,19 +203,31 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Starts an OAuth login using the selected server scope and returns its authorization details.
     pub fn mcp_login(
         &self,
         name: &str,
         task: Option<&str>,
         source: Option<&str>,
     ) -> Result<McpLogin, String> {
+        self.mcp_login_for_connection(name, task, source, None)
+    }
+
+    pub(crate) fn mcp_login_for_connection(
+        &self,
+        name: &str,
+        task: Option<&str>,
+        source: Option<&str>,
+        disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
-            .mcp_login(name, task, source)
+            .mcp_login_for_connection(name, task, source, disconnected)
             .map(login)
             .map_err(|e| e.to_string())
     }
 
+    /// Reads the current state of a previously started login attempt.
     pub fn mcp_login_status(&self, id: u64) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -199,6 +236,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Submits a pasted return URL to the login's callback validation.
     pub fn mcp_login_paste(&self, id: u64, url: &str) -> Result<McpLogin, String> {
         if url.len() > MAX_CONFIG || url.contains('\0') {
             return Err("invalid return address".into());
@@ -210,6 +248,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Requests cancellation and returns the latest login state.
     pub fn mcp_login_cancel(&self, id: u64) -> Result<McpLogin, String> {
         let harness = &self.ready_ref()?.harness;
         harness
@@ -218,6 +257,7 @@ impl HarnessHost {
             .map_err(|e| e.to_string())
     }
 
+    /// Removes the stored OAuth credential for the selected server scope.
     pub fn mcp_logout(
         &self,
         name: &str,
@@ -229,5 +269,43 @@ impl HarnessHost {
             .mcp_logout(name, task, source)
             .map(|removed| McpLogout { removed })
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_vaults_share_the_same_mcp_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = McpVault(Vault::file(dir.path()));
+        let b = McpVault(Vault::file(dir.path()));
+        let first = a.lock_file("mcp-oauth-test-lock").unwrap().unwrap();
+        let second = b.lock_file("mcp-oauth-test-lock").unwrap().unwrap();
+        first.try_lock().unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        first.unlock().unwrap();
+        second.try_lock().unwrap();
+    }
+
+    #[test]
+    fn large_mcp_credentials_round_trip_with_environment_limit_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::file(dir.path());
+        let credentials = McpVault(vault.clone());
+        let reference = "mcp-oauth-large-test";
+        let value = "x".repeat(20 * 1024);
+        credentials.put(reference, &value).unwrap();
+        assert!(credentials
+            .get(reference)
+            .unwrap()
+            .is_some_and(|got| got == value));
+        let oversized = SecretValue::new(value);
+        let error = vault.put("provider-env-example", &oversized).unwrap_err();
+        assert!(error.contains("8 KiB"));
     }
 }

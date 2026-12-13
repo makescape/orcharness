@@ -81,8 +81,8 @@ The elapsed-time note is not a flag. Each experiment below defaults to off. Enab
 - `runtime.meter` replaces that line with a fuller note: the latest measured context and cache reads, cumulative
   task usage and estimated cost, and the elapsed turn time (still said once). Missing figures are `unknown`.
   Both notes (`Meter`, `harness/turn/meter.rs`) follow one rule: a response ID or distinct usage counter gates the
-  note to one result per recognized model reply. When the adapter cannot identify replies (the direct API engines
-  report their replies only with `runtime.meter` on), the note accompanies each completed result. The note lives in
+  note to one result per recognized model reply. Direct API engines identify replies even when `runtime.meter` is off.
+  When an adapter supplies neither identifier, the note accompanies each completed result. The note lives in
   `turnLimit` and is removed from reconstructed history. Sub-agents (`delegate`) run their own loop without
   `turnLimit` and get neither note; workers are tasks and get it like any turn.
 - `runtime.trace` journals a sanitized `runtime.tool_result_handoff` for results passed to a kernel engine adapter
@@ -211,6 +211,12 @@ id and sender only; Python data saved with `rlm.state_save`): in its recap, or w
 that replace it. Its kernel is new, but the variables the last turn left in it come back when it starts, and the first
 cell's result says which and which did not (`kernel-python.md`, "Variables kept across a restart").
 
+A keyed message stays in the durable queue through turn preparation, including model and mode negotiation. The
+harness commits `turn.admission_dispatched` immediately before sending it. A crash before this marker leaves
+the request and its staged inputs available for recovery, and omits the unsent attempt from engine history. A crash
+after the marker leaves delivery uncertain, so the queue does not send the message again. A preparation failure that
+the host reports to the user consumes the admission explicitly.
+
 A turn that names a model journals it (`task.model_selected`, with its engine, effort and fast tier) once the engine
 accepts it. In a session reopened on the same engine, the last one journaled is the model of every turn that names none,
 messages recovered from the durable queue included, so workers that inherit it get it too; a turn that names its own
@@ -221,7 +227,19 @@ the session go back to the defaults for model and effort, even after the engine 
 no choice. Refused when it is set, the journaled choice lets the turn run on the defaults, and a named one fails its
 turn. Refused when the turn starts (`Engine::model_refused`, an ACP agent's model option), it fails that turn, which
 says to choose another model; the next message without a model runs on the defaults. An ACP session already open keeps
-the last model it was set to, since ACP cannot unset one. Another engine starts on its defaults.
+the default its agent reported at session creation and restores it explicitly. An ACP reply delayed beyond the model
+request timeout is settled before another prompt is sent, and is not a refusal. A named ACP choice becomes durable
+only after the agent accepted the prompt, with the active model the agent confirmed. Unsupported effort and tier
+fields stay empty. Another engine starts on its defaults.
+
+A cold Claude Agent SDK session can refuse the requested effort or fast mode during initialization. In that case the
+bridge reports a model selection refusal before the first prompt. Claude choices become durable after the prompt
+is accepted, using the foreground model the session reports and any effort or tier that its initialization frame
+confirms for that model.
+
+Codex reads the active thread's model and effort once the app-server acknowledges that the turn started. This records
+the app-server configuration alongside the service tier accepted with the request. An API provider's selection is
+confirmed by the model reported in its response stream.
 
 A task's Claude Code keeps its sessions by default since 01/12/2026 (parity gap 2), on both transports: the host sets
 `ClaudeConfig::persist_session` for a task's engine (`engines.rs`, `Connection::sessions`), so no
@@ -788,3 +806,16 @@ equivalent API cost than native. With review on every turn, the cost exceeds nat
 success rate. Review is therefore not a general cost optimization; `runtime.context` and `runtime.verify` remain
 experimental, with no change to their defaults or app preferences (`claude.sdk` alone became the default on 12/11/2026). Without review, do not present the produced result as `verified`. The benchmark validates
 shared acceptance, not universally higher quality or an OAuth quota gain.
+
+### Journal records for Python cells
+
+An engine's `run_code` source is recorded in `tool.requested.input.code`. Its
+`kernel.exec` and `permission.card` records carry the same `toolId` and the
+`requestSeq` of that request. Older journals carry the code inline. Synthetic
+cells without a matching source in `tool.requested` keep their execution source
+in `kernel.exec.code`. Live approval cards still display the sanitized preview.
+Approval of a Python cell grants no authority to a background command it
+constructs. An `rlm.job_start` call is evaluated separately and any required
+approval applies to that command alone. The older Ask mode prompted for each
+uncovered job. Auto allows confined jobs unless a rule explicitly refuses
+them. A refusal of the job still applies when the cell itself is allowed.

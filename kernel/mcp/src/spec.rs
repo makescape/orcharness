@@ -8,11 +8,15 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Transport used to exchange MCP protocol messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TransportKind {
+    /// Legacy HTTP event stream with a separate endpoint for requests.
     Sse,
+    /// HTTP transport sending protocol requests over POST and accepting streamed replies.
     StreamableHttp,
+    /// Local child process exchanging one JSON-RPC message per line.
     Stdio,
 }
 
@@ -24,7 +28,9 @@ pub enum TransportKind {
 /// is what the journal and the window read.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerSpec {
+    /// Configured server name used for tool qualification and lookup.
     pub name: String,
+    /// Transport selected by the declaration.
     pub transport: TransportKind,
     /// SSE and streamable HTTP.
     pub url: Option<String>,
@@ -61,8 +67,11 @@ pub struct ServerSpec {
 /// Bounds a server sets for itself, each phase on its own (OpenCode's `timeout`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PhaseTimeouts {
+    /// Optional override for connecting and negotiating the protocol.
     pub startup: Option<Duration>,
+    /// Optional override for each tool catalog page.
     pub catalog: Option<Duration>,
+    /// Optional override for each tool invocation.
     pub execution: Option<Duration>,
 }
 
@@ -76,6 +85,7 @@ impl PhaseTimeouts {
         }
     }
 
+    /// Whether the declaration inherits all timeout phases from the hub.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -84,15 +94,19 @@ impl PhaseTimeouts {
 /// OpenCode's MCP protocol negotiation (`packages/schema/src/mcp.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Protocol {
+    /// Use the legacy initialize handshake without probing for the newer revision.
     #[serde(rename = "legacy")]
     Legacy,
+    /// Probe for the stateless revision first and fall back to the legacy handshake.
     #[serde(rename = "auto")]
     Auto,
+    /// Require the stateless 2026-07-28 revision.
     #[serde(rename = "2026-07-28")]
     Revision20260728,
 }
 
 impl Protocol {
+    /// Parses one of the protocol spellings accepted in server declarations.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "legacy" => Some(Self::Legacy),
@@ -106,18 +120,26 @@ impl Protocol {
 /// OpenCode's `oauth` of a remote server: `false` turns its detection off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OAuth {
+    /// Disable OAuth discovery and credential handling for this server.
     Off,
+    /// Per-server OAuth configuration, with unspecified values discovered when possible.
     Client(OAuthClient),
 }
 
 /// `client_secret` is a secret: it joins [`ServerSpec::secrets`] and is never shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OAuthClient {
+    /// Explicit client ID to use instead of dynamic registration.
     pub client_id: Option<String>,
+    /// Optional confidential client's secret, kept out of views and logs.
     pub client_secret: Option<String>,
+    /// Space-separated scopes requested at authorization.
     pub scope: Option<String>,
+    /// Port to use for the loopback callback listener, if declared.
     pub callback_port: Option<u16>,
+    /// Explicit redirect URI registered for the client.
     pub redirect_uri: Option<String>,
+    /// Authorization-server metadata endpoint overriding discovery.
     pub auth_server_metadata_url: Option<String>,
 }
 
@@ -177,6 +199,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl ServerSpec {
+    /// Parses and validates the server name, transport and target from `--mcp`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let (name, rest) = text
             .split_once('=')

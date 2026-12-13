@@ -147,6 +147,42 @@ fn window(data: &Path) -> (Connection, Receiver<Value>) {
     (connection, updates)
 }
 
+#[test]
+fn two_resets_on_one_connection_receive_a_report_and_an_explicit_refusal() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let mut daemon = spawn(&data, &dir.path().join("codex"));
+    let mut socket = UnixStream::connect(local::socket(&data)).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let reset = |id| json!({"method":"harness_factory_reset","id":id,"params":{"dataDir":data}});
+    socket
+        .write_all(format!("{}\n{}\n", reset(1), reset(2)).as_bytes())
+        .unwrap();
+    let replies = BufReader::new(socket)
+        .lines()
+        .take(2)
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    let reply = |id| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert!(reply(1)["result"]["phasesDone"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("purge")));
+    assert!(
+        reply(2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("already running"),
+        "{replies:?}"
+    );
+    until("daemon did not exit after reset", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
@@ -1064,9 +1100,6 @@ fn harness_start_turns_off_the_mcp_servers_it_names() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_daemon_the_test_starts_watches_the_test_process() {
-    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let data = offline_data(dir.path());
     let daemon = spawn(&data, &dir.path().join("codex"));
@@ -1082,9 +1115,6 @@ fn a_daemon_the_test_starts_watches_the_test_process() {
 /// names, its socket and data folder still there: a killed test leaves none behind.
 #[test]
 fn a_daemon_ends_with_the_process_it_watches() {
-    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
-        return;
-    }
     let dir = tempfile::tempdir().unwrap();
     let data = offline_data(dir.path());
     let mut watched = Command::new("sleep").arg("60").spawn().unwrap();
@@ -1097,4 +1127,31 @@ fn a_daemon_ends_with_the_process_it_watches() {
         std::os::unix::net::UnixStream::connect(local::socket(&data)).is_err()
     });
     assert!(data.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_stops_while_the_watched_process_is_still_a_zombie() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let mut watched = Command::new("sleep").arg("60").spawn().unwrap();
+    let stream = local::reach(&bounded(&data, watched.id()), &data).unwrap();
+    let window = Connection::open(stream, |_| {}, || {}).unwrap();
+    assert!(window.call("server_version", Value::Null).is_ok());
+    watched.kill().unwrap();
+    let deadline = Instant::now() + WAIT;
+    let stopped = loop {
+        if std::os::unix::net::UnixStream::connect(local::socket(&data)).is_err() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    watched.wait().unwrap();
+    assert!(
+        stopped,
+        "daemon waited for the parent to reap the watched process"
+    );
 }

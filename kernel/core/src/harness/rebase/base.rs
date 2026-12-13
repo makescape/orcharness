@@ -18,11 +18,14 @@ pub struct Conflicted {
     /// The project's commit and the task's folder that were merged: their
     /// markers (`<<<<<<< <ours>`, `>>>>>>> <theirs>`) are this rebase's.
     pub ours: String,
+    /// Task-side label used in the conflict markers.
     pub theirs: String,
+    /// Repository-relative paths with unresolved conflicts.
     pub paths: Vec<String>,
 }
 
 impl Conflicted {
+    /// Returns the opening and closing conflict markers that identify this merge.
     pub fn markers(&self) -> Vec<String> {
         vec![
             format!("<<<<<<< {}", self.ours),
@@ -55,14 +58,17 @@ impl Conflicted {
 /// a conflicted rebase not resolved yet.
 #[derive(Debug, Clone, Default)]
 pub struct Bases {
+    /// Base commit currently associated with the task's checkpoint chain.
     pub current: Option<String>,
     of: HashMap<String, String>,
     /// For a restore: the conflicted state that went with each checkpoint.
     conflict_of: HashMap<String, Option<Conflicted>>,
+    /// Outstanding conflicted rebase, if its changes have not been resolved.
     pub conflict: Option<Conflicted>,
 }
 
 impl Bases {
+    /// Reconstructs the current base and conflict history from task journal events.
     pub fn read(events: &[Event]) -> Self {
         let mut bases = Self::default();
         for event in events {

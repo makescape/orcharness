@@ -55,7 +55,7 @@ Events (task-scoped, `turn` set when the event belongs to one):
 | Event | Payload |
 |---|---|
 | `goal.created` | `id`, full `objective`, `checks` (commands, ≤ 8), `limits` (`continuations`, `seconds`, `tokens?`) |
-| `goal.continued` | `id`, `n`, `reason` (`turn_ended`, `checks_failed`, `jobs_finished`, `resumed`, `quota_reset`) |
+| `goal.continued` | `id`, `n`, `reason` (`turn_ended`, `checks_failed`, `jobs_finished`, `resumed`) |
 | `goal.claimed` | `id`, `summary` (model's text, ≤ 2000 chars) |
 | `goal.checked` | `id`, `results` (`command`, `exitCode`, `durationMs`, output tail ≤ 6000 chars), `tree` (worktree digest) |
 | `goal.judged` | `id`, `turn`, `outcome` (`progress`, `idle`, `empty`, `waiting`, `human`, `claimed`, `failed`, `wrap_up`) |
@@ -107,8 +107,8 @@ Order of the rules:
    read, a trust or rule that does not load) → `paused` at once with "the turn could not start: …", by
    `Harness::goal_turn_unstarted`, which the CLI and the host's session thread call after the failed attempt;
    otherwise the next decision would ask for the same turn again.
-   A quota refusal with a reset time → `Wait(reset + 30 s)`, recorded as `goal.status` `active` with `parkedUntil`;
-   the host timer resumes it. Without a reset time → `paused`.
+   A quota refusal pauses the goal, even when the engine reports a reset time. Resume it
+   manually when the provider is available again.
 9. Otherwise → `Continue(GOAL_CONTINUE)`.
 
 `runtime.verify` runs on the claimed turn when on, before the checks.

@@ -73,7 +73,7 @@ impl ClaudeEngine {
         check_tools(init, |name| {
             is_ours(&self.config.capabilities, name)
                 || self.question_tool(name)
-                || (self.sdk_kernel_plan() && name == PROPOSE_PLAN_ID)
+                || (self.config.sdk_bridge.is_some() && name == PROPOSE_PLAN_ID)
         })
     }
 
@@ -83,10 +83,24 @@ impl ClaudeEngine {
         let kernel_plan = self.sdk_kernel_plan();
         let question_tool = self.question_tool(request["tool_name"].as_str().unwrap_or_default());
         let process = self.process.as_mut().expect("handled while running");
+        let busy = "Another request is still waiting for a response.";
         match request["subtype"].as_str() {
+            Some("can_use_tool") if self.pending_call.is_some() => {
+                process.respond(&id, json!({
+                    "behavior": "deny", "message": busy, "toolUseID": request["tool_use_id"],
+                })).map_err(err)?;
+            }
             Some("mcp_message") if request["message"]["method"] == "tools/call" => {
                 let call = &request["message"];
                 let rpc_id = call.get("id").cloned().unwrap_or(json!(0));
+                if self.pending_call.is_some() {
+                    let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
+                        "content": [{ "type": "text", "text": busy }], "isError": true,
+                    } });
+                    return process
+                        .respond(&id, json!({ "mcp_response": reply }))
+                        .map_err(err);
+                }
                 let name = call["params"]["name"]
                     .as_str()
                     .unwrap_or_default()
@@ -94,8 +108,13 @@ impl ClaudeEngine {
                 let offered =
                     self.config.capabilities.offers(&name) || (kernel_plan && name == PROPOSE_PLAN);
                 if request["server_name"] != MCP_SERVER || !offered {
+                    let reason = if name == PROPOSE_PLAN && !kernel_plan {
+                        "propose_plan is only available in Plan mode.".to_owned()
+                    } else {
+                        format!("Unknown tool {name}: only {TOOL_NAME} exists.")
+                    };
                     let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {
-                        "content": [{ "type": "text", "text": format!("Unknown tool {name}: only {TOOL_NAME} exists.") }],
+                        "content": [{ "type": "text", "text": reason }],
                         "isError": true,
                     } });
                     process

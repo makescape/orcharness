@@ -17,3 +17,14 @@ is checkpointed and emptied; a reader of another connection can keep old pages i
 Run `orcharness-kernel task delete <task>` to permanently remove a CLI task. Use the same `--data`
 directory as `orcharness-kernel run` if it was overridden. The command reports what was removed and
 returns an error for an unknown task or when the journal still has an unfinished turn for it.
+Task mutation commands reserve the data folder before opening the harness. For a data
+folder already open in a daemon, use its RPC to perform the operation.
+An interrupted assembly from the retired automatic plans feature holds the task against
+further work. Explicit deletion can still remove that task. An interrupted apply to the
+project still requires reconciliation before deletion.
+
+## Release a linked worktree
+
+For a closed task on a Git repository, `harness_worktree_release_preview` accepts its `taskId` and returns `ready` with the checkpoint, `retained` with a reason, or `released` with the checkpoint. `harness_worktree_release` repeats the eligibility checks before removing just that worktree and its Git registration. It preserves the journal and the checkpoint ref. Reopening the session checks out the saved checkpoint in the same slot.
+
+Release is an explicit action. Open sessions, unresolved turns or file operations, unapplied checkpoint changes, Git locks, and worktrees with local or ignored files are retained. The daemon keeps worktrees at startup and when a session merely closes.

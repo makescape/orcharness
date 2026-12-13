@@ -140,6 +140,57 @@ pub struct SteerTurn {
     pub text: String,
 }
 
+/// An isolated question about the current snapshot of one session.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SideQuestionCall {
+    /// The session whose journal supplies the context.
+    pub task_id: String,
+    /// The operator's question, kept outside the session's transcript.
+    pub question: String,
+}
+
+/// The isolated answer sent only to the requesting client.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SideQuestionAnswer {
+    /// Plain text from the isolated model request.
+    pub answer: String,
+}
+
+/// The operator's choice for a completed plan proposal.
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ProposedPlanDecision {
+    /// Start a turn to implement the exact proposal in explicitly chosen Auto mode.
+    Approve,
+    /// Start another Plan-mode turn using the operator's remarks.
+    KeepPlanning,
+}
+
+/// `harness_plan_decide`: act on the session's current `plan.proposed` event.
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedPlanDecisionCall {
+    /// The session that proposed the plan.
+    pub task_id: String,
+    /// Opaque identifier from the proposal.
+    pub plan_id: String,
+    /// What the operator chose.
+    pub decision: ProposedPlanDecision,
+    /// Required as `auto` for approval, absent when remaining in Plan mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable, type = "\"auto\" | null"))]
+    pub mode: Option<String>,
+    /// Optional feedback when remaining in Plan mode, up to 4096 bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub note: Option<String>,
+}
+
 /// What became of a steering message.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -262,6 +313,8 @@ pub struct InterruptAgentResult {
 pub struct AgentCapabilities {
     /// The version of Codex's checklist events this host speaks.
     pub codex_checklist_protocol: u32,
+    /// The version of journal events identifying the model that answered a turn.
+    pub model_ran_protocol: u32,
     /// The version of `harness_interrupt_agent` this host speaks.
     pub agent_interrupt_protocol: u32,
 }
@@ -441,6 +494,100 @@ pub struct ImageInput {
     pub content: String,
 }
 
+/// Optional session controls for `harness_start` and `harness_resume`. Kernel
+/// preparation takes the same field. Omission selects the ordinary tool surface.
+/// An open session keeps its selection across sends, until the next resume.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CodeModeFields {
+    /// Ask for programmatic output selection. Check `codeModeProtocol` first.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub code_mode: Option<bool>,
+}
+
+/// Session-level Code Mode support in `harness_status`. Absent on older hosts.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CodeModeCapabilities {
+    /// Version 1 accepts an explicit opt-in independently of permission mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub code_mode_protocol: Option<u32>,
+}
+
+#[test]
+fn code_mode_has_an_unchanged_default_and_validates_the_opt_in() {
+    use serde_json::{from_value, json, to_value};
+    assert_eq!(
+        to_value(CodeModeCapabilities::default()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        to_value(CodeModeCapabilities {
+            code_mode_protocol: Some(1)
+        })
+        .unwrap(),
+        json!({"codeModeProtocol":1})
+    );
+    assert_eq!(
+        from_value::<CodeModeFields>(json!({})).unwrap().code_mode,
+        None
+    );
+    assert!(from_value::<CodeModeFields>(json!({"codeMode": "true"})).is_err());
+    let prepared = from_value::<Prepare>(json!({
+        "taskId":"desk-fixture", "repo":"/repo", "engine":"codex",
+        "placement":"folder", "permissionMode":"plan", "codeMode":true
+    }))
+    .unwrap();
+    assert_eq!(prepared.options.code_mode, Some(true));
+    assert_eq!(prepared.permission_mode, "plan");
+}
+
+/// Optional limits on a single admitted message, including model continuations.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLimitFields {
+    /// Stop at this many tool calls, or the host's lower ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub max_steps: Option<u32>,
+    /// Stop after a usage report reaches this API-equivalent dollar cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub max_cost_usd: Option<f64>,
+}
+
+impl TurnLimitFields {
+    /// Check both newly submitted limits and limits recovered from a pending request.
+    pub fn checked(self) -> Result<Self, String> {
+        if self.max_steps == Some(0) {
+            return Err("maxSteps must be a positive integer".into());
+        }
+        if self
+            .max_cost_usd
+            .is_some_and(|cost| !cost.is_finite() || cost <= 0.0)
+        {
+            return Err("maxCostUsd must be a positive finite amount".into());
+        }
+        Ok(self)
+    }
+}
+
+/// Per-message limits advertised by `harness_status`.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct TurnLimitCapabilities {
+    /// Version 1 accepts maxSteps and maxCostUsd at start, send and resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub turn_limits_protocol: Option<u32>,
+}
+
 /// Optional caller-defined final reply for `harness_start`, `harness_send` and `harness_resume`.
 #[derive(Debug, Default, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -473,6 +620,28 @@ pub struct Idempotency {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub idempotency_key: Option<String>,
+}
+
+/// Additional directories requested only on a fresh `harness_start`.
+#[derive(Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StartDirectories {
+    /// Absolute directories, validated and pinned by the host.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub extra_directories: Option<Vec<String>>,
+}
+
+/// Session directory support in `harness_status`.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryCapabilities {
+    /// Version 1 accepts grants at start and restores them on resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub extra_directories_protocol: Option<u32>,
 }
 
 /// Optional retention for a fresh `harness_start`.
@@ -530,6 +699,10 @@ pub struct SendEngine {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct Prepare {
+    /// Use the same selection as the eventual `harness_start`.
+    #[serde(flatten)]
+    #[cfg_attr(test, ts(flatten))]
+    pub options: CodeModeFields,
     /// The task to prepare, as `harness_start` will name it.
     pub task_id: String,
     /// The repository or folder.
@@ -580,6 +753,17 @@ pub struct Prepare {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub fast: Option<String>,
+    /// Optional per-model limits, also accepted by start, resume and send.
+    /// Only send controls offered by this engine in `harness_models`.
+    #[serde(default)]
+    #[cfg_attr(
+        test,
+        ts(
+            optional,
+            type = "{ window?: number | null, autoCompact?: 'auto' | 'off' | { percent: number } | { tokens: number } }"
+        )
+    )]
+    pub model_context: Option<serde_json::Value>,
 }
 
 /// Per-session coordinator wake permission, off until explicitly enabled.
@@ -814,6 +998,10 @@ pub struct SubscribedTask {
     /// The task as listed.
     #[serde(flatten)]
     pub task: TaskView,
+    /// Code Mode selected for this opening. Omitted on ordinary sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub code_mode: Option<bool>,
     /// Its title, when it has one.
     pub title: Option<String>,
     /// `true` when archived.

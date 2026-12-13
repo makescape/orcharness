@@ -55,8 +55,11 @@ pub struct Spec<'a> {
 /// A program seen on the machine, and what the manifest in use says of its version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
+    /// Path or executable resolved for this installed candidate.
     pub path: PathBuf,
+    /// Version reported by the candidate, if it could be read.
     pub version: Option<String>,
+    /// Compatibility status assigned to the installed candidate.
     pub status: Status,
     /// Said to the user, in French, when it is not `supported`.
     pub message: Option<String>,
@@ -76,6 +79,7 @@ pub struct ProgramChoice {
     /// What starts. When `missing`: the first program seen, else the bare command, for
     /// the engine to say why it does not run.
     pub program: PathBuf,
+    /// Version of the selected program, if its version could be read.
     pub version: Option<String>,
     /// What the manifest in use says of the version chosen; `None` when `missing`.
     pub status: Option<Status>,

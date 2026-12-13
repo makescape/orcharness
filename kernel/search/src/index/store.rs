@@ -29,6 +29,7 @@ fn mkdir(path: &Path) -> std::io::Result<()> {
     orcharness_kernel_platform::private_dir(path)
 }
 
+/// Root of the on-disk index store with separate namespaces per Git repository.
 pub struct Store {
     dir: PathBuf,
 }
@@ -38,6 +39,7 @@ pub struct Store {
 pub struct BuildLock(#[allow(dead_code)] File);
 
 impl Store {
+    /// Targets the given directory without building any indexes.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
@@ -48,6 +50,7 @@ impl Store {
         self.dir.join(format!("{key:016x}"))
     }
 
+    /// Opens the index under the given repository cache directory, or returns `None` if absent.
     pub fn open(&self, repo: &Path, commit: &str) -> Result<Option<Index>, FormatError> {
         let dir = repo.join(commit);
         if !dir.is_dir() {

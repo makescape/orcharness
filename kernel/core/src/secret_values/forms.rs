@@ -7,16 +7,23 @@ use serde::{Deserialize, Serialize};
 /// Shorter, a form would match ordinary text.
 pub const MIN_FORM_CHARS: usize = 8;
 
+/// Representation of a known secret detected by the masker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Form {
+    /// The original text unchanged.
     Raw,
+    /// The original text in reverse character order.
     Reversed,
     /// Lowercase or uppercase.
     Hex,
+    /// Base64 using the standard alphabet.
     Base64,
+    /// Base64 using the URL-safe alphabet.
     Base64Url,
+    /// URL percent encoding.
     UrlEncoded,
+    /// Text escaped for a JSON string.
     Json,
 }
 

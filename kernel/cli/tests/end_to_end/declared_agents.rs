@@ -119,6 +119,8 @@ impl orcharness_kernel::harness::AgentSource for Agents {
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
         match engine {
             "codex" => Ok(vec![ModelInfo {
+                context_options: Default::default(),
+                context_window: None,
                 id: "gpt-a".into(),
                 name: "GPT A".into(),
                 description: String::new(),
@@ -533,6 +535,7 @@ fn a_sub_agent_inherits_the_session_model_on_its_engine_only() {
     let agents = Arc::new(Agents::default());
     start(&harness, &mut task, &agents);
     task.set_model(&ModelChoice {
+        model_context: Default::default(),
         model: Some("claude-fable-5-2".into()),
         effort: Some("medium".into()),
         fast: Some("fast".into()),

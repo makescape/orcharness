@@ -20,6 +20,8 @@ use std::time::Duration;
 
 #[derive(Clone, Default)]
 pub struct Options {
+    /// Per-run command diagnostics in the existing Python kernel.
+    pub code_mode: bool,
     pub yes: bool,
     /// Reads the user's rule files, orcharness's and each agent's own, as Codescape does.
     pub user_rules: bool,
@@ -122,6 +124,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} expects a value"));
         match arg.as_str() {
+            "--code-mode" => options.code_mode = true,
             "--yes" => options.yes = true,
             "--user-rules" => options.user_rules = true,
             "--with-conflicts" => options.with_conflicts = true,
@@ -317,6 +320,15 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         && options.positional.first().map(String::as_str) != Some("run")
     {
         return Err("--background-wait only works with run".into());
+    }
+    if options.code_mode
+        && (options.positional.first().map(String::as_str) != Some("run")
+            || !matches!(
+                options.kind()?,
+                EngineKind::Orcharness | EngineKind::OrcharnessClaude | EngineKind::OpenCode
+            ))
+    {
+        return Err("--code-mode requires run with a Kernel engine".into());
     }
     if options.goal && options.positional.first().map(String::as_str) != Some("run") {
         return Err("--goal only works with run".into());
@@ -614,9 +626,14 @@ impl Options {
                 .ok_or(
                     "--codex-login-file: JSON expected with non-empty access_token and account_id",
                 )?;
+            if login.expiry().is_none() {
+                return Err(
+                    "--codex-login-file: expiration du jeton ChatGPT absente ou illisible".into(),
+                );
+            }
             if login.expires_within(Duration::ZERO) {
                 return Err(format!(
-                    "--codex-login-file: {}",
+                    "--codex-login-file: jeton ChatGPT expiré ({})",
                     orcharness_kernel::codex::auth::GIVEN_LOGIN_EXPIRED
                 ));
             }
@@ -969,6 +986,26 @@ mod tests {
         parse_from(args.iter().map(|a| a.to_string()))
     }
 
+    #[test]
+    fn code_mode_is_an_explicit_kernel_run_option() {
+        assert!(!parse(&["run", "/repo", "prompt"]).unwrap().code_mode);
+        assert!(
+            parse(&["run", "/repo", "--code-mode", "prompt"])
+                .unwrap()
+                .code_mode
+        );
+        assert!(parse(&[
+            "run",
+            "/repo",
+            "--engine",
+            "codex@natif",
+            "--code-mode",
+            "prompt"
+        ])
+        .is_err());
+        assert!(parse(&["bench", "--code-mode"]).is_err());
+    }
+
     /// A run on the default account, `--account default` or nothing, may borrow the CLI's
     /// login while that account has none; another account, the CLI's own or a home named
     /// never falls back on it.
@@ -1114,6 +1151,22 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("ChatGPT access token expired"), "{error}");
+    }
+
+    #[cfg(feature = "tbench")]
+    #[test]
+    fn the_bench_refuses_a_lent_token_without_an_integer_expiry() {
+        for payload in ["eyJleHAiOjEuNX0", "e30"] {
+            let (_dir, path) = secret_file(&format!(
+                r#"{{"access_token":"eyJhbGciOiJub25lIn0.{payload}.FAKE","account_id":"a"}}"#
+            ));
+            let error = parse(&["run", "--codex-login-file", path.to_str().unwrap()])
+                .err()
+                .unwrap();
+            assert!(error.contains("expiration du jeton ChatGPT absente ou illisible"));
+            assert!(!error.contains("FAKE"));
+            assert!(!path.exists());
+        }
     }
 
     /// The engine (`claude()`) and the bench's record (`claude_refusal_fallback()`) read the

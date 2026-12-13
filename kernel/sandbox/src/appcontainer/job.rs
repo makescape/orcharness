@@ -18,16 +18,16 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcess,
-    ResumeThread, UpdateProcThreadAttribute, WaitForMultipleObjects, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForMultipleObjects, CREATE_NO_WINDOW,
+    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 /// One argument of a command line, as `CommandLineToArgvW` reads it back.
@@ -103,10 +103,11 @@ pub(crate) fn spawn_and_wait(launch: &Launch) -> io::Result<u32> {
             Reserved: 0,
         };
         let mut size = 0usize;
-        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        let count = 1 + u32::from(launch.container.is_some());
+        InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
         let mut list_buffer = vec![0u64; size.div_ceil(8)];
         let list = list_buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        if InitializeProcThreadAttributeList(list, 1, 0, &mut size) == 0 {
+        if InitializeProcThreadAttributeList(list, count, 0, &mut size) == 0 {
             return Err(io::Error::last_os_error());
         }
         if launch.container.is_some()
@@ -150,6 +151,20 @@ pub(crate) fn spawn_and_wait(launch: &Launch) -> io::Result<u32> {
             return Err(io::Error::last_os_error());
         }
 
+        // Create the child already in the kill-on-close job. A launcher that
+        // dies during CreateProcess must never leave a suspended orphan.
+        if UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            std::ptr::from_ref(&job).cast(),
+            size_of::<HANDLE>(),
+            null_mut(),
+            null(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         let parent: HANDLE = OpenProcess(PROCESS_SYNCHRONIZE, 0, launch.parent);
         if parent.is_null() {
             return Err(io::Error::last_os_error());
@@ -172,7 +187,7 @@ pub(crate) fn spawn_and_wait(launch: &Launch) -> io::Result<u32> {
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
             null(),
             null(),
             &startup.StartupInfo,
@@ -182,13 +197,6 @@ pub(crate) fn spawn_and_wait(launch: &Launch) -> io::Result<u32> {
             return Err(io::Error::last_os_error());
         }
         drop(profiles);
-        // Suspended until it is in the job: it cannot start anything outside.
-        if AssignProcessToJobObject(job, process.hProcess) == 0 {
-            let error = io::Error::last_os_error();
-            let _ = windows_sys::Win32::System::Threading::TerminateProcess(process.hProcess, 125);
-            return Err(error);
-        }
-        ResumeThread(process.hThread);
         CloseHandle(process.hThread);
 
         let handles = [process.hProcess, parent];

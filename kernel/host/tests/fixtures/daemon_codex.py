@@ -68,6 +68,19 @@ held = []
 def run_turn(thread, turn, prompt):
     if scenario == "quota" and refuse_for_quota(thread, turn):
         return
+    if os.environ.get("FAKE_PLAN_CASE") and Path(os.environ["FAKE_PLAN_CASE"]).exists():
+        if "Make a plan for hello.txt" in prompt or "Continue planning and consider" in prompt:
+            if agent.raw_events and not agent.tools_sent:
+                agent.tools_sent = True
+                agent.send({"method": "rawResponseItem/completed", "params": {
+                    "threadId": thread, "turnId": turn, "item": agent.tool_list()}})
+            plan = "Write bonjour to hello.txt."
+            agent.send({"method": "item/completed", "params": {
+                "threadId": thread, "turnId": turn,
+                "item": {"type": "plan", "id": "p1", "text": plan}}})
+            agent.send({"method": "turn/completed", "params": {
+                "threadId": thread, "turn": {"id": turn, "status": "completed", "items": []}}})
+            return
     if scenario in ("hang_once", "structured"):
         # The scripted app-server's own: the first turn says nothing until interrupted.
         original_turn(thread, turn, prompt)

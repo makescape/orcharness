@@ -19,10 +19,12 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// Creates an empty projector for a single task's ordered event stream.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Feeds the next event and emits any completed transcript entries.
     pub fn project(&mut self, event: &Event) -> Vec<Entry> {
         let emit = Emit { event };
         self.turn
@@ -343,6 +345,26 @@ mod tests {
     }
 
     #[test]
+    fn a_mission_budget_warning_is_visible_only_on_its_crossing() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let warning = json!({"committed":{"tokens":80}, "limit":{"tokens":100}});
+        for payload in [
+            json!({"warned":false}),
+            json!({"warned":true, "budgetWarning":warning}),
+            json!({"warned":true}),
+        ] {
+            journal
+                .append("mission", None, "mission.execution", payload)
+                .unwrap();
+        }
+        let entries = project(&journal.task_events("mission").unwrap());
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(&entries[0].content[0],Block::Notice{kind,text}
+            if kind=="mission.execution" && text.contains("80%") && text.contains("reservations")));
+    }
+
+    #[test]
     fn a_cache_miss_is_a_notice() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());
@@ -360,9 +382,58 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "cache.miss".into(),
-                text: "Prompt cache missed: 31\u{202f}000 tokens sent again without the cache \
-                    (start of the context changed)"
-                    .into()
+                text: "Prompt cache reuse decreased by 31\u{202f}000 tokens".into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_interrupted_steering_notice_identifies_the_message_without_sending_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t8",
+                Some(2),
+                "turn.steered",
+                json!({"text":"Check the schema","pendingConfirmation":true}),
+            )
+            .unwrap();
+        journal
+            .append(
+                "t8",
+                Some(2),
+                "turn.steer_unconfirmed",
+                json!({"messageSeq":1,"preview":"Check the schema"}),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t8").unwrap());
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[1].content[0], Block::Notice {kind,text} if kind=="turn.steer_unconfirmed" && text.contains("Check the schema") && text.contains("not be resent"))
+        );
+    }
+
+    #[test]
+    fn a_model_change_preview_is_a_notice_before_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        journal
+            .append(
+                "t8",
+                None,
+                "cache.model_change",
+                json!({"engine": "claude", "fromModel": "m1", "toModel": "m2", "estimatedUncachedTokens": 3100}),
+            )
+            .unwrap();
+        let entries = project(&journal.task_events("t8").unwrap());
+        assert_eq!(
+            entries[0].content[0],
+            Block::Notice {
+                kind: "cache.model_change".into(),
+                text:
+                    "Changing model to m2 may resend about 3\u{202f}100 tokens without the cache."
+                        .into(),
             }
         );
     }

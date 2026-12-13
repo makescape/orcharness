@@ -48,7 +48,7 @@ fn load(data_dir: &Path) -> Result<Settings, String> {
 /// Why no engine starts on `driver` now, if it is an API driver switched off here (or
 /// the file saying so cannot be read); `None` for any other driver.
 pub(crate) fn refusal(data_dir: &Path, driver: EngineChoice) -> Option<String> {
-    if !driver.is_api() {
+    if !driver.is_api() || driver.has_accounts() {
         return None;
     }
     match load(data_dir) {
@@ -88,7 +88,7 @@ pub(crate) fn describe(data_dir: &Path, engines: &mut Value) -> Result<(), Strin
 /// other, which its connections or settings turn off. Running turns are not stopped;
 /// the refusal applies at the next start of an engine.
 pub(crate) fn set(data_dir: &Path, driver: EngineChoice, enabled: bool) -> Result<(), String> {
-    if !driver.is_api() {
+    if !driver.is_api() || driver.has_accounts() {
         return Err(format!(
             "{} is disabled through its connections, not as a provider",
             driver.name()

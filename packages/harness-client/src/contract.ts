@@ -53,7 +53,7 @@ event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `orcharness-kerneld` and `orcharness-kernel-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_steer" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_apply_changes" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_steer" | "harness_side_question" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -247,6 +247,58 @@ expectedTurn: number,
 text: string, };
 
 /**
+ * An isolated question about the current snapshot of one session.
+ */
+export type SideQuestionCall = {
+/**
+ * The session whose journal supplies the context.
+ */
+taskId: string,
+/**
+ * The operator's question, kept outside the session's transcript.
+ */
+question: string, };
+
+/**
+ * The isolated answer sent only to the requesting client.
+ */
+export type SideQuestionAnswer = {
+/**
+ * Plain text from the isolated model request.
+ */
+answer: string, };
+
+/**
+ * The operator's choice for a completed plan proposal.
+ */
+export type ProposedPlanDecision = "approve" | "keep_planning";
+
+/**
+ * `harness_plan_decide`: act on the session's current `plan.proposed` event.
+ */
+export type ProposedPlanDecisionCall = {
+/**
+ * The session that proposed the plan.
+ */
+taskId: string,
+/**
+ * Opaque identifier from the proposal.
+ */
+planId: string,
+/**
+ * What the operator chose.
+ */
+decision: ProposedPlanDecision,
+/**
+ * Required as `auto` for approval, absent when remaining in Plan mode.
+ */
+mode?: "auto" | null,
+/**
+ * Optional feedback when remaining in Plan mode, up to 4096 bytes.
+ */
+note?: string | null, };
+
+/**
  * What became of a steering message.
  */
 export type SteerStatus = "steered" | "unsupported" | "unavailable" | "busy" | "rejected" | "uncertain";
@@ -325,6 +377,10 @@ export type AgentCapabilities = {
  */
 codexChecklistProtocol: number,
 /**
+ * The version of journal events identifying the model that answered a turn.
+ */
+modelRanProtocol: number,
+/**
  * The version of `harness_interrupt_agent` this host speaks.
  */
 agentInterruptProtocol: number, };
@@ -356,6 +412,24 @@ export type StartRetention = {
  * Run one turn with a memory-only journal. Requires `ephemeralSessionProtocol: 1`.
  */
 ephemeral?: boolean | null, };
+
+/**
+ * Additional directories requested only on a fresh `harness_start`.
+ */
+export type StartDirectories = {
+/**
+ * Absolute directories, validated and pinned by the host.
+ */
+extraDirectories?: Array<string> | null, };
+
+/**
+ * Session directory support in `harness_status`.
+ */
+export type DirectoryCapabilities = {
+/**
+ * Version 1 accepts grants at start and restores them on resume.
+ */
+extraDirectoriesProtocol?: number, };
 
 /**
  * One child task as seen from its coordinator.
@@ -562,6 +636,10 @@ updatedAtMs: number, };
  */
 export type SubscribedTask = {
 /**
+ * Code Mode selected for this opening. Omitted on ordinary sessions.
+ */
+codeMode?: boolean,
+/**
  * Its title, when it has one.
  */
 title: string | null,
@@ -606,6 +684,26 @@ error: string | null, };
 export type SessionMetadataChanged = { type: "sessionMetadataChanged", taskId: string, seq: number, title: string } | { type: "sessionMetadataChanged", taskId: string, seq: number, archived: boolean };
 
 export type TranscriptChanged = { type: "transcriptChanged", taskId: string, seq: number, turn: number, reverted: boolean };
+
+/**
+ * Optional session controls for `harness_start` and `harness_resume`. Kernel
+ * preparation takes the same field. Omission selects the ordinary tool surface.
+ * An open session keeps its selection across sends, until the next resume.
+ */
+export type CodeModeFields = {
+/**
+ * Ask for programmatic output selection. Check `codeModeProtocol` first.
+ */
+codeMode?: boolean, };
+
+/**
+ * Session-level Code Mode support in `harness_status`. Absent on older hosts.
+ */
+export type CodeModeCapabilities = {
+/**
+ * Version 1 accepts an explicit opt-in independently of permission mode.
+ */
+codeModeProtocol?: number, };
 
 /**
  * `harness_prepare`: a session about to start, set up before its first message. The
@@ -671,7 +769,16 @@ effort?: string,
 /**
  * See `model`.
  */
-fast?: string, };
+fast?: string,
+/**
+ * Optional per-model limits, also accepted by start, resume and send.
+ * Only send controls offered by this engine in `harness_models`.
+ */
+modelContext?: { window?: number | null, autoCompact?: 'auto' | 'off' | { percent: number } | { tokens: number } },
+/**
+ * Ask for programmatic output selection. Check `codeModeProtocol` first.
+ */
+codeMode?: boolean, };
 
 /**
  * Per-session coordinator wake permission, off until explicitly enabled.
@@ -877,6 +984,28 @@ export type OutputSchemaCapabilities = {
  * Version 1 accepts the documented Codex schema subset. Absent on older hosts.
  */
 outputSchemaProtocol?: number, };
+
+/**
+ * Optional limits on a single admitted message, including model continuations.
+ */
+export type TurnLimitFields = {
+/**
+ * Stop at this many tool calls, or the host's lower ceiling.
+ */
+maxSteps?: number,
+/**
+ * Stop after a usage report reaches this API-equivalent dollar cost.
+ */
+maxCostUsd?: number, };
+
+/**
+ * Per-message limits advertised by `harness_status`.
+ */
+export type TurnLimitCapabilities = {
+/**
+ * Version 1 accepts maxSteps and maxCostUsd at start, send and resume.
+ */
+turnLimitsProtocol?: number, };
 
 // ---------- approvals ----------
 
@@ -1312,7 +1441,13 @@ file: string, };
 export type LoginEnd = "connected" | "cancelled";
 
 /**
- * A ChatGPT sign-in by device code (Linux): open `url` on any device and type `code`.
+ * An explicit sign-in method from the engine's `loginMethods` list.
+ * Omit `loginMethod` on `harness_login` for the daemon's platform default.
+ */
+export type LoginMethod = "browser" | "device";
+
+/**
+ * A ChatGPT or Grok device sign-in: open `url` on any device and type `code`.
  */
 export type DeviceCode = {
 /**
@@ -1781,7 +1916,7 @@ withConflicts: boolean, };
  */
 export type McpServerRef = {
 /**
- * The server's name.
+ * The configured name or the management ID returned by the listing.
  */
 name: string,
 /**
@@ -1804,7 +1939,7 @@ export type McpTaskServer = {
  */
 taskId: string,
 /**
- * The server's name in that task.
+ * The configured name or the management ID returned for that task.
  */
 name: string, };
 
@@ -1858,7 +1993,11 @@ error: string, };
  */
 export type McpServerStatus = {
 /**
- * The server's name.
+ * The stable management ID, shared with the settings row and journal.
+ */
+id: string,
+/**
+ * The server's display name, masked when necessary.
  */
 name: string,
 /**

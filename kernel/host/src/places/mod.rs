@@ -20,6 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 pub const LIMITS_FILE: &str = "engine-limits.json";
 /// Bounds of a limit the window may set; without a limit, an engine has as many as asked.
 pub const MIN_LIMIT: usize = 1;
+/// Largest per-engine concurrency limit accepted from a client.
 pub const MAX_LIMIT: usize = 8;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -146,8 +147,11 @@ pub struct PlacesView {
     pub engines: Vec<EnginePlaces>,
     /// Why the file of the limits was not read; no limit applies meanwhile.
     pub error: Option<String>,
+    /// Data file that stores the machine's per-engine limits.
     pub file: String,
+    /// Smallest concurrency limit a user can set.
     pub min_limit: usize,
+    /// Largest concurrency limit a user can set.
     pub max_limit: usize,
 }
 

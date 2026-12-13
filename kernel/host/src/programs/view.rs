@@ -20,23 +20,30 @@ pub use orcharness_rpc::programs::{ManagedView, ManifestView, ProgramView};
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineMaintenance {
+    /// Engine ID whose maintenance controls this describes.
     pub engine: &'static str,
+    /// Origin of the program selected to run.
     pub source: Source,
     /// The program orcharness runs; `None` when [`Source::Missing`].
     pub path: Option<String>,
+    /// Version reported by the selected executable, if known.
     pub version: Option<String>,
     /// Of the program orcharness runs; when none, of the machine's if one was seen.
     pub compatibility: Compatibility,
     /// The machine's program, run or passed over for its version.
     pub machine: Option<ProgramView>,
+    /// Availability and location of the orcharness-managed copy.
     pub managed: ManagedView,
+    /// Manifest version and origin used for compatibility.
     pub manifest: ManifestView,
     /// The update of the machine's program (`maintenance/`): who installed it, its last
     /// version, the command orcharness runs. `None` when the machine has none of its own.
     pub update: Option<crate::maintenance::UpdateView>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Diagnostic from checking the machine-installed candidate, if one failed.
     pub machine_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Whether an update of this engine is in progress, when tracked.
     pub updating: Option<bool>,
 }
 
@@ -49,6 +56,7 @@ fn program_view(program: &Program) -> ProgramView {
 }
 
 impl EngineMaintenance {
+    /// Builds the client maintenance view from a program selection and its manifest.
     pub fn of(choice: &Choice, manifest: &compat::Current) -> Self {
         let chosen = choice.chosen.as_ref();
         let compatibility = chosen

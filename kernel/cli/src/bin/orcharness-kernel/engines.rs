@@ -234,6 +234,16 @@ pub fn connect_engine_with(
         }
         let mut engine =
             ClaudeEngine::connect(config, options.turn_timeout()).map_err(|e| e.to_string())?;
+        if let Some((harness, task)) = journal {
+            harness
+                .record_engine_fact(
+                    &task.id,
+                    "claude",
+                    "account",
+                    serde_json::json!({ "account": engine.account_id() }),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(cwd) = cwd {
             engine.set_cwd(cwd.to_path_buf());
         }

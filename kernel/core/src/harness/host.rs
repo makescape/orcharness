@@ -14,7 +14,7 @@ use crate::permissions::{Decision, PermissionMode, PermissionRequest, RequestKin
 use crate::secret_values::{SecretValues, StreamMasker};
 use crate::taint::TaintSource;
 use orcharness_kernel_frames::Stream;
-use orcharness_kernel_python::ExecHandler;
+use orcharness_kernel_python::{ExecHandler, CELL_OUTPUT_LIMIT, HOST_OUTPUT_TRUNCATION};
 use orcharness_kernel_sandbox as sandbox;
 use orcharness_kernel_search::WorktreeSearch;
 use serde_json::{json, Value};
@@ -32,9 +32,41 @@ const REPORT_KIND_CHARS: usize = 32;
 /// What `problem.reported` keeps of its `detail`: room for a path, the error line and why
 /// it matters, as much as a goal claim keeps of its summary.
 const REPORT_DETAIL_CHARS: usize = 2000;
+/// `JournalEventView` replaces payloads over this many JSON characters.
+const REPORT_PAYLOAD_CHARS: usize = 4 * 1024;
+
+/// A cell can also call the host directly, without using the Python job handle.
+fn check_job_tail(params: &Value, helpers: &[String]) -> Result<(), String> {
+    match params.get("diagnostics") {
+        None => Ok(()),
+        Some(Value::Bool(true)) if helpers.iter().any(|name| name == "code_mode") => Ok(()),
+        Some(Value::Bool(true)) => Err("job diagnostics require Code Mode".into()),
+        Some(_) => Err("diagnostics must be true when supplied".into()),
+    }
+}
+
+#[test]
+fn code_mode_checks_direct_tail_requests_even_without_the_python_helper() {
+    let ordinary = ["rlm_jobs".into()];
+    let selected = ["rlm_jobs".into(), "code_mode".into()];
+    let mut params = json!({"id":"1-1", "lines":20});
+    check_job_tail(&params, &ordinary).unwrap();
+    check_job_tail(&params, &selected).unwrap();
+    params["diagnostics"] = json!(true);
+    assert_eq!(
+        check_job_tail(&params, &ordinary).unwrap_err(),
+        "job diagnostics require Code Mode"
+    );
+    check_job_tail(&params, &selected).unwrap();
+    for wrong in [json!("true"), Value::Null, json!(false), json!(1)] {
+        params["diagnostics"] = wrong;
+        assert!(check_job_tail(&params, &selected).is_err());
+    }
+}
 
 pub(super) struct TurnHandler<'a> {
     pub host_command: bool,
+    pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
     pub harness: &'a Harness,
     pub task_id: String,
     pub turn: u32,
@@ -46,6 +78,8 @@ pub(super) struct TurnHandler<'a> {
     pub held: &'a [String],
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
     pub output: String,
+    pub journal_output_bytes: usize,
+    pub output_truncated: bool,
     /// First journal failure; the turn aborts once the cell returns.
     pub failure: Option<HarnessError>,
     /// `None` when neither `search.grep` nor `search.index` is on.
@@ -158,6 +192,13 @@ impl TurnHandler<'_> {
             };
             self.published(stream, &text, hits);
         }
+        if self.output_truncated {
+            self.output.push_str(HOST_OUTPUT_TRUNCATION);
+            self.record(
+                "kernel.output",
+                json!({"toolId": self.tool_id, "stream": Stream::Stderr, "text": HOST_OUTPUT_TRUNCATION}),
+            );
+        }
     }
 
     /// Output masked by the values of the task: kept for the engine and journaled.
@@ -169,13 +210,20 @@ impl TurnHandler<'_> {
         if text.is_empty() {
             return;
         }
-        if self.output.len() < ENGINE_OUTPUT_LIMIT {
-            self.output.push_str(text);
+        let room = ENGINE_OUTPUT_LIMIT.saturating_sub(self.output.len());
+        self.output
+            .push_str(&text[..text.floor_char_boundary(room.min(text.len()))]);
+        let room = CELL_OUTPUT_LIMIT - self.journal_output_bytes;
+        let end = text.floor_char_boundary(room.min(text.len()));
+        self.output_truncated |= end < text.len();
+        if end == 0 {
+            return;
         }
+        self.journal_output_bytes += end;
         let tool_id = self.tool_id.clone();
         self.record(
             "kernel.output",
-            json!({ "toolId": tool_id, "stream": stream, "text": text }),
+            json!({ "toolId": tool_id, "stream": stream, "text": &text[..end] }),
         );
     }
 
@@ -275,15 +323,26 @@ impl TurnHandler<'_> {
             .filter(|detail| !detail.is_empty())
             .ok_or("detail must say what failed")?;
         let mask = |text: &str| super::messages::masked_message(text, self.secrets.values());
+        let mut payload = json!({"kind": mask(kind), "detail": ""});
+        let room = REPORT_PAYLOAD_CHARS - payload.to_string().chars().count();
         let detail = mask(detail);
-        let detail = match detail.char_indices().nth(REPORT_DETAIL_CHARS) {
-            Some((end, _)) => format!("{}…", &detail[..end]),
+        let mut escaped = 0;
+        let cut = detail
+            .char_indices()
+            .enumerate()
+            .find_map(|(chars, (bytes, c))| {
+                escaped += match c {
+                    '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+                    '\0'..='\u{1f}' => 6,
+                    _ => 1,
+                };
+                (chars == REPORT_DETAIL_CHARS || escaped >= room).then_some(bytes)
+            });
+        payload["detail"] = json!(match cut {
+            Some(end) => format!("{}…", &detail[..end]),
             None => detail,
-        };
-        if !self.record(
-            "problem.reported",
-            json!({"kind": mask(kind), "detail": detail}),
-        ) {
+        });
+        if !self.record("problem.reported", payload) {
             return Err("journal unavailable: problem not recorded".into());
         }
         Ok(Value::Null.into())
@@ -337,6 +396,9 @@ impl TurnHandler<'_> {
             "rlm.job_status" | "rlm.job_wait" | "rlm.job_tail" | "rlm.job_cancel"
                 if self.job_config.is_some() =>
             {
+                if let ("rlm.job_tail", Some(config)) = (method, &self.job_config) {
+                    check_job_tail(params, &config.helpers)?;
+                }
                 let reply = self.rlm.jobs.operation(
                     self.harness,
                     &self.task_id,
@@ -717,6 +779,11 @@ impl ExecHandler for TurnHandler<'_> {
         }
     }
 
+    fn on_output_truncated(&mut self) {
+        self.output_truncated = true;
+        self.captured = None;
+    }
+
     fn wake_in(&self) -> Option<Duration> {
         // A stop may have arrived before the kernel installed its interrupt
         // handle. Poll it even when a silent cell produces no frames.
@@ -770,7 +837,12 @@ impl TurnHandler<'_> {
                 if !self.host_command {
                     return Err("one-time host commands are unavailable in this session".into());
                 }
-                super::host_command::request(params, &self.worktree)?
+                super::host_command::request(
+                    params,
+                    &self.worktree,
+                    self.scratch,
+                    &self.extra_directories,
+                )?
             }
             "image.show" => show_params_summary(params),
             _ => params.clone(),
@@ -893,11 +965,15 @@ impl TurnHandler<'_> {
         // a secret never reaches them, it is refused before.
         let guarded = match method == "command.once" && !unshowable {
             true => match self.harness.guard_tool(
-                &self.task_id,
-                self.turn,
-                &self.worktree,
+                super::hooks::ToolSite {
+                    task_id: &self.task_id,
+                    turn: self.turn,
+                    cwd: &self.worktree,
+                    protected: [&self.worktree, &self.placement.repo, self.scratch],
+                    control: Some(self.turn_control),
+                    tool_use_id: Some(&self.tool_id),
+                },
                 &request,
-                None,
             ) {
                 Ok(guarded) => guarded,
                 Err(error) => {
@@ -914,6 +990,7 @@ impl TurnHandler<'_> {
         } else if let Some(refusal) = guarded {
             Ok(refusal)
         } else if method == "rlm.job_start" {
+            // The cell's approval cannot authorize the command it computes at runtime.
             self.harness.authorize_grouped(
                 &self.task_id,
                 self.turn,
@@ -1023,6 +1100,7 @@ impl TurnHandler<'_> {
                 self.mode,
                 self.taint.sources(),
                 request,
+                None,
             )
         };
         let decision = match authorized {
@@ -1036,11 +1114,32 @@ impl TurnHandler<'_> {
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
             Decision::Allow if method == "command.once" => {
-                super::host_command::run(params, &self.worktree, &|| {
-                    interrupted()
-                        || self.turn_control.interrupted()
-                        || self.turn_control.stopped().is_some()
-                })
+                let result = super::host_command::run(
+                    params,
+                    &self.worktree,
+                    self.scratch,
+                    &self.extra_directories,
+                    &|| {
+                        interrupted()
+                            || self.turn_control.interrupted()
+                            || self.turn_control.stopped().is_some()
+                    },
+                );
+                self.harness.observe_tool(
+                    super::hooks::ToolSite {
+                        task_id: &self.task_id,
+                        turn: self.turn,
+                        cwd: &self.worktree,
+                        protected: [&self.worktree, &self.placement.repo, self.scratch],
+                        control: Some(self.turn_control),
+                        tool_use_id: Some(&self.tool_id),
+                    },
+                    "Bash",
+                    result
+                        .as_ref()
+                        .is_ok_and(|reply| reply.value["exitCode"] == 0),
+                );
+                result
             }
             Decision::Allow if method == "rlm.job_wait" => {
                 // A cell that waits already knows `job.wait()`: no reminder after it.
@@ -1108,7 +1207,7 @@ impl TurnHandler<'_> {
                 }
             }
         }
-        let payload = match &result {
+        let mut payload = match &result {
             Ok(Reply {
                 journal: Some(summary),
                 ..
@@ -1129,6 +1228,20 @@ impl TurnHandler<'_> {
                 payload
             }
         };
+        if method == "mcp.tools" {
+            if let Some(servers) = payload.get_mut("result").and_then(Value::as_object_mut) {
+                let mut projected = serde_json::Map::new();
+                for (name, tools) in std::mem::take(servers) {
+                    let key = if super::shown::line(&name, Some(self.secrets.values())) != name {
+                        super::mcp_servers::server_id(&name)
+                    } else {
+                        name
+                    };
+                    projected.insert(key, tools);
+                }
+                *servers = projected;
+            }
+        }
         // A budget stop from an auxiliary search is already queued for the
         // turn. Its HostCall still needs its terminal result in the journal.
         let recorded = if super::is_web_method(method) && self.failure.is_some() {

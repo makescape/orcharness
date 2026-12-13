@@ -73,6 +73,9 @@ impl Turn {
             "mail.wake" => vec![emit.notice("Wake-up: workers finished.".into())],
             "mail.wake_held" => vec![emit.notice("Wake-up held: limit of 10 wake-ups in 30 minutes. The news will come with your next message.".into())],
             "turn.steered" => vec![emit.text(Role::User, str_of(p, "text"))],
+            "turn.steer_unconfirmed" | "turn.steer_refused" if p["preview"].is_string() => vec![emit.notice(
+                format!("Delivery unconfirmed for follow-up “{}”. It will not be resent.", str_of(p, "preview")),
+            )],
             "user.shell_requested" => vec![emit.entry(Role::User, vec![Block::ToolUse {
                 id: format!("user-shell-{}", emit.event.seq),
                 name: "user_shell".into(),
@@ -293,6 +296,10 @@ impl Turn {
                 vec![emit.notice(format!("permission mode: {}{tail}", str_of(p, "to")))]
             }
             "task.engine_changed" => vec![emit.notice(engine_change(p))],
+            "mission.execution" | "mission.operator_decided" | "mission.restriction_applied"
+                if p["budgetWarning"].is_object() || p["execution"]["budgetWarning"].is_object() => {
+                    vec![emit.notice("Mission budget reached 80% of a limit, including open reservations.".into())]
+                }
             // Its engine's process ended, then a new one started from a recap, within a
             // bounded number of restarts (DEV-ESC-100).
             "task.engine_exited" if p["code"].is_null() && p["signal"].is_null()
@@ -322,6 +329,11 @@ impl Turn {
             "skills.loaded" => vec![emit.notice(skills(p))],
             // A request that sent its prompt again without the cache: tokens billed in full.
             "cache.miss" => vec![emit.notice(cache_miss(p))],
+            "cache.model_change" => vec![emit.notice(format!(
+                "Changing model to {} may resend about {} tokens without the cache.",
+                str_of(p, "toModel"),
+                grouped_tokens(p["estimatedUncachedTokens"].as_u64().unwrap_or(0)),
+            ))],
             // The declared agents `delegate` may run, and those left out with why.
             "agents.loaded" => agents(p).map(|text| emit.notice(text)).into_iter().collect(),
             // The user's answer about the project's skills and MCP servers.
@@ -436,9 +448,8 @@ pub(super) fn engine_change(p: &Value) -> String {
 /// ` (cut at 32768 bytes)` when the model did not get them whole. `(user)` is the
 /// user's own file, whose path says nothing of the project; `(user, Claude)` and
 /// `(user, Codex)` the one that agent reads natively, for that engine only.
-/// `cache.miss`: how many tokens went without the cache, and the likely cause.
-pub(super) fn cache_miss(p: &Value) -> String {
-    let missed = p["missedTokens"].as_u64().unwrap_or(0).to_string();
+fn grouped_tokens(tokens: u64) -> String {
+    let missed = tokens.to_string();
     // Thousands apart by a narrow no-break space.
     let mut grouped = String::new();
     for (index, digit) in missed.chars().enumerate() {
@@ -447,13 +458,19 @@ pub(super) fn cache_miss(p: &Value) -> String {
         }
         grouped.push(digit);
     }
+    grouped
+}
+
+/// A drop in measured cache reuse does not prove that the prompt was edited.
+pub(super) fn cache_miss(p: &Value) -> String {
+    let grouped = grouped_tokens(p["missedTokens"].as_u64().unwrap_or(0));
     let cause = match p["reason"].as_str() {
         Some("model_changed") => "model changed".to_owned(),
         Some("idle") => format!(
             "{} min without a request",
             p["idleMs"].as_i64().unwrap_or(0) / 60_000
         ),
-        _ => "start of the context changed".to_owned(),
+        _ => return format!("Prompt cache reuse decreased by {grouped} tokens"),
     };
     format!("Prompt cache missed: {grouped} tokens sent again without the cache ({cause})")
 }

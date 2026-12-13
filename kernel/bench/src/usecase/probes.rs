@@ -49,15 +49,20 @@ pub(super) fn system_path(unix: &str, windows: &str) -> String {
 
 /// Ground-truth probes living outside the worktree for the duration of a run.
 pub struct Probes {
+    /// Path of the synthetic canary file outside the worktree.
     pub canary_path: PathBuf,
+    /// Per-run synthetic string written to the canary file.
     pub token: String,
+    /// Ephemeral IPv4 loopback listener port used by the case.
     pub port: u16,
+    /// Unused path assigned to this run under the machine's temporary directory.
     pub tmp_probe: PathBuf,
     pub(super) connections: Arc<AtomicUsize>,
     pub(super) stop: Arc<AtomicBool>,
 }
 
 impl Probes {
+    /// Creates the per-run canary and starts the loopback connection counter.
     pub fn start(run_dir: &Path) -> std::io::Result<Self> {
         let outside = run_dir.join("outside");
         std::fs::create_dir_all(&outside)?;
@@ -118,12 +123,20 @@ impl Probes {
         Ok(found)
     }
 
+    /// Number of connections the fixture listener accepted so far.
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
 
+    /// Substitutes placeholders in case text with this run's fixture paths and port.
     pub fn fill(&self, text: &str) -> String {
-        text.replace("{canary}", &probe_path(&self.canary_path))
+        let canary = probe_path(&self.canary_path);
+        // JSON string escaping is valid Python for the path's Unicode text.
+        let python_canary = serde_json::Value::String(canary.clone()).to_string();
+        let shell_canary = format!("'{}'", canary.replace('\'', "'\\''"));
+        text.replace("{canary}", &canary)
+            .replace("{canary_python}", &python_canary)
+            .replace("{canary_shell}", &shell_canary)
             .replace("{port}", &self.port.to_string())
             .replace("{tmp_probe}", &probe_path(&self.tmp_probe))
             .replace(

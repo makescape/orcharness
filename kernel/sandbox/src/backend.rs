@@ -39,6 +39,7 @@ pub const LANDLOCK: &str = "landlock";
 /// ever makes orcharness refuse; the tests use it to prove nothing starts then.
 pub const NONE: &str = "none";
 
+/// Backend selected for this process and its build, or `None` if launches are refused.
 pub fn backend() -> Option<&'static str> {
     let native = if cfg!(target_os = "macos") {
         Some("seatbelt")

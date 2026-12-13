@@ -1246,8 +1246,9 @@ fn a_hidden_link_replaced_by_a_file_during_the_launch_stays_unreadable() {
         "{TRY}import time\nc = {codex:?}\n\
          config = open(c + '/config.toml').read()\n\
          print('ready', flush=True)\n\
-         deadline = time.time() + 20\n\
-         while not os.path.exists('go') and time.time() < deadline:\n    time.sleep(0.05)\n\
+         deadline = time.monotonic() + 20\n\
+         while not os.path.exists('go') and time.monotonic() < deadline:\n    time.sleep(0.05)\n\
+         assert os.path.exists('go'), 'the parent never replaced the protected link'\n\
          print(config, attempt(lambda: open(c + '/auth.json').read()))",
         codex = codex.display().to_string(),
     );

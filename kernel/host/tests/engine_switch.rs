@@ -123,6 +123,41 @@ impl Daemon {
             .collect()
     }
 
+    /// The RPC returns a display preview above 4096 characters. Check that
+    /// preview against the exact durable event before inspecting its recap.
+    fn engine_changes(&self, setup: &Setup) -> Vec<Value> {
+        let visible: Vec<_> = self
+            .events()
+            .into_iter()
+            .filter(|e| e["kind"] == "task.engine_changed")
+            .collect();
+        let journal = orcharness_kernel_store::journal::Journal::open_query_only(
+            setup.data.join("journal.sqlite3"),
+        )
+        .unwrap();
+        let recorded = journal
+            .task_kinds(&[TASK], &["task.engine_changed"])
+            .unwrap();
+        assert_eq!(visible.len(), recorded.len());
+        visible
+            .into_iter()
+            .zip(recorded)
+            .map(|(view, event)| {
+                assert_eq!(view["seq"], event.seq);
+                let text = event.payload.to_string();
+                if text.chars().count() > 4096 {
+                    assert_eq!(
+                        view["payload"],
+                        json!({"truncated":text.chars().take(4096).collect::<String>()})
+                    );
+                } else {
+                    assert_eq!(view["payload"], event.payload);
+                }
+                event.payload
+            })
+            .collect()
+    }
+
     /// Until `count` turns of the task ended, finished or failed, and the task is idle.
     fn ended(&self, count: usize) {
         let deadline = Instant::now() + WAIT;
@@ -246,8 +281,9 @@ impl Setup {
                  if [ \"$1\" != --version ] && [ -f '{root}/codex_broken' ]; then\n\
                  echo 'codex broken' >&2; exit 3\n\
                  fi\n\
+                 if [ -f '{root}/report_model' ]; then export FAKE_CONFIGURED_MODEL=gpt-test; fi\n\
                  exec '{python}' '{FAKE_CODEX}' FAKE_VERSION={version} FAKE_TURN=tool \
-                 'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' \"$@\"\n",
+                 'FAKE_LOG={root}/codex.log' 'FAKE_PID={root}/codex.pid' 'FAKE_PLAN_CASE={root}/plan_decisions' \"$@\"\n",
                 python = python.display(),
                 version = orcharness_kernel_engine_codex::CODEX_VERSION,
                 root = root.display(),
@@ -383,8 +419,12 @@ fn on(engine: &str, consigne: &str) -> Value {
 
 /// The first turn, on `engine`, in a new daemon.
 fn first_turn(setup: &Setup, engine: &str) -> Daemon {
+    first_turn_with(setup, engine, "Write hello.txt")
+}
+
+fn first_turn_with(setup: &Setup, engine: &str, prompt: &str) -> Daemon {
     let daemon = Daemon::start(setup);
-    let mut start = on(engine, "Write hello.txt");
+    let mut start = on(engine, prompt);
     for (key, value) in [
         ("repo", json!(setup.repo)),
         ("placement", json!("worktree")),
@@ -572,7 +612,11 @@ fn fresh_sessions_use_separately_trusted_system_revisions_from_one_catalog() {
             start_params("desk-missing", &project_a, &absent),
         )
         .unwrap_err();
-    assert!(error.contains(absent.as_str().unwrap()), "{error}");
+    assert!(
+        error.contains("Cannot open the selected system revision"),
+        "{error}"
+    );
+    assert!(!error.contains(absent.as_str().unwrap()), "{error}");
     assert!(daemon.events_for("desk-missing").is_empty());
 
     let installed = setup
@@ -617,7 +661,8 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     let Some(setup) = Setup::new() else {
         return;
     };
-    let daemon = first_turn(&setup, "codex");
+    let prompt = format!("Write hello.txt. {} END-FIRST-TURN", "context ".repeat(600));
+    let daemon = first_turn_with(&setup, "codex", &prompt);
     daemon.finished(1);
     let status = daemon.call("harness_status", Value::Null);
     assert_eq!(status["engineSwitchProtocol"], 1, "{status}");
@@ -636,7 +681,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(task["engine"], "claude", "{task}");
     assert_eq!(task["instance"], "claude", "{task}");
     assert_eq!(task["repo"], worktree, "same task folder");
-    let changes = daemon.kinds("task.engine_changed");
+    let changes = daemon.engine_changes(&setup);
     assert_eq!(changes.len(), 1, "{changes:?}");
     let change = &changes[0];
     assert_eq!(
@@ -647,7 +692,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(change["afterTurn"], 1);
     let recap = change["recap"].as_str().unwrap();
     assert!(
-        recap.contains("from Codex to you (Claude Code)") && recap.contains("Write hello.txt"),
+        recap.contains("from Codex to you (Claude Code)") && recap.contains(&prompt),
         "{recap}"
     );
     assert!(recap.len() <= RECAP_MAX, "{}", recap.len());
@@ -656,7 +701,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     assert_eq!(launches.len(), 1, "{launches:?}");
     let system = flag(&launches[0], "--append-system-prompt").unwrap();
     assert!(
-        system.contains(SWITCHED) && system.contains("Write hello.txt"),
+        system.contains(SWITCHED) && system.contains(&prompt),
         "{system}"
     );
     assert_eq!(setup.claude_prompts().last().unwrap(), "MARKER-CLAUDE");
@@ -792,7 +837,7 @@ fn a_switch_whose_engine_cannot_start_keeps_the_session_on_its_engine() {
     assert_eq!(task["engine"], "claude", "{task}");
     assert_eq!(task["state"], "idle", "{task}");
     assert_eq!(daemon.kinds("turn.started").len(), 1);
-    let changes = daemon.kinds("task.engine_changed");
+    let changes = daemon.engine_changes(&setup);
     assert_eq!(changes.len(), 2, "{changes:?}");
     assert_eq!(changes[1]["to"], "claude");
     assert_eq!(changes[1]["reverted"], true);
@@ -813,6 +858,69 @@ fn a_switch_whose_engine_cannot_start_keeps_the_session_on_its_engine() {
     assert_eq!(daemon.kinds("turn.started").len(), 3);
     assert_eq!(daemon.task()["engine"], "codex");
     assert_eq!(setup.codex_threads().len(), 1);
+}
+
+#[test]
+fn a_changed_codex_window_reuses_the_task_and_only_replaces_the_thread_once() {
+    let Some(setup) = Setup::new() else { return };
+    setup.switch("report_model", true);
+    let daemon = first_turn_with(&setup, "codex", "Remember the marker apricot.");
+    daemon.finished(1);
+    let mut next = message("Continue with the larger window.");
+    next["model"] = json!("gpt-test");
+    next["modelContext"] = json!({"window":872000,"autoCompact":{"percent":80}});
+    daemon.call("harness_send", next.clone());
+    daemon.finished(2);
+    next["consigne"] = json!("Same context, different effort.");
+    next["effort"] = json!("high");
+    daemon.call("harness_send", next.clone());
+    daemon.finished(3);
+    assert_eq!(daemon.kinds("turn.started").len(), 3);
+    assert!(daemon.kinds("task.engine_changed").is_empty());
+    assert_eq!(daemon.kinds("engine.codex.context_changed").len(), 1);
+    assert_eq!(
+        daemon.kinds("task.model_selected").last().unwrap()["modelContext"],
+        next["modelContext"]
+    );
+    let threads = setup.codex_threads();
+    assert_eq!(threads.len(), 2);
+    assert!(threads[1].contains("apricot"));
+    let starts: Vec<_> = setup
+        .log("codex.log")
+        .into_iter()
+        .filter(|event| event["received"]["method"] == "thread/start")
+        .collect();
+    assert_eq!(
+        starts[1]["received"]["params"]["config"],
+        json!({
+            "model_context_window":872000,"model_auto_compact_token_limit":662720
+        })
+    );
+    // A replacement that cannot launch never discards the original thread.
+    setup.switch("codex_broken", true);
+    let mut broken = next.clone();
+    broken["modelContext"]["window"] = json!(272000);
+    daemon.call("harness_send", broken);
+    // The failed launch precedes turn.started, so it only sets the idle
+    // task's error. It must not consume a turn number or a prompt.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let task = daemon.task();
+        if task["state"] == "idle" && task["error"].is_string() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no rejected launch on the idle task"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(daemon.kinds("turn.started").len(), 3);
+    next["consigne"] = json!("Keep using the previous thread.");
+    daemon.call("harness_send", next);
+    daemon.finished(4);
+    assert!(daemon.task()["error"].is_null());
+    assert_eq!(setup.codex_threads().len(), 2);
 }
 
 /// The model or effort a switching message names is the new engine's, handed to it before
@@ -842,4 +950,77 @@ fn a_model_the_new_engine_refuses_refuses_the_switch() {
     daemon.finished(2);
     assert_eq!(daemon.task()["engine"], "claude");
     assert_eq!(setup.claude_prompts().last().unwrap(), "Without effort");
+}
+
+#[test]
+fn the_daemon_keeps_then_approves_the_latest_plan_exactly_once() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    setup.switch("plan_decisions", true);
+    let daemon = Daemon::start(&setup);
+    assert_eq!(
+        daemon.call("harness_status", Value::Null)["planDecisionProtocol"],
+        1
+    );
+    let mut start = on("codex", "Make a plan for hello.txt");
+    start["repo"] = json!(setup.repo);
+    start["placement"] = json!("worktree");
+    start["permissionMode"] = json!("plan");
+    daemon.call("harness_start", start);
+    daemon.finished(1);
+
+    let plans = daemon.kinds("plan.proposed");
+    assert_eq!(plans.len(), 1);
+    let original = &plans[0]["planId"];
+    let worktree = PathBuf::from(
+        daemon.kinds("task.created")[0]["worktree"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(!worktree.join("hello.txt").exists());
+    let approve = |plan_id: &Value| json!({"taskId":TASK, "planId":plan_id, "decision":"approve", "mode":"auto"});
+    let mut unspecified = approve(original);
+    unspecified.as_object_mut().unwrap().remove("mode");
+    assert!(daemon
+        .try_call("harness_plan_decide", unspecified)
+        .unwrap_err()
+        .contains("explicit Auto"));
+
+    let keep = json!({
+        "taskId": TASK, "planId": original, "decision": "keep_planning", "note": "Check the spelling.",
+    });
+    assert!(daemon.call("harness_plan_decide", keep.clone()).is_null());
+    assert!(daemon.call("harness_plan_decide", keep).is_null());
+    daemon.finished(2);
+    assert!(!worktree.join("hello.txt").exists());
+    assert!(daemon.kinds("turn.started")[1]["consigne"]
+        .as_str()
+        .unwrap()
+        .contains("Check the spelling."));
+    assert!(daemon.kinds("task.mode_changed").is_empty());
+
+    assert!(daemon
+        .try_call("harness_plan_decide", approve(original))
+        .is_err());
+    let plans = daemon.kinds("plan.proposed");
+    assert_eq!(plans.len(), 2);
+    let approval = approve(&plans[1]["planId"]);
+    assert!(daemon
+        .call("harness_plan_decide", approval.clone())
+        .is_null());
+    assert!(daemon.call("harness_plan_decide", approval).is_null());
+    daemon.finished(3);
+    assert_eq!(daemon.kinds("turn.started").len(), 3);
+    assert_eq!(daemon.kinds("turn.queued_by_user").len(), 2);
+    assert_eq!(daemon.kinds("task.mode_changed")[0]["to"], "auto");
+    assert!(daemon.kinds("turn.started")[2]["consigne"]
+        .as_str()
+        .unwrap()
+        .ends_with("Write bonjour to hello.txt."));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("hello.txt")).unwrap(),
+        "bonjour\n"
+    );
+    daemon.close();
 }

@@ -73,6 +73,7 @@ impl HarnessHost {
         removed.map_err(|e| e.to_string())
     }
 
+    /// Lists project trust decisions recorded by the host.
     pub fn trusted_projects(&self) -> Result<Vec<ProjectTrust>, String> {
         let harness = &self.ready_ref()?.harness;
         harness.trusted_projects().map_err(|e| e.to_string())

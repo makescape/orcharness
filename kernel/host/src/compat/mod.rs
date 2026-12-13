@@ -26,6 +26,7 @@ use std::sync::Arc;
 /// The manifest in use on a machine.
 #[derive(Debug, Clone)]
 pub struct Current {
+    /// Compatibility manifest currently used for program selection.
     pub manifest: Arc<Manifest>,
     /// Always [`Origin::Embedded`]: the RPC contract keeps its other values.
     pub origin: Origin,

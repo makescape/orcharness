@@ -5,6 +5,7 @@ Every client message is logged to FAKE_LOG.
 FAKE_SIGNED_IN=1   auth status reports a Claude subscription
 FAKE_TOOLS=a,b     tools listed in system/init (default: mcp__kernel__run_code)
 FAKE_TURN=tool     turn: a permission request, one run_code call, a reply
+FAKE_TURN=queue_survives  an older CLI keeps a stopped prompt until the next input
 FAKE_TURN=web_search  WebSearch and a JSON list
 FAKE_TURN=auto_prompt  ask the host about run_code before invoking MCP
 FAKE_TURN=sdk_auto_prompt  as auto_prompt, with a text-only turn in Plan
@@ -71,6 +72,9 @@ FAKE_ABORT_DELAY=s  the aborted result of an interrupt comes s seconds after its
 FAKE_LIFETIME=s    the process exits by itself after s seconds, whatever the client waits for
 FAKE_CLAUDE_VERSION=x  version announced in system/init
 FAKE_REFUSE_EFFORT=1  `apply_flag_settings` that sets an effort is refused (other controls succeed)
+FAKE_SDK_VERSION, FAKE_SDK_PROTOCOL  identify a scripted SDK bridge
+FAKE_REFUSE_COLD_EFFORT=1  the SDK refuses the effort passed at startup, in its initialize reply
+FAKE_REPORTED_EFFORT=high the effective effort reported in system/init
 FAKE_CODE=...      code of the run_code call (default: an addition)
 FAKE_KILL_PID=pid  on `initialize`, the session's transcript gets a line, then that process (the
                    host) is killed: a crash before the first prompt was sent
@@ -106,6 +110,8 @@ cut_done = False
 stall_done = False
 reasoning_cut_done = False
 prompt_id = None
+queued_prompt = None
+queued_once = False
 mode_failed = [False]
 REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
 
@@ -150,7 +156,15 @@ def mcp_initialize():
     reply = mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25", "capabilities": {},
         "clientInfo": {"name": "fake-claude", "version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")}}})
-    if reply.get("subtype") != "success" or "error" in reply["response"]["mcp_response"]:
+    response = reply.get("response", {}).get("mcp_response", {})
+    result = response.get("result")
+    if (reply.get("subtype") != "success" or "error" in response
+            or not isinstance(result, dict)
+            or not isinstance(result.get("protocolVersion"), str)
+            or not isinstance(result.get("capabilities"), dict)
+            or not isinstance(result.get("serverInfo"), dict)
+            or not isinstance(result["serverInfo"].get("name"), str)
+            or not isinstance(result["serverInfo"].get("version"), str)):
         sys.stderr.write(f"fake claude: MCP initialize refused: {json.dumps(reply)}\n")
         sys.stderr.flush()
         os._exit(3)
@@ -245,8 +259,17 @@ def startup_failure(error, reason):
 def open_session(args):
     """The session of this process, kept as Claude Code keeps it (see the module's doc)."""
     global SESSION, TRANSCRIPT
-    value = lambda flag: args[args.index(flag) + 1] if flag in args else None
-    resume, requested = value("--resume"), value("--session-id")
+
+    def value(flag):
+        # Direct launches use two arguments. The Agent SDK joins them with '='.
+        for index, arg in enumerate(args):
+            name, joined, val = arg.partition("=")
+            if name == flag:
+                return val if joined else args[index + 1]
+        return None
+
+    resume = value("--resume") or value("--orcharness-sdk-resume")
+    requested = value("--session-id") or value("--orcharness-sdk-session")
     SESSION = resume or requested or "S1"
     if "--no-session-persistence" in args:
         return
@@ -263,7 +286,7 @@ def open_session(args):
         startup_failure(f"Error: Session ID {SESSION} is already in use.", "session_id_in_use")
 
 
-def result(is_error=False, text="done", denials=None):
+def result(is_error=False, text="done", denials=None, model_usage=None):
     with turn_lock:
         if not running.is_set():
             return  # interrupted: its result is already out
@@ -274,12 +297,13 @@ def result(is_error=False, text="done", denials=None):
     send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": SESSION,
           "user_message_uuid": prompt_id,
           "permission_denials": denials or [],
+          "modelUsage": model_usage,
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
           "usage": {"input_tokens": 10, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 1000,
                     "output_tokens": 5}})
 
 
-def interrupt():
+def interrupt(cancel_queued=False):
     """Claude Code's answer to `interrupt`: the receipt (`interrupt_receipt_v1`), then the
     running turn aborted, its tools ended, and its result as `error_during_execution`."""
     with turn_lock:
@@ -288,6 +312,15 @@ def interrupt():
         if stopped:
             interrupted.set()
     log({"interrupt": "stopped" if stopped else "idle", "interrupt_at": time.monotonic()})
+    global queued_prompt
+    if queued_prompt is not None:
+        uuid = queued_prompt["uuid"]
+        log({"queued_interrupt": {"uuid": uuid, "cancel": cancel_queued}})
+        if cancel_queued and os.environ.get("FAKE_TURN") != "queue_survives":
+            queued_prompt = None
+            return {"still_queued": [], "cancelled": [uuid]}, stopped
+        # A non-cancelling interrupt leaves the command queued for dispatch.
+        return {"still_queued": [uuid]}, stopped
     return {"still_queued": []}, stopped
 
 
@@ -317,7 +350,10 @@ def start_turn(prompt, user_uuid):
     with turn_lock:
         prompt_id = user_uuid
         interrupted.clear()
-        running.set()
+        # A crash turn vanishes without emitting a result even if the host races an interrupt
+        # against the dying process between its init and its exit.
+        if os.environ.get("FAKE_TURN", "tool") != "crash":
+            running.set()
     try:
         run_turn(prompt)
     except Interrupted:
@@ -340,13 +376,53 @@ def run_turn(prompt):
 
 
 def send_init(tools):
-    send({"type": "system", "subtype": "init", "session_id": SESSION, "tools": tools, "model": "claude-fake",
-          "mcp_servers": [{"name": "kernel", "status": "connected"}], "permissionMode": permission_mode,
-          "capabilities": ["interrupt_receipt_v1"],
-          "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")})
+    frame = {"type": "system", "subtype": "init", "session_id": SESSION, "tools": tools,
+             "model": "claude-fake", "mcp_servers": [{"name": "kernel", "status": "connected"}],
+             "permissionMode": permission_mode, "capabilities": ["interrupt_receipt_v1"],
+             "claude_code_version": os.environ.get("FAKE_CLAUDE_VERSION", "0.0.0")}
+    if "FAKE_REPORTED_EFFORT" in os.environ:
+        frame["effort"] = os.environ["FAKE_REPORTED_EFFORT"]
+    send(frame)
+
+
+def scripted_steering(message, mode):
+    global prompt_id
+    if not message.get("steer"):
+        prompt_id = message["uuid"]
+        send_init(["mcp__kernel__run_code"])
+        return
+    first = {"type": "result", "session_id": SESSION, "user_message_uuid": prompt_id,
+             "usage": {"output_tokens": 4, "cache_read_input_tokens": 2_000_000}}
+    if mode == "steer_overloaded":
+        send({**first, "is_error": True, "api_error_status": 529, "result": "Overloaded"})
+    else:
+        send({**first, "is_error": False, "queued_turn_count": 1})
+        send({**first, "is_error": False, "user_message_uuid": message["uuid"],
+              "usage": {"output_tokens": 3, "cache_read_input_tokens": 60_000}})
 
 
 def run_mode(prompt, mode, web):
+    if mode == "reported_model":
+        result(model_usage={"claude-sonnet-5-5": {"outputTokens": 5}})
+        return
+    if mode == "parallel_tools":
+        for request_id, rpc_id in [("first", 41), ("second", 42)]:
+            waiting[request_id] = [threading.Event(), None]
+            send({"type": "control_request", "request_id": request_id, "request": {
+                "subtype": "mcp_message", "server_name": "kernel", "message": {
+                    "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call", "params": {
+                        "name": "run_code", "arguments": {"code": "print(1)"},
+                    },
+                },
+            }})
+        assistant([{"type": "text", "text": "Waiting"}])
+        for request_id in ("first", "second"):
+            if not waiting[request_id][0].wait(10):
+                raise SystemExit(f"no answer to {request_id}")
+            response = waiting.pop(request_id)[1]["response"]["mcp_response"]
+            log({request_id: response["result"]["isError"]})
+        result()
+        return
     if web:
         api = {**request(0, 0), "model": "claude-sonnet-5"}
         assistant([{"type": "tool_use", "name": "WebSearch", "id": "web-1",
@@ -361,15 +437,14 @@ def run_mode(prompt, mode, web):
         return
     if mode == "plan_questions":
         tools = mcp({"jsonrpc": "2.0", "id": 31, "method": "tools/list"})["response"]["mcp_response"]["result"]["tools"]
-        offers_plan = any(tool["name"] == "propose_plan" for tool in tools)
-        log({"offers_plan": offers_plan, "plan_prompt": prompt})
+        log({"plan_tools": tools, "plan_prompt": prompt})
         questions = [{"question": "Which checks?", "header": "Checks", "multiSelect": True,
                       "options": [{"label": label, "description": label, "preview": "Preview"}
                                   for label in ("Unit", "Integration", "Other")]}]
         reply = ask({"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
                      "tool_use_id": "tu-question", "input": {"questions": questions}})
         log({"question_answer": reply})
-        if offers_plan:
+        if "Before presenting the plan, use AskUserQuestion" in prompt:
             api = {**request(0, 0), "model": "claude-fake"}
 
             def event(e):
@@ -390,6 +465,10 @@ def run_mode(prompt, mode, web):
             reply = mcp({"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {
                 "name": "propose_plan", "arguments": content}})
             log({"plan_answer": reply})
+        else:
+            reply = mcp({"jsonrpc": "2.0", "id": 33, "method": "tools/call", "params": {
+                "name": "propose_plan", "arguments": {"plan": "An invalid-time proposal."}}})
+            log({"plan_refusal": reply})
         result()
         return
     global cut_done, stall_done, reasoning_cut_done
@@ -669,6 +748,7 @@ def run_mode(prompt, mode, web):
 
 
 def stream():
+    global queued_once, queued_prompt
     for line in sys.stdin:
         message = json.loads(line)
         log({"received": message})
@@ -682,7 +762,7 @@ def stream():
             request = message["request"]
 
             def answer(request_id=message["request_id"], request=request):
-                global permission_mode
+                global permission_mode, queued_prompt
                 if request["subtype"] == "initialize" and os.environ.get("FAKE_KILL_PID"):
                     keep({"prompt": "(written before the host died)"})
                     log({"killed_host": os.environ["FAKE_KILL_PID"]})
@@ -693,6 +773,14 @@ def stream():
                 if request["subtype"] == "initialize" and os.environ.get("FAKE_INIT_DELAY"):
                     time.sleep(float(os.environ["FAKE_INIT_DELAY"]))
                 reply, stopped = {}, False
+                if request["subtype"] == "initialize" and os.environ.get("FAKE_SDK_VERSION"):
+                    if os.environ.get("FAKE_REFUSE_COLD_EFFORT") == "1" and "--effort" in sys.argv:
+                        send({"type": "control_response", "response": {
+                            "subtype": "error", "request_id": request_id,
+                            "errorKind": "model_selection", "error": "effort not available"}})
+                        return
+                    reply.update({"sdkVersion": os.environ["FAKE_SDK_VERSION"],
+                                  "bridgeVersion": int(os.environ["FAKE_SDK_PROTOCOL"])})
                 if request["subtype"] == "interrupt" and os.environ.get("FAKE_INTERRUPT_IGNORE") == "1":
                     log({"interrupt": "ignored", "interrupt_at": time.monotonic()})
                     return
@@ -730,7 +818,7 @@ def stream():
                         log({"obsolete_mcp": mcp({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
                             "name": "run_code", "arguments": {"code": "raise AssertionError('obsolete retry ran')"},
                             "_meta": {"claudecode/toolUseId": "obsolete"}}})})
-                    reply, stopped = interrupt()
+                    reply, stopped = interrupt(request.get("cancel_queued", False))
                 if request["subtype"] == "set_permission_mode":
                     if os.environ.get("FAKE_MODE_FAIL") == "1" and not mode_failed[0]:
                         mode_failed[0] = True
@@ -744,8 +832,15 @@ def stream():
                     maximum = 200000 if os.environ.get("FAKE_TURN", "").startswith("reasoning_") else 100
                     reply = {"categories": [{"id": "messages", "name": "Messages", "tokens": 5, "kind": "used"}],
                              "gridRows": [[{}]], "totalTokens": 5, "maxTokens": maximum}
+                if request["subtype"] == "initialize" and os.environ.get("FAKE_TURN") == "reported_model":
+                    reply["models"] = [{"value": "default", "displayName": "Default (recommended)",
+                                        "resolvedModel": "claude-opus-5-5", "description": "Opus 5.5",
+                                        "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}]
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                                "response": reply}})
+                if request["subtype"] == "interrupt" and reply.get("still_queued") and mode != "queue_survives":
+                    pending, queued_prompt = queued_prompt, None
+                    start_turn(pending["message"]["content"], pending["uuid"])
                 if stopped:
                     if os.environ.get("FAKE_ABORT_DELAY"):
                         time.sleep(float(os.environ["FAKE_ABORT_DELAY"]))
@@ -758,8 +853,8 @@ def stream():
                         send({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
                               "message": {"role": "assistant", "model": "claude-fake",
                                           "content": [{"type": "text", "text": "Late answer of the stopped turn."}]}})
-                    interrupted_result()
                     log({"aborted_result_at": time.monotonic()})
+                    interrupted_result()
                 if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
                     mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
                     log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
@@ -767,6 +862,20 @@ def stream():
             threading.Thread(target=answer, daemon=True).start()
         elif kind == "user":
             log({"prompt_at": time.monotonic()})
+            mode = os.environ.get("FAKE_TURN", "tool")
+            if mode in ("queue_prompt", "queue_survives") and not queued_once:
+                queued_once = True
+                queued_prompt = message
+                log({"queued_prompt": message["uuid"]})
+                continue
+            if mode == "queue_survives" and queued_prompt is not None:
+                # Reusing this process releases the surviving prompt before the next one.
+                pending, queued_prompt = queued_prompt, None
+                log({"released_queue": pending["uuid"]})
+                start_turn(pending["message"]["content"], pending["uuid"])
+            if mode in ("steer_queued", "steer_overloaded"):
+                scripted_steering(message, mode)
+                continue
             threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),
                              daemon=True).start()
 

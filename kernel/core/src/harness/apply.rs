@@ -79,7 +79,9 @@ pub(super) fn project_file_lock(repo: &Path) -> Result<ProjectFileLock, HarnessE
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
+    /// Task checkpoint whose changes were applied.
     pub commit: String,
+    /// Project-relative paths updated in the user's working tree.
     pub files: Vec<String>,
 }
 
@@ -259,6 +261,12 @@ impl Harness {
         // Re-read after acquiring the project lock: a prior application may
         // have advanced the journal while this request was waiting.
         let events = self.journal.task_events(task_id)?;
+        #[cfg(feature = "orchestration")]
+        if self.mission_state(task_id)?["execution"].is_object() {
+            return Err(refused(
+                "a mission candidate requires its own confirmed application",
+            ));
+        }
         super::assembly_recovery::ensure_resolved(&events)?;
         let created = events
             .iter()
@@ -387,6 +395,72 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applying_a_workers_oversized_file_names_it_before_creating_an_apply_intent() {
+        use crate::harness::resume::tests::repo;
+        use crate::harness::task::{Identity, Start};
+        use crate::harness::{HarnessConfig, NullSink};
+        use crate::permissions::{Decision, PermissionMode, StaticApprover};
+
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let worker = "coordinator-w1";
+        let task = harness
+            .create_in_worktree(
+                &repo,
+                worker,
+                ("HEAD", None),
+                Start {
+                    worker: Some(
+                        json!({"coordinator": "coordinator", "title": "Synthetic worker"}),
+                    ),
+                    ..Start::new(PermissionMode::default(), Identity::default())
+                },
+            )
+            .unwrap();
+        let path = task.worktree.path.join("model.bin");
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        let refusal = task
+            .worktree
+            .check_worker_snapshot_size()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("model.bin") && refusal.contains("size limit"),
+            "{refusal}"
+        );
+        // Existing worker checkpoints can already hold objects above the limit.
+        task.worktree
+            .checkpoint("from an earlier harness", &task.scratch)
+            .unwrap();
+        harness.close_task(task).unwrap();
+        let refusal = harness.apply_changes(worker).unwrap_err().to_string();
+        assert!(
+            refusal.contains("model.bin") && refusal.contains("size limit"),
+            "{refusal}"
+        );
+        assert!(!repo.join("model.bin").exists());
+        assert!(
+            pending_apply(&harness.journal().task_events(worker).unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn interrupted_apply() -> (tempfile::TempDir, Harness, PathBuf, String, String) {
         use crate::harness::{HarnessConfig, NullSink};
