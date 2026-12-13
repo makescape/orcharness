@@ -382,9 +382,7 @@ mod tests {
             entries[0].content[0],
             Block::Notice {
                 kind: "cache.miss".into(),
-                text: "Prompt cache missed: 31\u{202f}000 tokens sent again without the cache \
-                    (start of the context changed)"
-                    .into()
+                text: "Prompt cache reuse decreased by 31\u{202f}000 tokens".into()
             }
         );
     }

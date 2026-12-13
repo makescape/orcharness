@@ -28,12 +28,13 @@ impl From<SecretValue> for Authorization {
 
 pub(super) struct Bearer {
     key: SecretValue,
-    renew: Option<grok::Subscription>,
+    /// Only the official Grok subscription route uses this random conversation ID.
+    grok: Option<(String, grok::Subscription)>,
 }
 
 impl From<SecretValue> for Bearer {
     fn from(key: SecretValue) -> Self {
-        Self { key, renew: None }
+        Self { key, grok: None }
     }
 }
 
@@ -41,13 +42,14 @@ impl Authorization {
     pub(super) fn resolve(
         &self,
         target: &Target,
+        conversation: &str,
     ) -> Result<Bearer, orcharness_kernel_core::engine::EngineError> {
         use orcharness_kernel_core::engine::EngineError;
         match self {
             Self::Fixed(value) => Ok(value.clone().into()),
             Self::Grok(sub) if target.https && target.url == grok::URL => Ok(Bearer {
                 key: sub.access(None).map_err(EngineError)?,
-                renew: Some(sub.clone()),
+                grok: Some((conversation.to_owned(), sub.clone())),
             }),
             Self::Grok(_) => Err(EngineError(
                 "Grok credentials require the official HTTPS proxy".into(),
@@ -305,7 +307,9 @@ async fn stream(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .user_agent("orcharness-desktop");
-    let grok = auth.renew.is_some();
+    // A refresh consumes the subscription once. It must not change the cache route.
+    let (conversation, mut renew) = auth.grok.take().unzip();
+    let grok = conversation.is_some();
     let client = if grok { client.no_proxy() } else { client };
     let client = if recovery || grok {
         client.retry(reqwest::retry::never())
@@ -324,8 +328,8 @@ async fn stream(
             .bearer_auth(auth.key.expose())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(encoded.clone());
-        let request = if grok {
-            grok::headers(request, body["model"].as_str().unwrap_or_default())?
+        let request = if let Some(id) = &conversation {
+            grok::headers(request, body["model"].as_str().unwrap_or_default(), id)?
         } else {
             request
         };
@@ -335,7 +339,7 @@ async fn stream(
             Ok(reply) => {
                 let status = reply.status();
                 if status == reqwest::StatusCode::UNAUTHORIZED {
-                    if let Some(sub) = auth.renew.take() {
+                    if let Some(sub) = renew.take() {
                         // Only a rejection before any streamed output can trigger one
                         // refresh. Re-read under the same cross-process lock as login.
                         let rejected = auth.key;
@@ -524,12 +528,17 @@ mod tests {
         )
         .unwrap();
         drop(file);
-        assert!(authorization.resolve(&Target::openrouter()).is_err());
+        let conversation = "test-conversation";
         assert!(authorization
-            .resolve(&Target::loopback(grok::URL.into(), "Grok"))
+            .resolve(&Target::openrouter(), conversation)
+            .is_err());
+        assert!(authorization
+            .resolve(&Target::loopback(grok::URL.into(), "Grok"), conversation)
             .is_err());
         let proxy = Target::https(grok::URL.into(), "Grok".into());
-        assert!(authorization.resolve(&proxy).unwrap().key.expose() == "fixture.current");
+        let resolved = authorization.resolve(&proxy, conversation).unwrap();
+        assert!(resolved.key.expose() == "fixture.current");
+        assert!(resolved.grok.is_some_and(|(id, _)| id == conversation));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = Target::loopback(format!("http://{}", listener.local_addr().unwrap()), "Grok");
@@ -558,6 +567,7 @@ mod tests {
                 assert!(headers.contains(&format!("authorization: bearer fixture.{key}\r\n")));
                 assert!(headers.contains("x-xai-token-auth: xai-grok-cli\r\n"));
                 assert!(headers.contains("x-grok-model-override: grok-4.7-build-fast\r\n"));
+                assert!(headers.contains("x-grok-conv-id: test-conversation\r\n"));
                 assert!(!headers.contains("fixture.renew"));
                 let length: usize = headers
                     .lines()
@@ -579,7 +589,7 @@ mod tests {
                 &target,
                 Bearer {
                     key: SecretValue::new(format!("fixture.{key}")),
-                    renew: Some(subscription.clone()),
+                    grok: Some((conversation.to_owned(), subscription.clone())),
                 },
                 json!({"model":"grok-4.7-build-fast"}),
                 false,
