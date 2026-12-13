@@ -14,6 +14,18 @@ mode notes, rules block, refusals) never puts "orcharness" and "sandbox" in the 
 they are so measurements remain comparable.
 
 
+## Nested tool activity
+
+The existing `activity` stream supplies `kernel.exec` (the tool ID and request sequence),
+`host.call` and `host.result` in commit order. A cell belongs to the `tool.requested` entry
+with that sequence and tool ID. Its tool result closes the branch. Host operations do
+not add top-level transcript entries or count as extra model tool requests.
+
+The live view contains a known method name, the HTTP origin for a web fetch, success,
+and the numeric result count or HTTP status when reported. Arguments, URL paths and
+queries, raw outputs and error bodies stay out of these updates. For a reopened task,
+the same boundaries can be read from its journal and matched to its visible tool entries.
+
 ## Plans
 
 A completed Codex plan item or Claude SDK `propose_plan` call commits `engine.plan` with `{ "text": "<Markdown>" }`.
