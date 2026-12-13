@@ -100,6 +100,7 @@ impl crate::HarnessHost {
 /// A model an instance declares, or one its endpoint listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeclaredModel {
+    pub release_date: Option<String>,
     pub id: String,
     pub name: Option<String>,
     pub context: Option<u64>,
@@ -258,6 +259,7 @@ fn models_of(value: Option<&Value>) -> Result<Models, String> {
             Some(_) => return Err(fail(format!("images of {id}: true or false"))),
         };
         let model = DeclaredModel {
+            release_date: None,
             name,
             context: positive("contextTokens")?,
             output: positive("maxOutputTokens")?,
@@ -333,6 +335,7 @@ fn discover(
             continue;
         }
         models.push(DeclaredModel {
+            release_date: crate::model_catalog::created_date(entry),
             id,
             name: None,
             context: None,
@@ -355,6 +358,8 @@ fn info(declared: &Declared, model: &DeclaredModel) -> ModelInfo {
         None => format!("Via {}", declared.name),
     };
     ModelInfo {
+        resolved_id: None,
+        release_date: model.release_date.clone(),
         context_options: Default::default(),
         context_window: model.context,
         id: model.id.clone(),

@@ -119,6 +119,8 @@ pub(super) fn codex_catalog(answer: &Value) -> Result<Vec<ModelInfo>, String> {
                 .map(|tokens| format!("Via OpenRouter · context {} k", tokens / 1000))
                 .unwrap_or_else(|| "Via OpenRouter".into());
             Some(ModelInfo {
+                resolved_id: None,
+                release_date: crate::model_catalog::created_date(model),
                 context_options: Default::default(),
                 context_window: model["context_length"]
                     .as_u64()
@@ -184,6 +186,8 @@ mod tests {
 
     fn model(id: &str) -> ModelInfo {
         ModelInfo {
+            resolved_id: None,
+            release_date: None,
             context_options: Default::default(),
             context_window: None,
             id: id.into(),

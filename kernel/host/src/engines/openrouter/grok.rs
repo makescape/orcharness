@@ -93,6 +93,8 @@ fn models(identity: &EngineIdentity, data: &Path) -> Result<Vec<ModelInfo>, Stri
         .map(|&id| {
             let entry = options.remove(id).unwrap_or_default();
             ModelInfo {
+                resolved_id: None,
+                release_date: None,
                 context_options: ContextOptions {
                     context_windows: entry.windows,
                     auto_compact: (entry.window > 0).then_some(CompactionControl::History),

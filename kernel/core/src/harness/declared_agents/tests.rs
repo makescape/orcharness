@@ -27,6 +27,8 @@ impl AgentSource for Source {
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
         match engine {
             "codex" => Ok(vec![ModelInfo {
+                resolved_id: None,
+                release_date: None,
                 context_options: Default::default(),
                 context_window: None,
                 id: "gpt-a".into(),

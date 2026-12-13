@@ -1651,6 +1651,10 @@ tasks: number, }>, };
  */
 export type CatalogModel = {
 /**
+ * UTC release date (YYYY-MM-DD) when provided by the catalog.
+ */
+releaseDate?: string,
+/**
  * Model identifier as the engine takes it.
  */
 id: string,

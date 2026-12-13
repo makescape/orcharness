@@ -205,6 +205,8 @@ pub fn session_models(answer: &Value) -> (ModelSlot, Vec<(String, String, String
 /// Every mode is orcharness's: the kernel and the cards hold them, whatever the agent knows.
 fn info(id: String, name: String, description: String) -> ModelInfo {
     ModelInfo {
+        resolved_id: None,
+        release_date: None,
         context_options: Default::default(),
         context_window: None,
         name: if name.is_empty() { id.clone() } else { name },

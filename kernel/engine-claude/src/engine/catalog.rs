@@ -75,6 +75,8 @@ fn catalog_model(model: &Value) -> Option<ModelInfo> {
         .filter_map(|level| level.as_str().map(str::to_owned))
         .collect();
     Some(ModelInfo {
+        resolved_id: text("resolvedModel"),
+        release_date: None,
         context_options: Default::default(),
         context_window: None,
         id: text("value")?,
