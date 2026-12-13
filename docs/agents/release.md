@@ -211,3 +211,8 @@ a pin automatically.
 - 10/12/2026, from 0.3.0: the packages are published on the releases of `makescape/termorch` itself, for termorcli;
   the signed catalogs and `makescape/termorch-releases` (read only by the archived Codescape) were deleted.
 - From 0.4.0, Orcharness packages use the new names and RPC 4. orcli pins the matching contract.
+- 13/12/2026, `v0.5.4`: the macOS packages of 0.4.0 to 0.5.3 refused every kernel cell on a machine that never had a
+  former install (`path not found: ~/.local/share/termorcli/data`), while the native workflow was green: its Codex
+  fixture answers without running a cell. Run the package smoke test (`run_code`) on macOS too before publishing.
+  0.5.1 to 0.5.3 were never published: Windows did not compile, and Linux refused kernels started over SSH
+  ([kernel limits](kernel-limits.md)).

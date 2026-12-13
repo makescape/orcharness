@@ -17,6 +17,7 @@ const ROOT: &str = "/sys/fs/cgroup";
 const PREFIX: &str = "orcharness-kernel-";
 
 pub(super) const CGROUP_TASKS: u64 = 512;
+/// Without a cgroup: what a kernel may start beyond the tasks its user already runs.
 pub(super) const UID_TASKS: u64 = 1024;
 pub(super) const FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -122,8 +123,44 @@ impl Cgroup {
     }
 }
 
+/// The process cap of a kernel without a cgroup. `RLIMIT_NPROC` counts every task of the
+/// real user, so a fixed cap refuses the first fork of a kernel on a desktop that already
+/// runs more: the cap is taken above what runs when the kernel starts.
+pub(super) fn uid_cap() -> u64 {
+    running_tasks().saturating_add(UID_TASKS)
+}
+
+/// The tasks (threads of every process) of the caller's real user; none when `/proc`
+/// cannot be read, which leaves the cap at its strictest.
+fn running_tasks() -> u64 {
+    // SAFETY: the query reads the caller's real UID.
+    let uid = unsafe { libc::getuid() };
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    processes
+        .flatten()
+        .filter(|entry| entry.file_name().as_bytes().iter().all(u8::is_ascii_digit))
+        // A process that ended meanwhile has no status left: it counts for nothing.
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("status")).ok())
+        .filter_map(|status| tasks_of(&status, uid))
+        .sum()
+}
+
+/// The threads of a process, from its `/proc/<pid>/status`, when its real user is `uid`.
+fn tasks_of(status: &str, uid: libc::uid_t) -> Option<u64> {
+    let first = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|rest| rest.split_whitespace().next())
+    };
+    (first("Uid:")?.parse() == Ok(uid)).then(|| first("Threads:")?.parse().ok())?
+}
+
 /// Tighten both bounds before exec, leaving a stricter inherited limit in effect.
-pub(super) fn set_child_limits(uid_fallback: bool) -> io::Result<()> {
+/// `uid_cap`: the process cap when no cgroup holds it ([`uid_cap`]).
+pub(super) fn set_child_limits(uid_cap: Option<u64>) -> io::Result<()> {
     let tighten = |resource, ceiling: libc::rlim_t| {
         let mut previous = libc::rlimit {
             rlim_cur: 0,
@@ -145,8 +182,8 @@ pub(super) fn set_child_limits(uid_fallback: bool) -> io::Result<()> {
         Ok(())
     };
     tighten(libc::RLIMIT_FSIZE, FILE_BYTES as libc::rlim_t)?;
-    if uid_fallback {
-        tighten(libc::RLIMIT_NPROC, UID_TASKS as libc::rlim_t)?;
+    if let Some(cap) = uid_cap {
+        tighten(libc::RLIMIT_NPROC, cap as libc::rlim_t)?;
     }
     Ok(())
 }
@@ -378,7 +415,7 @@ mod tests {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                set_child_limits(true)
+                set_child_limits(Some(UID_TASKS))
             });
         }
         let output = command.output().unwrap();
@@ -440,6 +477,33 @@ else:
             "the limit of 1 tasks",
             true,
         );
+    }
+
+    #[test]
+    fn the_uid_cap_leaves_room_beyond_the_tasks_already_running() {
+        // SAFETY: the query reads the caller's real UID.
+        let uid = unsafe { libc::getuid() };
+        let status = format!("Name:\tx\nUid:\t{uid}\t0\t0\t0\nThreads:\t7\n");
+        assert_eq!(tasks_of(&status, uid), Some(7));
+        assert_eq!(tasks_of(&status, uid + 1), None);
+        assert_eq!(tasks_of("Name:\tx\n", uid), None);
+
+        // Threads of this very process are counted: they share the user's limit.
+        let (hold, release) = std::sync::mpsc::channel::<()>();
+        let release = std::sync::Arc::new(std::sync::Mutex::new(release));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let release = std::sync::Arc::clone(&release);
+                std::thread::spawn(move || {
+                    let _ = release.lock().map(|held| held.recv());
+                })
+            })
+            .collect();
+        assert!(uid_cap() > UID_TASKS + 8);
+        drop(hold);
+        for thread in threads {
+            thread.join().unwrap();
+        }
     }
 
     #[test]

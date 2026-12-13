@@ -71,6 +71,7 @@ pub fn run(engine: EngineChoice, program: &Path, data: &Path) -> Result<(), Stri
     Ok(())
 }
 
+/// Refused here: the suites run on Unix only.
 #[cfg(not(unix))]
 pub fn run(_engine: EngineChoice, _program: &Path, _data: &Path) -> Result<(), String> {
     Err("the engine contract suites still have to be ported to this platform".into())

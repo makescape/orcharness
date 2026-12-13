@@ -331,7 +331,8 @@ with open('bounded-output', 'wb', buffering=0) as file:
     assert_eq!(start["fileBytes"], 1024 * MIB);
     let held = start["processHeldBy"].as_str().unwrap();
     match held {
-        "uid" => assert_eq!(start["processTasks"], 1024),
+        // Beyond what the user already runs, this test among it.
+        "uid" => assert!(start["processTasks"].as_u64().unwrap() > 1024, "{start}"),
         "cgroup" => assert_eq!(start["processTasks"], 512),
         other => panic!("unexpected process limit holder: {other}"),
     }

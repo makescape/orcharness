@@ -295,6 +295,10 @@ pub(crate) struct Setup {
     pub(crate) cgroup: Option<linux::Cgroup>,
     #[cfg(target_os = "linux")]
     cap_linux_resources: bool,
+    /// The process cap held by `RLIMIT_NPROC`, read once so that the launch, its
+    /// diagnostic and the journal agree; unused while a cgroup holds the tasks.
+    #[cfg(target_os = "linux")]
+    uid_cap: u64,
     #[cfg(windows)]
     pub(crate) job: String,
     pub(crate) note: Option<String>,
@@ -311,10 +315,16 @@ impl Setup {
                     Err(reason) => (None, Some(reason)),
                 },
             };
+            let held = cgroup.as_ref().is_some_and(|group| group.holds_tasks);
+            let uid_cap = match _cap_linux_resources && !held {
+                true => linux::uid_cap(),
+                false => linux::UID_TASKS,
+            };
             Self {
                 limits,
                 cgroup,
                 cap_linux_resources: _cap_linux_resources,
+                uid_cap,
                 note,
             }
         }
@@ -334,6 +344,7 @@ impl Setup {
     #[cfg(target_os = "linux")]
     pub(crate) fn without_cgroup(mut self, reason: String) -> Self {
         self.cgroup = None;
+        self.uid_cap = linux::uid_cap();
         self.note = Some(reason);
         self
     }
@@ -351,7 +362,7 @@ impl Setup {
         } else if self.cgroup.as_ref().is_some_and(|group| group.holds_tasks) {
             Some(("cgroup", linux::CGROUP_TASKS))
         } else {
-            Some(("uid", linux::UID_TASKS))
+            Some(("uid", self.uid_cap))
         }
     }
 
@@ -384,12 +395,12 @@ impl Setup {
             use std::os::unix::process::CommandExt;
             const SCOPE: &str = "ORCHARNESS_KERNEL_PROCESS_LIMIT_SCOPE";
             if let Some((scope, maximum)) = self.process_cap() {
-                let uid_fallback = scope == "uid";
+                let uid_cap = (scope == "uid").then_some(maximum);
                 command
                     .env(SCOPE, scope)
                     .env("ORCHARNESS_KERNEL_PROCESS_LIMIT_TASKS", maximum.to_string());
                 // SAFETY: this callback only calls async-signal-safe libc functions.
-                unsafe { command.pre_exec(move || linux::set_child_limits(uid_fallback)) };
+                unsafe { command.pre_exec(move || linux::set_child_limits(uid_cap)) };
             } else {
                 command.env_remove(SCOPE);
             }

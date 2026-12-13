@@ -14,8 +14,10 @@ each task, worker and sub-agent (`delegate` uses its task kernel's configuration
   `multiprocessing.Pool` does not start in a confined cell on macOS, `kernel-python.md`) earlier, whereas wall time would let it burn the machine until the end.
 
 On Linux, a confined kernel and each background command also get a process and file-size limit. The cgroup's
-`pids.max` allows 512 processes and threads in total. If no kernel cgroup can hold it, `RLIMIT_NPROC` allows at
-most 1,024 tasks for the real user. This fallback counts the user's existing tasks and does not apply to root
+`pids.max` allows 512 processes and threads in total. If no kernel cgroup can hold it (an SSH session's scope, for
+one), `RLIMIT_NPROC` allows 1,024 tasks beyond those the real user runs when the kernel starts. The system counts
+every task of that user against this limit, so a fixed 1,024 refused the first fork of every kernel on a machine
+already past it (0.5.1 to 0.5.3, fixed in 0.5.4). The fallback does not apply to root
 or to processes with the Linux capabilities that bypass this resource limit. `RLIMIT_FSIZE` limits each output
 file to 1 GiB. Stricter inherited limits still apply. The file-size limit does not bound the combined size of
 multiple files.

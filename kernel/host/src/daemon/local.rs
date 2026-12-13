@@ -545,6 +545,7 @@ pub fn take_back(data: &Path) -> Result<File, String> {
     }
 }
 
+/// Refused here: only a Unix daemon can be stopped and its lock taken back.
 #[cfg(not(unix))]
 pub fn take_back(_data: &Path) -> Result<File, String> {
     Err(IN_PROCESS_REFUSED.into())

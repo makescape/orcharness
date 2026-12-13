@@ -111,9 +111,7 @@ fn regex_escape(path: &str) -> String {
 /// saved by name with their siblings, and last the paths denied to writes.
 pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError> {
     // Seatbelt matches resolved paths (/var → /private/var on macOS).
-    let resolve = |path: &PathBuf| -> Result<String, SandboxError> {
-        let resolved = orcharness_kernel_platform::canonicalize(path)
-            .map_err(|_| SandboxError::Missing(path.clone()))?;
+    let quotable = |resolved: PathBuf| -> Result<String, SandboxError> {
         let text = resolved
             .to_str()
             .ok_or_else(|| SandboxError::InvalidPath(resolved.display().to_string()))?;
@@ -124,6 +122,12 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
             return Err(SandboxError::InvalidPath(text.to_owned()));
         }
         Ok(text.to_owned())
+    };
+    let resolve = |path: &PathBuf| -> Result<String, SandboxError> {
+        quotable(
+            orcharness_kernel_platform::canonicalize(path)
+                .map_err(|_| SandboxError::Missing(path.clone()))?,
+        )
     };
     let resolve_all = |paths: &[PathBuf]| paths.iter().map(resolve).collect::<Result<Vec<_>, _>>();
     // A file saved by name may not exist yet: its folder is resolved, not the file.
@@ -188,7 +192,13 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
         .map(resolve_sibling)
         .collect::<Result<Vec<_>, _>>()?;
     let readable = resolve_all(&profile.readable)?;
-    let denied = resolve_all(&profile.denied)?;
+    // A denied root may not exist (the data folder of a former install, on a machine that
+    // never had it): denied where it would be, so that it stays closed if made later.
+    let denied = profile
+        .denied
+        .iter()
+        .map(|path| quotable(crate::resolve_existing(path)?))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut write_denied = Vec::new();
     for path in &profile.write_denied {
         write_denied.extend(resolve_denied(path)?);
@@ -552,6 +562,44 @@ mod tests {
         assert!(matches!(
             seatbelt_policy(&profile(dir.path().join("absent"))),
             Err(SandboxError::Missing(_))
+        ));
+    }
+
+    /// The folders of former installs are denied on every machine, most of which never
+    /// had them: they must not refuse the profile, nor open once made.
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_root_not_made_yet_is_denied_where_it_will_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir(&worktree).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let profile = |denied: PathBuf| SandboxProfile {
+            writable: vec![worktree.clone()],
+            writable_siblings: vec![],
+            write_denied: vec![],
+            git_protected: vec![],
+            windows_guard: false,
+            linux_absent_guard: None,
+            readable: vec![],
+            denied: vec![denied],
+            services: Services::None,
+            loopback_ports: Vec::new(),
+        };
+        // Two folders missing, through a link: as `~/.local/share/termorcli/data`.
+        let policy = seatbelt_policy(&profile(link.join("former/data"))).unwrap();
+        let home = orcharness_kernel_platform::canonicalize(&home).unwrap();
+        let rule = format!(
+            "(deny file-read* (subpath \"{}/former/data\"))",
+            home.display()
+        );
+        assert!(policy.contains(&rule), "{policy}");
+        assert!(matches!(
+            seatbelt_policy(&profile(home.join("a\"b/data"))),
+            Err(SandboxError::InvalidPath(_))
         ));
     }
 
