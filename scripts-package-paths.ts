@@ -15,6 +15,17 @@ export function packageBuildFlags(target: string, home: string, env: NodeJS.Proc
   }
   const rustFlags = [flags, ...Array.from(prefixes, prefix => `--remap-path-prefix=${prefix}=/build`)]
   const buildEnv: Record<string, string> = {}
+  if (target.includes('-linux-')) {
+    // The Linux package includes Bash. QuickJS is compiled by cc-rs, so
+    // rustc's path remapping cannot change its C __FILE__ strings.
+    const key = `CFLAGS_${target.replaceAll('-', '_')}`
+    let map = `-ffile-prefix-map=${home}=/build`
+    if (/[\s'"\\]/.test(home)) {
+      buildEnv.CC_SHELL_ESCAPED_FLAGS = '1'
+      map = JSON.stringify(map)
+    }
+    buildEnv[key] = [env[key], map].filter(Boolean).join(' ')
+  }
   if (msvc) {
     // Native build scripts invoke cl.exe independently of rustc. _CL_ also reaches
     // CMake builds and keeps a profile directory with spaces in a single argument.
