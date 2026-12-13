@@ -3,6 +3,29 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 #[test]
+fn release_dates_match_the_provider_and_concrete_model_only() {
+    let catalog = json!({
+        "openai":{"models":{"gpt-x":{"release_date":"2026-12-11"}}},
+        "anthropic":{"models":{"claude-x":{"release_date":"2026-02-01"}}},
+        "xai":{"models":{"grok-x":{"release_date":"2026-08-01"}}}
+    });
+    let date = |engine, id| public_date(&catalog, engine, id);
+    assert_eq!(date("codex", "gpt-x").as_deref(), Some("2026-12-11"));
+    assert_eq!(
+        date("claude", "claude-x-20261127[1m]").as_deref(),
+        Some("2026-02-01")
+    );
+    assert_eq!(date("grok", "grok-x").as_deref(), Some("2026-08-01"));
+    assert_eq!(
+        date("openai-compatible", "openai/gpt-x").as_deref(),
+        Some("2026-12-11")
+    );
+    assert_eq!(date("codex", "gpt-x-new"), None);
+    assert_eq!(date("claude", "gpt-x"), None);
+    assert_eq!(created_date(&json!({"created":0})), None);
+}
+
+#[test]
 fn claude_aliases_reserve_output_before_choosing_the_smallest_budget() {
     let mut models = json!({
         "claude-opus-1": {"limit":{"context":100_000,"output":20_000}},

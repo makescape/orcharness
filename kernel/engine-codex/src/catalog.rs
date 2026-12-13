@@ -48,6 +48,8 @@ fn listed_models(catalog: &Value) -> Vec<ModelInfo> {
                 .filter(|n| (1..=100).contains(n))
                 .map(|n| n as u8);
             Some(ModelInfo {
+                resolved_id: None,
+                release_date: None,
                 context_options: ContextOptions {
                     context_windows: match (window, maximum) {
                         (Some(n), Some(max)) if max > n => vec![n, max],
@@ -140,7 +142,11 @@ impl CodexConfig {
         if let Some(catalog) = self.cli_catalog() {
             return Ok(catalog);
         }
-        let command = self.base_command(&["debug", "models"])?;
+        self.debug_models(&["debug", "models"])
+    }
+
+    fn debug_models(&self, args: &[&str]) -> std::io::Result<Value> {
+        let command = self.base_command(args)?;
         let output = run_bounded(command, self.request_timeout)?;
         serde_json::from_slice(&output)
             .map_err(|e| std::io::Error::other(format!("Codex model catalog unreadable: {e}")))
@@ -149,17 +155,38 @@ impl CodexConfig {
     /// With a borrowed login, `codex_home` has no account: `debug models` falls
     /// back there on the list bundled in the binary, which lacks models of the
     /// account. The CLI keeps the account's catalog in its cache, without any
-    /// credential. Another version than the ones orcharness drives may not read it: it is
-    /// then left aside.
+    /// credential. The desktop and CLI may write it with different versions.
     fn cli_catalog(&self) -> Option<Value> {
         if self.codex_home.join("auth.json").exists() {
             return None;
         }
         let text = std::fs::read(self.cli_home.as_deref()?.join(CLI_CATALOG_FILE)).ok()?;
         let catalog: Value = serde_json::from_slice(&text).ok()?;
-        let usable = self.accepts(catalog["client_version"].as_str())
-            && catalog["models"].as_array().is_some_and(|m| !m.is_empty());
-        usable.then_some(catalog)
+        let version = catalog["client_version"].as_str()?;
+        let models = catalog["models"].as_array().filter(|m| !m.is_empty())?;
+        if self.accepts(Some(version)) {
+            return Some(catalog);
+        }
+
+        // Let the selected binary parse a foreign catalog before using it for
+        // either the picker or a turn. Never grant the sandbox the CLI home.
+        if listed_models(&catalog).is_empty() {
+            return None;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = self
+            .codex_home
+            .join(format!(".models-{}-{id}.json", std::process::id()));
+        std::fs::create_dir_all(&self.codex_home).ok()?;
+        orcharness_kernel_platform::restrict_dir(&self.codex_home).ok()?;
+        write_private(&path, &serde_json::to_vec(&json!({"models":models})).ok()?).ok()?;
+        let option = format!("model_catalog_json={}", json!(path));
+        let result = self.debug_models(&["debug", "models", "-c", &option]);
+        let _ = std::fs::remove_file(path);
+        result
+            .ok()
+            .filter(|parsed| !listed_models(parsed).is_empty())
     }
 
     /// Applies the tool restrictions to each model; the catalog is rewritten at each start.
@@ -250,6 +277,52 @@ mod tests {
         write(CODEX_VERSION);
         std::fs::write(home.join("auth.json"), "{}").unwrap();
         assert!(config.cli_catalog().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_different_cache_writer_needs_a_readable_catalog_not_a_binary_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CodexConfig::isolated(dir.path());
+        config.cli_home = Some(dir.path().to_owned());
+        let script = dir.path().join("debug-models");
+        config.program = vec!["/bin/sh".into(), script.clone().into_os_string()];
+        let cache = json!({"client_version":"0.177.4","models":[{
+            "slug":"new-model","display_name":"New","visibility":"list",
+            "default_reasoning_level":"medium",
+            "supported_reasoning_levels":[{"effort":"medium"},{"effort":"ultra"},{"effort":"persistent"}]
+        }]});
+        std::fs::write(dir.path().join(CLI_CATALOG_FILE), cache.to_string()).unwrap();
+        std::fs::write(
+            &script,
+            r#"
+            [ "$1 $2 $3" = "debug models -c" ] || exit 1
+            path=$(printf '%s' "$4" | cut -d '"' -f 2)
+            cat "$path"
+        "#,
+        )
+        .unwrap();
+        let models = config.models().unwrap();
+        assert_eq!(models[0].efforts, ["medium", "persistent"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+        let path = config.write_model_catalog().unwrap();
+        let parsed: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(parsed["models"][0]["multi_agent_version"], "disabled");
+        assert!(!config.accepts(Some("0.177.4")));
+        std::fs::write(
+            &script,
+            r#"
+            [ "$#" = 2 ] || exit 1
+            echo '{"models":[{"slug":"bundled","display_name":"Fallback","visibility":"list"}]}'
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.models().unwrap()[0].id, "bundled");
+        assert!(std::fs::read_dir(&config.codex_home).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".models-")));
     }
 
     #[test]

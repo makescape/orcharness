@@ -238,6 +238,8 @@ mod tests {
         fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
             *self.0.lock().unwrap() += 1;
             let model = |id: &str, efforts: &[&str]| ModelInfo {
+                resolved_id: None,
+                release_date: None,
                 context_options: Default::default(),
                 context_window: None,
                 id: id.into(),

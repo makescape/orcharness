@@ -166,6 +166,64 @@ pub fn current(data_dir: &Path, source: Source) -> Arc<Value> {
     with_state(data_dir, source, |state| Arc::clone(&state.document))
 }
 
+/// OpenAI-compatible endpoints and OpenRouter report Unix seconds.
+pub(crate) fn created_date(model: &Value) -> Option<String> {
+    let seconds = model["created"].as_i64().filter(|v| *v > 0)?;
+    Some(
+        chrono::DateTime::from_timestamp(seconds, 0)?
+            .date_naive()
+            .to_string(),
+    )
+}
+
+fn public_date(catalog: &Value, engine: &str, id: &str) -> Option<String> {
+    let (provider, id) = match engine {
+        "codex" => ("openai", id),
+        "claude" => ("anthropic", id.split('[').next()?),
+        "grok" => ("xai", id),
+        _ => id.split_once('/').unwrap_or((engine, id)),
+    };
+    let models = &catalog[provider]["models"];
+    let mut entry = &models[id];
+    if entry.is_null() && provider == "anthropic" {
+        if let Some((base, suffix)) = id.rsplit_once('-') {
+            if suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                entry = &models[base];
+            }
+        }
+    }
+    entry["release_date"].as_str().map(str::to_owned)
+}
+
+/// Enrich the engine's own list without changing capabilities, order or aliases.
+pub(crate) fn release_dates(
+    data: &Path,
+    engine: &str,
+    models: &mut [orcharness_kernel_core::engine::ModelInfo],
+) {
+    if engine == "openrouter" {
+        let catalog = current(data, Source::OpenRouter);
+        let dates: HashMap<_, _> = catalog["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| Some((m["id"].as_str()?, created_date(m)?)))
+            .collect();
+        for model in models {
+            let id = model.id.strip_prefix("openrouter/").unwrap_or(&model.id);
+            model.release_date = dates.get(id).cloned();
+        }
+    } else {
+        let catalog = current(data, Source::ModelsDev);
+        for model in models {
+            if model.release_date.is_none() {
+                let id = model.resolved_id.as_deref().unwrap_or(&model.id);
+                model.release_date = public_date(&catalog, engine, id);
+            }
+        }
+    }
+}
+
 // Keep at least a quarter of the window for output and instructions, and
 // extra room for tool schemas and the engine's own rules.
 fn handoff_room(window: u64, output: u64) -> u64 {

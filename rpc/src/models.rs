@@ -6,6 +6,10 @@ use serde::Serialize;
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogModel {
+    /// UTC release date (YYYY-MM-DD) when provided by the catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub release_date: Option<String>,
     /// Model identifier as the engine takes it.
     pub id: String,
     /// Display name.

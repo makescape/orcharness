@@ -785,7 +785,7 @@ fn contract_model_discovery_reads_the_list_or_says_why_not() {
         "200 OK",
         "application/json",
         json!({ "object": "list", "data": [
-            { "id": "alpha", "object": "model" }, { "id": "alpha" }, { "id": "be ta" },
+            { "id": "alpha", "object": "model", "created": 1796996550 }, { "id": "alpha" }, { "id": "be ta" },
             { "object": "model" }, { "id": "gamma" }
         ]})
         .to_string(),
@@ -793,6 +793,8 @@ fn contract_model_discovery_reads_the_list_or_says_why_not() {
     let listed = discover(&format!("{url}/models"), false, "Mock", &key).unwrap();
     let ids: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["alpha", "gamma"]);
+    assert_eq!(listed[0].release_date.as_deref(), Some("2026-12-11"));
+    assert_eq!(listed[1].release_date, None);
     let head = seen.recv_timeout(Duration::from_secs(5)).unwrap().head;
     assert!(head.starts_with("GET /v1/models "), "{head}");
     for (status, body, reason) in [

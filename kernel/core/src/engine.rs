@@ -758,6 +758,12 @@ pub struct FastTier {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
+    /// Concrete id behind an engine alias, for local catalog lookup only.
+    #[serde(skip)]
+    pub resolved_id: Option<String>,
+    /// UTC calendar date supplied by the provider or the local public catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
     /// Model identifier accepted by the engine.
     pub id: String,
     /// Display name from the engine's catalog.

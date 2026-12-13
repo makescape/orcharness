@@ -937,6 +937,11 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
                         Some(orcharness_kernel_core::engine::CompactionControl::Sdk);
                 }
             }
+            crate::model_catalog::release_dates(
+                &host.ready_ref()?.data_dir,
+                engine.id(),
+                &mut models,
+            );
             json(models)
         }
         "harness_session_folder" => {

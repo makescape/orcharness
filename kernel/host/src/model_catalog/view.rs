@@ -64,6 +64,7 @@ fn preview(
             .map(|model| {
                 let id = model["id"].as_str().ok_or("model without an identifier")?;
                 Ok(CatalogModel {
+                    release_date: created_date(model),
                     id: id.into(),
                     name: model["name"].as_str().unwrap_or(id).into(),
                     context: model["context_length"].as_u64().filter(|size| *size > 0),
@@ -77,6 +78,7 @@ fn preview(
             .ok_or_else(|| format!("no local catalog for {provider}"))?
             .iter()
             .map(|(id, model)| CatalogModel {
+                release_date: model["release_date"].as_str().map(str::to_owned),
                 id: id.clone(),
                 name: model["name"].as_str().unwrap_or(id).into(),
                 context: model["limit"]["context"].as_u64().filter(|size| *size > 0),
@@ -148,6 +150,7 @@ mod tests {
         )
         .unwrap();
         assert!(router.models.iter().any(|m| m.compatible == Some(true)));
+        assert!(router.models.iter().any(|m| m.release_date.is_some()));
         assert_eq!(router.source, "OpenRouter");
     }
 }

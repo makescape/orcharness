@@ -291,8 +291,12 @@ same path (`ModelChoice.fast`, `ModelInfo.fast`): Codex declares it per model (`
 `--fast-mode on` and then `apply_flag_settings` (`fastMode`); without this, an SDK session returns
 `sdk_opt_in_required`. It costs more usage, and Claude also uses usage credits.
 With the CLI login, `codex-home` has no account: `codex debug models` returns the embedded list there, without the
-account's models. `cli_catalog` then reads the CLI's `models_cache.json`, without secrets, if its version is the one
-orcharness runs (`accepted_versions`). These verbs depend on versions: recheck them when changing `CODEX_VERSION` or
+account's models. `cli_catalog` reads the CLI's `models_cache.json` directly for an accepted writer version.
+For a different writer, the selected binary first parses just the models in its private home with
+`debug models -c model_catalog_json=…`. A rejection falls back to its normal list. This never changes the
+accepted executable versions. Both `harness_models` and `harness_model_catalog` can include an
+optional ISO `releaseDate` from the local provider catalog or the endpoint's creation timestamp.
+Missing dates are omitted. Claude aliases use the resolved model for the lookup. These verbs depend on versions: recheck them when changing `CODEX_VERSION` or
 `CLAUDE_VERSION`, and a verb missing from a newer Claude Code fails the turn that uses it.
 
 `CODEX_VERSION` is the Codex version validated by the contract test: the one orcharness downloads (changing it requires
