@@ -494,6 +494,58 @@ pub struct ImageInput {
     pub content: String,
 }
 
+/// Optional session controls for `harness_start` and `harness_resume`. Kernel
+/// preparation takes the same field. Omission selects the ordinary tool surface.
+/// An open session keeps its selection across sends, until the next resume.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CodeModeFields {
+    /// Ask for programmatic output selection. Check `codeModeProtocol` first.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub code_mode: Option<bool>,
+}
+
+/// Session-level Code Mode support in `harness_status`. Absent on older hosts.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct CodeModeCapabilities {
+    /// Version 1 accepts an explicit opt-in independently of permission mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub code_mode_protocol: Option<u32>,
+}
+
+#[test]
+fn code_mode_has_an_unchanged_default_and_validates_the_opt_in() {
+    use serde_json::{from_value, json, to_value};
+    assert_eq!(
+        to_value(CodeModeCapabilities::default()).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        to_value(CodeModeCapabilities {
+            code_mode_protocol: Some(1)
+        })
+        .unwrap(),
+        json!({"codeModeProtocol":1})
+    );
+    assert_eq!(
+        from_value::<CodeModeFields>(json!({})).unwrap().code_mode,
+        None
+    );
+    assert!(from_value::<CodeModeFields>(json!({"codeMode": "true"})).is_err());
+    let prepared = from_value::<Prepare>(json!({
+        "taskId":"desk-fixture", "repo":"/repo", "engine":"codex",
+        "placement":"folder", "permissionMode":"plan", "codeMode":true
+    }))
+    .unwrap();
+    assert_eq!(prepared.options.code_mode, Some(true));
+    assert_eq!(prepared.permission_mode, "plan");
+}
+
 /// Optional limits on a single admitted message, including model continuations.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -647,6 +699,10 @@ pub struct SendEngine {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct Prepare {
+    /// Use the same selection as the eventual `harness_start`.
+    #[serde(flatten)]
+    #[cfg_attr(test, ts(flatten))]
+    pub options: CodeModeFields,
     /// The task to prepare, as `harness_start` will name it.
     pub task_id: String,
     /// The repository or folder.
@@ -942,6 +998,10 @@ pub struct SubscribedTask {
     /// The task as listed.
     #[serde(flatten)]
     pub task: TaskView,
+    /// Code Mode selected for this opening. Omitted on ordinary sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub code_mode: Option<bool>,
     /// Its title, when it has one.
     pub title: Option<String>,
     /// `true` when archived.

@@ -190,6 +190,7 @@ Options
                         32 GiB; no cap by default in a ORCHARNESS_KERNEL_SANDBOX=container container)
   --cell-cpu <s|off>    CPU time of a cell, all processes and cores of the kernel (default 4 x --cell-timeout)
   --max-tool-calls <n>  Tool calls allowed per turn (default 64)
+  --code-mode           run: enable job diagnostics in Python (experimental)
   --budget-tokens <n>   Budget of each task started, in tokens (input, cache and output, all turns included):
                         warning at 80% (budget.warning), the turn stops at 100% after its checkpoint
                         (turn.failed, reason budget); no turn starts after that

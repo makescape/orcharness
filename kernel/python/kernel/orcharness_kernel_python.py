@@ -1531,6 +1531,11 @@ class JobHandle:
         return f"JobHandle({self.id!r})"
 
 
+def _job_diagnostics(self, limit=20):
+    """Return job status and selected diagnostics by file, from the retained masked log."""
+    return self._host.call("rlm.job_tail", id=self.id, lines=limit, diagnostics=True)
+
+
 def _start_job(self, argv, *, timeout=600):
     if not isinstance(argv, (list, tuple)):
         raise TypeError("argv must be a list or tuple of arguments")
@@ -2173,6 +2178,8 @@ def main():
         Host.run = _run_command
         Host.start_job = _start_job
         Host.job = _job
+        if "code_mode" in helpers:
+            JobHandle.diagnostics = _job_diagnostics
     if "goal" in helpers:
         host.goal = Goal(host)
     _prepare_images(host)

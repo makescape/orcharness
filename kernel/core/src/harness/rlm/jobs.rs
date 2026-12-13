@@ -1,6 +1,8 @@
 //! Background commands of a kernel cell (`orcharness.run(command)`, which returns a handle at once): at most eight
 //! at once, a day at most each, their output bounded, stopped with SIGTERM then SIGKILL, and
 //! kept for the model to read back.
+mod diagnostics;
+
 use super::{Harness, HarnessError, Task};
 use crate::secret_values::{stream, Hit, SecretValues};
 use crate::taint::TaintSource;
@@ -414,6 +416,16 @@ impl Jobs {
                     .collect();
                 if redacted_found {
                     sources.push(TaintSource::redacted("job", None));
+                }
+                if params["diagnostics"] == true {
+                    let lost = output.truncated;
+                    drop(output);
+                    let mut status = job.status();
+                    status["captureComplete"] = json!(complete);
+                    return Ok(JobReply {
+                        value: diagnostics::select(&redacted, lines, lost, status),
+                        sources,
+                    });
                 }
                 let tail: Vec<_> = redacted.lines().rev().take(lines).collect();
                 let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");

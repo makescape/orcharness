@@ -20,6 +20,8 @@ use std::time::Duration;
 
 #[derive(Clone, Default)]
 pub struct Options {
+    /// Per-run command diagnostics in the existing Python kernel.
+    pub code_mode: bool,
     pub yes: bool,
     /// Reads the user's rule files, orcharness's and each agent's own, as Codescape does.
     pub user_rules: bool,
@@ -122,6 +124,7 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} expects a value"));
         match arg.as_str() {
+            "--code-mode" => options.code_mode = true,
             "--yes" => options.yes = true,
             "--user-rules" => options.user_rules = true,
             "--with-conflicts" => options.with_conflicts = true,
@@ -317,6 +320,15 @@ fn parse_from(mut args: impl Iterator<Item = String>) -> Result<Options, String>
         && options.positional.first().map(String::as_str) != Some("run")
     {
         return Err("--background-wait only works with run".into());
+    }
+    if options.code_mode
+        && (options.positional.first().map(String::as_str) != Some("run")
+            || !matches!(
+                options.kind()?,
+                EngineKind::Orcharness | EngineKind::OrcharnessClaude | EngineKind::OpenCode
+            ))
+    {
+        return Err("--code-mode requires run with a Kernel engine".into());
     }
     if options.goal && options.positional.first().map(String::as_str) != Some("run") {
         return Err("--goal only works with run".into());
@@ -972,6 +984,26 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Options, String> {
         parse_from(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn code_mode_is_an_explicit_kernel_run_option() {
+        assert!(!parse(&["run", "/repo", "prompt"]).unwrap().code_mode);
+        assert!(
+            parse(&["run", "/repo", "--code-mode", "prompt"])
+                .unwrap()
+                .code_mode
+        );
+        assert!(parse(&[
+            "run",
+            "/repo",
+            "--engine",
+            "codex@natif",
+            "--code-mode",
+            "prompt"
+        ])
+        .is_err());
+        assert!(parse(&["bench", "--code-mode"]).is_err());
     }
 
     /// A run on the default account, `--account default` or nothing, may borrow the CLI's

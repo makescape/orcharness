@@ -32,6 +32,19 @@ changes, a new required parameter, a change of the envelope or of the event fram
 older peer can ignore, keeps it; the host then announces the feature with its own number in `harness_status`
 (`steerProtocol`, `prepareProtocol`...). The history of each raise is written above the constant.
 
+## Code Mode
+
+Require `harness_status.codeModeProtocol == 1` before selecting `codeMode: true` on
+`harness_start` or `harness_resume`. Pass the same value to Kernel's `harness_prepare`.
+Omission and false keep the ordinary tools. A preparation only matches the same
+selection. `harness_send` inherits the open session's choice and rejects a new field.
+`subscribe` includes `codeMode: true` for live tasks that opted in. Reopening a closed
+session makes a fresh choice. Permission mode and provider settings are independent.
+
+Kernel requires a job-capable sandbox and `kernel.jobs`. Bash uses its existing
+command sandbox. An older host can ignore unfamiliar fields, so a client must refuse
+an explicit opt-in when the capability is absent.
+
 ## Writing workers
 
 `harness_status.workersProtocol: 1` advertises the worker session contract.

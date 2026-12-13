@@ -123,6 +123,8 @@ pub struct Spec {
     pub data_dir: PathBuf,
     /// Effective flags for this session's runtime and capabilities.
     pub flags: Flags,
+    /// Applies to this opening only, including its prepared engine.
+    pub code_mode: bool,
     /// Whether to create, reopen or attach to a worker's task.
     pub origin: Origin,
     /// For a new task; a reopened one follows its journal.
@@ -202,6 +204,7 @@ struct Shared {
 
 #[derive(Default)]
 struct Admission {
+    code_mode: bool,
     queued: usize,
     mail_queued: bool,
     between_turns: bool,
@@ -475,6 +478,7 @@ impl Session {
         {
             let mut admission = shared.admission.lock().unwrap_or_else(|p| p.into_inner());
             admission.ephemeral = ephemeral;
+            admission.code_mode = spec.code_mode;
             admission.job_wakes = !ephemeral && harness.jobs_enabled();
             admission.queued = 1;
             admission.prepared = prepared.is_some();
@@ -610,6 +614,10 @@ impl Session {
 
     pub(crate) fn ephemeral(&self) -> bool {
         self.admission().ephemeral
+    }
+
+    pub(crate) fn code_mode(&self) -> bool {
+        self.admission().code_mode
     }
 
     /// Prepared ahead ([`Self::prepare`]) and still waiting for its first message.
@@ -1194,6 +1202,12 @@ fn run(
             );
         }
     };
+    if spec.code_mode {
+        if let Err(error) = task.enable_code_mode() {
+            let _ = harness.close_task(task);
+            return shared.set(TaskState::Failed, Some(error));
+        }
+    }
     if let Err(error) = harness.configure_runtime(
         &mut task,
         orcharness_kernel_core::harness::RuntimeOptions::from_flags(&spec.flags),

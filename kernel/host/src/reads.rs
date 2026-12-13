@@ -3,7 +3,6 @@
 
 use crate::engines::EngineChoice;
 use crate::hub::TaskState;
-use crate::session::Session;
 use crate::{activity, api, changes, engines, explorer, files, hub, HarnessHost};
 use orcharness_kernel_core::engine::{Engine, ModelInfo};
 use orcharness_kernel_core::flags::Flag;
@@ -153,6 +152,9 @@ impl HarnessHost {
                     system_digest_protocol: systems_protocol,
                     goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
+                    code_mode: orcharness_rpc::session::CodeModeCapabilities {
+                        code_mode_protocol: ready.harness.jobs_enabled().then_some(1),
+                    },
                     engine_switch_protocol: Some(1),
                     rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                     available: true,
@@ -212,6 +214,7 @@ impl HarnessHost {
                 system_digest_protocol: None,
                 goal_protocol: None,
                 prepare_protocol: None,
+                code_mode: Default::default(),
                 engine_switch_protocol: None,
                 rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                 available: false,
@@ -329,9 +332,12 @@ impl HarnessHost {
             .sessions()?
             .values()
             .filter(|session| !session.unclaimed() && !session.ephemeral())
-            .map(Session::view)
+            .map(|session| (session.view(), session.code_mode()))
             .collect();
-        let ids: Vec<_> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+        let ids: Vec<_> = tasks
+            .iter()
+            .map(|(task, _)| task.task_id.as_str())
+            .collect();
         let events = ready
             .harness
             .journal()
@@ -340,7 +346,7 @@ impl HarnessHost {
         let mut events = group_session_events(events);
         let tasks = tasks
             .into_iter()
-            .filter_map(|task| {
+            .filter_map(|(task, code_mode)| {
                 let metadata = events
                     .remove(&task.task_id)
                     .map_or_else(SessionMetadata::default, |events| {
@@ -348,6 +354,7 @@ impl HarnessHost {
                     });
                 (include_archived || !metadata.archived).then_some(SubscribedTask {
                     task,
+                    code_mode: code_mode.then_some(true),
                     title: metadata.title,
                     archived: metadata.archived,
                 })

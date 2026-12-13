@@ -208,9 +208,18 @@ pub fn run(
     require_sandbox()?;
     let kind = options.kind()?;
     options.check_workers(&[kind])?;
+    // Account checks can connect an engine. Reject unavailable jobs first for an
+    // explicit opt-in, keeping the ordinary run's startup order unchanged.
+    let prepared = options.code_mode.then(|| harness(options)).transpose()?;
+    if prepared.as_ref().is_some_and(|h| !h.jobs_enabled()) {
+        return Err("Code Mode needs kernel.jobs and a supported job sandbox".into());
+    }
     check_accounts(options, &[kind])?;
-    let harness = Arc::new(harness(options)?);
+    let harness = Arc::new(prepared.map_or_else(|| harness(options), Ok)?);
     let mut task = create_task(options, &harness, repo, &format!("run-{}", stamp()))?;
+    if options.code_mode {
+        task.enable_code_mode()?;
+    }
     crate::engines::mask_api_key(options, kind, &harness, &mut task)?;
     crate::engines::review::configure(options, &harness, &mut task)?;
     let workers = crate::workers::attach(options, &harness, &mut task, kind)?;

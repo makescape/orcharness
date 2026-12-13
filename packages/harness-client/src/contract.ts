@@ -636,6 +636,10 @@ updatedAtMs: number, };
  */
 export type SubscribedTask = {
 /**
+ * Code Mode selected for this opening. Omitted on ordinary sessions.
+ */
+codeMode?: boolean,
+/**
  * Its title, when it has one.
  */
 title: string | null,
@@ -680,6 +684,26 @@ error: string | null, };
 export type SessionMetadataChanged = { type: "sessionMetadataChanged", taskId: string, seq: number, title: string } | { type: "sessionMetadataChanged", taskId: string, seq: number, archived: boolean };
 
 export type TranscriptChanged = { type: "transcriptChanged", taskId: string, seq: number, turn: number, reverted: boolean };
+
+/**
+ * Optional session controls for `harness_start` and `harness_resume`. Kernel
+ * preparation takes the same field. Omission selects the ordinary tool surface.
+ * An open session keeps its selection across sends, until the next resume.
+ */
+export type CodeModeFields = {
+/**
+ * Ask for programmatic output selection. Check `codeModeProtocol` first.
+ */
+codeMode?: boolean, };
+
+/**
+ * Session-level Code Mode support in `harness_status`. Absent on older hosts.
+ */
+export type CodeModeCapabilities = {
+/**
+ * Version 1 accepts an explicit opt-in independently of permission mode.
+ */
+codeModeProtocol?: number, };
 
 /**
  * `harness_prepare`: a session about to start, set up before its first message. The
@@ -750,7 +774,11 @@ fast?: string,
  * Optional per-model limits, also accepted by start, resume and send.
  * Only send controls offered by this engine in `harness_models`.
  */
-modelContext?: { window?: number | null, autoCompact?: 'auto' | 'off' | { percent: number } | { tokens: number } }, };
+modelContext?: { window?: number | null, autoCompact?: 'auto' | 'off' | { percent: number } | { tokens: number } },
+/**
+ * Ask for programmatic output selection. Check `codeModeProtocol` first.
+ */
+codeMode?: boolean, };
 
 /**
  * Per-session coordinator wake permission, off until explicitly enabled.

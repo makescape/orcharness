@@ -112,6 +112,7 @@ impl WorkerSource for HostWorkers {
                 bound,
                 data_dir: self.data_dir.clone(),
                 flags: self.flags.clone(),
+                code_mode: false,
                 origin: Origin::Worker,
                 system: None,
                 placement: placement::Placement::Worktree,

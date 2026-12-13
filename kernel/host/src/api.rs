@@ -86,6 +86,9 @@ pub struct StatusView {
     /// older host, which answers that call "unknown method".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_protocol: Option<u32>,
+    /// Programmatic diagnostics in Kernel jobs. Absent without job support.
+    #[serde(flatten)]
+    pub code_mode: orcharness_rpc::session::CodeModeCapabilities,
     /// `harness_send` with `engine`: the open session switches engine between two turns
     /// (`orcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
     /// `engine` and sends on the session's engine.

@@ -49,6 +49,13 @@ const DIR: &str = "prepared";
 pub(crate) struct Print(serde_json::Value);
 
 impl Print {
+    pub(crate) fn with_code_mode(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.0["codeMode"] = serde_json::json!(true);
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         repo: &Path,
@@ -363,6 +370,26 @@ mod tests {
             model: Some(name.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn code_mode_is_part_of_the_preparation_identity() {
+        let normal = print("codex");
+        let program = print("codex").with_code_mode(true);
+        assert_ne!(normal, program);
+        assert_eq!(normal, print("codex").with_code_mode(false));
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::open(dir.path());
+        book.add(
+            "desk-code-mode",
+            program.clone(),
+            PermissionMode::Plan,
+            None,
+        )
+        .unwrap();
+        let entry = book.get("desk-code-mode").unwrap();
+        assert!(entry.serves(&program, None));
+        assert!(!entry.serves(&normal, None));
     }
 
     #[test]

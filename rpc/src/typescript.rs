@@ -131,6 +131,8 @@ fn contract() -> String {
         "{ type: \"sessionMetadataChanged\", taskId: string, seq: number, archived: boolean };\n\n",
     ));
     out.push_str("export type TranscriptChanged = { type: \"transcriptChanged\", taskId: string, seq: number, turn: number, reverted: boolean };\n\n");
+    declare::<session::CodeModeFields>(&cfg, &mut out);
+    declare::<session::CodeModeCapabilities>(&cfg, &mut out);
     declare::<session::Prepare>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
     declare::<session::GoalSet>(&cfg, &mut out);

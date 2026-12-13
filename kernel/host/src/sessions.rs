@@ -594,6 +594,7 @@ impl HarnessHost {
             &[],
             false,
             &[],
+            false,
         )
     }
 
@@ -614,6 +615,7 @@ impl HarnessHost {
         mcp_disabled: &[String],
         ephemeral: bool,
         directories: &[PathBuf],
+        code_mode: bool,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         turn.check_output_schema(engine.id(), permission_mode, ready.harness.goal_enabled())?;
@@ -636,6 +638,7 @@ impl HarnessHost {
             instance: instance.as_ref(),
             expected,
             workers,
+            code_mode,
             system,
             system_digest,
         };
@@ -719,6 +722,7 @@ impl HarnessHost {
     ) -> Result<(Spec, crate::prepare::Print), String> {
         let ready = self.ready_ref()?;
         let engine = new.engine;
+        check_code_mode(&ready.harness, engine, new.code_mode)?;
         self.refuse_held(new.task_id)?;
         self.refuse_during_update(engine.id())?;
         // Sandbox before anything: no worktree, no engine without it.
@@ -757,7 +761,8 @@ impl HarnessHost {
                 .as_ref()
                 .map(|system| system.binding().digest.as_str()),
             runtime,
-        );
+        )
+        .with_code_mode(new.code_mode);
         let workers = new
             .workers
             .then(|| self.host_workers(Some((engine, bound.clone()))))
@@ -770,6 +775,7 @@ impl HarnessHost {
             bound,
             data_dir: ready.data_dir.clone(),
             flags: ready.flags.clone(),
+            code_mode: new.code_mode,
             origin: Origin::New,
             permission_mode,
             reopen_mode: None,
@@ -820,6 +826,40 @@ impl HarnessHost {
         runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
         model: Option<orcharness_kernel_core::engine::ModelChoice>,
     ) -> Result<TaskView, String> {
+        self.prepare_with_code_mode(
+            task_id,
+            repo,
+            engine,
+            account,
+            instance,
+            expected,
+            permission_mode,
+            workers,
+            system,
+            system_digest,
+            runtime,
+            model,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_code_mode(
+        &self,
+        task_id: String,
+        repo: &Path,
+        engine: EngineChoice,
+        account: AccountId,
+        instance: Option<InstanceId>,
+        expected: workspace::Placement,
+        permission_mode: PermissionMode,
+        workers: bool,
+        system: Option<&str>,
+        system_digest: Option<&str>,
+        runtime: Option<orcharness_kernel_core::harness::RuntimeOptions>,
+        model: Option<orcharness_kernel_core::engine::ModelChoice>,
+        code_mode: bool,
+    ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         let wanted = New {
@@ -830,6 +870,7 @@ impl HarnessHost {
             instance: instance.as_ref(),
             expected,
             workers,
+            code_mode,
             system,
             system_digest,
         };
@@ -922,7 +963,9 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
     ) -> Result<TaskView, String> {
-        self.resume_keyed(task_id, engine, account, instance, turn, workers, None)
+        self.resume_keyed(
+            task_id, engine, account, instance, turn, workers, None, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -935,8 +978,10 @@ impl HarnessHost {
         turn: Turn,
         workers: bool,
         identity: Option<&crate::attachments::RequestIdentity>,
+        code_mode: bool,
     ) -> Result<TaskView, String> {
         let ready = self.ready_ref()?;
+        check_code_mode(&ready.harness, engine, code_mode)?;
         check_existing_output_schema(&ready.harness, &task_id, &turn, engine.id())?;
         let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
@@ -1047,6 +1092,7 @@ impl HarnessHost {
                 bound,
                 data_dir: ready.data_dir.clone(),
                 flags: ready.flags.clone(),
+                code_mode,
                 origin: Origin::Reopen,
                 system: None,
                 permission_mode: PermissionMode::default(),
@@ -1691,8 +1737,20 @@ struct New<'a> {
     instance: Option<&'a InstanceId>,
     expected: workspace::Placement,
     workers: bool,
+    code_mode: bool,
     system: Option<&'a str>,
     system_digest: Option<&'a str>,
+}
+
+fn check_code_mode(
+    harness: &orcharness_kernel_core::Harness,
+    engine: EngineChoice,
+    enabled: bool,
+) -> Result<(), String> {
+    if enabled && (!harness.jobs_enabled() || engine.is_native()) {
+        return Err("Code Mode needs a Kernel engine with sandboxed background jobs".into());
+    }
+    Ok(())
 }
 
 fn check_existing_output_schema(
@@ -1860,6 +1918,33 @@ mod tests {
         drop((other, resumed));
     }
     use super::*;
+
+    #[test]
+    fn code_mode_fails_closed_before_a_provider_is_selected_without_kernel_jobs() {
+        use orcharness_kernel_core::harness::{HarnessConfig, NullSink};
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.flags = config
+            .flags
+            .without(orcharness_kernel_core::flags::Flag::KernelJobs);
+        let deny = Decision::Deny {
+            reason: "Fixture has no approvals".into(),
+        };
+        let harness = orcharness_kernel_core::Harness::open(
+            config,
+            Arc::new(StaticApprover(deny)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let log = dir.path().join("unused");
+        let engine = crate::engines::scripted("text", &log);
+        check_code_mode(&harness, engine, false).unwrap();
+        assert!(check_code_mode(&harness, engine, true)
+            .unwrap_err()
+            .contains("background jobs"));
+        assert!(!log.exists());
+    }
 
     #[test]
     fn publication_holds_only_its_task_until_the_operation_finishes() {

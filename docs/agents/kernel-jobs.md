@@ -15,6 +15,32 @@ Use `wait()` to wait for progress. Repeated status reads within a kernel reuse a
 Completed results can also satisfy later status reads and waits locally, with up to 32 results cached per kernel.
 When a refresh reaches the harness, an unchanged status reuses the previous authorization and journal entry.
 
+## Code Mode
+
+When the client opens a session with [Code Mode](../../rpc/README.md#code-mode)
+or the standalone `orcharness-kernel run` command receives `--code-mode`,
+the same persistent Python cell can select build diagnostics with `job.diagnostics(limit=20)`.
+Use an existing command or argument list that the task authorizes.
+
+```python
+job = orcharness.run(command)
+job.wait()
+report = job.diagnostics(limit=20)
+print(report["status"], report.get("exitCode"), report["truncated"])
+print(report["byFile"])
+```
+
+The host scans the retained masked window before the ordinary tail cut, with the
+same taint handling. It groups common compiler messages by source file, with
+`(other)` for unlocated messages. Errors take priority over warnings. The display
+keeps 1 to 200 distinct entries within a 16 KiB grouping budget. `captureTruncated`
+flags an evicted prefix. `captureComplete` stays false while the final line may
+still be partial. `truncated` also covers clipped diagnostics. The parser
+is heuristic. Always use job status for the outcome, even with no matches.
+Ordinary `tail()` and `output()` keep their existing behavior.
+
+## Job lifecycle
+
 **Rights.** A command runs in its own kernel process with the task kernel's profile: the same sandbox, the worktree
 writable as it is to a cell, read-only in Plan mode, protected paths denied, unconfined in Full access like the
 kernel. The harness evaluates each `rlm.job_start` separately from the cell that computed it. Auto allows confined jobs

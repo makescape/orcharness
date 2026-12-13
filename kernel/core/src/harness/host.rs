@@ -35,6 +35,35 @@ const REPORT_DETAIL_CHARS: usize = 2000;
 /// `JournalEventView` replaces payloads over this many JSON characters.
 const REPORT_PAYLOAD_CHARS: usize = 4 * 1024;
 
+/// A cell can also call the host directly, without using the Python job handle.
+fn check_job_tail(params: &Value, helpers: &[String]) -> Result<(), String> {
+    match params.get("diagnostics") {
+        None => Ok(()),
+        Some(Value::Bool(true)) if helpers.iter().any(|name| name == "code_mode") => Ok(()),
+        Some(Value::Bool(true)) => Err("job diagnostics require Code Mode".into()),
+        Some(_) => Err("diagnostics must be true when supplied".into()),
+    }
+}
+
+#[test]
+fn code_mode_checks_direct_tail_requests_even_without_the_python_helper() {
+    let ordinary = ["rlm_jobs".into()];
+    let selected = ["rlm_jobs".into(), "code_mode".into()];
+    let mut params = json!({"id":"1-1", "lines":20});
+    check_job_tail(&params, &ordinary).unwrap();
+    check_job_tail(&params, &selected).unwrap();
+    params["diagnostics"] = json!(true);
+    assert_eq!(
+        check_job_tail(&params, &ordinary).unwrap_err(),
+        "job diagnostics require Code Mode"
+    );
+    check_job_tail(&params, &selected).unwrap();
+    for wrong in [json!("true"), Value::Null, json!(false), json!(1)] {
+        params["diagnostics"] = wrong;
+        assert!(check_job_tail(&params, &selected).is_err());
+    }
+}
+
 pub(super) struct TurnHandler<'a> {
     pub host_command: bool,
     pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
@@ -367,6 +396,9 @@ impl TurnHandler<'_> {
             "rlm.job_status" | "rlm.job_wait" | "rlm.job_tail" | "rlm.job_cancel"
                 if self.job_config.is_some() =>
             {
+                if let ("rlm.job_tail", Some(config)) = (method, &self.job_config) {
+                    check_job_tail(params, &config.helpers)?;
+                }
                 let reply = self.rlm.jobs.operation(
                     self.harness,
                     &self.task_id,

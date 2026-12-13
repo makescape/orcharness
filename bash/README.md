@@ -8,6 +8,39 @@ built to be compared **on equal terms** with `orcharness-kernel` on Terminal-Ben
 - Thin loop, JSONL journal, secrets never inside the sandbox (egress proxy).
 - Native sign-in through Claude Code, Codex or Grok. Claude also has a direct API fallback.
 
+## Code Mode
+
+The Bash crate embeds QuickJS through `rquickjs` and needs a C compiler when compiled from source.
+The experimental `--code-mode` option changes the input of the existing `bash` tool to
+`code` and `description`. The default remains a shell command. The model supplies the
+body of an async JavaScript function. For example, a program can group compiler errors
+from an existing log before sending them back to the model.
+
+```js
+const log = await bash("cat build.log");
+const byFile = Object.create(null);
+for (const line of log.output.split("\n")) {
+  const hit = /^(.+?):\d+:\d+: (?:fatal )?error\b/i.exec(line);
+  if (hit) (byFile[hit[1]] ??= []).push(line);
+}
+return byFile;
+```
+
+Each program gets a fresh QuickJS runtime with no module loader, filesystem or network
+API. It can await up to eight sequential `bash(command, seconds?)` calls. Each uses the
+session's sandbox, approvals, stop signal, redaction and command budget, and each is
+journaled separately. The unisolated `--sandbox none` is refused. JavaScript has a 48 MiB
+heap limit, a 256 KiB stack limit and a two-second execution budget excluding command
+waits. Source and each command are limited to 32 KiB.
+
+The program sees masked `output` before the display cut, subject to capture limits of
+one MiB at each end. Use `exitCode`, `timedOut`, `truncated` and `backgrounded` before
+acting on it. A background command returns its `pid` and `log` with a null exit code.
+The model gets the selected `result`, limited by `--max-output-bytes`, a
+`resultTruncated` indicator and host-reported
+`commands` in execution order. An earlier failed command keeps the tool result in error.
+Reading a completed build log proves only that the log could be read.
+
 ## Usage
 
 ```sh
@@ -203,7 +236,7 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
   host side, outside the sandbox: only when they are regular files that stay under the workdir (or under the
   skills folder) once symbolic links are resolved; an `AGENTS.md` linked to a host file is ignored.
 - Prompt cache: cache points on the system block (tool + system) and on the last message.
-- `bash` tool (PRD 07): `command` and `description` (a short sentence, journaled, never passed to the shell)
+- Default `bash` tool (PRD 07): `command` and `description` (a short sentence, journaled, never passed to the shell)
   are required; a call without one of them is refused. `async_after` (seconds, default `--timeout`, bounded
   between 1 and `--timeout`: the model can ask for less, not more; between 1 and `--max-timeout` with
   `--no-background`) replaces `timeout`.

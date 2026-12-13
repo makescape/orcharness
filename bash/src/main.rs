@@ -52,6 +52,7 @@ options:
   --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; list price on a subscription: 5m writes $5/M, 1h writes $8/M)
   --effort <level>        reasoning effort for Claude, Codex or Grok (values depend on the engine)
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
+  --code-mode             experimental: select results with QuickJS and await sandboxed Bash commands
   --timeout <s>           default and upper bound of `async_after` in seconds (default 120)
   --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
                           `async_after` (default 600)
@@ -257,6 +258,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         cache_history: false,
         editable_context: false,
         keep_outputs: true,
+        code_mode: false,
         background: true,
         view_media: true,
         trace: false,
@@ -269,6 +271,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--code-mode" => {
+                cfg.code_mode = true;
+                continue;
+            }
             "--editable-context" => {
                 cfg.editable_context = true;
                 continue;
@@ -458,6 +464,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ));
     }
     let docker = matches!(cfg.sandbox, sandbox::Backend::Docker(_));
+    if cfg.code_mode && cfg.sandbox == sandbox::Backend::None {
+        return Err("Code Mode requires an isolated Bash sandbox".into());
+    }
     if (cfg.read_only || cfg.approval_socket.is_some())
         && (cfg.sandbox != sandbox::Backend::Bwrap
             || !secrets.is_empty()
@@ -759,6 +768,21 @@ mod tests {
         let tmp = std::env::temp_dir();
         let base = ["run", "--task", "t", "--workdir", tmp.to_str().unwrap()];
         base.iter().chain(extra).map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn code_mode_is_opt_in_and_never_uses_an_unisolated_shell() {
+        assert!(!parse(&args(&[])).unwrap().0.code_mode);
+        let cfg = parse(&args(&["--code-mode", "--read-only-project"]))
+            .unwrap()
+            .0;
+        assert!(cfg.code_mode && cfg.read_only);
+        assert!(
+            parse(&args(&["--code-mode", "--sandbox", "none"]))
+                .err()
+                .unwrap()
+                .contains("isolated")
+        );
     }
 
     #[test]

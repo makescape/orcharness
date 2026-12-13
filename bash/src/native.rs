@@ -379,6 +379,11 @@ fn codex_bash_catalog(home: &Path) -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
+fn codex_tools(cfg: &Config) -> Value {
+    json!([{"type":"function", "name":"bash", "description":agent::tool_description(cfg),
+        "inputSchema":agent::input_schema(cfg)}])
+}
+
 impl Backend for Codex {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
         if h.cfg.max_turns == 0 {
@@ -403,8 +408,7 @@ impl Backend for Codex {
         });
         let mut args = json!({"cwd": cwd, "ephemeral": saved.is_none(), "approvalPolicy": "never",
             "sandbox": "read-only", "environments": [], "experimentalRawEvents": true,
-            "dynamicTools": [{"type": "function", "name": "bash", "description": agent::tool_description(h.cfg),
-                "inputSchema": agent::input_schema(h.cfg)}], "developerInstructions": format!("{system}\n\
+            "dynamicTools": codex_tools(h.cfg), "developerInstructions": format!("{system}\n\
                 Call the dynamic Bash tool named bash for project work. Its commands run in the actual work folder \
                 under the harness permission mode, regardless of the engine host's read-only policy. \
                 Use only that tool and never run native shell, edit or MCP tools.")});
@@ -535,6 +539,37 @@ fn grok_window(dir: &Path, model: &str) -> Option<u64> {
     .then_some(window)
 }
 
+fn grok_schema(cfg: &Config) -> (&'static str, Value) {
+    let field = if cfg.code_mode { "code" } else { "command" };
+    (
+        field,
+        json!({"type": "object", "properties": {
+        "answer": {"type": "string"}, (field): {"type": "string"}, "description": {"type": "string"}},
+        "required": ["answer", field, "description"], "additionalProperties": false}),
+    )
+}
+
+#[test]
+fn code_mode_has_the_same_program_field_for_codex_and_grok() {
+    for (cfg, expected) in [
+        (agent::tests::cfg(false), "command"),
+        (agent::tests::code_config(), "code"),
+    ] {
+        let tools = codex_tools(&cfg);
+        assert_eq!(tools.as_array().unwrap().len(), 1);
+        assert_eq!(tools[0]["name"], "bash");
+        assert_eq!(tools[0]["inputSchema"]["required"][0], expected);
+        let (key, schema) = grok_schema(&cfg);
+        assert_eq!(key, expected);
+        assert_eq!(schema["properties"][key]["type"], "string");
+        assert_eq!(
+            schema["required"],
+            json!(["answer", expected, "description"])
+        );
+        assert_eq!(schema["additionalProperties"], false);
+    }
+}
+
 impl Backend for Grok {
     fn run(&mut self, h: &mut Harness, system: &str) -> Result<String, String> {
         if h.cfg.max_turns == 0 {
@@ -553,17 +588,16 @@ impl Backend for Grok {
         std::fs::write(&profile, GROK_PROFILE).map_err(|error| error.to_string())?;
         let system_file = h.run_dir.join("grok-system.md");
         let prompt_file = h.run_dir.join("grok-prompt.md");
+        let (action_key, schema) = grok_schema(h.cfg);
         let system = format!(
-            "{system}\nReturn a JSON object with answer, command and description. \
-            To run Bash, set command and description and leave answer empty. The next message \
+            "{system}\nReturn a JSON object with answer, {action_key} and description. \
+            To run Bash, set {action_key} and description and leave answer empty. The next message \
             supplies the command output. Bash runs in the project directory. Leave the inference CLI's \
-            own session files to the CLI. To finish, set answer and leave command empty. {}",
+            own session files to the CLI. To finish, set answer and leave {action_key} empty. {}",
             agent::tool_description(h.cfg)
         );
         std::fs::write(&system_file, system).map_err(|error| error.to_string())?;
-        let schema = json!({"type": "object", "properties": {
-            "answer": {"type": "string"}, "command": {"type": "string"}, "description": {"type": "string"}},
-            "required": ["answer", "command", "description"], "additionalProperties": false}).to_string();
+        let schema = schema.to_string();
         let context = h.cfg.session.as_ref().and_then(|id| {
             h.cfg
                 .journal
@@ -698,9 +732,9 @@ impl Backend for Grok {
             let answer = action["answer"]
                 .as_str()
                 .ok_or("Grok returned no structured action")?;
-            let command = action["command"]
+            let command = action[action_key]
                 .as_str()
-                .ok_or("Grok returned no structured command")?;
+                .ok_or_else(|| format!("Grok returned no structured {action_key}"))?;
             match (answer.trim().is_empty(), command.trim().is_empty()) {
                 (false, true) => {
                     history.push(json!({"role": "assistant", "text": h.redactor.apply(answer)}));

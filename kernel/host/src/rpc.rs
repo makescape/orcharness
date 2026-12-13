@@ -392,6 +392,8 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(flatten)]
                 retention: orcharness_rpc::session::StartRetention,
                 #[serde(flatten)]
+                options: orcharness_rpc::session::CodeModeFields,
+                #[serde(flatten)]
                 directories: orcharness_rpc::session::StartDirectories,
                 #[serde(flatten)]
                 turn: TurnFields,
@@ -432,6 +434,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 &mcp_disabled,
                 call.retention.ephemeral.unwrap_or_default(),
                 &directories,
+                call.options.code_mode.unwrap_or_default(),
             )?)
         }
         // A session about to start: set up now, so that `harness_start` on the same task
@@ -448,7 +451,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 .transpose()
                 .map_err(invalid_params)?;
             refuse_plan(Some(mode))?;
-            json(host.prepare(
+            json(host.prepare_with_code_mode(
                 task_id(&call.task_id)?,
                 &folder(&call.repo)?,
                 host.engine_named(&call.engine)?,
@@ -464,6 +467,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                     crate::api::model_choice(call.model, call.effort, call.fast)?,
                     call.model_context,
                 )?,
+                call.options.code_mode.unwrap_or_default(),
             )?)
         }
         "harness_apply_changes" => {
@@ -528,6 +532,8 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(default)]
                 workers: Option<bool>,
                 #[serde(flatten)]
+                options: orcharness_rpc::session::CodeModeFields,
+                #[serde(flatten)]
                 turn: TurnFields,
             }
             let identity = request_identity(method, params)?;
@@ -577,15 +583,28 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                     turn,
                     workers,
                     Some(&identity),
+                    call.options.code_mode.unwrap_or_default(),
                 )?;
                 let (response, _) = previous_resume(host, &task, &identity)?
                     .ok_or("resume admission missing from the journal")?;
                 Ok(response)
             } else {
-                json(host.resume(task, engine, account, instance, turn, workers)?)
+                json(host.resume_keyed(
+                    task,
+                    engine,
+                    account,
+                    instance,
+                    turn,
+                    workers,
+                    None,
+                    call.options.code_mode.unwrap_or_default(),
+                )?)
             }
         }
         "harness_send" => {
+            if params.get("codeMode").is_some() {
+                return Err("Choose Code Mode at session start or resume".into());
+            }
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct Call {
@@ -2703,6 +2722,7 @@ mod tests {
             &[],
             false,
             std::slice::from_ref(&shared),
+            false,
         )
         .unwrap();
         idle(&host, id);
@@ -2796,6 +2816,7 @@ mod tests {
                 &[],
                 ephemeral,
                 &[],
+                false,
             )
         };
         let durable = ["desk-durable-one", "desk-durable-two"];
@@ -3073,6 +3094,7 @@ mod tests {
             &off,
             false,
             &[],
+            false,
         )
         .unwrap();
         idle(host, task);

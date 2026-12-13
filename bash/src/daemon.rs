@@ -35,6 +35,8 @@ type Writer = Mutex<UnixStream>;
 type Answer = Result<Value, String>;
 
 struct Session {
+    // Chosen again on resume. The session file format stays unchanged.
+    code_mode: bool,
     folder: PathBuf,
     origin: PathBuf,
     base: Option<String>,
@@ -56,10 +58,14 @@ struct Session {
 
 impl Session {
     fn view(&self, id: &str) -> Value {
-        json!({
+        let mut view = json!({
             "taskId": id, "repo": self.origin, "engine": self.engine,
             "instance": self.engine, "state": self.state,
-        })
+        });
+        if self.code_mode {
+            view["codeMode"] = json!(true);
+        }
+        view
     }
 
     fn save(&self, id: &str) -> std::io::Result<()> {
@@ -324,6 +330,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         state.sessions.insert(
             id,
             Session {
+                code_mode: false,
                 folder: folder.into(),
                 origin: record["origin"].as_str().unwrap_or(folder).into(),
                 base: record["base"].as_str().map(str::to_owned),
@@ -493,12 +500,14 @@ impl Daemon {
                     .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
                     .status()
                     .is_ok_and(|status| status.success());
-                Ok(
-                    json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
+                let mut status = json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
                     "workersProtocol": 0, "engineSwitchProtocol": 1,
                     "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
-                    "sandboxReason": (!ready).then_some("Bubblewrap or user namespaces unavailable")}),
-                )
+                    "sandboxReason": (!ready).then_some("Bubblewrap or user namespaces unavailable")});
+                if ready {
+                    status["codeModeProtocol"] = json!(1);
+                }
+                Ok(status)
             }
             "harness_engines" => Ok(json!(
                 ENGINES
@@ -534,8 +543,7 @@ impl Daemon {
                 Ok(json!({ "tasks": tasks, "cards": cards, "questions": [] }))
             }
             "harness_answer" => self.answer(params),
-            "harness_start" => self.start(params, true),
-            "harness_send" | "harness_resume" => self.start(params, false),
+            "harness_start" | "harness_send" | "harness_resume" => self.start(params, method),
             "harness_stop" | "harness_interrupt" => {
                 let state = self.state.lock().unwrap();
                 let session = session(&state, params)?;
@@ -589,7 +597,9 @@ impl Daemon {
         }
     }
 
-    fn start(self: &Arc<Self>, params: &Value, first: bool) -> Answer {
+    fn start(self: &Arc<Self>, params: &Value, method: &str) -> Answer {
+        let first = method == "harness_start";
+        let selection = code_mode(method, params)?;
         let id = task_id(params)?.to_owned();
         let requested_engine = params["engine"]
             .as_str()
@@ -649,6 +659,7 @@ impl Daemon {
             state.sessions.insert(
                 id.clone(),
                 Session {
+                    code_mode: false,
                     folder,
                     origin,
                     base,
@@ -697,6 +708,7 @@ impl Daemon {
         };
         let model = setting("model", &session.model);
         let effort = setting("effort", &session.effort);
+        let code_mode = selection.unwrap_or(session.code_mode);
         let turn = session.turns + 1;
         let mut run = Turn::prepare(
             session,
@@ -704,6 +716,7 @@ impl Daemon {
             prompt,
             mode,
             TurnEngine {
+                code_mode,
                 name: &engine,
                 native_id: &native_id,
                 resume: !switching && session.resumable,
@@ -761,6 +774,7 @@ impl Daemon {
                 .truncate(session.turn_events.len() - undo);
             return Err(error.to_string());
         }
+        session.code_mode = code_mode;
         state.sequence = sequence;
         if let Some(notice) = notice {
             emit(
@@ -1218,13 +1232,96 @@ struct Turn {
     approval_path: Option<PathBuf>,
 }
 
+fn code_mode(method: &str, params: &Value) -> Result<Option<bool>, String> {
+    if method == "harness_send" {
+        return match params.get("codeMode") {
+            None => Ok(None),
+            Some(_) => Err("Choose Code Mode at session start or resume".into()),
+        };
+    }
+    let fields = serde_json::from_value::<orcharness_rpc::session::CodeModeFields>(
+        json!({"codeMode":params["codeMode"]}),
+    )
+    .map_err(|_| "codeMode must be a boolean")?;
+    Ok(Some(fields.code_mode.unwrap_or_default()))
+}
+
+#[test]
+fn code_mode_is_selected_at_open_and_preserved_on_send() {
+    for method in ["harness_start", "harness_resume"] {
+        assert_eq!(code_mode(method, &json!({})).unwrap(), Some(false));
+        assert_eq!(
+            code_mode(method, &json!({"codeMode":true})).unwrap(),
+            Some(true)
+        );
+        assert!(code_mode(method, &json!({"codeMode":"yes"})).is_err());
+    }
+    assert_eq!(code_mode("harness_send", &json!({})).unwrap(), None);
+    assert!(code_mode("harness_send", &json!({"codeMode":false})).is_err());
+}
+
 struct TurnEngine<'a> {
+    code_mode: bool,
     name: &'a str,
     native_id: &'a str,
     resume: bool,
     model: Option<&'a str>,
     effort: Option<&'a str>,
     handoff: Option<&'a str>,
+}
+
+#[test]
+fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
+    let runs =
+        std::env::temp_dir().join(format!("orcharness-code-mode-turn-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&runs).unwrap();
+    let _cleanup = crate::agent::RunDir(runs.clone());
+    let folder = runs.join("project");
+    fs::create_dir(&folder).unwrap();
+    let session = Session {
+        code_mode: false,
+        folder: folder.clone(),
+        origin: folder,
+        base: None,
+        engine: ENGINE.into(),
+        runs,
+        native_id: "00000000-0000-0000-0000-000000000001".into(),
+        active_handoff: None,
+        model: None,
+        effort: None,
+        entries: Vec::new(),
+        usage: Vec::new(),
+        turns: 0,
+        created: 0,
+        created_ms: 0,
+        turn_events: Vec::new(),
+        resumable: false,
+        state: "idle",
+    };
+    for (name, _, _) in ENGINES {
+        for enabled in [false, true] {
+            let engine = TurnEngine {
+                code_mode: enabled,
+                name,
+                native_id: &session.native_id,
+                resume: false,
+                model: None,
+                effort: None,
+                handoff: None,
+            };
+            // Only inspect the command. No engine process, credentials or sockets.
+            let turn = Turn::prepare(&session, 1, "fixture", "plan", engine).unwrap();
+            let args = turn
+                .command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            let cfg = crate::parse(&args).unwrap().0;
+            assert_eq!(cfg.code_mode, enabled);
+            assert!(cfg.read_only && cfg.sandbox == crate::sandbox::Backend::Bwrap);
+            assert!(cfg.stop_file.is_some() && !cfg.view_media);
+        }
+    }
 }
 
 impl Drop for Turn {
@@ -1281,6 +1378,9 @@ impl Turn {
             .arg("--stop-file")
             .arg(&stop_file)
             .args(["--sandbox", "bwrap", "--no-view-media"]);
+        if engine.code_mode {
+            command.arg("--code-mode");
+        }
         let approval_path = (mode == "auto").then(|| approval_socket(&session.runs, turn));
         let mut approvals = None;
         if let Some(path) = &approval_path {

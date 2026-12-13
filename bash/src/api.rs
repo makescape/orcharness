@@ -469,6 +469,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn code_mode_keeps_the_messages_tool_set() {
+        let cfg = agent::tests::code_config();
+        let tools = tool_definitions(&cfg);
+        assert_eq!(
+            tools[0]["input_schema"]["required"],
+            json!(["code", "description"])
+        );
+        assert_eq!(tools[0]["name"], "bash");
+        assert_eq!(tools[1]["name"], "view_media");
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn cache_breakpoints_on_system_and_last_message_only() {
         let c = agent::tests::cfg(true);
         let msgs = vec![

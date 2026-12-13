@@ -37,6 +37,7 @@
 | | orcharness-kernel ([`kernel/`](kernel/)) | orcharness-bash ([`bash/`](bash/)) |
 | --- | --- | --- |
 | Model's tools | `run_code` in a sandboxed Python kernel (plus delegation and workers where on) | one `bash` tool, plus `view_media` |
+| Experimental Code Mode (opt-in) | [Select job diagnostics in Python](docs/agents/kernel-jobs.md#code-mode) | [Filter sandboxed command results in QuickJS](bash/README.md#code-mode) |
 | Engines | Claude Code, Codex, Grok subscriptions, ACP agents (OpenCode), OpenRouter | Claude Code, Codex and Grok through their CLIs, plus the optional Anthropic API |
 | Safety | permission modes and cards, journal, taint, kernel and engine sandboxes | bubblewrap sandbox, egress proxy that keeps secrets out |
 | Binaries | `orcharness-kerneld` (daemon), `orcharness-kernel` (CLI), `orcharness-kernel-server` (SSH) | `orcharness-bash` |
