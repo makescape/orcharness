@@ -8,6 +8,44 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[test]
+fn grok_catalog_accepts_cli_file_modes_only_inside_a_private_directory() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".grok");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("models_cache.json");
+    let model = "grok-4.7-build-fast";
+    let doc = json!({"models":{(model):{"info":{
+        "id":model, "context_window":256000, "context_windows":[256000,500000],
+        "supports_reasoning_effort":true, "reasoning_efforts":[{"value":"high","default":true}]
+    }}}});
+    std::fs::write(&path, doc.to_string()).unwrap();
+    for mode in [0o664, 0o644] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let models = cached_options(home.path()).expect("read the CLI model catalog");
+        assert_eq!(models[model].window, 256000);
+        assert_eq!(models[model].default_effort.as_deref(), Some("high"));
+        assert!(storage::read_private(&path).is_err());
+    }
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(cached_options(home.path()).is_none());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(cached_options(home.path()).is_none());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let other = dir.join("other");
+    std::fs::hard_link(&path, &other).unwrap();
+    assert!(cached_options(home.path()).is_none());
+    std::fs::remove_file(&path).unwrap();
+    symlink(&other, &path).unwrap();
+    assert!(cached_options(home.path()).is_none());
+}
+
 #[test]
 fn grok_windows_use_only_matching_model_defaults_from_the_private_catalog() {
     let home = tempfile::tempdir().unwrap();

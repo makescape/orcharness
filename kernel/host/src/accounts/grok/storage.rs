@@ -78,7 +78,7 @@ impl Store {
         )
         .open(self.directory.join("credentials.lock"))
         .map_err(|_| UNREADABLE)?;
-        require_private_file(&file)?;
+        require_file(&file, FileKind::Private)?;
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             if login.is_some_and(Login::is_cancelled) {
@@ -283,7 +283,12 @@ fn reject_link(path: &Path) -> Result<(), String> {
     }
 }
 
-fn require_private_file(file: &File) -> Result<(), String> {
+enum FileKind {
+    Private,
+    CatalogInPrivateDir,
+}
+
+fn require_file(file: &File, kind: FileKind) -> Result<(), String> {
     let meta = file.metadata().map_err(|_| UNREADABLE)?;
     if !meta.is_file() {
         return Err(UNREADABLE.into());
@@ -291,7 +296,13 @@ fn require_private_file(file: &File) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0 || meta.nlink() > 1 || meta.uid() != unsafe { libc::geteuid() }
+        let forbidden = match kind {
+            FileKind::Private => 0o077,
+            FileKind::CatalogInPrivateDir => 0o002,
+        };
+        if meta.mode() & forbidden != 0
+            || meta.nlink() > 1
+            || meta.uid() != unsafe { libc::geteuid() }
         {
             return Err(UNREADABLE.into());
         }
@@ -304,16 +315,36 @@ fn require_private_file(file: &File) -> Result<(), String> {
             return Err(UNREADABLE.into());
         }
     }
+    #[cfg(not(unix))]
+    let _ = kind;
     Ok(())
 }
 
 pub(super) fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    read_file(path, FileKind::Private)
+}
+
+/// The CLI recreates its model metadata with the user's umask (often 0644 or
+/// 0664). Only a private parent may supply the missing access restriction.
+pub(super) fn read_model_cache(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    if !directory(dir, false)? {
+        return Ok(None);
+    }
+    let kind = if directory(dir, true) == Ok(true) {
+        FileKind::CatalogInPrivateDir
+    } else {
+        FileKind::Private
+    };
+    read_file(&dir.join("models_cache.json"), kind)
+}
+
+fn read_file(path: &Path, kind: FileKind) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     let file = match no_links().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNREADABLE.into()),
     };
-    require_private_file(&file)?;
+    require_file(&file, kind)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(FILE_LIMIT as usize + 1));
     file.take(FILE_LIMIT + 1)
         .read_to_end(&mut bytes)

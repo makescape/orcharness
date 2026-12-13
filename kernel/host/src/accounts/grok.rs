@@ -216,11 +216,7 @@ fn cached_options(home: &Path) -> Option<std::collections::BTreeMap<String, Mode
         #[serde(default)]
         default: bool,
     }
-    let dir = home.join(".grok");
-    if !storage::directory(&dir, false).ok()? {
-        return None;
-    }
-    let bytes = storage::read_private(&dir.join("models_cache.json")).ok()??;
+    let bytes = storage::read_model_cache(&home.join(".grok")).ok()??;
     let catalog: Catalog<'_> = serde_json::from_slice(&bytes).ok()?;
     Some(
         catalog

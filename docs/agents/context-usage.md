@@ -16,7 +16,10 @@ Retries and tool continuations reuse that value. It contains no local identifier
 never added to requests to a compatible endpoint. The provider can still evict a cache entry.
 
 Grok subscription models use `info.context_window` from the exact entry in the CLI model
-cache. `context_windows` lists alternatives. Never select its largest entry by default.
+cache. On Unix the CLI may recreate `models_cache.json` with mode 0644 or 0664.
+Kernel accepts these modes inside the owner's private `.grok` directory. Links,
+foreign owners and world-writable files are refused. Credentials and locks still
+require private files. `context_windows` lists alternatives. Never select its largest entry by default.
 Missing or inconsistent metadata leaves the window unknown. No catalog lookup starts a
 model turn. OpenRouter uses `context_length` and compatible endpoints use the declared
 `contextTokens` when present. These values only affect reporting.
