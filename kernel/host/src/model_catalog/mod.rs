@@ -166,15 +166,53 @@ pub fn current(data_dir: &Path, source: Source) -> Arc<Value> {
     with_state(data_dir, source, |state| Arc::clone(&state.document))
 }
 
+// Keep at least a quarter of the window for output and instructions, and
+// extra room for tool schemas and the engine's own rules.
+fn handoff_room(window: u64, output: u64) -> u64 {
+    window.saturating_sub((window / 4).max(output).saturating_add(4096))
+}
+
+fn model_room(model: &Value) -> Option<u64> {
+    let limit = &model["limit"];
+    let window = limit["context"].as_u64().filter(|n| *n > 0)?;
+    Some(handoff_room(window, limit["output"].as_u64().unwrap_or(0)))
+}
+
+/// Claude Code resolves its default and family aliases when it starts. Before
+/// launch, use the smallest usable allowance across the possible resolutions.
+fn claude_room(models: &Value, name: &str) -> Option<u64> {
+    let name = name.strip_suffix("[1m]").unwrap_or(name);
+    if let Some(model) = models.get(name) {
+        return model_room(model);
+    }
+    let mut smallest = None;
+    for (id, model) in models.as_object()? {
+        let Some(suffix) = id.strip_prefix("claude-") else {
+            continue;
+        };
+        if name != "default" && suffix.split('-').next() != Some(name) {
+            continue;
+        }
+        // A missing limit for any candidate makes the lower bound unknown.
+        let room = model_room(model)?;
+        smallest = Some(room.min(smallest.unwrap_or(u64::MAX)));
+    }
+    smallest
+}
+
 /// A conservative byte budget for portable text. A byte is treated as one token;
 /// when the target's model is unknown, reserve space from a 32 Ki-token window.
 pub(crate) fn handoff_budget(
     data_dir: &Path,
-    engine: &str,
+    target: &crate::providers::Instance,
     model: Option<&str>,
     prompt_bytes: usize,
 ) -> usize {
-    let limits = model.and_then(|model| match engine {
+    let engine = target.driver.as_str();
+    let claude =
+        engine == "claude" && target.endpoint != Some(crate::providers::Endpoint::Openrouter);
+    let model = model.or(claude.then_some("default"));
+    let room = model.and_then(|model| match engine {
         "codex" | "claude" => {
             let provider = if engine == "codex" {
                 "openai"
@@ -182,11 +220,12 @@ pub(crate) fn handoff_budget(
                 "anthropic"
             };
             let catalog = current(data_dir, Source::ModelsDev);
-            let limit = &catalog[provider]["models"][model]["limit"];
-            Some((
-                limit["context"].as_u64()?,
-                limit["output"].as_u64().unwrap_or(0),
-            ))
+            let models = &catalog[provider]["models"];
+            if claude {
+                claude_room(models, model)
+            } else {
+                model_room(&models[model])
+            }
         }
         "openrouter" => {
             let catalog = current(data_dir, Source::OpenRouter);
@@ -195,8 +234,8 @@ pub(crate) fn handoff_budget(
                 .as_array()?
                 .iter()
                 .find(|m| m["id"] == model)?;
-            Some((
-                entry["context_length"].as_u64()?,
+            Some(handoff_room(
+                entry["context_length"].as_u64().filter(|n| *n > 0)?,
                 entry["top_provider"]["max_completion_tokens"]
                     .as_u64()
                     .unwrap_or(0),
@@ -204,13 +243,7 @@ pub(crate) fn handoff_budget(
         }
         _ => None,
     });
-    let (window, output) = limits
-        .filter(|(window, _)| *window > 0)
-        .unwrap_or((32_768, 0));
-    // Keep at least a quarter of the window for output and instructions, and
-    // extra room for the incoming prompt, tool schemas and the engine's own rules.
-    window
-        .saturating_sub((window / 4).max(output).saturating_add(4096))
+    room.unwrap_or_else(|| handoff_room(32_768, 0))
         .saturating_sub(prompt_bytes as u64) as usize
 }
 

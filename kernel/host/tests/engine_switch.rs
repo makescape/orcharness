@@ -651,6 +651,31 @@ fn fresh_sessions_use_separately_trusted_system_revisions_from_one_catalog() {
     assert!(daemon.events_for("desk-revoked").is_empty());
 }
 
+/// A tool-heavy turn can exceed the unknown-model allowance even when the whole
+/// handoff fits Claude Code. The sender need not choose an explicit model.
+#[test]
+fn default_claude_takes_a_large_last_turn_and_the_new_message_once() {
+    let Some(setup) = Setup::new() else {
+        return;
+    };
+    let history = format!("BEGIN-HISTORY {} END-HISTORY", "history ".repeat(4800));
+    let daemon = first_turn_with(&setup, "codex", &history);
+    daemon.finished(1);
+    daemon.call("harness_send", on("claude", "yo"));
+    daemon.finished(2);
+    assert_eq!(daemon.task()["engine"], "claude");
+    let changes = daemon.engine_changes(&setup);
+    assert_eq!(changes.len(), 1);
+    let recap = changes[0]["recap"].as_str().unwrap();
+    assert!(recap.contains(&history));
+    let launches = setup.claude_launches();
+    assert_eq!(launches.len(), 1);
+    let system = flag(&launches[0], "--append-system-prompt").unwrap();
+    assert!(system.contains(recap));
+    assert_eq!(setup.claude_prompts(), ["yo"]);
+    daemon.close();
+}
+
 /// Codex, then Claude Code, then Codex again in one open session: each switch stops the
 /// engine before it, starts the new one from the recap of the earlier turns, and keeps the
 /// task, its id and its transcript. A message without `engine` stays on the engine switched

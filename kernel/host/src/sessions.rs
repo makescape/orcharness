@@ -1055,7 +1055,7 @@ impl HarnessHost {
                 .and_then(|choice| choice.model.as_deref());
             let budget = crate::model_catalog::handoff_budget(
                 &ready.data_dir,
-                engine.id(),
+                &bound.entry,
                 model,
                 turn.consigne.len(),
             );

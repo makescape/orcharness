@@ -1752,8 +1752,12 @@ fn switch_engine(
         .as_ref()
         .or(saved.as_ref())
         .and_then(|choice| choice.model.as_deref());
-    let budget =
-        crate::model_catalog::handoff_budget(data_dir, to.id(), model, switch.prompt_bytes);
+    let budget = crate::model_catalog::handoff_budget(
+        data_dir,
+        &switch.bound.entry,
+        model,
+        switch.prompt_bytes,
+    );
     let recap = harness
         .engine_handoff(
             &events,
