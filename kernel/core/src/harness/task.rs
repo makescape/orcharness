@@ -2194,28 +2194,42 @@ else:
     #[cfg(unix)]
     #[test]
     fn both_grok_credential_locations_stay_out_of_home_grants() {
-        let home = tempfile::tempdir().unwrap();
-        let data = home.path().join(".local/share/orcharness");
+        // The home is resolved before its stores are named (`/var` is a link on macOS):
+        // the fixture names them where they lie, and a home given through a link hides
+        // the same files.
+        let dir = tempfile::tempdir().unwrap();
+        let home = orcharness_kernel_platform::canonicalize(dir.path())
+            .unwrap()
+            .join("home");
+        let data = home.join(".local/share/orcharness");
         let account = data.join("grok-home/default");
         std::fs::create_dir_all(&account).unwrap();
-        let borrowed = home.path().join(".grok/auth.json");
+        let borrowed = home.join(".grok/auth.json");
         std::fs::create_dir_all(borrowed.parent().unwrap()).unwrap();
         std::fs::write(&borrowed, "fixture").unwrap();
-        let target = home.path().join("elsewhere.json");
+        let target = home.join("elsewhere.json");
         std::fs::write(&target, "fixture").unwrap();
         std::os::unix::fs::symlink(&target, account.join("credentials.json")).unwrap();
-        let access = kernel_home(Some(home.path().into()), &data, &[]).unwrap();
-        assert!(access.hidden.contains(&borrowed));
-        assert!(access.hidden.contains(&data.join("grok-home")));
-        assert!(access.check().unwrap().contains(&target));
+        let linked = dir.path().join("linked-home");
+        std::os::unix::fs::symlink(&home, &linked).unwrap();
+        for given in [&home, &linked] {
+            let access = kernel_home(Some(given.clone()), &data, &[]).unwrap();
+            assert_eq!(access.path, home);
+            assert!(access.hidden.contains(&borrowed), "{given:?}");
+            assert!(access.hidden.contains(&data.join("grok-home")), "{given:?}");
+            assert!(access.check().unwrap().contains(&target), "{given:?}");
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn credentials_from_a_former_install_are_still_hidden() {
-        let home = tempfile::tempdir().unwrap();
+        // Where a hidden link leads is named resolved (`/var` is a link on macOS): the
+        // fixture's home is named where it lies.
+        let dir = tempfile::tempdir().unwrap();
+        let home = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let data = tempfile::tempdir().unwrap();
-        let old_install = home.path().join("old-custom-install");
+        let old_install = home.join("old-custom-install");
         let legacy_data = legacy_data_dirs(
             None,
             |key| (key == "TERMORCLI_HOME").then(|| old_install.clone().into_os_string()),
@@ -2223,11 +2237,11 @@ else:
         );
         let old_accounts = old_install.join("data/codex-home");
         std::fs::create_dir_all(&old_accounts).unwrap();
-        let alias = home.path().join("auth.json");
+        let alias = home.join("auth.json");
         std::fs::write(&alias, "test token").unwrap();
         std::os::unix::fs::symlink(&alias, old_accounts.join("auth.json")).unwrap();
 
-        let access = kernel_home(Some(home.path().into()), data.path(), &legacy_data).unwrap();
+        let access = kernel_home(Some(home.clone()), data.path(), &legacy_data).unwrap();
         assert!(access.hidden.contains(&old_accounts));
         assert!(access.check().unwrap().contains(&alias));
     }

@@ -2230,6 +2230,41 @@ fn assigned_worker_keeps_its_worktree_locked_and_never_advertises_stdio() {
     assert!(harness.task_bars_stdio(id).unwrap());
 }
 
+/// A data directory reached through a link (`/var` on macOS, a linked home) keeps the
+/// spelling it was given while a worker's checkout is resolved: the worker still starts in
+/// its pinned slot, and a checkout anywhere else is still refused.
+#[cfg(unix)]
+#[test]
+fn a_worker_starts_in_its_pinned_slot_under_a_linked_data_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = orcharness_kernel_platform::canonicalize(directory.path()).unwrap();
+    std::fs::create_dir(root.join("real")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("linked")).unwrap();
+    let executor = Arc::new(Scripted {
+        repo: repository(&root, false),
+        ..Default::default()
+    });
+    let harness = open(&root.join("linked/harness-data"), &executor);
+    seed(&harness, &executor);
+    harness.sweep_missions().unwrap();
+    let state = harness.mission_state("mission-test").unwrap();
+    let id = state["execution"]["trials"][0]["attempt"]["taskId"]
+        .as_str()
+        .unwrap();
+
+    let worker = start_scripted_task(&harness, &executor, id);
+    let slot = root.join("real/harness-data/worktrees").join(id);
+    assert_eq!(worker.worktree.path, slot);
+    harness
+        .guard_mission_checkout(id, &worker.worktree, PermissionMode::Auto)
+        .unwrap();
+    let mut elsewhere = worker.worktree.clone();
+    elsewhere.path = root.join("real/elsewhere").join(id);
+    assert!(harness
+        .guard_mission_checkout(id, &elsewhere, PermissionMode::Auto)
+        .is_err());
+}
+
 #[test]
 fn numeric_path_segments_are_exact_git_paths_in_the_frozen_delta() {
     let directory = tempfile::tempdir().unwrap();

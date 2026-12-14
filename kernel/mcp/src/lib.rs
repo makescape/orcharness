@@ -340,6 +340,11 @@ fn off_thread<T: Send + 'static>(
         let _ = done.send(work(&socket, left));
     });
     match wait.next(&result) {
+        // The exchange has the same time on its socket: once it is over, its read timeout
+        // (`EAGAIN` on macOS) can come in before this thread sees the deadline, when it
+        // wakes late on a loaded machine. The deadline is the cause then, as for a server
+        // that never answers: a transport failure would retry a silent `auto` probe.
+        Ok(Some(Err(failure))) => Err(wait.left().err().unwrap_or(failure)),
         Ok(Some(result)) => result,
         Ok(None) => Err(transport("HTTP exchange lost")),
         Err(over) => {

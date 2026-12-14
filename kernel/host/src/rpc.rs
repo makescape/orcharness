@@ -4558,16 +4558,29 @@ Body.
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        // The same folder, spelled from this process's current directory.
-        let up: std::path::PathBuf = std::env::current_dir()
+        // In the build folder (`target/tmp`, cargo's CARGO_TARGET_TMPDIR), spelled from
+        // this process's current directory (the crate's) up to the folder both share:
+        // spelled up to the root, the socket path would grow with the checkout's depth
+        // past macOS's 104 bytes.
+        let target = std::env::current_exe().unwrap();
+        let target = target.ancestors().nth(3).unwrap().join("tmp");
+        std::fs::create_dir_all(&target).unwrap();
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let here =
+            orcharness_kernel_platform::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let there = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let shared = here
+            .ancestors()
+            .find(|folder| there.starts_with(folder))
+            .unwrap();
+        let up: std::path::PathBuf = here
+            .strip_prefix(shared)
             .unwrap()
             .components()
-            .skip(1)
             .map(|_| "..")
             .collect();
-        let relative = up.join(dir.path().strip_prefix("/").unwrap()).join("data");
-        assert!(relative.is_relative());
+        let relative = up.join(there.strip_prefix(shared).unwrap()).join("data");
+        assert!(relative.is_relative(), "{relative:?}");
         let host = HarnessHost::open(relative.clone());
         // The local API's address keeps the spelling given: the CLI's `--data <same
         // relative path>` reaches that API.

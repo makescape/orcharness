@@ -18,7 +18,11 @@ fn bound(directory: &std::path::Path, running: usize) -> (Harness, Arc<Scripted>
         Arc::new(NullSink),
     )
     .unwrap();
-    let package = directory.join("package");
+    // Import follows no link, in the package's parent folders either (`/var` is one on
+    // macOS): the package is named where it lies, as every import test names it.
+    let package = orcharness_kernel_platform::canonicalize(directory)
+        .unwrap()
+        .join("package");
     std::fs::create_dir(&package).unwrap();
     std::fs::write(package.join("orchestrator.md"), "Coordinate changes.").unwrap();
     std::fs::write(

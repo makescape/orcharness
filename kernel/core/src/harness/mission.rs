@@ -505,9 +505,15 @@ impl Harness {
         let Some(event) = self.mission_worker_owner(task_id)? else {
             return Ok(());
         };
-        let expected_path = self.config.data_dir.join("worktrees").join(task_id);
+        // The checkout's path is resolved (`Worktree::create_at`, `reopen`) while the data
+        // directory keeps the spelling it was given: one reached through a link (`/var` is
+        // `/private/var` on macOS, a linked home) is compared where it leads. Its last two
+        // components stay literal: a slot replaced by a link still refuses the worker.
+        let expected_path = orcharness_kernel_platform::canonicalize(&self.config.data_dir)
+            .ok()
+            .map(|data| data.join("worktrees").join(task_id));
         if !mode.sandboxed()
-            || checkout.path != expected_path
+            || expected_path.as_ref() != Some(&checkout.path)
             || event.payload["repo"] != json!(checkout.repo)
             || event.payload["base"] != checkout.base
         {

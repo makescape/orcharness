@@ -957,6 +957,29 @@ mod tests {
             .is_err());
     }
 
+    /// Copies a native program that prints the file it is given to `to`, standing in for
+    /// Codex: `grep` (`cat` may be a multi-call binary that goes by its name). `false`,
+    /// the test skipped, without one. On macOS a copy of a system program is killed as it
+    /// starts (since macOS 13 its launch constraints keep it on the system volume): the
+    /// copy is signed ad hoc, as a program a user builds or installs is.
+    #[cfg(unix)]
+    fn native_stand_in(to: &Path) -> bool {
+        if !Path::new("/usr/bin/grep").is_file() {
+            orcharness_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
+            return false;
+        }
+        std::fs::copy("/usr/bin/grep", to).unwrap();
+        if cfg!(target_os = "macos") {
+            let signed = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(signed.status.success(), "{signed:?}");
+        }
+        true
+    }
+
     /// A native Codex straight in `~/.local/bin`, the data in `~/.local/share`: its
     /// profile reads that one file, never `~/.local` around the data (so it launches),
     /// nor a file beside it, a companion's name included, nor where a link there leads.
@@ -968,11 +991,6 @@ mod tests {
         {
             return;
         }
-        // A native program that prints the file it is given, standing in for Codex.
-        if !Path::new("/usr/bin/grep").is_file() {
-            orcharness_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let home = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
         let bin = home.join(".local/bin");
@@ -980,7 +998,9 @@ mod tests {
         for folder in [&bin, &data] {
             std::fs::create_dir_all(folder).unwrap();
         }
-        std::fs::copy("/usr/bin/grep", bin.join("codex")).unwrap();
+        if !native_stand_in(&bin.join("codex")) {
+            return;
+        }
         std::fs::write(bin.join("real-host"), "host-ok").unwrap();
         std::os::unix::fs::symlink("real-host", bin.join("codex-code-mode-host")).unwrap();
         assert_eq!(native_install(&bin.join("codex")), bin.join("codex"));
@@ -1075,13 +1095,9 @@ mod tests {
         }
         std::fs::write(package.join(PACKAGE_MANIFEST), "{}").unwrap();
         std::fs::write(package.join("codex-resources/bwrap"), "bwrap-ok").unwrap();
-        // A native program that prints the file it is given, standing in for Codex (`cat`
-        // may be a multi-call binary that goes by its name).
-        if !Path::new("/usr/bin/grep").is_file() {
-            orcharness_kernel_sandbox::testing::skip("no /usr/bin/grep to read under the profile");
+        if !native_stand_in(&package.join("bin/codex")) {
             return;
         }
-        std::fs::copy("/usr/bin/grep", package.join("bin/codex")).unwrap();
         let mut config = CodexConfig::isolated(&data);
         config.program = vec![package.join("bin/codex").into_os_string()];
         config.sandbox = Some(orcharness_kernel_sandbox::EngineSandbox::default());

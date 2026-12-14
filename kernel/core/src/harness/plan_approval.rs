@@ -282,7 +282,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = repo(dir.path());
         let data = dir.path().join("data");
-        let system = dir.path().join("system");
+        // Import follows no link, in the package's parent folders either (`/var` is one
+        // on macOS): the package is named where it lies, as every import test names it.
+        let system = orcharness_kernel_platform::canonicalize(dir.path())
+            .unwrap()
+            .join("system");
         fs::create_dir(&system).unwrap();
         fs::write(system.join("orchestrator.md"), "Plan briefly.").unwrap();
         fs::write(

@@ -238,3 +238,7 @@ a pin automatically.
   meter on by default, cumulative Codex accounting, one profile for the daemon and the bench). macOS packages ship
   it. Before these changes Codex usage counted only the last request of a turn: Bash numbers of earlier versions are
   not comparable.
+- 14/12/2026, `v0.6.1`: the Kernel test suite is green on macOS. Two product fixes came out of it: a mission worker
+  was refused whenever the data folder was reached through a link (`/tmp` and `/var` on macOS), and a remote MCP
+  exchange that ran out of time was retried as a transport error. `cargo test --workspace` had never passed on a Mac
+  before; run it there too before a release.
