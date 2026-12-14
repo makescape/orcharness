@@ -534,6 +534,7 @@ impl Backend for Codex {
             let _ = wire.start_call("turn/interrupt", json!({"threadId": id, "turnId": turn_id}));
         };
         let mut answer = String::new();
+        let mut limits = Value::Null;
         // The request being answered, from its first sign to its usage.
         let mut request: Option<u32> = None;
         let (silence, mut progress) = (stall(CODEX_STALL), Instant::now());
@@ -667,8 +668,15 @@ impl Backend for Codex {
                         return Ok("max_turns".into());
                     }
                 }
+                "account/rateLimits/updated" if p["rateLimits"].is_object() => {
+                    limits = p["rateLimits"].clone();
+                }
                 "turn/completed" => {
                     let clean = p["turn"]["status"] == "completed";
+                    let failed = &p["turn"]["error"];
+                    if !clean && let Some(refusal) = crate::refusal::codex(failed, &limits) {
+                        h.write(json!({"role": "refusal", "text": failed["message"], "refusal": refusal}))?;
+                    }
                     h.write(json!({"role": "result", "text": answer, "is_error": !clean}))?;
                     return Ok(if clean { "end_turn" } else { "model_error" }.into());
                 }

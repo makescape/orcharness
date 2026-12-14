@@ -101,6 +101,9 @@ outgoing engine to summarize older turns. Recent turns are kept whole. The bound
 summary is journaled as `task.handoff`; restoring or rebasing the task or editing or compacting
 its history invalidates it. If the context still does not fit, the switch is refused before the
 message is admitted. A task already closed can use a saved handoff and the journaled tail.
+When the last turn was refused because the outgoing subscription is used up (`refusal.kind: "quota"`),
+that engine cannot summarize: the handoff then keeps the task's first request, or its last compaction's
+summary, and the latest whole turns that fit, and says that the turns between are left out.
 `task.engine_changed.recap` holds the portable context the new engine was given, for the first
 turn with or without `runtime.context`.
 
@@ -153,6 +156,6 @@ The Kernel run also checked the result of reading a Python variable created befo
 Bash also advertises `engineSwitchProtocol` and accepts a target engine on `harness_send` or
 `harness_resume`. Between turns it opens a fresh native conversation with a text handoff from
 its own journal, in the same Bash task and working directory. It does not carry over the
-previous engine's model or effort. Bash keeps its one-tool runtime and allows 20 KiB for the
-serialized history and incoming message. If the complete history is too large, it refuses the
-request before admission and orcli keeps the draft.
+previous engine's model or effort. Bash keeps its one-tool runtime and allows 96 KiB (20 KiB
+for OpenCode) for the serialized history and incoming message. Past it, the handoff keeps the first
+message and the latest ones, and says how many are left out.

@@ -286,6 +286,11 @@ its own folder, `<data>/scratch/<id>`, the only part of the data its sandbox ope
   (`harness_engine_account_home`). `cli`, or no word of it in a new session, is Claude Code's own login on the machine.
   Claude Code keeps a thread with its login: another account starts a new one from a handoff, as another engine does.
 
+A failed turn is in the journal as `turn.failed`, with its `error`. When a window of the subscription is used up, and only
+then, `refusal` says so as Kernel does (`{kind: "quota", limit, resetsAtMs}`, `src/refusal.rs`): the client decides of
+another account or engine. The handoff it starts from keeps whole messages, the first one and the latest that fit
+(96 KiB, 20 KiB for OpenCode), and says how many it leaves out.
+
 The session keeps its mode, model, effort, tier and account: the journal tells them (`task.created`,
 `task.model_selected`), so that a client that starts again shows them.
 

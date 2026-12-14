@@ -22,6 +22,7 @@ mod native;
 mod opencode;
 mod os;
 mod proxy;
+mod refusal;
 mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;

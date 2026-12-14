@@ -63,6 +63,12 @@ impl Harness {
             }
         }
 
+        // The outgoing engine's subscription is used up: it cannot write the summary, and the
+        // user is leaving it for that very reason.
+        if quota_used_up(events) {
+            return unsummarized(events, &header, budget)
+                .ok_or_else(|| EngineError(TOO_LARGE.into()).into());
+        }
         let Some((task, Some(engine))) = live else {
             return Err(EngineError(TOO_LARGE.into()).into());
         };
@@ -134,6 +140,52 @@ impl Harness {
         }
         Ok(recap)
     }
+}
+
+/// Whether the task's last turn was refused because a window of the subscription is used up.
+fn quota_used_up(events: &[Event]) -> bool {
+    let last = events.iter().rev().find(|event| {
+        matches!(
+            event.kind.as_str(),
+            "turn.started" | "turn.failed" | "turn.finished"
+        )
+    });
+    last.is_some_and(|event| {
+        event.kind == "turn.failed" && event.payload["refusal"]["kind"] == "quota"
+    })
+}
+
+/// The latest whole turns that fit, after the last compaction's summary, or else the request
+/// the task began with. Says that the turns between are missing. Never saved as a handoff.
+fn unsummarized(events: &[Event], header: &str, budget: usize) -> Option<String> {
+    const MAX_OPENING: usize = 4_000;
+    let edits = TurnEdits::read(events);
+    let compaction = context::latest_compaction(events);
+    let after = compaction.map_or(0, |event| event.seq);
+    let opening = match compaction {
+        Some(event) => event.payload["summary"].as_str(),
+        None => events
+            .iter()
+            .find(|event| event.kind == "turn.started" && edits.keeps(event))
+            .and_then(|event| event.payload["consigne"].as_str()),
+    }?;
+    let mut end = opening.len().min(MAX_OPENING);
+    while !opening.is_char_boundary(end) {
+        end -= 1;
+    }
+    let summary = format!(
+        "The turns between this and the recent exchanges are left out: the previous engine's \
+         usage limit is reached, it could not summarize them. Ask the user rather than guess \
+         what they said. The task began with:\n{}",
+        &opening[..end]
+    );
+    events
+        .iter()
+        .rev()
+        .filter(|event| event.seq > after && event.kind == "turn.started" && edits.keeps(event))
+        .map(|start| with_summary(header, &summary, &context::project(events, start.seq - 1)))
+        .take_while(|recap| recap.len() <= budget)
+        .last()
 }
 
 fn with_summary(header: &str, summary: &str, recent: &str) -> String {

@@ -703,6 +703,25 @@ mod tests {
                 && reopened.contains("Recent request with exact criteria")
         );
         assert!(reopened.contains("The Python kernel is new."));
+        // A used-up subscription cannot summarize: the switch that leaves it asks it nothing.
+        harness.run_turn(&mut task, &older, &mut driver).unwrap();
+        let mut events = harness.journal().task_events(&task.id).unwrap();
+        events.retain(|event| event.kind != "task.handoff");
+        let mut failed = events.last().unwrap().clone();
+        failed.kind = "turn.failed".into();
+        failed.seq += 1;
+        failed.payload = json!({"error": "weekly limit", "refusal": {"kind": "quota"}});
+        let mut quota = events.clone();
+        quota.push(failed);
+        let budget = older.len() + 4096;
+        let recap = harness
+            .engine_handoff(&quota, "source", "target", budget, None)
+            .unwrap();
+        assert!(recap.contains("Scripted summary") && recap.contains("are left out"));
+        assert!(recap.contains(&older) && recap.len() <= budget);
+        assert!(harness
+            .engine_handoff(&events, "source", "target", budget, None)
+            .is_err());
         harness.close_task(task).unwrap();
     }
 

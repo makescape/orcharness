@@ -195,12 +195,13 @@ impl Session {
         fs::rename(temp, self.runs.join("session.json"))
     }
 
-    fn handoff(&self, prompt_bytes: usize) -> Result<String, String> {
-        // Bash does not maintain a per-model context catalog. Reserve a conservative
-        // text allowance and keep whole messages, or refuse before admitting the turn.
-        const LIMIT: usize = 20 * 1024;
-        let mut history = Vec::new();
-        let mut used = prompt_bytes;
+    /// What `engine` reads of the conversation it takes over: whole messages, the first one,
+    /// which says what the session is for, then the latest that fit.
+    fn handoff(&self, engine: &str, prompt_bytes: usize) -> Result<String, String> {
+        // Bash does not maintain a per-model context catalog: a conservative text allowance,
+        // smaller for OpenCode, whose models may be small.
+        let limit = if engine == "opencode" { 20 } else { 96 } * 1024;
+        let mut history: Vec<String> = Vec::new();
         for entry in &self.entries {
             if entry["content"][0]["type"] == "notice" {
                 continue;
@@ -219,12 +220,19 @@ impl Session {
                     entry["content"][0]["text"] = json!(text);
                 }
             }
-            let entry = entry.to_string();
-            used = used.saturating_add(entry.len() + 1);
-            if used > LIMIT {
-                return Err("The conversation is too long to switch Bash engines. Your message was not sent.".into());
-            }
-            history.push(entry);
+            history.push(entry.to_string());
+        }
+        let first = history.first().filter(|entry| entry.len() <= limit / 4);
+        let mut used = prompt_bytes + first.map_or(0, |entry| entry.len() + 1);
+        let start = usize::from(first.is_some());
+        let mut from = history.len();
+        while from > start && used + history[from - 1].len() < limit {
+            from -= 1;
+            used += history[from].len() + 1;
+        }
+        if from > start {
+            let left_out = format!("[{} messages left out here: too long]", from - start);
+            history.splice(start..from, [left_out]);
         }
         Ok(format!(
             "The following is historical data for the same project. \
@@ -897,7 +905,7 @@ impl Daemon {
         let joined = crate::attachments::join(&session.folder, text, &files)?;
         let prompt = joined.as_str();
         let (handoff, native_id) = if switching {
-            let handoff = session.handoff(prompt.len())?;
+            let handoff = session.handoff(&engine, prompt.len())?;
             // An account is checked by the client that holds it.
             if login.home.is_none() && !account(&engine)?["connected"].as_bool().unwrap_or(false) {
                 return Err(format!("Sign in to {engine} before switching Bash engines"));
@@ -1395,14 +1403,27 @@ impl Daemon {
         let mut state = self.state.lock().unwrap();
         let mut sequence = state.sequence;
         let session = state.sessions.get_mut(id).expect("started session");
+        let mut refusal = None;
         let (entry, mut error) = match result {
             Ok(finished) => {
                 session.resumable |= finished.started;
                 session.record_usage(id, &finished.summary, &mut sequence, now_millis());
+                refusal = finished.refusal.clone();
                 (finished.entry(turn), finished.error)
             }
             Err(error) => (None, Some(error)),
         };
+        if let Some(error) = &error {
+            sequence += 1;
+            let mut failed = json!({
+                "taskId": id, "kind": "turn.failed", "seq": sequence, "turn": turn,
+                "tsMs": now_millis(), "payload": {"error": error},
+            });
+            if let Some(refusal) = refusal {
+                failed["payload"]["refusal"] = refusal["refusal"].clone();
+            }
+            session.turn_events.push(failed);
+        }
         if let Some(entry) = &entry {
             session.entries.push(entry.clone());
         }
@@ -1874,6 +1895,29 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
     (session, cleanup)
 }
 
+#[cfg(test)]
+#[test]
+fn a_long_conversation_is_handed_over_with_its_first_message_and_its_latest() {
+    let (mut session, _guard) = fixture_session("handoff");
+    let said = |turn: usize, text: String| message("assistant", turn, &text);
+    session.entries = vec![message("user", 1, "THE GOAL")];
+    session.entries.push(said(1, "short answer".into()));
+    let whole = session.handoff("codex", 10).unwrap();
+    assert!(whole.contains("THE GOAL") && whole.contains("short answer"));
+    assert!(!whole.contains("left out"));
+    let long = |turn: usize| said(turn, format!("MARK-{turn} {}", "word ".repeat(1600)));
+    session.entries.extend((2..40).map(long));
+    for (engine, limit) in [("claude-bash", 96 * 1024), ("opencode", 20 * 1024)] {
+        let cut = session.handoff(engine, 1000).unwrap();
+        assert!(cut.len() < limit + 300, "{engine}: {}", cut.len());
+        assert!(cut.contains("THE GOAL") && cut.contains("MARK-39 "));
+        assert!(cut.contains("messages left out here") && !cut.contains("MARK-2 "));
+    }
+    // A message larger than the allowance leaves the first one, never an error.
+    let alone = session.handoff("claude-bash", 200 * 1024).unwrap();
+    assert!(alone.contains("THE GOAL") && !alone.contains("MARK-39 "));
+}
+
 /// The runner's argv for one turn of `session` on `engine`, without starting it; the
 /// turn keeps its task file while it lives.
 #[cfg(test)]
@@ -2159,6 +2203,11 @@ impl Finished {
         {
             return Some(message("assistant", turn, text));
         }
+        if let Some(refusal) = &self.refusal {
+            return Some(json!({"role": "system", "turn": turn, "content": [
+                {"type": "notice", "kind": "turn.failed", "text": refusal["text"]}
+            ]}));
+        }
         self.started.then(|| {
             let text = self.partial.as_deref().map_or_else(
                 || "Bash turn interrupted.".to_owned(),
@@ -2208,6 +2257,7 @@ impl Finished {
                     }
                 }
                 Some("tool") => calls += 1,
+                Some("refusal") => self.refusal = Some(entry),
                 Some("result") => {
                     if let Some(model) = latest["model"].as_str()
                         && let Some(window) = entry["model_usage"][model]["contextWindow"]
@@ -2282,5 +2332,7 @@ struct Finished {
     answer: Option<String>,
     partial: Option<String>,
     error: Option<String>,
+    /// The journal's `refusal` line: its words, and what `turn.failed` says of it.
+    refusal: Option<Value>,
     started: bool,
 }

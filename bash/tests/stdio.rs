@@ -997,3 +997,32 @@ fn a_message_carries_files_the_fast_tier_and_an_account_that_a_restart_remembers
     let gone = daemon.reply("harness_send", message("No", gone));
     assert!(gone["error"].as_str().unwrap().contains("gone"), "{gone}");
 }
+
+/// A used-up subscription says so in `turn.failed`, as Kernel does; another failure does not.
+#[test]
+fn a_turn_refused_by_a_used_up_window_says_which_one_and_until_when() {
+    let words = "You've hit your weekly limit · resets Nov 30, 4am";
+    let used_up = json!({"error": "rate_limit", "status": 429, "text": words,
+        "rejected": {"rateLimitType": "seven_day", "resetsAt": 1_900_000_000}});
+    let busy = json!({"error": "rate_limit", "status": 429, "text": "API Error: 429"});
+    for (fail, refusal) in [
+        (
+            used_up,
+            json!({"kind": "quota", "limit": "seven_day", "resetsAtMs": 1_900_000_000_000_i64}),
+        ),
+        (busy, Value::Null),
+    ] {
+        let trial = Trial::new(json!({"steps": [{"fail": fail}]}));
+        let mut daemon = trial.start();
+        daemon.call("subscribe", Value::Null);
+        start_turn(&mut daemon, &trial.project(), "refused");
+        let (idle, entries) = daemon.finish_turn("refused");
+        assert!(idle["error"].is_string(), "{idle}");
+        let failed = json!({"taskId": "refused", "kind": "turn.failed"});
+        let failed = daemon.call("harness_journal", failed);
+        assert_eq!(failed[0]["turn"], 1);
+        assert_eq!(failed[0]["payload"]["refusal"], refusal, "{failed}");
+        let told = entries.iter().map(Value::to_string).collect::<String>();
+        assert_eq!(told.contains("weekly limit"), !refusal.is_null(), "{told}");
+    }
+}

@@ -671,6 +671,8 @@ impl Claude {
         let mut last_sent = Instant::now();
         let mut progress = Instant::now();
         let mut assistant_error: Option<String> = None;
+        // The turn's last `rate_limit_info` that refused it.
+        let mut rejected: Option<Value> = None;
         // The model of the last request, the last switch and refusal journaled.
         let mut answering: Option<Value> = None;
         let mut switched: Option<(Value, Value)> = None;
@@ -1039,9 +1041,18 @@ impl Claude {
                         }
                     }
                 }
+                "rate_limit_event" if msg["rate_limit_info"]["status"] == "rejected" => {
+                    rejected = Some(msg["rate_limit_info"].clone());
+                }
                 "result" => {
                     flush(h, &mut current, &mut done)?;
                     reconcile(h, &msg, &done)?;
+                    if msg["is_error"] == true
+                        && let text = msg["result"].as_str().unwrap_or_default()
+                        && let Some(refusal) = crate::refusal::claude(text, rejected.as_ref())
+                    {
+                        h.write(json!({"role": "refusal", "text": text, "refusal": refusal}))?;
+                    }
                     // An error result: its line says which.
                     if stop.is_none() {
                         let mut why = result_stop(&msg, assistant_error.as_deref(), checked);

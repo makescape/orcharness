@@ -338,10 +338,6 @@ fn bash_switches_engines_in_one_session_with_the_complete_fitting_prompt() {
     );
     assert_eq!(changes.as_array().unwrap().len(), 1);
     assert_eq!(changes[0]["payload"]["to"], "grok");
-    let too_large = rpc.reply("harness_send", json!({
-        "taskId": task, "engine": "claude", "consigne": "body ".repeat(4200), "permissionMode": "full"
-    }));
-    assert!(too_large["error"].as_str().unwrap().contains("too long"));
     let turns = rpc.call(
         "harness_journal",
         json!({"taskId": task, "kind": "turn.started"}),

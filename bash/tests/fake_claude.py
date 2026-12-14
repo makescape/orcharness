@@ -29,7 +29,8 @@ script.json:
                 before its frames and `message_delta` after them.
                 {"fail": {...}}      a failed request: a synthetic assistant message (with
                                      `error` if given), then an error result with `text` and
-                                     `status` (api_error_status)
+                                     `status` (api_error_status); with "rejected": first the
+                                     `rate_limit_event` of that used-up window
                 {"refuse": "M2"}     as recorded with Claude Code 2.1.336 (category
                                      reasoning_extraction): a refused request, Claude Code's retry
                                      on the same model refused too; with CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK
@@ -298,6 +299,8 @@ def play(prompt):
                                  "content": [{"type": "text", "text": fail.get("text", "")}]}}
             if "error" in fail:
                 event["error"] = fail["error"]
+            if "rejected" in fail:
+                send({"type": "rate_limit_event", "rate_limit_info": dict(fail["rejected"], status="rejected")})
             send(event)
             extra = {"api_error_status": fail["status"]} if "status" in fail else {}
             result("success", is_error=True, result=fail.get("text", ""), **extra)
