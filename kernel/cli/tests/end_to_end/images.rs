@@ -173,6 +173,7 @@ orcharness.show(Figure())"#,
             .path()
             .join("data/scratch/img-1/images")
             .join(format!("{}.png", image.sha256));
+        assert_eq!(event["path"].as_str(), kept.to_str());
         assert_eq!(std::fs::read(kept).unwrap(), &image.data[..]);
     }
     let call = events

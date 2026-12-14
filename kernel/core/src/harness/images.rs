@@ -225,11 +225,12 @@ impl TurnHandler<'_> {
                 "limit of {MAX_IMAGES_PER_TURN} images per turn reached: describe what is left in words"
             ));
         }
-        keep(&self.images_dir, &image)
+        let path = keep(&self.images_dir, &image)
             .map_err(|e| format!("the harness could not keep the image: {e}"))?;
         let mut payload = serde_json::to_value(&image).unwrap_or(Value::Null);
         payload["toolId"] = json!(self.tool_id);
         payload["source"] = json!(source);
+        payload["path"] = json!(path);
         if !self.record("kernel.image", payload) {
             return Err("journal unavailable: image not sent".into());
         }
@@ -245,10 +246,10 @@ impl TurnHandler<'_> {
 
 /// Writes `images/<sha256>.<ext>` once, through a temporary file: a reader
 /// never sees half an image, and the same image shown twice is kept once.
-fn keep(dir: &Path, image: &ToolImage) -> std::io::Result<()> {
+fn keep(dir: &Path, image: &ToolImage) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("{}.{}", image.sha256, image.format.extension()));
     if path.is_file() {
-        return Ok(());
+        return Ok(path);
     }
     std::fs::create_dir_all(dir)?;
     let partial = dir.join(format!("{}.partial", image.sha256));
@@ -262,7 +263,8 @@ fn keep(dir: &Path, image: &ToolImage) -> std::io::Result<()> {
     file.write_all(&image.data)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&partial, &path)
+    std::fs::rename(&partial, &path)?;
+    Ok(path)
 }
 
 #[cfg(test)]

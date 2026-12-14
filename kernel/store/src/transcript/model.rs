@@ -126,6 +126,10 @@ pub struct ImageRef {
     /// Optional human-readable caption; empty when none was supplied.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Where the harness kept it, on its own machine: a client of the same machine shows it to the
+    /// user. Empty before 0.6.8; the file is gone with the task's scratch directory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
 }
 
 /// A message explicitly sent to the user by the kernel.

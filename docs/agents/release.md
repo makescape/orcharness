@@ -248,3 +248,4 @@ a pin automatically.
 - 14/12/2026, `v0.6.5`: Bash 0.4.1 reads a skill's description over several lines.
 - 14/12/2026, `v0.6.6`: Bash 0.5.0 takes attachments, the fast tier and a Claude account, and remembers a session's mode.
 - 14/12/2026, `v0.6.7`: Bash 0.5.1 tells a used-up subscription in `turn.failed`, and hands over a long conversation.
+- 14/12/2026, `v0.6.8`: both harnesses ask for the images made for the user in the reply, and for diagrams in SVG; `kernel.image` says where the image is kept.
