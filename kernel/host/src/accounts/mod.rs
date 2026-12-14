@@ -7,6 +7,7 @@
 //! the rate-limit events of past turns on that account in the journal, with the
 //! time they were observed. The CLI's login has only the journal: its token is
 //! the CLI's secret.
+//! Grok: the login's own files, and the plan's usage limit asked of the proxy that serves it.
 //! An ACP agent with a setup (OpenCode): its program and its providers' connections.
 mod agent;
 mod chatgpt;

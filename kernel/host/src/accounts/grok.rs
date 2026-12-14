@@ -4,6 +4,7 @@
 
 mod book;
 mod oidc;
+mod quota;
 mod storage;
 
 pub(crate) use book::book;
@@ -14,6 +15,8 @@ use chrono::{DateTime, Utc};
 use orcharness_kernel_core::engine_env::SecretValue;
 use std::path::Path;
 
+/// The official CLI whose proxy headers Kernel sends.
+pub(crate) const CLI_VERSION: &str = "1.0.106";
 const PROVIDER: &str = "grok";
 const BORROWED: &str = "Use the official Grok CLI to manage its borrowed login.";
 const SIGN_IN: &str = "Sign in to this Grok account to continue.";
@@ -39,6 +42,7 @@ enum Stored {
     SignInRequired,
 }
 
+/// The login alone, from this machine's files: what a session or a model list checks.
 pub(crate) fn account(data_dir: &Path, account: &AccountId) -> AccountView {
     let connected = if account.is_cli() {
         borrowed().map(|value| value.is_some_and(|(_, expires)| expires > Utc::now()))
@@ -57,6 +61,51 @@ pub(crate) fn account(data_dir: &Path, account: &AccountId) -> AccountView {
         borrowed: account.is_cli(),
         error: connected.err(),
         ..AccountView::failed(PROVIDER, String::new())
+    }
+}
+
+/// The login and its plan's usage limit, asked of xAI: what a client shows of the account.
+/// A limit that cannot be read leaves the account connected and says why.
+pub(crate) fn account_with_quota(data_dir: &Path, account: &AccountId) -> AccountView {
+    quota_view(data_dir, account, quota::Client::production())
+}
+
+fn quota_view(
+    data_dir: &Path,
+    account: &AccountId,
+    client: Result<quota::Client, String>,
+) -> AccountView {
+    let view = self::account(data_dir, account);
+    if !view.connected {
+        return view;
+    }
+    let read = client.and_then(|client| {
+        let token = access(data_dir, account, None)?;
+        match client.read(&token) {
+            // A managed login is renewed once; the CLI's is renewed by the CLI alone.
+            Err(quota::Failure::Rejected) => {
+                let token = access(data_dir, account, Some(&token))?;
+                client.read(&token)
+            }
+            read => read,
+        }
+        .map_err(|failure| match failure {
+            quota::Failure::Rejected => SIGN_IN.to_owned(),
+            quota::Failure::Other(error) => error,
+        })
+    });
+    match read {
+        Ok(windows) => AccountView {
+            windows,
+            observed_at_ms: Some(super::now_ms()),
+            live: true,
+            ..view
+        },
+        Err(error) => AccountView {
+            error: Some(error),
+            // Renewing the login may have ended it.
+            ..self::account(data_dir, account)
+        },
     }
 }
 

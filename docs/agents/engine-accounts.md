@@ -181,6 +181,11 @@ when the CLI changes.
   CLI fallback. A broken or quarantined grant stops there. A named account
   always uses its own directory. Removing an account removes its metadata and
   credentials while retaining its lock inode.
+- `harness_account` also reads the plan's usage limit, from the route behind the CLI's `/usage`
+  (`GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, measured on CLI 1.0.106, not documented by xAI),
+  with the account's own login: the period and the share used, never the balances (`accounts/grok/quota.rs`). A weekly
+  period is the window `seven_day`. Starting a session or listing models asks nothing there, and a limit that
+  cannot be read leaves the account connected with the reason in `error`.
 - Choose `loginMethod: "device"` for provider `grok`. The daemon discovers
   the token endpoint from the pinned issuer, publishes a verification page
   and a one-time code together, and polls until success, cancellation or expiry.

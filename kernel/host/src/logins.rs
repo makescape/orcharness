@@ -113,7 +113,7 @@ impl HarnessHost {
         }
         let view = match self::provider(provider)? {
             "chatgpt" => accounts::chatgpt(&ready.data_dir, account),
-            "grok" => accounts::grok::account(&ready.data_dir, account),
+            "grok" => accounts::grok::account_with_quota(&ready.data_dir, account),
             _ => accounts::claude(&ready.data_dir, ready.harness.journal(), account),
         };
         if let Some(engine) = EngineChoice::of_provider(provider) {

@@ -187,6 +187,8 @@ struct Request {
 
 impl Request {
     fn read(mut stream: TcpStream) -> Self {
+        // macOS hands the listener's non-blocking mode to what it accepts.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -579,4 +581,112 @@ fn the_named_book_renames_and_removes_only_the_selected_account() {
         .join(&original.id)
         .join("credentials.json")
         .exists());
+}
+
+fn plan(start: &str, end: &str, used: serde_json::Value) -> serde_json::Value {
+    json!({ "config": {
+        "currentPeriod": { "type": "USAGE_PERIOD_TYPE_WEEKLY", "start": start, "end": end },
+        "creditUsagePercent": used, "prepaidBalance": { "val": 12 },
+        "topUpMethod": PRIVATE_ERROR,
+    }})
+}
+
+#[test]
+fn grok_plan_periods_become_windows_and_nothing_is_invented() {
+    let read = |value: serde_json::Value| quota::windows(value.to_string().as_bytes());
+    let (start, end) = (
+        "2026-12-13T17:40:17.140753+00:00",
+        "2026-12-20T17:40:17.140753+00:00",
+    );
+    let week = read(plan(start, end, json!(3.0))).unwrap();
+    assert_eq!(week.len(), 1);
+    assert_eq!(week[0].limit, "seven_day");
+    assert_eq!((week[0].minutes, week[0].used), (Some(10_080), Some(3.0)));
+    assert_eq!(week[0].resets_at_ms, Some(1_797_788_417_140));
+
+    let month = read(plan(start, "2027-01-12T17:40:17.140753+00:00", json!(40))).unwrap();
+    assert_eq!(
+        (month[0].limit.as_str(), month[0].minutes),
+        ("grok", Some(43_200))
+    );
+    // A share xAI leaves out stays unknown.
+    assert_eq!(read(plan(start, end, json!(null))).unwrap()[0].used, None);
+    assert!(read(json!({ "config": {} }))
+        .unwrap_err()
+        .contains("no usage limit"));
+    for broken in [
+        plan(end, start, json!(1)),
+        plan("soon", end, json!(1)),
+        json!([]),
+    ] {
+        assert!(read(broken).is_err());
+    }
+}
+
+/// A connected named account of `dir`, whose token is far from its expiry.
+fn connected(dir: &std::path::Path) -> AccountId {
+    let created = book().create(dir, "Fixture quota").unwrap();
+    let id = AccountId::parse(&created.id).unwrap();
+    let store = storage::managed(dir, &id);
+    let _held = store.lock(None).unwrap();
+    let now = Utc::now();
+    store
+        .save(&Stored::Credentials(Credentials {
+            access: SecretValue::new(ACCESS.into()),
+            refresh: SecretValue::new(REFRESH.into()),
+            issued: now,
+            expires: now + TimeDelta::days(1),
+        }))
+        .unwrap();
+    id
+}
+
+#[test]
+fn a_grok_account_shows_its_plan_limit_or_why_not_and_stays_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = connected(dir.path());
+    let stub = Stub::new();
+    let origin = stub.origin.clone();
+    let server = thread::spawn(move || {
+        let request = stub.accept();
+        assert_eq!(request.line, "GET /v1/billing?format=credits HTTP/1.1");
+        request.reply(
+            200,
+            plan("2026-12-13T00:00:00Z", "2026-12-20T00:00:00Z", json!(61.5)),
+        );
+        stub.accept().reply(503, json!({ "error": PRIVATE_ERROR }));
+        stub.accept().reply(200, json!({ "config": PRIVATE_ERROR }));
+    });
+    let read = || quota_view(dir.path(), &id, quota::Client::new(&origin));
+
+    let view = read();
+    assert!(view.connected && view.live && view.error.is_none());
+    assert!(view.observed_at_ms.is_some());
+    assert_eq!(view.windows[0].used, Some(61.5));
+    let sent = serde_json::to_string(&view).unwrap();
+    assert!(![ACCESS, REFRESH, PRIVATE_ERROR, "prepaid"]
+        .iter()
+        .any(|secret| sent.contains(secret)));
+
+    for expected in ["HTTP 503", "unreadable"] {
+        let view = read();
+        assert!(view.connected && view.windows.is_empty() && !view.live);
+        let error = view.error.unwrap();
+        assert!(
+            error.contains(expected) && !error.contains(PRIVATE_ERROR),
+            "{error}"
+        );
+    }
+    server.join().unwrap();
+    // Nobody answers any more: still connected, with the reason.
+    let view = read();
+    assert!(view.connected && view.error.unwrap().contains("Cannot reach xAI"));
+}
+
+#[test]
+fn a_signed_out_grok_account_asks_nothing_of_xai() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = || -> Result<quota::Client, String> { quota::Client::new("http://127.0.0.1:9") };
+    let view = quota_view(dir.path(), &AccountId::default(), client());
+    assert!(!view.connected && view.error.is_none() && view.windows.is_empty());
 }

@@ -165,7 +165,7 @@ pub(super) fn headers(
         .header("X-XAI-Token-Auth", "xai-grok-cli")
         .header("x-authenticateresponse", "authenticate-response")
         .header("x-grok-client-mode", "headless")
-        .header("x-grok-client-version", "1.0.106")
+        .header("x-grok-client-version", accounts::CLI_VERSION)
         .header("x-grok-client-identifier", "grok-shell")
         .header("x-grok-conv-id", conversation)
         .header("x-grok-model-override", model)
