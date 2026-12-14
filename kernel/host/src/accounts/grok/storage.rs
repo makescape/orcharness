@@ -258,6 +258,19 @@ pub(super) fn directory(path: &Path, private: bool) -> Result<bool, String> {
     }
 }
 
+#[cfg(unix)]
+fn only_owner_writes(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+        meta.is_dir() && meta.mode() & 0o022 == 0 && meta.uid() == unsafe { libc::geteuid() }
+    })
+}
+
+#[cfg(not(unix))]
+fn only_owner_writes(_dir: &Path) -> bool {
+    false
+}
+
 fn no_links() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -285,6 +298,7 @@ fn reject_link(path: &Path) -> Result<(), String> {
 
 enum FileKind {
     Private,
+    Catalog,
     CatalogInPrivateDir,
 }
 
@@ -298,6 +312,7 @@ fn require_file(file: &File, kind: FileKind) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let forbidden = match kind {
             FileKind::Private => 0o077,
+            FileKind::Catalog => 0o022,
             FileKind::CatalogInPrivateDir => 0o002,
         };
         if meta.mode() & forbidden != 0
@@ -324,14 +339,18 @@ pub(super) fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, St
     read_file(path, FileKind::Private)
 }
 
-/// The CLI recreates its model metadata with the user's umask (often 0644 or
-/// 0664). Only a private parent may supply the missing access restriction.
+/// The CLI creates its folder and model metadata with the user's umask (often
+/// 0755 and 0644, or 0664). The catalog holds no secret: what matters is that
+/// nobody else can write it. Only a private parent makes up for a group-writable
+/// file, and a folder others can write leaves only a private file trusted.
 pub(super) fn read_model_cache(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     if !directory(dir, false)? {
         return Ok(None);
     }
     let kind = if directory(dir, true) == Ok(true) {
         FileKind::CatalogInPrivateDir
+    } else if only_owner_writes(dir) {
+        FileKind::Catalog
     } else {
         FileKind::Private
     };

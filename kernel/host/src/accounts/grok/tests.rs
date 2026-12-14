@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 #[test]
-fn grok_catalog_accepts_cli_file_modes_only_inside_a_private_directory() {
+fn grok_catalog_accepts_cli_modes_unless_others_can_write_it() {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     let home = tempfile::tempdir().unwrap();
@@ -34,10 +34,30 @@ fn grok_catalog_accepts_cli_file_modes_only_inside_a_private_directory() {
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
     assert!(cached_options(home.path()).is_none());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    // Outside a private directory, readable by others is fine and writable is not.
+    for (dir_mode, file_mode, read) in [
+        (0o755, 0o644, true),
+        (0o755, 0o600, true),
+        (0o750, 0o640, true),
+        (0o755, 0o664, false),
+        (0o755, 0o646, false),
+        (0o775, 0o644, false),
+        (0o757, 0o644, false),
+        (0o775, 0o600, true),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        let models = cached_options(home.path());
+        assert_eq!(models.is_some(), read, "{dir_mode:o} {file_mode:o}");
+        if let Some(models) = models {
+            assert_eq!(models[model].efforts, ["high"]);
+            assert_eq!(models[model].windows, [256000, 500000]);
+        }
+    }
+    // Credentials still require a private file.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(cached_options(home.path()).is_none());
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(storage::read_private(&path).is_err());
     let other = dir.join("other");
     std::fs::hard_link(&path, &other).unwrap();
     assert!(cached_options(home.path()).is_none());
