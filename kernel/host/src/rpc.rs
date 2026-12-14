@@ -1201,6 +1201,8 @@ fn mcp(
             let source = crate::mcp::server_source(call.source)?;
             json(host.probe_mcp_server(&name, source.as_deref())?)
         }
+        // The servers of a session another harness runs on this machine (orcharness-bash).
+        "harness_mcp_gateway" => crate::mcp_gateway::rpc(host, params, disconnected),
         _ => mcp_task(host, method, params, disconnected),
     }
 }
@@ -1799,7 +1801,8 @@ fn route(
         | "harness_mcp_login_cancel"
         | "harness_mcp_logout"
         | "harness_mcp_prompts"
-        | "harness_mcp_prompt" => mcp(host, method, params, disconnected),
+        | "harness_mcp_prompt"
+        | "harness_mcp_gateway" => mcp(host, method, params, disconnected),
         // Updates an engine's program with the tool that installed it (DEV-ESC-82): on an
         // SSH machine and in `orcharness-kerneld` too, so that a window or a phone triggers it remotely.
         "harness_engine_update" => crate::maintenance::rpc(host, method, params.clone()),

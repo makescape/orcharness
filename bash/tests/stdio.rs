@@ -734,3 +734,162 @@ fn a_session_without_a_project_has_its_own_folder_and_the_user_s_skills() {
     assert!(idle["error"].is_null(), "{idle}");
     assert!(folder.join("note.txt").is_file());
 }
+
+/// Plays the client that holds the MCP servers: `echo` (read-only), `send`, and `wipe`, which
+/// the user's rules refuse. Answers the cards with `scope`. The calls it received.
+fn play_mcp_turn(daemon: &mut Daemon, task: &str, scope: Option<&str>) -> (Vec<Value>, String) {
+    let (mut calls, mut output, mut started) = (Vec::new(), String::new(), false);
+    loop {
+        let event = daemon.event();
+        match (event["type"].as_str(), event["state"].as_str()) {
+            (Some("mcpRequest"), _) => {
+                let request = &event["request"];
+                assert_eq!(request["session"], task);
+                let result = match request["op"].as_str().unwrap() {
+                    "servers" => json!({"servers": [{"name": "tools"}], "untrusted": false}),
+                    "tools" => json!([{"name": "echo", "description": "Echoes", "readOnly": true,
+                        "inputSchema": {"type": "object"}}]),
+                    "decide" => json!({"readOnly": request["tool"] == "echo",
+                        "rule": if request["tool"] == "wipe" { json!("deny") } else { Value::Null }}),
+                    "call" => {
+                        calls.push(request.clone());
+                        json!({"content": [{"type": "text", "text": format!("got {}", request["arguments"])}]})
+                    }
+                    _ => continue,
+                };
+                daemon.call(
+                    "harness_mcp_reply",
+                    json!({"id": event["id"], "result": result}),
+                );
+            }
+            (Some("card"), _) => {
+                let card = &event["card"];
+                assert_eq!(card["name"], "bash.mcp", "{card}");
+                calls.push(json!({"card": card["input"]}));
+                let (decision, scope) = scope.map_or(("deny", "once"), |scope| ("allow", scope));
+                daemon.call(
+                    "harness_answer",
+                    json!({"cardId": card["id"], "decision": decision, "scope": scope}),
+                );
+            }
+            (Some("entries"), _) => {
+                for entry in event["entries"].as_array().unwrap() {
+                    if let Some(text) = entry["content"][0]["output"].as_str() {
+                        output.push_str(text);
+                    }
+                }
+            }
+            (Some("status"), Some("running")) => started = true,
+            (Some("status"), Some("idle")) if started => return (calls, output),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn the_mcp_command_reaches_the_client_s_servers_once_the_user_agrees() {
+    let script = "mcp list; mcp list tools; mcp help tools echo | head -1; \
+        mcp call tools echo '{\"a\": 1}'; echo '{\"b\": 2}' | mcp call tools send -; \
+        mcp call tools send '{}'; mcp call tools wipe '{}'; env | grep -c LEAN; echo end";
+    let trial = Trial::new(json!({"steps": [{"command": script}, {"text": "Done."}]}));
+    let mut daemon = trial.start();
+    assert_eq!(daemon.call("harness_status", Value::Null)["mcpProtocol"], 1);
+    daemon.call("subscribe", Value::Null);
+    let start = |task: &str, mode: &str| {
+        json!({"taskId": task, "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": mode, "consigne": "Use bash"})
+    };
+    let called = |calls: &[Value]| {
+        let tools = calls.iter().filter_map(|call| call["tool"].as_str());
+        tools.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let cards = |calls: &[Value]| calls.iter().filter(|c| c.get("card").is_some()).count();
+
+    // Without a client that holds servers, the command is not there.
+    daemon.call("harness_start", start("none", "auto"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "none", None);
+    assert!(calls.is_empty() && output.contains("not found"), "{output}");
+
+    daemon.call("harness_mcp_serve", Value::Null);
+    // Auto: a card per call, with the arguments that are sent; the user's rule needs none.
+    daemon.call("harness_start", start("auto", "auto"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "auto", Some("once"));
+    assert_eq!(called(&calls), ["echo", "send", "send"]);
+    assert_eq!(cards(&calls), 3);
+    assert_eq!(
+        calls[0]["card"],
+        json!({"server": "tools", "tool": "echo", "arguments": {"a": 1}})
+    );
+    for expected in [
+        "tools\n",
+        "echo (read-only): Echoes",
+        "got {\"a\":1}",
+        "got {\"b\":2}",
+        "permission rules",
+        "end",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    // Allowed for the session: `send` asks once; refused: nothing is sent.
+    daemon.call("harness_start", start("session", "auto"));
+    let (calls, _) = play_mcp_turn(&mut daemon, "session", Some("task"));
+    assert_eq!((called(&calls).len(), cards(&calls)), (3, 2));
+    daemon.call("harness_start", start("refused", "auto"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "refused", None);
+    assert!(called(&calls).is_empty() && output.contains("did not approve"));
+    // Plan: read-only tools, still asked. YOLO: no card, the rules stay.
+    daemon.call("harness_start", start("plan", "plan"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "plan", Some("once"));
+    assert_eq!((called(&calls), cards(&calls)), (vec!["echo".into()], 1));
+    assert!(output.contains("Plan mode"), "{output}");
+    daemon.call("harness_start", start("full", "full"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "full", None);
+    assert_eq!((called(&calls).len(), cards(&calls)), (3, 0));
+    assert!(output.contains("permission rules"), "{output}");
+}
+
+#[test]
+fn stopping_the_turn_takes_its_mcp_card_away_and_calls_nothing() {
+    let trial = Trial::new(json!({"steps": [{"command": "mcp call tools send '{}'"}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_mcp_serve", Value::Null);
+    daemon.call(
+        "harness_start",
+        json!({"taskId": "stopped", "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": "auto", "consigne": "Use bash"}),
+    );
+    let mut card = Value::Null;
+    loop {
+        let event = daemon.event();
+        match event["type"].as_str() {
+            Some("mcpRequest") => {
+                let result = match event["request"]["op"].as_str().unwrap() {
+                    "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "decide" => json!({"rule": null, "readOnly": false}),
+                    "cancel" => continue,
+                    op => panic!("{op} without the user's agreement"),
+                };
+                daemon.call(
+                    "harness_mcp_reply",
+                    json!({"id": event["id"], "result": result}),
+                );
+            }
+            Some("card") => {
+                card = event["card"]["id"].clone();
+                daemon.call("harness_stop", json!({"taskId": "stopped"}));
+            }
+            Some("cardClosed") => {
+                assert_eq!(event["cardId"], card);
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Too late: the answer reaches nobody.
+    let late = daemon.reply(
+        "harness_answer",
+        json!({"cardId": card, "decision": "allow", "scope": "once"}),
+    );
+    assert!(late["error"].is_string(), "{late}");
+}

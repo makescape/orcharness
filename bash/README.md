@@ -272,6 +272,28 @@ takes a name wins. They are copied, without hidden files nor links, into the ses
 A daemon session may have no project (`repo` empty or absent, `noProjectProtocol: 1` in `harness_status`): it works in
 its own folder, `<data>/scratch/<id>`, the only part of the data its sandbox opens.
 
+### MCP servers
+
+As in Freehand, MCP servers are reached from bash, by a command and not by a tool of the schema: `mcp list [server]`,
+`mcp help <server> <tool>`, `mcp call <server> <tool> ['<json>' | -]` (`src/mcp.rs`). It exists only when the client
+that started the daemon holds servers (`harness_mcp_serve`; `mcpProtocol: 1` in `harness_status`) and has some for the
+session; the system prompt then names them, one paragraph.
+
+The daemon starts no server and knows no configuration. The command asks the run's proxy, with its per-run credential;
+the proxy journals the request and hands it to the daemon's socket, outside the sandbox; the daemon sends the client an
+`mcpRequest` event (`id`, `request`), answered by `harness_mcp_reply` (`id`, `result` or `error`). `request` is the
+parameters of Kernel's `harness_mcp_gateway`, which keeps the servers, their logins, the project's trust and the user's
+permission rules. Servers run outside the sandbox, so each call is decided first, with the arguments that are sent:
+
+| Mode | A rule `deny` | A rule `allow` | Otherwise |
+|---|---|---|---|
+| Auto | refused | called | a card (`bash.mcp`): once, for the turn or for the session |
+| Plan | refused | called if the server marks the tool read-only | the same card, read-only tools only |
+| YOLO | refused | called | called |
+
+A card goes away with the command that waits for it, after ten minutes, or when the turn stops; a call in progress is
+then cancelled and never replayed.
+
 ### Comparison profile, turn 0 and the engines' own harness
 
 Every journal's `start` line carries `profile`, what a comparison pairs runs on: `prompt_fnv1a64` (FNV-1a

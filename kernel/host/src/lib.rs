@@ -74,6 +74,7 @@ pub mod install;
 mod mail;
 pub mod maintenance;
 pub mod mcp;
+mod mcp_gateway;
 #[cfg(all(feature = "orchestration", target_os = "linux"))]
 pub mod mission_checks;
 #[cfg(feature = "orchestration")]
@@ -144,6 +145,8 @@ struct Ready {
     /// The updates of the engines' programs running here (DEV-ESC-82): shared with the
     /// workers, whose turns wait for them too.
     updates: Arc<maintenance::Updates>,
+    /// The MCP servers of the sessions another harness runs here.
+    gateways: mcp_gateway::Sessions,
 }
 
 /// The harness, or why it could not open: the window then stays on the mock.
@@ -364,6 +367,7 @@ impl HarnessHost {
             reset_login: Mutex::default(),
             limits: std::sync::Mutex::new(limits),
             updates: Arc::default(),
+            gateways: mcp_gateway::Sessions::default(),
         })
     }
 

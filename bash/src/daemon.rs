@@ -17,6 +17,7 @@ use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -94,6 +95,15 @@ struct Session {
     turn_events: Vec<Value>,
     resumable: bool,
     state: &'static str,
+    /// The MCP tools the user allowed past one call, until the daemon ends.
+    mcp_grants: Vec<McpGrant>,
+}
+
+struct McpGrant {
+    server: String,
+    tool: String,
+    /// Only in this turn; none: in the session.
+    turn: Option<usize>,
 }
 
 impl Session {
@@ -179,8 +189,17 @@ impl Session {
     }
 }
 
+/// The client that holds the MCP servers (`harness_mcp_serve`), and what it was asked.
+#[derive(Default)]
+struct McpClient {
+    writer: Option<Weak<Writer>>,
+    asked: u64,
+    waiting: HashMap<u64, Sender<Answer>>,
+}
+
 #[derive(Default)]
 struct State {
+    mcp: McpClient,
     sessions: HashMap<String, Session>,
     cards: HashMap<String, PendingApproval>,
     subscribers: Vec<Weak<Writer>>,
@@ -190,8 +209,16 @@ struct State {
 
 struct PendingApproval {
     card: Value,
-    stream: UnixStream,
+    reply: Reply,
     deadline: Instant,
+}
+
+/// Who waits for the decision of a card.
+enum Reply {
+    /// The proxy of the turn, for one HTTPS connection.
+    Https(UnixStream),
+    /// An MCP call held by this daemon.
+    Mcp(Sender<bool>),
 }
 
 struct Daemon {
@@ -370,6 +397,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
         let _ = fs::remove_file(approval_socket(&runs, turns));
+        let _ = fs::remove_file(crate::mcp::socket(&approval_socket(&runs, turns)));
         if record["running"] == true {
             let journal = runs.join(format!("{turns}.jsonl"));
             if journal.is_file() {
@@ -402,6 +430,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
                 turn_events,
                 resumable: record["resumable"] == true,
                 state: "closed",
+                mcp_grants: Vec::new(),
             },
         );
     }
@@ -541,6 +570,8 @@ impl Daemon {
                     "sandboxReason": reason});
                 // `harness_start` takes a session without a project (no `repo`).
                 status["noProjectProtocol"] = json!(1);
+                // Sessions reach the MCP servers of a client that called `harness_mcp_serve`.
+                status["mcpProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -595,6 +626,23 @@ impl Daemon {
                 Ok(json!({ "tasks": tasks, "cards": cards, "questions": [] }))
             }
             "harness_answer" => self.answer(params),
+            // The client holds the user's MCP servers: the calls of every session go to it.
+            "harness_mcp_serve" => {
+                self.state.lock().unwrap().mcp.writer = Some(Arc::downgrade(writer));
+                Ok(json!({"protocol": 1}))
+            }
+            "harness_mcp_reply" => {
+                let id = params["id"].as_u64().ok_or("Expected an MCP request id")?;
+                let waiting = self.state.lock().unwrap().mcp.waiting.remove(&id);
+                if let Some(waiting) = waiting {
+                    let answer = match params["error"].as_str() {
+                        Some(error) => Err(error.to_owned()),
+                        None => Ok(params["result"].clone()),
+                    };
+                    let _ = waiting.send(answer);
+                }
+                Ok(Value::Null)
+            }
             "harness_start" | "harness_send" | "harness_resume" => self.start(params, method),
             "harness_stop" | "harness_interrupt" => {
                 let state = self.state.lock().unwrap();
@@ -627,6 +675,8 @@ impl Daemon {
                 session.state = "closed";
                 let event = status(task, "closed", None);
                 emit(&state, event);
+                // Its MCP servers stop with it: nobody waits for the answer.
+                let _ = state.mcp.ask(json!({"op": "close", "session": task}));
                 Ok(Value::Null)
             }
             "harness_transcript" => {
@@ -745,6 +795,7 @@ impl Daemon {
                     turn_events: Vec::new(),
                     resumable: false,
                     state: "idle",
+                    mcp_grants: Vec::new(),
                 },
             );
         }
@@ -863,7 +914,12 @@ impl Daemon {
             let done = AtomicBool::new(false);
             let journal = run.journal.clone();
             let listener = run.approvals.take();
+            let mcp = daemon.offer_mcp(&id, &mut run);
+            let mode = run.mode;
             let result = thread::scope(|scope| {
+                if let Some(listener) = &mcp {
+                    scope.spawn(|| daemon.listen_for_mcp(&id, turn, mode, listener, &done));
+                }
                 if let Some(listener) = &listener {
                     scope.spawn(|| daemon.listen_for_approvals(&id, turn, listener, &done));
                 }
@@ -905,6 +961,215 @@ impl Daemon {
             }
             thread::sleep(Duration::from_millis(40));
         }
+    }
+
+    /// Names the MCP servers of the session to the turn and opens its socket; none without a
+    /// client that holds them, or without any server.
+    fn offer_mcp(&self, id: &str, run: &mut Turn) -> Option<UnixListener> {
+        let (folder, engine) = {
+            let state = self.state.lock().unwrap();
+            state.mcp.writer.as_ref()?.upgrade()?;
+            let session = &state.sessions[id];
+            (session.folder.clone(), session.engine.clone())
+        };
+        let engine = if engine == ENGINE { "claude" } else { &engine };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let listed = self.ask_mcp(
+            json!({"op": "servers", "session": id, "folder": folder, "engine": engine}),
+            &mut || Instant::now() > deadline,
+        );
+        let listed = listed.ok()?;
+        let mut names: Vec<&str> = listed["servers"]
+            .as_array()?
+            .iter()
+            .filter_map(|server| server["name"].as_str())
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        names.sort_unstable();
+        let bound = proxy::at_approval_socket(&run.mcp_path, |path| UnixListener::bind(path));
+        let listener = bound.ok().filter(|l| l.set_nonblocking(true).is_ok())?;
+        run.command
+            .arg("--mcp-socket")
+            .arg(&run.mcp_path)
+            .args(["--mcp-servers", &names.join(",")]);
+        Some(listener)
+    }
+
+    fn listen_for_mcp(
+        &self,
+        task: &str,
+        turn: usize,
+        mode: &str,
+        listener: &UnixListener,
+        done: &AtomicBool,
+    ) {
+        let stop = self.state.lock().unwrap().sessions[task].stop_file();
+        let over = || done.load(Ordering::Acquire) || stop.exists();
+        let over = &over;
+        thread::scope(|scope| {
+            while !over() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Ok(mut stream) = os::accepted(stream) else {
+                            continue;
+                        };
+                        scope.spawn(move || {
+                            let answered = self.mcp_request(task, turn, mode, &mut stream, over);
+                            let answer = match answered {
+                                Ok(result) => json!({"result": result}),
+                                Err(error) => json!({"error": error}),
+                            };
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.write_all(answer.to_string().as_bytes());
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+
+    /// One `mcp` command of the sandbox. A call is decided here, with the arguments that are
+    /// sent: the user's rules first, then the mode, then the user.
+    fn mcp_request(
+        &self,
+        task: &str,
+        turn: usize,
+        mode: &str,
+        stream: &mut UnixStream,
+        over: &dyn Fn() -> bool,
+    ) -> Answer {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let mut line = String::new();
+        BufReader::new(&mut *stream)
+            .take(crate::mcp::MAX_REQUEST + 1)
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        let asked: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut gone = || over() || crate::mcp::left(stream);
+        let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
+        let (op, server, tool) = (word("op"), word("server"), word("tool"));
+        match op.as_str() {
+            "servers" => {
+                let state = self.state.lock().unwrap();
+                let (folder, engine) = {
+                    let session = &state.sessions[task];
+                    (session.folder.clone(), session.engine.clone())
+                };
+                drop(state);
+                let engine = if engine == ENGINE { "claude" } else { &engine };
+                return self.ask_mcp(
+                    json!({"op": "servers", "session": task, "folder": folder, "engine": engine}),
+                    &mut gone,
+                );
+            }
+            "tools" => {
+                let request = json!({"op": "tools", "session": task, "server": server});
+                return self.ask_mcp(request, &mut gone);
+            }
+            "call" if asked["arguments"].is_object() => {}
+            _ => return Err("unknown mcp request".into()),
+        }
+        let decide = json!({"op": "decide", "session": task, "server": server, "tool": tool});
+        let decided = self.ask_mcp(decide, &mut gone)?;
+        let rule = decided["rule"].as_str();
+        if rule == Some("deny") {
+            return Err("refused by the user's MCP permission rules".into());
+        }
+        if mode == "plan" && decided["readOnly"] != true {
+            return Err("Plan mode: only a tool its server marks read-only may be called".into());
+        }
+        if mode != "full" && rule != Some("allow") {
+            let allowed = self.mcp_card(task, turn, &server, &tool, &asked["arguments"], &mut gone);
+            if !allowed {
+                return Err("the user did not approve this call".into());
+            }
+        }
+        self.ask_mcp(
+            json!({"op": "call", "session": task, "server": server, "tool": tool,
+                "arguments": asked["arguments"]}),
+            &mut gone,
+        )
+    }
+
+    /// Asks the user, unless this tool was allowed for the turn or the session. The card goes
+    /// away with the command that waits for it.
+    fn mcp_card(
+        &self,
+        task: &str,
+        turn: usize,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let (decided, decision) = channel();
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            let granted = state.sessions[task].mcp_grants.iter().any(|grant| {
+                grant.server == server && grant.tool == tool && grant.turn.is_none_or(|t| t == turn)
+            });
+            if granted {
+                return true;
+            }
+            state.sequence += 1;
+            let id = format!("{task}-mcp-{turn}-{}", state.sequence);
+            let card = json!({
+                "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": "bash.mcp",
+                "summary": format!("Call {tool} on the MCP server {server}? It runs outside the sandbox."),
+                "input": {"server": server, "tool": tool, "arguments": arguments}, "groupable": true,
+            });
+            state.cards.insert(
+                id.clone(),
+                PendingApproval {
+                    card: card.clone(),
+                    reply: Reply::Mcp(decided),
+                    deadline: Instant::now() + crate::mcp::APPROVAL_TIMEOUT,
+                },
+            );
+            emit(&state, json!({"type": "card", "card": card}));
+            id
+        };
+        let deadline = Instant::now() + crate::mcp::APPROVAL_TIMEOUT;
+        loop {
+            match decision.recv_timeout(Duration::from_millis(100)) {
+                Ok(allow) => return allow,
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if gone() || Instant::now() > deadline {
+                let mut state = self.state.lock().unwrap();
+                if state.cards.contains_key(&id) {
+                    let _ = finish_card(&mut state, &id, false);
+                }
+                return false;
+            }
+        }
+    }
+
+    /// A request to the client that holds the servers. `gone` ends the wait and cancels it there.
+    fn ask_mcp(&self, request: Value, gone: &mut dyn FnMut() -> bool) -> Answer {
+        let session = request["session"].clone();
+        let (id, answer) = self.state.lock().unwrap().mcp.ask(request)?;
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) if gone() => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        state.mcp.waiting.remove(&id);
+        let cancel = json!({"op": "cancel", "session": session, "call": id.to_string()});
+        let _ = state.mcp.ask(cancel);
+        Err("the MCP call was interrupted".into())
     }
 
     fn listen_for_approvals(
@@ -963,7 +1228,7 @@ impl Daemon {
             id,
             PendingApproval {
                 card: card.clone(),
-                stream,
+                reply: Reply::Https(stream),
                 deadline: Instant::now() + APPROVAL_TIMEOUT,
             },
         );
@@ -989,10 +1254,18 @@ impl Daemon {
     fn answer(&self, params: &Value) -> Answer {
         let answer: AnswerCard =
             serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
-        if answer.scope != "once" || !matches!(answer.decision.as_str(), "allow" | "deny") {
+        let mut state = self.state.lock().unwrap();
+        let mcp = state.cards.get(&answer.card_id);
+        let mcp = mcp.is_some_and(|card| matches!(card.reply, Reply::Mcp(_)));
+        let scope = match answer.scope.as_str() {
+            "once" => true,
+            // This tool, for the rest of the turn or of the session: an MCP call only.
+            "turn" | "task" => mcp && answer.decision == "allow",
+            _ => false,
+        };
+        if !scope || !matches!(answer.decision.as_str(), "allow" | "deny") {
             return Err("A Bash HTTPS card accepts a single allow or deny".into());
         }
-        let mut state = self.state.lock().unwrap();
         let pending = state
             .cards
             .get(&answer.card_id)
@@ -1001,6 +1274,19 @@ impl Daemon {
         if pending.deadline <= Instant::now() || state.sessions[task].stop_file().exists() {
             let _ = finish_card(&mut state, &answer.card_id, false);
             return Err("Bash approval expired or the turn stopped".into());
+        }
+        if answer.scope != "once" {
+            let input = &pending.card["input"];
+            let grant = McpGrant {
+                server: input["server"].as_str().unwrap_or_default().to_owned(),
+                tool: input["tool"].as_str().unwrap_or_default().to_owned(),
+                turn: (answer.scope == "turn")
+                    .then_some(pending.card["turn"].as_u64().unwrap_or(0) as usize),
+            };
+            let task = task.to_owned();
+            if let Some(session) = state.sessions.get_mut(&task) {
+                session.mcp_grants.push(grant);
+            }
         }
         finish_card(&mut state, &answer.card_id, answer.decision == "allow")
             .map_err(|error| error.to_string())?;
@@ -1082,12 +1368,40 @@ fn progress_entry(turn: usize, row: &Value) -> Option<Value> {
     Some(json!({"role": role, "turn": turn, "content": [content]}))
 }
 
+impl McpClient {
+    /// Sends `request`, numbered, to the client. Its answer comes on the channel.
+    fn ask(&mut self, mut request: Value) -> Result<(u64, Receiver<Answer>), String> {
+        let gone = "No client of this session holds MCP servers";
+        let writer = self.writer.as_ref().and_then(Weak::upgrade).ok_or(gone)?;
+        self.asked += 1;
+        let id = self.asked;
+        if matches!(request["op"].as_str(), Some("tools" | "decide" | "call")) {
+            request["call"] = json!(id.to_string());
+        }
+        let awaited = !matches!(request["op"].as_str(), Some("cancel" | "close"));
+        let event = json!({"type": "mcpRequest", "id": id, "request": request});
+        let frame = serde_json::to_vec(&Event { event }).map_err(|error| error.to_string())?;
+        let (answered, answer) = channel();
+        if awaited {
+            self.waiting.insert(id, answered);
+        }
+        if send(&writer, &frame).is_err() {
+            self.waiting.remove(&id);
+            return Err(gone.into());
+        }
+        Ok((id, answer))
+    }
+}
+
 fn finish_card(state: &mut State, id: &str, allow: bool) -> std::io::Result<()> {
-    let mut pending = state.cards.remove(id).expect("pending card under lock");
-    let _ = pending
-        .stream
-        .set_write_timeout(Some(Duration::from_millis(500)));
-    let result = pending.stream.write_all(if allow { b"1" } else { b"0" });
+    let pending = state.cards.remove(id).expect("pending card under lock");
+    let result = match pending.reply {
+        Reply::Https(mut stream) => {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            stream.write_all(if allow { b"1" } else { b"0" })
+        }
+        Reply::Mcp(decided) => decided.send(allow).map_err(std::io::Error::other),
+    };
     emit(
         state,
         json!({
@@ -1361,6 +1675,8 @@ struct Turn {
     journal: PathBuf,
     approvals: Option<UnixListener>,
     approval_path: Option<PathBuf>,
+    mcp_path: PathBuf,
+    mode: &'static str,
 }
 
 fn code_mode(method: &str, params: &Value) -> Result<Option<bool>, String> {
@@ -1430,6 +1746,7 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         turn_events: Vec::new(),
         resumable: false,
         state: "idle",
+        mcp_grants: Vec::new(),
     };
     (session, cleanup)
 }
@@ -1533,6 +1850,7 @@ impl Drop for Turn {
         if let Some(path) = &self.approval_path {
             let _ = fs::remove_file(path);
         }
+        let _ = fs::remove_file(&self.mcp_path);
     }
 }
 
@@ -1638,6 +1956,12 @@ impl Turn {
             journal,
             approvals,
             approval_path,
+            mcp_path: crate::mcp::socket(&approval_socket(&session.runs, turn)),
+            mode: match mode {
+                "plan" => "plan",
+                "auto" => "auto",
+                _ => "full",
+            },
         };
         run.command.env_remove(HANDOFF_FILE);
         if let Some(handoff) = engine.handoff {

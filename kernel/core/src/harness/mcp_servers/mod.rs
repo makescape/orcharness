@@ -24,6 +24,7 @@
 mod codex;
 mod connect;
 mod format;
+mod gateway;
 mod opencode;
 mod prompts;
 mod user;
@@ -37,6 +38,7 @@ use crate::permissions::Rule;
 pub(crate) use connect::McpRuntime;
 pub use connect::{McpLoginView, McpServerStatus};
 use format::Entry;
+pub use gateway::{McpGateway, McpGatewayDecision, McpGatewayServer};
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
 pub(crate) use opencode::project_servers as opencode_project_servers;
@@ -91,6 +93,23 @@ struct Found {
     source: String,
     file: Option<String>,
     spec: ServerSpec,
+}
+
+/// Where a session reaches its servers from: a task of this harness, or the folder of a
+/// session another harness runs ([`McpGateway`]).
+struct Place<'a> {
+    engine: RulesFor,
+    root: &'a Path,
+    /// The project, for the scope of its own servers' credentials.
+    project: PathBuf,
+    /// What the folder declares and the user trusts as it is.
+    trusted: Vec<super::trust::Declaration>,
+    /// What the user last trusted of the project, whatever the folder holds now.
+    approved: Vec<super::trust::Declaration>,
+    /// The orchestration package's `mcp.json`, once the task may use it.
+    system: Option<&'a str>,
+    /// Mission workers start no stdio server.
+    no_stdio: bool,
 }
 
 /// A server as one source declares it, or why it does not read: a higher source's
@@ -808,16 +827,14 @@ impl Harness {
     /// lift its own restrictions behind the user's back. With the reasons of what was left
     /// out.
     fn permission_rules(
-        &self,
-        task: &Task,
+        root: &Path,
+        approved: Vec<super::trust::Declaration>,
         user_rules: Vec<crate::mcp_permissions::McpRule>,
         trusted: &[super::trust::Declaration],
     ) -> Result<(Vec<crate::mcp_permissions::McpRule>, Vec<String>), HarnessError> {
         let mut rules = user_rules;
         let mut reasons = Vec::new();
-        let root = task.worktree.path.as_path();
-        let mut approved: Vec<_> = self
-            .approved_declarations(task)?
+        let mut approved: Vec<_> = approved
             .into_iter()
             .filter(|d| d.kind == DeclarationKind::McpPermissions)
             .collect();
@@ -857,7 +874,9 @@ impl Harness {
         let level = self.user_level();
         level.readable()?;
         let trusted = self.trusted_declarations(task)?;
-        task.mcp_rules = self.permission_rules(task, level.rules, &trusted)?.0;
+        let approved = self.approved_declarations(task)?;
+        task.mcp_rules =
+            Self::permission_rules(&task.worktree.path, approved, level.rules, &trusted)?.0;
         Ok(())
     }
 
@@ -868,7 +887,34 @@ impl Harness {
     /// harness (`--mcp`), which replace any. A server that cannot be built is left out,
     /// with its reason. The user's global `mcp.timeout` goes under every file's server.
     fn declared_servers(&self, task: &Task) -> Result<Declaration, HarnessError> {
-        let no_stdio = self.task_bars_stdio(&task.id)?;
+        let system = task.system.as_ref().filter(|_| task.system_ready);
+        let system = system.filter(|system| system.snapshot.contains("mcp.json"));
+        self.servers_of(Place {
+            engine: task.engine,
+            root: &task.worktree.path,
+            project: super::trust::project_of(&task.worktree)
+                .unwrap_or_else(|_| task.worktree.path.clone()),
+            trusted: self.trusted_declarations(task)?,
+            approved: self.approved_declarations(task)?,
+            system: system
+                .map(|system| system.snapshot.text("mcp.json"))
+                .transpose()
+                .map_err(HarnessError::System)?,
+            no_stdio: self.task_bars_stdio(&task.id)?,
+        })
+    }
+
+    /// [`Self::declared_servers`], wherever the session runs.
+    fn servers_of(&self, place_of: Place<'_>) -> Result<Declaration, HarnessError> {
+        let Place {
+            engine,
+            root,
+            project,
+            trusted,
+            approved,
+            system,
+            no_stdio,
+        } = place_of;
         let mut slots: Vec<Declared> = Vec::new();
         let mut skipped = Vec::new();
         let mut skip = |name: &str, source: &str, reason: String| {
@@ -881,7 +927,7 @@ impl Harness {
         };
         // The servers the session's agent has itself: the lowest source.
         for native in &self.config.native_mcp {
-            if native.engine != task.engine {
+            if native.engine != engine {
                 continue;
             }
             let source = native_source(native.engine);
@@ -911,12 +957,10 @@ impl Harness {
         for slot in level.servers {
             place(&mut slots, slot);
         }
-        let trusted = self.trusted_declarations(task)?;
-        let (rules, reasons) = self.permission_rules(task, level.rules, &trusted)?;
+        let (rules, reasons) = Self::permission_rules(root, approved, level.rules, &trusted)?;
         for reason in reasons {
             skip("", "permissions", reason);
         }
-        let root = task.worktree.path.as_path();
         let mut declared: Vec<_> = trusted
             .into_iter()
             .filter(|d| d.kind == DeclarationKind::Mcp)
@@ -954,12 +998,8 @@ impl Harness {
                 },
             );
         }
-        if let Some(system) = task.system.as_ref().filter(|_| task.system_ready) {
-            if system.snapshot.contains("mcp.json") {
-                let text = system
-                    .snapshot
-                    .text("mcp.json")
-                    .map_err(HarnessError::System)?;
+        if let Some(text) = system {
+            {
                 for (name, entry) in parse_system(text).map_err(HarnessError::System)? {
                     if slots.iter().any(|existing| existing.name == name)
                         || self
@@ -1019,7 +1059,7 @@ impl Harness {
         for (source, file, entry) in entries {
             match entry.resolve(&values) {
                 Ok(mut spec) => {
-                    spec.credential_scope = credential_scope(&source, task);
+                    spec.credential_scope = credential_scope(&source, &project);
                     servers.push(Found { source, file, spec })
                 }
                 Err(reason) => skip(&entry.name, &source, reason),
@@ -1369,15 +1409,11 @@ const USER_SCOPE: &str = "user";
 /// Who declared a server of `source` for `task`, for its OAuth credential
 /// ([`ServerSpec::credential_scope`]): the user, the trusted project (by its folder), or
 /// a package. A project's server never reads a user's credential, nor the reverse.
-fn credential_scope(source: &str, task: &Task) -> String {
+fn credential_scope(source: &str, project: &Path) -> String {
     match source {
         "claude" | "codex" | "opencode" | "user" => USER_SCOPE.into(),
         "system" => "system".into(),
-        _ => {
-            let project = super::trust::project_of(&task.worktree)
-                .unwrap_or_else(|_| task.worktree.path.clone());
-            format!("project:{}", project.display())
-        }
+        _ => format!("project:{}", project.display()),
     }
 }
 

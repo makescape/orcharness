@@ -94,7 +94,7 @@ impl Policy {
     }
 }
 
-fn base64(data: &[u8]) -> String {
+pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in data.chunks(3) {
@@ -134,6 +134,7 @@ pub fn start(
     policy: Arc<Policy>,
     events: Events,
     approval_socket: Option<std::path::PathBuf>,
+    mcp_socket: Option<std::path::PathBuf>,
 ) -> std::io::Result<String> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
@@ -146,6 +147,7 @@ pub fn start(
     let shared = Arc::new(Shared {
         policy,
         approval_socket,
+        mcp_socket,
         // An upstream can close an idle connection just after ureq probes it.
         agents: [false, true].map(|loopback| {
             agent_config(loopback)
@@ -182,6 +184,8 @@ pub fn start(
 struct Shared {
     policy: Arc<Policy>,
     approval_socket: Option<std::path::PathBuf>,
+    /// The daemon's socket for the MCP calls of the turn (`mcp`).
+    mcp_socket: Option<std::path::PathBuf>,
     agents: [ureq::Agent; 2],
     events: Events,
     auth: String,
@@ -554,6 +558,30 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         return reply(&mut client, "413 Content Too Large", "request body");
     }
 
+    if let Some(socket) = shared
+        .mcp_socket
+        .as_ref()
+        .filter(|_| host == crate::mcp::HOST)
+    {
+        if len > crate::mcp::MAX_REQUEST {
+            return reply(&mut client, "413 Content Too Large", "MCP request");
+        }
+        let mut body = Vec::new();
+        let read = (&mut reader).take(len).read_to_end(&mut body);
+        if read.is_err() || body.len() as u64 != len || body.contains(&b'\n') {
+            return reply(&mut client, "400 Bad Request", "invalid MCP request");
+        }
+        let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
+        let reason = format!("mcp {} {} {}", word("op"), word("server"), word("tool"));
+        if decide(&mut client, true, reason.trim_end(), &[])
+            && let Err(error) = crate::mcp::forward(socket, &body, &mut client)
+        {
+            reply(&mut client, "502 Bad Gateway", &format!("MCP: {error}"));
+        }
+        return;
+    }
+
     // Tokens count in credential headers only; elsewhere they travel unchanged.
     let carries = |t: &str| {
         let t = t.as_bytes();
@@ -866,7 +894,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let journal = move |line| tx.send(line).map_err(std::io::Error::other);
         let events: Events = Arc::new(Mutex::new(Some(Box::new(journal))));
-        let credential = start(&socket, Arc::new(policy), Arc::clone(&events), None).unwrap();
+        let credential = start(&socket, Arc::new(policy), Arc::clone(&events), None, None).unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
         (socket, auth, rx, events)
     }

@@ -445,6 +445,11 @@ pub fn set_private_file(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+/// A script of this process, run by it and what it starts.
+pub fn set_executable(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
 /// Opening never follows a symbolic link in the last component.
 pub fn nofollow(options: &mut OpenOptions) -> &mut OpenOptions {
     options.custom_flags(flags::O_NOFOLLOW)

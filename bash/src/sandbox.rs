@@ -195,6 +195,8 @@ pub fn scoped_resources() -> bool {
 
 pub struct Sandbox {
     pub read_only: bool,
+    /// Gives the session the `mcp` command.
+    pub mcp: bool,
     backend: Backend,
     workdir: PathBuf,
     skills_dir: PathBuf,
@@ -482,7 +484,10 @@ pub fn init(args: &[String]) -> Result<(), String> {
         Some(port) => port.parse().map_err(|_| "relay: bad port".to_string())?,
         None => start_relay(PathBuf::from(proxy)).map_err(|e| format!("relay: {e}"))?,
     };
-    let env = extra_env(port, credential, names);
+    let mut env = extra_env(port, credential, names);
+    if std::env::var_os(crate::mcp::ENABLED).is_some() {
+        env.extend(crate::mcp::install().map_err(|e| format!("mcp command: {e}"))?);
+    }
     // The session is killed with its pid namespace at the end of the run;
     // this also kills the groups when init exits on its own.
     let mut groups = bash::Groups::default();
@@ -555,6 +560,7 @@ impl Sandbox {
         }
         Ok(Sandbox {
             read_only: false,
+            mcp: false,
             backend,
             workdir: workdir.to_path_buf(),
             skills_dir: skills_dir.to_path_buf(),
@@ -779,6 +785,7 @@ impl Sandbox {
             )
             // The host TMPDIR may not exist in the sandbox.
             .env("TMPDIR", "/tmp")
+            .envs(self.mcp.then_some((crate::mcp::ENABLED, "1")))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if scoped {
@@ -826,6 +833,7 @@ impl Sandbox {
                     .filter_map(|k| Some((k, std::env::var_os(k)?))),
             )
             .env("TMPDIR", &tmp)
+            .envs(self.mcp.then_some((crate::mcp::ENABLED, "1")))
             .env("HOME", &home);
         Session::start(cmd, Vec::new(), true)
     }

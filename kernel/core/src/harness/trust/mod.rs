@@ -10,7 +10,7 @@
 //! added or changed asks again. A session told « not now » goes on without any of them
 //! and is not asked again.
 pub(super) mod declare;
-mod store;
+pub(super) mod store;
 
 pub(crate) use declare::{mcp_server_digest, sha256};
 pub use declare::{Declaration, DeclarationKind, Declarations, Skipped as SkippedDeclaration};

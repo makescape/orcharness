@@ -93,7 +93,7 @@ impl Harness {
     /// The root a task on `folder` works in, and the folder of the session within it,
     /// as its placement decides: the repository's checkout for a worktree, the folder
     /// itself otherwise.
-    fn task_root(&self, folder: &Path) -> Result<(PathBuf, String), HarnessError> {
+    pub(super) fn task_root(&self, folder: &Path) -> Result<(PathBuf, String), HarnessError> {
         let folder = orcharness_kernel_platform::canonicalize(folder)?;
         match placement::placement(&self.config.data_dir, &folder).map_err(HarnessError::Trust)? {
             Placement::Worktree => {

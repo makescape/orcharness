@@ -53,6 +53,9 @@ pub struct Config {
     pub sandbox: sandbox::Backend,
     pub read_only: bool,
     pub approval_socket: Option<PathBuf>,
+    /// The daemon's socket for MCP calls, and the servers the session may name.
+    pub mcp_socket: Option<PathBuf>,
+    pub mcp_servers: Vec<String>,
     pub policy: Arc<proxy::Policy>,
     /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
     pub session: Option<String>,
@@ -688,6 +691,7 @@ pub fn run(
         Arc::clone(&cfg.policy),
         Arc::clone(&events),
         cfg.approval_socket.clone(),
+        cfg.mcp_socket.clone(),
     )
     .map_err(|e| format!("proxy: {e}"))?;
     secrets.push(&credential);
@@ -696,6 +700,7 @@ pub fn run(
     let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
         .map_err(|e| format!("sandbox: {e}"))?;
     sandbox.read_only = cfg.read_only;
+    sandbox.mcp = cfg.mcp_socket.is_some();
     let outputs = if cfg.keep_outputs && !matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
         let path = run_dir.0.join("outputs");
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
@@ -756,6 +761,9 @@ pub fn run(
         &note,
         cfg.python_rule,
     );
+    if cfg.mcp_socket.is_some() {
+        system.push_str(&crate::mcp::prompt(&cfg.mcp_servers));
+    }
     // Where bash runs: the host, or the container with docker.
     let (system_name, repository) = sandbox.system_and_repository(&cfg.workdir);
     let environment = context::environment(
@@ -865,6 +873,8 @@ pub mod tests {
             sandbox: sandbox::Backend::None,
             read_only: false,
             approval_socket: None,
+            mcp_socket: None,
+            mcp_servers: Vec::new(),
             policy: Arc::default(),
             session: None,
             resume: false,

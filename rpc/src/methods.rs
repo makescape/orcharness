@@ -180,6 +180,8 @@ pub const METHODS: &[Method] = &[
     // A task's prompts (issue #146), listed or one fetched: either may start a server.
     works("harness_mcp_prompts"),
     works("harness_mcp_prompt"),
+    // The servers of a session another harness runs here (orcharness-bash).
+    works("harness_mcp_gateway"),
     // Updates an engine's program on the machine (DEV-ESC-82).
     works("harness_engine_update"),
     // Places of the engines of the machine; writing a limit frees places (DEV-ESC-45).
@@ -336,6 +338,7 @@ mod tests {
             "harness_mcp_logout",
             "harness_mcp_prompts",
             "harness_mcp_prompt",
+            "harness_mcp_gateway",
             "harness_set_engine_limit",
             // The modules (13/11/2026): everything of them that writes.
             "harness_flag_set",

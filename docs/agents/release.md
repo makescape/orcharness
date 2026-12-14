@@ -244,3 +244,4 @@ a pin automatically.
   before; run it there too before a release.
 - 14/12/2026, `v0.6.2`: `harness_account` reads the usage limit of a Grok plan.
 - 14/12/2026, `v0.6.3`: Grok's model settings without its CLI; Bash 0.3.0, sessions without a project and skills.
+- 14/12/2026, `v0.6.4`: Bash 0.4.0 reaches the MCP servers of the client that started it, through Kernel's `harness_mcp_gateway`.

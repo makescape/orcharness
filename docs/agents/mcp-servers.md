@@ -128,3 +128,12 @@ Owner decision, 08/12/2026 (issue #146, step 5 of handling MCP servers the way O
 - `harness_mcp_prompt {taskId, server, name, arguments?}` (`arguments`: an object of strings) gives `{text}` (`Harness::mcp_prompt`): `name` as the listing gave it, a required argument missing or one the prompt does not declare refused before the server is asked (`/docs:review_code attend topic. Usage : /docs:review_code <topic> [style]`), an optional one left out not sent. A client names each argument as the listing showed it; the server gets it under the exact name it gave. The text joins each message's text part, or the text of its embedded resource, by line breaks, trimmed (`orcharness_kernel_mcp::prompt_text`, OpenCode's `promptMessageText`); images, audio and binary resources give none. It is masked, each of its lines escaped with its line breaks kept (`shown::lines`: the text is meant to be sent as the user's message), and cut to 100,000 characters. Journaled `mcp.prompt` with the server, the prompt, the argument names and the size, never the text or the values.
 
 Left out, with why: listing resources needs no permission (OpenCode checks `opencode_list_mcp_resources` per server; the harness lists them as it lists tools, read-only); a grant covers one URI (OpenCode saves `<server>:*`); the `/server:prompt` commands themselves are the client's (orcli); `notifications/resources/list_changed` and `notifications/prompts/list_changed` (nothing is cached: each listing asks the server); resource subscriptions, sampling, elicitation, roots and MCP skills (`packages/core/src/plugin/mcp-skill.ts`), out of scope of issue #146.
+
+**Another harness's sessions** (14/12/2026): `harness_mcp_gateway` gives the servers of a session that orcharness-bash
+runs on this machine, named by the client that started both daemons (`kernel/host/src/mcp_gateway.rs`,
+`kernel/core/src/harness/mcp_servers/gateway.rs`). Operations (`op`): `servers` (opens or refreshes the session: the
+declarations of its folder and engine as for a task, the project's only once trusted; `untrusted` says it declares others),
+`tools`, `decide` (the effect of the user's rule for a tool, and the server's read-only mark), `call`, `cancel` and
+`close`. A `deny` holds in `call` whatever the other harness decided; asking the user is that harness's part
+(`bash/README.md`). No configuration value or credential is returned. An idle session gives its servers back after 30
+minutes when another opens; at most 16 are kept.

@@ -14,6 +14,7 @@ mod changes;
 mod claude;
 mod context;
 mod daemon;
+mod mcp;
 mod media;
 mod meter;
 mod native;
@@ -247,6 +248,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         sandbox: sandbox::Backend::native(),
         read_only: false,
         approval_socket: None,
+        mcp_socket: None,
+        mcp_servers: Vec::new(),
         policy: Arc::default(),
         session: None,
         resume: false,
@@ -429,6 +432,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--session-id" | "--resume" => return Err(format!("{flag}: expected a UUID")),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(value)),
             "--approval-socket" => cfg.approval_socket = Some(PathBuf::from(value)),
+            "--mcp-socket" => cfg.mcp_socket = Some(PathBuf::from(value)),
+            "--mcp-servers" => {
+                cfg.mcp_servers = value.split(',').map(str::to_owned).collect();
+            }
             "--then" => cfg.then = Some(value.clone()),
             _ => return Err(format!("unknown option {flag}")),
         }
@@ -709,6 +716,19 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
+        };
+    }
+    if args.first().map(String::as_str) == Some("mcp") {
+        return match mcp::command(&args[1..]) {
+            Ok(text) => {
+                // A closed pipe (`mcp call ... | head`) is the reader's choice.
+                let _ = std::io::stdout().write_all(text.as_bytes());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("mcp: {error}");
+                ExitCode::FAILURE
+            }
         };
     }
     if args.first().map(String::as_str) == Some("sandbox-init") {
