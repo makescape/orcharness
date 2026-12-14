@@ -86,8 +86,8 @@ impl Subscription {
 }
 
 fn models(identity: &EngineIdentity, data: &Path) -> Result<Vec<ModelInfo>, String> {
-    Subscription::select(identity, data)?;
-    let mut options = accounts::model_options();
+    let subscription = Subscription::select(identity, data)?;
+    let mut options = accounts::model_options(data, &subscription.account, IDS)?;
     Ok(IDS
         .iter()
         .map(|&id| {
@@ -127,7 +127,9 @@ fn connect(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
         omit_unknown_output: true,
         cache_hints: false,
     };
-    let options = accounts::model_options();
+    // A session opens without the settings of its models rather than not at all.
+    let options =
+        accounts::model_options(at.data_dir, &subscription.account, IDS).unwrap_or_default();
     let models = IDS
         .iter()
         .map(|&id| Model {

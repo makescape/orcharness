@@ -263,6 +263,15 @@ container's kernel), `git repository` the nearest folder at or above the workdir
 workdirs with the same content therefore share the cache from the first turn. Api backend: `cache_control` carries `"ttl": "1h"` only
 with `--cache-ttl 1h`, and a `start` line (`backend`, `model`, `cache_ttl`) opens the journal.
 
+A daemon session finds its skills as Kernel does: the project's (`.agents/skills`, `.claude/skills`, then `skills`,
+from its folder up to the root of its repository), then the user's (`~/.claude/skills` for Claude,
+`~/.agents/skills` and `~/.codex/skills` for the other engines, then `~/.config/orcharness/skills`). The first that
+takes a name wins. They are copied, without hidden files nor links, into the session's private data before each turn
+(`src/skills.rs`): the sandbox reads that copy and never the folders that hold the logins. `harness_catalog` lists them.
+
+A daemon session may have no project (`repo` empty or absent, `noProjectProtocol: 1` in `harness_status`): it works in
+its own folder, `<data>/scratch/<id>`, the only part of the data its sandbox opens.
+
 ### Comparison profile, turn 0 and the engines' own harness
 
 Every journal's `start` line carries `profile`, what a comparison pairs runs on: `prompt_fnv1a64` (FNV-1a

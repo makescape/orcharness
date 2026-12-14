@@ -3,11 +3,14 @@
 //! https://github.com/NousResearch/hermes-agent/blob/main/hermes_cli/auth_xai.py
 
 mod book;
+mod catalog;
 mod oidc;
+mod proxy;
 mod quota;
 mod storage;
 
 pub(crate) use book::book;
+pub(crate) use catalog::{model_options, model_windows, ModelOptions};
 
 use super::{AccountView, Login};
 use crate::engines::AccountId;
@@ -67,33 +70,22 @@ pub(crate) fn account(data_dir: &Path, account: &AccountId) -> AccountView {
 /// The login and its plan's usage limit, asked of xAI: what a client shows of the account.
 /// A limit that cannot be read leaves the account connected and says why.
 pub(crate) fn account_with_quota(data_dir: &Path, account: &AccountId) -> AccountView {
-    quota_view(data_dir, account, quota::Client::production())
+    quota_view(data_dir, account, proxy::Client::production())
 }
 
 fn quota_view(
     data_dir: &Path,
     account: &AccountId,
-    client: Result<quota::Client, String>,
+    client: Result<proxy::Client, proxy::Failure>,
 ) -> AccountView {
     let view = self::account(data_dir, account);
     if !view.connected {
         return view;
     }
-    let read = client.and_then(|client| {
-        let token = access(data_dir, account, None)?;
-        match client.read(&token) {
-            // A managed login is renewed once; the CLI's is renewed by the CLI alone.
-            Err(quota::Failure::Rejected) => {
-                let token = access(data_dir, account, Some(&token))?;
-                client.read(&token)
-            }
-            read => read,
-        }
-        .map_err(|failure| match failure {
-            quota::Failure::Rejected => SIGN_IN.to_owned(),
-            quota::Failure::Other(error) => error,
-        })
-    });
+    let read = client
+        .and_then(|client| client.read(data_dir, account, quota::PATH, "usage limit"))
+        .map_err(proxy::Failure::text)
+        .and_then(|body| quota::windows(&body));
     match read {
         Ok(windows) => AccountView {
             windows,
@@ -206,122 +198,6 @@ fn managed_access(
         }
         Err(oidc::Failure::Other(error)) => Err(error),
     }
-}
-
-/// Only public choices from a matching model entry, never arbitrary catalog strings.
-#[derive(Debug, Default)]
-pub(crate) struct ModelOptions {
-    pub window: u64,
-    pub windows: Vec<u64>,
-    pub efforts: Vec<String>,
-    pub default_effort: Option<String>,
-}
-
-/// Read only model metadata. Never expose the private document or a parse error.
-pub(crate) fn model_options() -> std::collections::BTreeMap<String, ModelOptions> {
-    orcharness_kernel_platform::home_dir()
-        .and_then(|home| cached_options(&home))
-        .unwrap_or_default()
-}
-
-/// Old usage events may be annotated only with their exact model's default.
-pub(crate) fn model_windows() -> std::collections::BTreeMap<String, u64> {
-    model_options()
-        .into_iter()
-        .map(|(id, entry)| (id, entry.window))
-        .collect()
-}
-
-fn cached_options(home: &Path) -> Option<std::collections::BTreeMap<String, ModelOptions>> {
-    use serde::Deserialize;
-    use serde_json::value::RawValue;
-    use std::collections::BTreeMap;
-
-    #[derive(Deserialize)]
-    struct Catalog<'a> {
-        #[serde(borrow)]
-        models: BTreeMap<&'a str, &'a RawValue>,
-    }
-    #[derive(Deserialize)]
-    struct Entry<'a> {
-        #[serde(borrow)]
-        info: Info<'a>,
-    }
-    #[derive(Deserialize)]
-    struct Info<'a> {
-        id: &'a str,
-        context_window: u64,
-        #[serde(default)]
-        context_windows: Vec<u64>,
-        #[serde(default)]
-        supports_reasoning_effort: bool,
-        reasoning_effort: Option<&'a str>,
-        #[serde(default, borrow)]
-        reasoning_efforts: Vec<Effort<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct Effort<'a> {
-        value: &'a str,
-        #[serde(default)]
-        default: bool,
-    }
-    let bytes = storage::read_model_cache(&home.join(".grok")).ok()??;
-    let catalog: Catalog<'_> = serde_json::from_slice(&bytes).ok()?;
-    Some(
-        catalog
-            .models
-            .into_iter()
-            .filter_map(|(id, raw)| {
-                let entry: Entry<'_> = serde_json::from_str(raw.get()).ok()?;
-                let info = entry.info;
-                let mut windows = info.context_windows;
-                let window = info.context_window;
-                if id != info.id
-                    || window == 0
-                    || window > i64::MAX as u64
-                    || (!windows.is_empty() && !windows.contains(&window))
-                {
-                    return None;
-                }
-                windows.retain(|n| *n > 0 && *n <= i64::MAX as u64);
-                windows.sort_unstable();
-                windows.dedup();
-                if windows.len() < 2 {
-                    windows.clear();
-                }
-                let efforts: Vec<_> = ["low", "medium", "high", "xhigh"]
-                    .into_iter()
-                    .filter(|value| {
-                        info.supports_reasoning_effort
-                            && info
-                                .reasoning_efforts
-                                .iter()
-                                .any(|entry| entry.value == *value)
-                    })
-                    .map(str::to_owned)
-                    .collect();
-                let default_effort = info
-                    .reasoning_effort
-                    .or_else(|| {
-                        info.reasoning_efforts
-                            .iter()
-                            .find(|e| e.default)
-                            .map(|e| e.value)
-                    })
-                    .filter(|default| efforts.iter().any(|effort| effort == default))
-                    .map(str::to_owned);
-                Some((
-                    id.to_owned(),
-                    ModelOptions {
-                        window,
-                        windows,
-                        efforts,
-                        default_effort,
-                    },
-                ))
-            })
-            .collect(),
-    )
 }
 
 fn borrowed() -> Result<Option<(SecretValue, DateTime<Utc>)>, String> {

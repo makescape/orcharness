@@ -145,8 +145,8 @@ impl Choice {
         };
         Err(format!(
             "{} is not installed on this machine in a version orcharness runs{found}: \
-             install version {} from orcharness (Plan and usage)",
-            self.name, self.validated
+             install version {} from the {} page of the settings",
+            self.name, self.validated, self.name
         ))
     }
 

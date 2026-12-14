@@ -26,14 +26,14 @@ fn grok_catalog_accepts_cli_modes_unless_others_can_write_it() {
     std::fs::write(&path, doc.to_string()).unwrap();
     for mode in [0o664, 0o644] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        let models = cached_options(home.path()).expect("read the CLI model catalog");
+        let models = catalog::cached_options(home.path()).expect("read the CLI model catalog");
         assert_eq!(models[model].window, 256000);
         assert_eq!(models[model].default_effort.as_deref(), Some("high"));
         assert!(storage::read_private(&path).is_err());
     }
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(cached_options(home.path()).is_none());
+    assert!(catalog::cached_options(home.path()).is_none());
     // Outside a private directory, readable by others is fine and writable is not.
     for (dir_mode, file_mode, read) in [
         (0o755, 0o644, true),
@@ -47,7 +47,7 @@ fn grok_catalog_accepts_cli_modes_unless_others_can_write_it() {
     ] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(file_mode)).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
-        let models = cached_options(home.path());
+        let models = catalog::cached_options(home.path());
         assert_eq!(models.is_some(), read, "{dir_mode:o} {file_mode:o}");
         if let Some(models) = models {
             assert_eq!(models[model].efforts, ["high"]);
@@ -60,16 +60,16 @@ fn grok_catalog_accepts_cli_modes_unless_others_can_write_it() {
     assert!(storage::read_private(&path).is_err());
     let other = dir.join("other");
     std::fs::hard_link(&path, &other).unwrap();
-    assert!(cached_options(home.path()).is_none());
+    assert!(catalog::cached_options(home.path()).is_none());
     std::fs::remove_file(&path).unwrap();
     symlink(&other, &path).unwrap();
-    assert!(cached_options(home.path()).is_none());
+    assert!(catalog::cached_options(home.path()).is_none());
 }
 
 #[test]
 fn grok_windows_use_only_matching_model_defaults_from_the_private_catalog() {
     let home = tempfile::tempdir().unwrap();
-    assert!(cached_options(home.path()).is_none());
+    assert!(catalog::cached_options(home.path()).is_none());
     let dir = home.path().join(".grok");
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("models_cache.json");
@@ -93,7 +93,7 @@ fn grok_windows_use_only_matching_model_defaults_from_the_private_catalog() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let models = cached_options(home.path()).unwrap();
+    let models = catalog::cached_options(home.path()).unwrap();
     assert_eq!(models.len(), 2);
     let fast = &models["grok-4.7-build-fast"];
     assert_eq!(fast.window, 256000);
@@ -104,7 +104,7 @@ fn grok_windows_use_only_matching_model_defaults_from_the_private_catalog() {
     assert!(models["grok-4.7"].windows.is_empty());
     assert!(models["grok-4.7"].efforts.is_empty());
     std::fs::write(&path, b"{").unwrap();
-    assert!(cached_options(home.path()).is_none());
+    assert!(catalog::cached_options(home.path()).is_none());
 }
 
 const ACCESS: &str = "fixture.access.first";
@@ -657,7 +657,7 @@ fn a_grok_account_shows_its_plan_limit_or_why_not_and_stays_connected() {
         stub.accept().reply(503, json!({ "error": PRIVATE_ERROR }));
         stub.accept().reply(200, json!({ "config": PRIVATE_ERROR }));
     });
-    let read = || quota_view(dir.path(), &id, quota::Client::new(&origin));
+    let read = || quota_view(dir.path(), &id, proxy::Client::new(&origin));
 
     let view = read();
     assert!(view.connected && view.live && view.error.is_none());
@@ -686,7 +686,100 @@ fn a_grok_account_shows_its_plan_limit_or_why_not_and_stays_connected() {
 #[test]
 fn a_signed_out_grok_account_asks_nothing_of_xai() {
     let dir = tempfile::tempdir().unwrap();
-    let client = || -> Result<quota::Client, String> { quota::Client::new("http://127.0.0.1:9") };
+    let client =
+        || -> Result<proxy::Client, proxy::Failure> { proxy::Client::new("http://127.0.0.1:9") };
     let view = quota_view(dir.path(), &AccountId::default(), client());
     assert!(!view.connected && view.error.is_none() && view.windows.is_empty());
+}
+
+fn offered(ids: &[&str]) -> serde_json::Value {
+    let models: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            json!({ "id": id, "owned_by": PRIVATE_ERROR, "context_window": 256000,
+                "context_windows": [256000, 500000], "supports_reasoning_effort": true,
+                "reasoning_effort": "high", "reasoning_efforts": [{ "value": "high" }, { "value": "low" }] })
+        })
+        .collect();
+    json!({ "object": "list", "data": models })
+}
+
+#[test]
+fn without_the_cli_the_catalog_is_asked_of_xai_once_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = connected(dir.path());
+    let wanted = ["grok-4.7", "grok-4.6"];
+    let stub = Stub::new();
+    let origin = stub.origin.clone();
+    let server = thread::spawn(move || {
+        let request = stub.accept();
+        assert_eq!(request.line, "GET /v1/models HTTP/1.1");
+        request.reply(200, offered(&["grok-4.7", "grok-4.6"]));
+    });
+    let ask = || {
+        catalog::options(dir.path(), &id, &wanted, Default::default(), || {
+            proxy::Client::new(&origin)
+        })
+    };
+    let options = ask().unwrap();
+    server.join().unwrap();
+    assert_eq!(options["grok-4.7"].windows, [256000, 500000]);
+    assert_eq!(options["grok-4.6"].efforts, ["low", "high"]);
+    assert_eq!(options["grok-4.6"].default_effort.as_deref(), Some("high"));
+
+    // Nobody listens any more: the answer kept on disk is enough, and holds nothing else.
+    assert_eq!(ask().unwrap(), options);
+    let path = storage::root(dir.path()).join("models.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let text = kept.to_string();
+    assert!(![ACCESS, REFRESH, PRIVATE_ERROR]
+        .iter()
+        .any(|s| text.contains(s)));
+    assert_eq!(catalog::model_windows(dir.path())["grok-4.7"], 256000);
+
+    // Past a day it is asked again, and still serves when xAI does not answer.
+    kept["read_at_ms"] = json!(1);
+    storage::write_private(&path, &kept).unwrap();
+    assert_eq!(ask().unwrap(), options);
+    // The file beside the accounts is not one of them.
+    let listed = book()
+        .list(&crate::engines::Listing {
+            data_dir: dir.path(),
+            signing_in: &|_| false,
+        })
+        .unwrap();
+    assert!(!listed.iter().any(|a| a.id.contains("models")));
+}
+
+#[test]
+fn a_complete_cli_catalog_asks_nothing_and_an_unreachable_one_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = connected(dir.path());
+    let cli = || catalog::listed(offered(&["grok-4.7"]).to_string().as_bytes()).unwrap();
+    let read = catalog::options(dir.path(), &id, &["grok-4.7"], cli(), || {
+        panic!("the CLI's catalog is enough")
+    });
+    assert_eq!(read.unwrap(), cli());
+
+    let nobody = || proxy::Client::new("http://127.0.0.1:9");
+    let none = catalog::options(dir.path(), &id, &["grok-4.7"], Default::default(), nobody);
+    assert!(none.unwrap_err().contains("Cannot reach xAI"));
+    // What the CLI knows still serves when a newer model is missing from it.
+    let partial = catalog::options(dir.path(), &id, &["grok-4.7", "grok-9"], cli(), nobody);
+    assert_eq!(partial.unwrap(), cli());
+
+    // The route is gone but xAI answers: the models stay usable without their settings.
+    let stub = Stub::new();
+    let origin = stub.origin.clone();
+    let server = thread::spawn(move || {
+        stub.accept().reply(404, json!({ "error": PRIVATE_ERROR }));
+    });
+    let gone = catalog::options(dir.path(), &id, &["grok-4.7"], Default::default(), || {
+        proxy::Client::new(&origin)
+    });
+    server.join().unwrap();
+    assert!(gone.unwrap().is_empty());
+    assert!(catalog::listed(b"{").is_none());
+    assert!(catalog::listed(br#"{"data":[{"id":"x"}]}"#).is_none());
 }

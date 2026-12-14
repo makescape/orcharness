@@ -243,3 +243,4 @@ a pin automatically.
   exchange that ran out of time was retried as a transport error. `cargo test --workspace` had never passed on a Mac
   before; run it there too before a release.
 - 14/12/2026, `v0.6.2`: `harness_account` reads the usage limit of a Grok plan.
+- 14/12/2026, `v0.6.3`: Grok's model settings without its CLI; Bash 0.3.0, sessions without a project and skills.

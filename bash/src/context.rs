@@ -198,6 +198,12 @@ pub fn load_skills(files: &mut dyn Files, skills_dir: &Path) -> Vec<Skill> {
     skills
 }
 
+/// The name and description a skill folder gives itself.
+pub fn describe(dir: &Path) -> (Option<String>, Option<String>) {
+    let text = std::fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+    parse_front_matter(&text)
+}
+
 fn parse_front_matter(text: &str) -> (Option<String>, Option<String>) {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {

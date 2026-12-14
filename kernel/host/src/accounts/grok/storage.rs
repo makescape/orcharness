@@ -339,6 +339,21 @@ pub(super) fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, St
     read_file(path, FileKind::Private)
 }
 
+/// The model catalog the harness read itself, beside the accounts' folders.
+pub(super) fn read_catalog(data_dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let root = root(data_dir);
+    if !directory(&root, true)? {
+        return Ok(None);
+    }
+    read_private(&root.join("models.json"))
+}
+
+pub(super) fn write_catalog(data_dir: &Path, catalog: &impl Serialize) -> Result<(), String> {
+    let root = root(data_dir);
+    ensure_private_directory(&root)?;
+    write_private(&root.join("models.json"), catalog)
+}
+
 /// The CLI creates its folder and model metadata with the user's umask (often
 /// 0755 and 0644, or 0664). The catalog holds no secret: what matters is that
 /// nobody else can write it. Only a private parent makes up for a group-writable

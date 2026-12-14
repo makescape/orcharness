@@ -365,7 +365,7 @@ impl CodexEngine {
         let account = auth::account(&mut server).map_err(err)?;
         if account.kind.is_none() && account.requires_openai_auth {
             return Err(EngineError(
-                "no ChatGPT account signed in: sign in under Plan and usage, or run `orcharness-kernel login`".into(),
+                "no ChatGPT account signed in: sign in from the Codex page of the settings, or run `orcharness-kernel login`".into(),
             ));
         }
         Ok(Self {

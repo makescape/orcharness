@@ -23,6 +23,7 @@ mod proxy;
 mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;
+mod skills;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

@@ -66,8 +66,8 @@ pub fn worktree(folder: &Path, id: &str) -> Result<(PathBuf, String), String> {
     Ok((destination, base))
 }
 
-pub fn read(folder: &Path) -> Result<Value, String> {
-    let mut result = Changes {
+fn empty(folder: &Path) -> Changes {
+    Changes {
         state: ChangesState::Ready,
         repo: folder.display().to_string(),
         base: String::new(),
@@ -76,7 +76,16 @@ pub fn read(folder: &Path) -> Result<Value, String> {
         apply_recovery: None,
         files: Vec::new(),
         truncated: false,
-    };
+    }
+}
+
+/// A folder without a repository: nothing to compare.
+pub fn none(folder: &Path) -> Result<Value, String> {
+    serde_json::to_value(empty(folder)).map_err(|error| error.to_string())
+}
+
+pub fn read(folder: &Path) -> Result<Value, String> {
+    let mut result = empty(folder);
     if !folder.is_dir() {
         result.state = ChangesState::FolderMissing;
         return serde_json::to_value(result).map_err(|error| error.to_string());

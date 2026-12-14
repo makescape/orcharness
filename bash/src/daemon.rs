@@ -23,6 +23,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SOCKET: &str = "orcharness-kerneld.sock";
 const LOCK: &str = "termorch-kerneld.lock";
+/// The folders of the sessions without a project.
+const SCRATCH: &str = "scratch";
 const MARKER: &str = "orcharness-bash.data";
 const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
 const ENGINE: &str = "claude-bash";
@@ -537,6 +539,8 @@ impl Daemon {
                     "workersProtocol": 0, "engineSwitchProtocol": 1,
                     "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
                     "sandboxReason": reason});
+                // `harness_start` takes a session without a project (no `repo`).
+                status["noProjectProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -559,7 +563,19 @@ impl Daemon {
             "harness_account" => account(engine_name(params["provider"].as_str())?),
             "harness_provider_instances" | "harness_mcp_servers" => Ok(json!([])),
             "harness_folder_kind" => Ok(json!({"kind": "folder"})),
-            "harness_catalog" => Ok(json!({"skills": [], "agents": []})),
+            "harness_catalog" => {
+                let folder = params["folder"].as_str().filter(|dir| !dir.is_empty());
+                let engine = engine_name(params["engine"].as_str())?;
+                let skills: Vec<_> = crate::skills::find(folder.map(Path::new), engine)
+                    .iter()
+                    .map(|(name, skill)| {
+                        let (title, description) = crate::context::describe(&skill.dir);
+                        json!({"name": title.as_ref().unwrap_or(name),
+                            "description": description.unwrap_or_default(), "source": skill.source})
+                    })
+                    .collect();
+                Ok(json!({"skills": skills, "agents": []}))
+            }
             "subscribe" => {
                 let mut state = self.state.lock().unwrap();
                 state.subscribers.retain(|entry| entry.strong_count() > 0);
@@ -623,6 +639,10 @@ impl Daemon {
             }
             "harness_changes" => {
                 let folder = session(&self.state.lock().unwrap(), params)?.folder.clone();
+                // Without a project, the folder holds no repository to compare.
+                if folder.starts_with(self.data.join(SCRATCH)) {
+                    return crate::changes::none(&folder);
+                }
                 crate::changes::read(&folder)
             }
             "harness_journal" => {
@@ -670,26 +690,40 @@ impl Daemon {
             if state.sessions.contains_key(&id) {
                 return Err("Bash session already exists".into());
             }
-            let origin =
-                fs::canonicalize(params["repo"].as_str().ok_or("Expected a project folder")?)
-                    .map_err(|error| error.to_string())?;
-            validate_project(&origin, &self.data)?;
+            let project = match &params["repo"] {
+                Value::Null => None,
+                Value::String(path) if path.trim().is_empty() => None,
+                Value::String(path) => {
+                    let origin = fs::canonicalize(path).map_err(|error| error.to_string())?;
+                    validate_project(&origin, &self.data)?;
+                    Some(origin)
+                }
+                _ => return Err("Expected a project folder".into()),
+            };
+            let separate = params["placement"] == "worktree";
+            if project.is_none() && separate {
+                return Err("Bash worktree placement needs a Git repository".into());
+            }
             let claude_id = os::uuid().map_err(|error| error.to_string())?;
             let runs = self.data.join(claude_id.trim());
             os::private_dir(&mut DirBuilder::new())
                 .create(&runs)
                 .map_err(|error| error.to_string())?;
-            let (folder, base) = if params["placement"] == "worktree" {
-                match crate::changes::worktree(&origin, claude_id.trim()) {
-                    Ok((folder, base)) => (folder, Some(base)),
-                    Err(error) => {
-                        let _ = fs::remove_dir(&runs);
-                        return Err(error);
-                    }
-                }
-            } else {
-                (origin.clone(), None)
+            let placed = match &project {
+                None => scratch(&self.data, claude_id.trim()).map(|folder| (folder, None)),
+                Some(origin) if separate => crate::changes::worktree(origin, claude_id.trim())
+                    .map(|(folder, base)| (folder, Some(base))),
+                Some(origin) => Ok((origin.clone(), None)),
             };
+            let (folder, base) = match placed {
+                Ok(placed) => placed,
+                Err(error) => {
+                    let _ = fs::remove_dir(&runs);
+                    return Err(error);
+                }
+            };
+            // A session without a project names none: an empty path.
+            let origin = project.unwrap_or_default();
             state.sessions.insert(
                 id.clone(),
                 Session {
@@ -719,7 +753,13 @@ impl Daemon {
         if session.state == "running" {
             return Err("A Bash turn is already running".into());
         }
-        validate_project(&session.folder, &self.data)?;
+        if session.origin.as_os_str().is_empty() {
+            // Its own folder, recreated if it went missing.
+            let folder = session.folder.file_name().and_then(|name| name.to_str());
+            session.folder = scratch(&self.data, folder.ok_or("Missing Bash session folder")?)?;
+        } else {
+            validate_project(&session.folder, &self.data)?;
+        }
         let engine = requested_engine.unwrap_or(&session.engine).to_owned();
         let switching = engine != session.engine;
         let (handoff, native_id) = if switching {
@@ -1127,6 +1167,25 @@ fn models(engine: &str) -> Answer {
     Ok(json!(models))
 }
 
+/// The folder a session without a project works in, its own, inside the data directory. The
+/// sandbox opens that folder alone.
+fn scratch(data: &Path, name: &str) -> Result<PathBuf, String> {
+    let root = data.join(SCRATCH);
+    for dir in [&root, &root.join(name)] {
+        match os::private_dir(&mut DirBuilder::new()).create(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
+        let info = fs::symlink_metadata(dir).map_err(|error| error.to_string())?;
+        if !info.is_dir() || !os::owned(&info) {
+            return Err("Invalid Bash session folder".into());
+        }
+    }
+    Ok(root.join(name))
+}
+
 fn validate_project(folder: &Path, data: &Path) -> Result<(), String> {
     let real = folder.canonicalize().map_err(|error| error.to_string())?;
     if real != folder || !folder.is_dir() || data.starts_with(folder) || folder.starts_with(data) {
@@ -1166,7 +1225,7 @@ fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
         events.push(json!({
             "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
             "payload": {"engine": initial_engine(task), "instance": initial_engine(task), "repo": task.origin,
-                "inPlace": task.origin == task.folder, "worktree": task.base.as_ref().map(|_| &task.folder),
+                "inPlace": task.base.is_none() && !task.origin.as_os_str().is_empty(), "worktree": task.base.as_ref().map(|_| &task.folder),
                 "base": task.base},
         }));
         events.extend(task.turn_events.iter().cloned());
@@ -1488,6 +1547,10 @@ impl Turn {
         let prompt_file = session.runs.join(format!("{turn}.txt"));
         let journal = session.runs.join(format!("{turn}.jsonl"));
         let stop_file = turn_stop_file(&session.runs, turn);
+        let skills = session.runs.join("skills");
+        let project = (!session.origin.as_os_str().is_empty()).then_some(session.folder.as_path());
+        crate::skills::stage(project, engine.name, &skills)
+            .map_err(|error| format!("Bash could not read the skills: {error}"))?;
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let mut command = Command::new(program);
         let mut file = os::private(OpenOptions::new().write(true).create_new(true))
@@ -1511,6 +1574,8 @@ impl Turn {
             .arg(&prompt_file)
             .arg("--workdir")
             .arg(&session.folder)
+            .arg("--skills-dir")
+            .arg(&skills)
             .arg("--journal")
             .arg(&journal)
             .arg("--stop-file")

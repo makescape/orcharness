@@ -1049,7 +1049,10 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
             };
             let mut rows: Vec<_> = events.into_iter().map(JournalEventView::from).collect();
             if call.task_id.is_some() && call.kinds.is_some() {
-                grok_context_for_display(&mut rows, crate::accounts::grok::model_windows);
+                let data_dir = &host.ready_ref()?.data_dir;
+                grok_context_for_display(&mut rows, || {
+                    crate::accounts::grok::model_windows(data_dir)
+                });
             }
             json(rows)
         }

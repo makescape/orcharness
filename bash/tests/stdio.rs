@@ -666,3 +666,71 @@ fn opencode_runs_bash_in_the_platform_sandbox_which_reads_no_login() {
         assert!(event["tsMs"].as_u64().is_some_and(|ms| ms > 0), "{event}");
     }
 }
+
+#[test]
+fn a_session_without_a_project_has_its_own_folder_and_the_user_s_skills() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "pwd; echo kept > note.txt"},
+        {"text": "Done."}
+    ]}));
+    let skill = trial.0.join("home/.claude/skills/hello");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: hello\ndescription: Says hello.\n---\nBody",
+    )
+    .unwrap();
+    let mut daemon = trial.start();
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(status["noProjectProtocol"], 1);
+    let catalog = daemon.call("harness_catalog", json!({"engine": "claude-bash"}));
+    assert_eq!(
+        catalog["skills"],
+        json!([{"name": "hello", "description": "Says hello.", "source": "user"}])
+    );
+    daemon.call("subscribe", Value::Null);
+    let call = |placement: &str| {
+        json!({"taskId": "alone", "repo": "", "engine": "claude-bash",
+        "placement": placement, "permissionMode": "full", "consigne": "Use bash"})
+    };
+    // Nothing to branch from: refused, and the same id still starts.
+    let refused = daemon.reply("harness_start", call("worktree"));
+    assert!(refused["error"].is_string(), "{refused}");
+    daemon.call("harness_start", call("folder"));
+    let (idle, entries) = daemon.finish_turn("alone");
+    assert!(idle["error"].is_null(), "{idle}");
+    let folder = daemon.call("harness_session_folder", json!({"taskId": "alone"}));
+    let folder = PathBuf::from(folder.as_str().unwrap());
+    assert!(folder.starts_with(trial.data().canonicalize().unwrap().join("scratch")));
+    assert_eq!(
+        fs::read_to_string(folder.join("note.txt")).unwrap(),
+        "kept\n"
+    );
+    let output = entries
+        .iter()
+        .find_map(|entry| entry["content"][0]["output"].as_str())
+        .unwrap();
+    assert!(output.contains(folder.to_str().unwrap()), "{output}");
+    let name = folder.file_name().unwrap();
+    let staged = trial.data().join(name).join("skills/hello/SKILL.md");
+    assert!(fs::read_to_string(staged).unwrap().ends_with("Body"));
+    let changes = daemon.call("harness_changes", json!({"taskId": "alone"}));
+    assert_eq!(
+        (&changes["state"], &changes["files"]),
+        (&json!("ready"), &json!([]))
+    );
+    // It names no project, and is found again, with its folder, by the next daemon.
+    daemon.close();
+    daemon.exit(Duration::from_secs(10));
+    let mut daemon = trial.start();
+    let created = daemon.call("harness_journal", json!({"kind": "task.created"}));
+    assert_eq!(created[0]["payload"]["repo"], "", "{created}");
+    daemon.call("subscribe", Value::Null);
+    daemon.call(
+        "harness_resume",
+        json!({"taskId": "alone", "permissionMode": "full", "consigne": "Again"}),
+    );
+    let (idle, _) = daemon.finish_turn("alone");
+    assert!(idle["error"].is_null(), "{idle}");
+    assert!(folder.join("note.txt").is_file());
+}
