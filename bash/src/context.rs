@@ -204,20 +204,35 @@ pub fn describe(dir: &Path) -> (Option<String>, Option<String>) {
     parse_front_matter(&text)
 }
 
+/// The top-level `name` and `description`, each on one line as the index lists them: the
+/// indented lines beneath a key belong to its value, in a block (`>`, `|`) or not.
 fn parse_front_matter(text: &str) -> (Option<String>, Option<String>) {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
         return (None, None);
     }
     let (mut name, mut description) = (None, None);
-    for line in lines.take_while(|l| l.trim() != "---") {
-        if let Some((key, value)) = line.split_once(':') {
-            let value = value.trim().trim_matches('"').to_string();
-            match key.trim() {
-                "name" => name = Some(value),
-                "description" => description = Some(value),
-                _ => {}
-            }
+    let mut lines = lines.take_while(|l| l.trim() != "---").peekable();
+    while let Some(line) = lines.next() {
+        let Some((key, first)) = line.split_once(':') else {
+            continue;
+        };
+        let first = first.trim();
+        let block = first.starts_with(['>', '|']);
+        let mut parts = vec![if block { "" } else { first }];
+        while let Some(more) = lines.next_if(|l| l.trim().is_empty() || l.starts_with([' ', '\t']))
+        {
+            parts.push(more.trim());
+        }
+        parts.retain(|part| !part.is_empty());
+        let mut value = parts.join(" ");
+        if !block {
+            value = value.trim_matches('"').to_string();
+        }
+        match key.trim_end() {
+            "name" => name = Some(value),
+            "description" => description = Some(value),
+            _ => {}
         }
     }
     (name, description)
@@ -252,6 +267,47 @@ mod tests {
             "prefix must be stable"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_description_over_several_lines_is_read_whole_on_one() {
+        let description = |yaml: &str| {
+            let text = format!("---\nname: deploy\n{yaml}\n---\nBODY");
+            let (name, description) = parse_front_matter(&text);
+            assert_eq!(name.as_deref(), Some("deploy"), "{yaml}");
+            description.unwrap()
+        };
+        // A block, whatever its style, with a `key: value` look-alike and a blank line.
+        for style in [">", "|", ">-", "|+", ">2"] {
+            let yaml = format!(
+                "description: {style}\n  Say \"ship\" to deploy.\n\n  name: not a key,\n  \"quoted\""
+            );
+            assert_eq!(
+                description(&yaml),
+                "Say \"ship\" to deploy. name: not a key, \"quoted\""
+            );
+        }
+        // Plain or quoted, going on beneath the key or starting there.
+        assert_eq!(
+            description("description: How\n  to deploy."),
+            "How to deploy."
+        );
+        assert_eq!(
+            description("description:\n  How to deploy."),
+            "How to deploy."
+        );
+        assert_eq!(
+            description("description: \"How\n  to deploy.\""),
+            "How to deploy."
+        );
+        // The keys of a map are not the skill's, and end nothing before them.
+        assert_eq!(
+            description("description: How to deploy.\nmetadata:\n  name: x\n  description: y"),
+            "How to deploy."
+        );
+        // Windows line ends, and a block left empty.
+        assert_eq!(description("description: >\r\n  How\r\n  to.\r"), "How to.");
+        assert_eq!(description("description: >"), "");
     }
 
     #[test]
