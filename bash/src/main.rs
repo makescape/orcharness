@@ -9,6 +9,7 @@
 mod agent;
 #[cfg(feature = "api")]
 mod api;
+mod attachments;
 mod bash;
 mod changes;
 mod claude;
@@ -63,6 +64,8 @@ options:
   --no-cache              disable prompt caching
   --cache-ttl <5m|1h>     prompt cache lifetime (default 5m; list price on a subscription: 5m writes $5/M, 1h writes $8/M)
   --effort <level>        reasoning effort for Claude, Codex or Grok (values depend on the engine)
+  --fast <tier>           Claude and Codex: the model's fast tier (Claude: `fast`; Codex: its service tier)
+  --account-home <dir>    Claude: CLAUDE_CONFIG_DIR of another login than Claude Code's own
   --max-output-bytes <n>  bash output kept per call, head + tail (default 16000, max 2097152)
   --code-mode             experimental: select results with QuickJS and await sandboxed Bash commands
   --timeout <s>           default and upper bound of `async_after` in seconds (default 120)
@@ -241,6 +244,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         cache: true,
         cache_ttl: "5m".into(),
         effort: None,
+        fast: None,
+        account_home: None,
         max_output_bytes: 16_000,
         default_timeout: 120,
         max_timeout: 600,
@@ -357,6 +362,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cfg.effort = Some(value.clone())
             }
             "--effort" => return Err("--effort: expected a level such as low, high or max".into()),
+            "--fast" if !value.is_empty() => cfg.fast = Some(value.clone()),
+            "--fast" => return Err("--fast: expected the name of a tier".into()),
+            "--account-home" => cfg.account_home = Some(PathBuf::from(value)),
             "--backend" => {
                 cfg.backend = match value.as_str() {
                     "claude" => agent::BackendKind::Claude,
@@ -491,6 +499,16 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "Plan and Auto require the bwrap or seatbelt sandbox without preset network access"
                 .into(),
         );
+    }
+    let signed = matches!(
+        cfg.backend,
+        agent::BackendKind::Claude | agent::BackendKind::Codex
+    );
+    if !signed && cfg.fast.is_some() {
+        return Err("--fast applies to the Claude and Codex backends".into());
+    }
+    if cfg.backend != agent::BackendKind::Claude && cfg.account_home.is_some() {
+        return Err("--account-home applies to the Claude backend".into());
     }
     if cfg.backend == agent::BackendKind::Api && cfg.effort.is_some() {
         return Err("--effort applies to the Claude, Codex and Grok backends".into());

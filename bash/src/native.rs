@@ -523,6 +523,8 @@ impl Backend for Codex {
         if let Some(effort) = &h.cfg.effort {
             params["effort"] = json!(effort);
         }
+        // A thread keeps its last tier: said each time, `null` for the standard one.
+        params["serviceTier"] = json!(h.cfg.fast);
         let started = wire.call("turn/start", params)?;
         let turn_id = started["turn"]["id"]
             .as_str()

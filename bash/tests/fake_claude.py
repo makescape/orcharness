@@ -92,6 +92,14 @@ def process_number():
 PROCESS = process_number()
 
 
+if ARGV[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True}))
+    sys.exit(0)
+if "-p" in ARGV:
+    with open(os.path.join(HERE, "seen.jsonl"), "a") as f:
+        f.write(json.dumps({"args": ARGV, "config_dir": os.environ.get("CLAUDE_CONFIG_DIR")}) + "\n")
+
+
 def log(entry):
     with lock, open(LOG, "a") as f:
         f.write(json.dumps(entry) + "\n")

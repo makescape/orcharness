@@ -45,6 +45,11 @@ pub struct Config {
     pub cache_ttl: String,
     /// `claude --effort` level; `None`: Claude Code's default.
     pub effort: Option<String>,
+    /// The engine's fast tier for this run (Claude Code's fast mode, Codex's `serviceTier`).
+    pub fast: Option<String>,
+    /// `CLAUDE_CONFIG_DIR` of another login than Claude Code's own on the machine: a path,
+    /// read by Claude Code alone.
+    pub account_home: Option<PathBuf>,
     pub max_output_bytes: usize,
     pub default_timeout: u64,
     pub max_timeout: u64,
@@ -866,6 +871,8 @@ pub mod tests {
             cache,
             cache_ttl: "5m".into(),
             effort: None,
+            fast: None,
+            account_home: None,
             max_output_bytes: 100,
             default_timeout: 5,
             max_timeout: 10,

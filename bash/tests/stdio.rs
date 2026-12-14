@@ -893,3 +893,107 @@ fn stopping_the_turn_takes_its_mcp_card_away_and_calls_nothing() {
     );
     assert!(late["error"].is_string(), "{late}");
 }
+
+/// What a message of a full composer carries: files, the fast tier, an account and its folder;
+/// and what a client that starts again reads of the session: its mode, its model, its login.
+#[test]
+fn a_message_carries_files_the_fast_tier_and_an_account_that_a_restart_remembers() {
+    let script = json!({"steps": [{"command": "cat .orcharness-attachments/*/notes.txt"}, {"text": "Done."}],
+        "steps2": [{"text": "Again."}]});
+    let trial = Trial::new(script);
+    let work = trial.0.join("accounts/work");
+    fs::create_dir_all(&work).unwrap();
+    let mut daemon = trial.start();
+    assert_eq!(
+        daemon.call("harness_status", Value::Null)["composerProtocol"],
+        1
+    );
+    daemon.call("subscribe", Value::Null);
+    let seen = |turn: usize| -> Value {
+        let seen = fs::read_to_string(trial.0.join("seen.jsonl")).unwrap();
+        serde_json::from_str(seen.lines().nth(turn - 1).unwrap()).unwrap()
+    };
+    let fast = |seen: &Value| {
+        let args = seen["args"].as_array().unwrap();
+        args.windows(2)
+            .any(|pair| pair[0] == "--settings" && pair[1] == r#"{"fastMode":true}"#)
+    };
+    let message = |text: &str, more: Value| {
+        let mut params = json!({"taskId": "full", "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": "plan", "consigne": text, "model": "opus",
+            "effort": "low"});
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        params
+    };
+
+    daemon.call(
+        "harness_start",
+        message(
+            "",
+            json!({"fast": "fast", "account": "work", "accountHome": work,
+            "attachments": [{"name": "notes.txt", "content": "data:text/plain;base64,am9pbmVk"}]}),
+        ),
+    );
+    let (_, entries) = daemon.finish_turn("full");
+    let text = entries.iter().map(Value::to_string).collect::<String>();
+    assert!(text.contains("joined"), "the model reads the file: {text}");
+    let first = seen(1);
+    assert!(fast(&first), "{first}");
+    assert_eq!(first["config_dir"], json!(work));
+    let user = daemon.call("harness_transcript", json!({"taskId": "full"}));
+    let user = user[0]["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(
+        user.starts_with("Look at the files attached by the user"),
+        "{user}"
+    );
+
+    // A client that comes back after a restart.
+    drop(daemon);
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let journal = daemon.call("harness_journal", json!({"taskId": "full"}));
+    let of = |kind: &str| {
+        let events = journal.as_array().unwrap();
+        events.iter().find(|e| e["kind"] == kind).unwrap()["payload"].clone()
+    };
+    assert_eq!(of("task.created")["permissionMode"], "plan");
+    assert_eq!(of("task.created")["account"], "work");
+    assert_eq!(
+        of("task.model_selected"),
+        json!({"engine": "claude-bash", "model": "opus", "effort": "low", "fast": "fast"})
+    );
+    // The session keeps its login; a tier is never kept by omission.
+    daemon.call("harness_resume", message("Again", json!({})));
+    daemon.finish_turn("full");
+    let second = seen(2);
+    assert!(
+        !fast(&second) && second["config_dir"] == json!(work),
+        "{second}"
+    );
+    let resumed = |seen: &Value| {
+        seen["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--resume"))
+    };
+    assert!(resumed(&second), "{second}");
+
+    // Another login starts another thread of the engine, and the transcript says so.
+    daemon.call("harness_send", message("Back", json!({"account": "cli"})));
+    let (_, entries) = daemon.finish_turn("full");
+    let third = seen(3);
+    assert!(third["config_dir"].is_null() && !resumed(&third), "{third}");
+    let text = entries.iter().map(Value::to_string).collect::<String>();
+    assert!(text.contains("claude-bash:work>claude-bash:cli"), "{text}");
+
+    // An account without its folder, or whose folder is gone, never runs on another one.
+    let without = daemon.reply("harness_send", message("No", json!({"account": "work"})));
+    assert!(
+        without["error"].as_str().unwrap().contains("folder"),
+        "{without}"
+    );
+    let gone = json!({"account": "old", "accountHome": trial.0.join("accounts/old")});
+    let gone = daemon.reply("harness_send", message("No", gone));
+    assert!(gone["error"].as_str().unwrap().contains("gone"), "{gone}");
+}

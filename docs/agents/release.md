@@ -246,3 +246,4 @@ a pin automatically.
 - 14/12/2026, `v0.6.3`: Grok's model settings without its CLI; Bash 0.3.0, sessions without a project and skills.
 - 14/12/2026, `v0.6.4`: Bash 0.4.0 reaches the MCP servers of the client that started it, through Kernel's `harness_mcp_gateway`.
 - 14/12/2026, `v0.6.5`: Bash 0.4.1 reads a skill's description over several lines.
+- 14/12/2026, `v0.6.6`: Bash 0.5.0 takes attachments, the fast tier and a Claude account, and remembers a session's mode.

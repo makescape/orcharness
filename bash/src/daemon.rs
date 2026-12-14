@@ -87,6 +87,11 @@ struct Session {
     active_handoff: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// The fast tier of the last turn.
+    fast: Option<String>,
+    /// The permission mode of the last turn.
+    mode: Option<String>,
+    login: Login,
     entries: Vec<Value>,
     usage: Vec<Value>,
     turns: usize,
@@ -97,6 +102,57 @@ struct Session {
     state: &'static str,
     /// The MCP tools the user allowed past one call, until the daemon ends.
     mcp_grants: Vec<McpGrant>,
+}
+
+/// The login a session's engine runs on: its CLI's own ([`CLI_LOGIN`]) without a `home`, else
+/// the client's account of that id, whose configuration folder it gave.
+#[derive(Clone, Default, PartialEq)]
+struct Login {
+    account: Option<String>,
+    home: Option<PathBuf>,
+}
+
+const CLI_LOGIN: &str = "cli";
+
+impl Login {
+    fn id(&self) -> &str {
+        self.account.as_deref().unwrap_or(CLI_LOGIN)
+    }
+
+    /// The one a message asks for (`account`, `accountHome`); `None`: it names none.
+    fn asked(params: &Value, engine: &str) -> Result<Option<Self>, String> {
+        let Some(account) = params["account"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let home = params["accountHome"].as_str().map(PathBuf::from);
+        match &home {
+            None if account != CLI_LOGIN => {
+                return Err("This Bash session needs the folder of the chosen account".into());
+            }
+            Some(_) if !has_logins(engine) => {
+                return Err(format!("Bash runs {engine} on its CLI's own sign-in"));
+            }
+            Some(home) if !home.is_absolute() => {
+                return Err("accountHome: an absolute path is expected".into());
+            }
+            _ => {}
+        }
+        Ok(Some(Self {
+            account: home.is_some().then(|| account.to_owned()),
+            home,
+        }))
+    }
+}
+
+/// Whether an engine may run on another login than its CLI's own. Codex keeps its other
+/// accounts in the keychain on macOS, under the name of a folder that is not the session's.
+fn has_logins(engine: &str) -> bool {
+    engine == ENGINE
+}
+
+/// Whether an engine has a fast tier that a turn can ask for.
+fn has_fast(engine: &str) -> bool {
+    matches!(engine, ENGINE | "codex")
 }
 
 struct McpGrant {
@@ -115,6 +171,9 @@ impl Session {
         if self.code_mode {
             view["codeMode"] = json!(true);
         }
+        if has_logins(&self.engine) {
+            view["account"] = json!(self.login.id());
+        }
         view
     }
 
@@ -122,7 +181,8 @@ impl Session {
         let record = json!({
             "taskId": id, "folder": self.folder, "origin": self.origin, "base": self.base,
             "engine": self.engine, "nativeId": self.native_id, "handoff": self.active_handoff,
-            "model": self.model, "effort": self.effort,
+            "model": self.model, "effort": self.effort, "fast": self.fast, "mode": self.mode,
+            "account": self.login.account, "accountHome": self.login.home,
             "entries": self.entries, "usage": self.usage, "turns": self.turns,
             "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
             "resumable": self.resumable,
@@ -422,6 +482,12 @@ fn read_sessions(data: &Path) -> Result<State, String> {
                 active_handoff: record["handoff"].as_str().map(str::to_owned),
                 model: record["model"].as_str().map(str::to_owned),
                 effort: record["effort"].as_str().map(str::to_owned),
+                fast: record["fast"].as_str().map(str::to_owned),
+                mode: record["mode"].as_str().map(str::to_owned),
+                login: Login {
+                    account: record["account"].as_str().map(str::to_owned),
+                    home: record["accountHome"].as_str().map(PathBuf::from),
+                },
                 entries: record["entries"].as_array().cloned().unwrap_or_default(),
                 usage: record["usage"].as_array().cloned().unwrap_or_default(),
                 turns,
@@ -572,6 +638,9 @@ impl Daemon {
                 status["noProjectProtocol"] = json!(1);
                 // Sessions reach the MCP servers of a client that called `harness_mcp_serve`.
                 status["mcpProtocol"] = json!(1);
+                // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
+                // journal tells the mode and the model of a session.
+                status["composerProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -718,17 +787,16 @@ impl Daemon {
         if params["placement"]
             .as_str()
             .is_some_and(|place| !matches!(place, "folder" | "worktree"))
-            || ["images", "attachments"].iter().any(|key| {
-                params[key]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            })
+            || params["images"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
         {
-            return Err("Bash accepts folder or worktree placement and text prompts".into());
+            return Err("Bash accepts folder or worktree placement, text and attachments".into());
         }
-        let prompt = params["consigne"]
+        let files = crate::attachments::decode(&params["attachments"])?;
+        let text = params["consigne"]
             .as_str()
-            .filter(|text| !text.trim().is_empty())
+            .filter(|text| !text.trim().is_empty() || !files.is_empty())
             .ok_or("Expected a text message for Bash")?;
         let mut state = self.state.lock().unwrap();
         if state.shutdown {
@@ -787,6 +855,9 @@ impl Daemon {
                     active_handoff: None,
                     model: None,
                     effort: None,
+                    fast: None,
+                    mode: None,
+                    login: Login::default(),
                     entries: Vec::new(),
                     usage: Vec::new(),
                     turns: 0,
@@ -812,10 +883,23 @@ impl Daemon {
             validate_project(&session.folder, &self.data)?;
         }
         let engine = requested_engine.unwrap_or(&session.engine).to_owned();
-        let switching = engine != session.engine;
+        // Without a word on the login, the session keeps its own, another engine its CLI's.
+        let login = match Login::asked(params, &engine)? {
+            Some(login) => login,
+            None if engine == session.engine => session.login.clone(),
+            None => Login::default(),
+        };
+        if login.home.as_ref().is_some_and(|home| !home.is_dir()) {
+            return Err("The account of this Bash session is gone. Choose another account".into());
+        }
+        // A thread of the engine lives with its login: another one starts anew, as another engine.
+        let switching = engine != session.engine || (login != session.login && session.turns > 0);
+        let joined = crate::attachments::join(&session.folder, text, &files)?;
+        let prompt = joined.as_str();
         let (handoff, native_id) = if switching {
             let handoff = session.handoff(prompt.len())?;
-            if !account(&engine)?["connected"].as_bool().unwrap_or(false) {
+            // An account is checked by the client that holds it.
+            if login.home.is_none() && !account(&engine)?["connected"].as_bool().unwrap_or(false) {
                 return Err(format!("Sign in to {engine} before switching Bash engines"));
             }
             let uuid = os::uuid().map_err(|error| error.to_string())?;
@@ -828,10 +912,15 @@ impl Daemon {
             params[name]
                 .as_str()
                 .map(str::to_owned)
-                .or_else(|| if switching { None } else { previous.clone() })
+                .or_else(|| previous.clone().filter(|_| engine == session.engine))
         };
         let model = setting("model", &session.model);
         let effort = setting("effort", &session.effort);
+        // Said with each message: a tier costs more, and is never kept by omission.
+        let fast = params["fast"]
+            .as_str()
+            .filter(|tier| !tier.is_empty() && has_fast(&engine));
+        let fast = fast.map(str::to_owned);
         let code_mode = selection.unwrap_or(session.code_mode);
         let turn = session.turns + 1;
         let mut run = Turn::prepare(
@@ -846,6 +935,8 @@ impl Daemon {
                 resume: !switching && session.resumable,
                 model: model.as_deref(),
                 effort: effort.as_deref(),
+                fast: fast.as_deref(),
+                account_home: login.home.as_deref(),
                 handoff: handoff.as_deref(),
             },
         )?;
@@ -855,6 +946,9 @@ impl Daemon {
             std::mem::replace(&mut session.active_handoff, handoff),
             std::mem::replace(&mut session.model, model),
             std::mem::replace(&mut session.effort, effort),
+            std::mem::replace(&mut session.fast, fast),
+            session.mode.replace(mode.to_owned()),
+            std::mem::replace(&mut session.login, login),
             std::mem::replace(&mut session.turns, turn),
             std::mem::replace(&mut session.state, "running"),
             session.resumable,
@@ -864,11 +958,12 @@ impl Daemon {
             session.resumable = false;
             session.turn_events.push(json!({
                 "taskId": id, "kind": "task.engine_changed", "seq": sequence, "tsMs": now_millis(),
-                "payload": {"from": previous.0, "to": session.engine, "inSession": true},
+                "payload": {"from": previous.0, "to": session.engine, "inSession": true,
+                    "fromAccount": previous.7.id(), "toAccount": session.login.id()},
             }));
             json!({"role":"system", "turn":turn, "content":[
                 {"type":"notice", "kind":"task.engine_changed",
-                 "text":format!("{}>{}", previous.0, session.engine)}
+                 "text":format!("{}>{}", side(&previous.0, &previous.7), side(&session.engine, &session.login))}
             ]})
         });
         if let Some(notice) = &notice {
@@ -887,6 +982,9 @@ impl Daemon {
                 session.active_handoff,
                 session.model,
                 session.effort,
+                session.fast,
+                session.mode,
+                session.login,
                 session.turns,
                 session.state,
                 session.resumable,
@@ -1540,10 +1638,21 @@ fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
             "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
             "payload": {"engine": initial_engine(task), "instance": initial_engine(task), "repo": task.origin,
                 "inPlace": task.base.is_none() && !task.origin.as_os_str().is_empty(), "worktree": task.base.as_ref().map(|_| &task.folder),
-                "base": task.base},
+                "base": task.base, "permissionMode": task.mode,
+                "account": has_logins(&task.engine).then(|| task.login.id())},
         }));
         events.extend(task.turn_events.iter().cloned());
         if selected.is_some() {
+            if let Some(model) = &task.model {
+                let last = task.turn_events.last();
+                events.push(json!({
+                    "taskId": id, "kind": "task.model_selected",
+                    "seq": last.map_or(&Value::Null, |event| &event["seq"]),
+                    "tsMs": last.map_or(&Value::Null, |event| &event["tsMs"]),
+                    "payload": {"engine": task.engine, "model": model, "effort": task.effort,
+                        "fast": task.fast},
+                }));
+            }
             events.extend(task.usage.iter().cloned());
         }
     }
@@ -1571,7 +1680,16 @@ fn emit(state: &State, event: Value) {
     }
 }
 
-fn now_millis() -> u64 {
+/// One side of a change of engine, as the notice names it: its login too when it is not the CLI's.
+fn side(engine: &str, login: &Login) -> String {
+    match &login.account {
+        Some(account) => format!("{engine}:{account}"),
+        None if has_logins(engine) => format!("{engine}:{CLI_LOGIN}"),
+        None => engine.to_owned(),
+    }
+}
+
+pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1714,6 +1832,8 @@ struct TurnEngine<'a> {
     resume: bool,
     model: Option<&'a str>,
     effort: Option<&'a str>,
+    fast: Option<&'a str>,
+    account_home: Option<&'a Path>,
     handoff: Option<&'a str>,
 }
 
@@ -1738,6 +1858,9 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         active_handoff: None,
         model: None,
         effort: None,
+        fast: None,
+        mode: None,
+        login: Login::default(),
         entries: Vec::new(),
         usage: Vec::new(),
         turns: 0,
@@ -1776,6 +1899,8 @@ fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
                 resume: false,
                 model: None,
                 effort: None,
+                fast: None,
+                account_home: None,
                 handoff: None,
             };
             // Only inspect the command. No engine process, credentials or sockets.
@@ -1805,6 +1930,8 @@ fn the_daemon_runs_the_benchs_profile() {
         resume: false,
         model: None,
         effort: None,
+        fast: None,
+        account_home: None,
         handoff: None,
     };
     let (_turn, args) = runner_args(&session, engine);
@@ -1937,6 +2064,12 @@ impl Turn {
         }
         if let Some(effort) = engine.effort {
             command.args(["--effort", effort]);
+        }
+        if let Some(tier) = engine.fast {
+            command.args(["--fast", tier]);
+        }
+        if let Some(home) = engine.account_home {
+            command.arg("--account-home").arg(home);
         }
         // The daemon path borrows Claude Code's native login, with no silent
         // change to an API credential inherited from the launching terminal.

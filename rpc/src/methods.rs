@@ -145,6 +145,8 @@ pub const METHODS: &[Method] = &[
     works("harness_logout"),
     // The accounts of an engine that has several.
     reads("harness_engine_accounts"),
+    // The folder of one of them, for the harness beside this one (`accountHome` of Bash).
+    reads("harness_engine_account_home"),
     works("harness_engine_account_add"),
     works("harness_engine_account_rename"),
     works("harness_engine_account_remove"),

@@ -272,6 +272,23 @@ takes a name wins. They are copied, without hidden files nor links, into the ses
 A daemon session may have no project (`repo` empty or absent, `noProjectProtocol: 1` in `harness_status`): it works in
 its own folder, `<data>/scratch/<id>`, the only part of the data its sandbox opens.
 
+### What a message carries
+
+`composerProtocol: 1` in `harness_status`: `harness_start`, `harness_resume` and `harness_send` take, beside `consigne`,
+`model`, `effort` and `permissionMode`:
+
+- `attachments` (`[{name, content}]`, base64 `data:` URLs, 20 files and 64 MiB at most): written in
+  `.orcharness-attachments` of the session's folder, which ignores itself, and listed after the text as Kernel does
+  (`src/attachments.rs`). The model reads them with bash, and the images with `view_media`.
+- `fast`: the model's fast tier for this message, never kept by omission. Claude Code gets its `fastMode` setting, Codex
+  its `serviceTier`.
+- `account` with `accountHome` (Claude): the client's account and its `CLAUDE_CONFIG_DIR`, which Kernel gives
+  (`harness_engine_account_home`). `cli`, or no word of it in a new session, is Claude Code's own login on the machine.
+  Claude Code keeps a thread with its login: another account starts a new one from a handoff, as another engine does.
+
+The session keeps its mode, model, effort, tier and account: the journal tells them (`task.created`,
+`task.model_selected`), so that a client that starts again shows them.
+
 ### MCP servers
 
 As in Freehand, MCP servers are reached from bash, by a command and not by a tool of the schema: `mcp list [server]`,

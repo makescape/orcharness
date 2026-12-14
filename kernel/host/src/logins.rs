@@ -449,6 +449,32 @@ impl HarnessHost {
         ))
     }
 
+    /// Where a Claude account keeps its login (`CLAUDE_CONFIG_DIR`), for a session that the
+    /// harness beside this one runs; a path, never a credential. The CLI's login has none,
+    /// nor the default account while it runs on that login, as a task of this harness does.
+    pub fn engine_account_home(
+        &self,
+        engine: EngineChoice,
+        account: &AccountId,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        use orcharness_kernel_engine_claude::{auth, ClaudeConfig};
+        if engine.provider() != "claude" {
+            return Err("only a Claude account has a folder to run on".into());
+        }
+        let data_dir = &self.ready_ref()?.data_dir;
+        (engine.accounts()?.require)(data_dir, account)?;
+        if account.is_cli() {
+            return Ok(None);
+        }
+        let config = ClaudeConfig::for_account(data_dir, account);
+        if config.on_cli_login().is_some()
+            && !auth::status(&config).map_err(|e| e.to_string())?.logged_in
+        {
+            return Ok(None);
+        }
+        Ok(Some(config.config_dir))
+    }
+
     /// Creates a signed-out account for an engine that keeps an account book.
     pub fn create_engine_account(
         &self,

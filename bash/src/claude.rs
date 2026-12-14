@@ -377,12 +377,19 @@ impl Claude {
             cfg.view_media,
         );
         cmd.args(args).env_clear();
+        if cfg.fast.is_some() {
+            // The flag's settings hold without any settings file (`--setting-sources=`).
+            cmd.args(["--settings", r#"{"fastMode":true}"#]);
+        }
         for key in ENV_ALLOWLIST {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
         }
         cmd.env("DISABLE_AUTOUPDATER", "1");
+        if let Some(home) = &cfg.account_home {
+            cmd.env("CLAUDE_CONFIG_DIR", home);
+        }
         // Freehand's loop has no automatic compaction: neither has Claude Code's here
         // (its `DISABLE_AUTO_COMPACT`; one that happens anyway is journaled).
         cmd.env("DISABLE_AUTO_COMPACT", "1");

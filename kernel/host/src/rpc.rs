@@ -1410,6 +1410,15 @@ fn engine_accounts(host: &HarnessHost, method: &str, params: &Value) -> Result<V
     let engine = EngineChoice::parse(&engine)?;
     match method {
         "harness_engine_accounts" => json(host.engine_accounts(engine)?),
+        "harness_engine_account_home" => {
+            #[derive(Deserialize)]
+            struct Call {
+                account: String,
+            }
+            let call: Call = args(params)?;
+            let home = host.engine_account_home(engine, &account_id(Some(&call.account))?)?;
+            Ok(serde_json::json!({ "home": home }))
+        }
         "harness_engine_account_add" => {
             #[derive(Deserialize)]
             struct Call {
@@ -1775,6 +1784,7 @@ fn route(
         | "harness_login_cancel"
         | "harness_logout" => accounts(host, method, params, disconnected),
         "harness_engine_accounts"
+        | "harness_engine_account_home"
         | "harness_engine_account_add"
         | "harness_engine_account_rename"
         | "harness_engine_account_remove" => engine_accounts(host, method, params),
@@ -3618,6 +3628,20 @@ Body.
             .unwrap()
             .iter()
             .any(|account| account["id"] == "default"));
+        // Where an account keeps its login, for the harness beside this one: the CLI's has none.
+        let home = |engine: &str, account: &str| {
+            let call = json!({ "engine": engine, "account": account });
+            dispatch(&host, "harness_engine_account_home", call)
+        };
+        let work = dir.path().join("data").join("claude-accounts").join(&id);
+        assert_eq!(home("claude", &id).unwrap(), json!({ "home": work }));
+        assert!(home("claude", "gone")
+            .unwrap_err()
+            .contains("does not exist"));
+        assert!(home("claude", "../x").is_err());
+        assert!(home("codex", "default")
+            .unwrap_err()
+            .contains("only a Claude account"));
         let unknown = dispatch(&host, "harness_engine_accounts", json!({ "engine": "api" }));
         assert!(unknown.unwrap_err().contains("not plugged"));
         assert!(dispatch(&host, "harness_engine_accounts", json!({})).is_err());
