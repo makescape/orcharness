@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -45,6 +44,11 @@ impl Groups {
     /// their ids may already name another user's process.
     pub fn forget(mut self) {
         self.0.clear();
+    }
+
+    /// The group of the last command run.
+    pub fn last(&self) -> Option<u32> {
+        self.0.last().copied()
     }
 }
 
@@ -92,8 +96,8 @@ pub fn run_io(
             Stdio::piped()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    crate::os::process_group(&mut cmd);
     for key in ENV_ALLOWLIST {
         if let Ok(value) = std::env::var(key) {
             cmd.env(key, value);
@@ -271,6 +275,17 @@ mod tests {
         std::env::temp_dir()
     }
 
+    /// Running and not a zombie.
+    fn alive(pid: &str) -> bool {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .is_ok_and(|out| {
+                let state = String::from_utf8_lossy(&out.stdout);
+                !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+            })
+    }
+
     fn run1(command: &str, timeout: Duration) -> Output {
         run(command, &tmp(), timeout, &[], &mut Groups::default()).unwrap()
     }
@@ -288,11 +303,8 @@ mod tests {
         let mut groups = Groups::default();
         let cmd = "sleep 300 >/dev/null 2>&1 & echo $!";
         let out = run(cmd, &tmp(), Duration::from_secs(5), &[], &mut groups).unwrap();
-        let proc_dir = format!("/proc/{}", out.text.trim());
-        let alive = || {
-            std::fs::read_to_string(format!("{proc_dir}/stat"))
-                .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
-        };
+        let pid = out.text.trim().to_string();
+        let alive = || alive(&pid);
         assert!(alive(), "background process gone after its call");
         drop(groups);
         let start = Instant::now();
@@ -309,7 +321,7 @@ mod tests {
         let out = run(cmd, &tmp(), Duration::from_secs(5), &[], &mut groups).unwrap();
         groups.forget();
         let pid = out.text.trim().to_string();
-        let alive = Path::new(&format!("/proc/{pid}/stat")).exists();
+        let alive = alive(&pid);
         let _ = Command::new("kill").args(["-KILL", &pid]).status();
         assert!(alive, "a forgotten group was killed");
     }

@@ -1,9 +1,11 @@
 //! Stable prompt prefix: system prompt, workdir AGENTS.md and the skills index.
 //! Skill bodies are never inlined: the model reads them with bash on demand.
+//! The first user message opens with Freehand's environment lines (working
+//! directory, system, shell, date, git repository), the same on every backend.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const SYSTEM_START: &str = "You are a coding agent working in a Linux shell. \
+const SYSTEM_START: &str = "You are a coding agent working in a shell. \
 Your only tool is `bash`: use it to inspect files, edit them and run commands. \
 Work in the working directory given in the first message unless told otherwise. Prefer \
 short, non-interactive commands; long outputs are truncated. Use as few bash calls as \
@@ -31,6 +33,9 @@ pub trait Files {
     fn read_confined(&mut self, path: &Path, root: &Path) -> Option<String>;
     /// Names of the entries of `dir`.
     fn entries(&mut self, dir: &Path) -> Vec<String>;
+    /// The system bash runs on (`macOS 26.6 (aarch64)`), and the nearest folder at or
+    /// above `workdir` that holds `.git`, as bash sees them.
+    fn system_and_repository(&mut self, workdir: &Path) -> (String, Option<PathBuf>);
 }
 
 pub struct Host;
@@ -54,12 +59,32 @@ impl Files for Host {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect()
     }
+
+    fn system_and_repository(&mut self, workdir: &Path) -> (String, Option<PathBuf>) {
+        let root = workdir
+            .ancestors()
+            .find(|dir| dir.join(".git").symlink_metadata().is_ok());
+        (crate::os::system(), root.map(Path::to_path_buf))
+    }
 }
 
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: String,
+}
+
+/// The harness's own words, before the workdir's AGENTS.md, skills and network note:
+/// the same for every project, so the comparison profile names it by its hash.
+pub fn base_prompt(python_rule: bool) -> String {
+    let mut out = format!("{SYSTEM_START} ");
+    if python_rule {
+        out.push_str(PYTHON_RULE);
+        out.push(' ');
+    }
+    out.push_str(SYSTEM_END);
+    out.push('\n');
+    out
 }
 
 /// Build the system prompt. Its bytes depend only on the files read, never on
@@ -73,13 +98,7 @@ pub fn system_prompt(
     network: &str,
     python_rule: bool,
 ) -> String {
-    let mut out = format!("{SYSTEM_START} ");
-    if python_rule {
-        out.push_str(PYTHON_RULE);
-        out.push(' ');
-    }
-    out.push_str(SYSTEM_END);
-    out.push('\n');
+    let mut out = base_prompt(python_rule);
     if let Some(agents) = files.read_confined(&workdir.join("AGENTS.md"), workdir) {
         out.push_str("\n# AGENTS.md\n\n");
         out.push_str(agents.trim_end());
@@ -111,14 +130,52 @@ pub fn system_prompt(
     out
 }
 
-/// The first user message: the workdir path, the skills directory when it is
-/// not under the workdir, then the task.
-pub fn first_message(workdir: &Path, skills_dir: &Path, task: &str) -> String {
-    let mut out = format!("Working directory: {}\n", workdir.display());
-    if !skills_dir.starts_with(workdir) {
-        out.push_str(&format!("Skills directory: {}\n", skills_dir.display()));
+/// Freehand's environment lines (`environment` in its `session.py`), true for this
+/// run: `system` and `repository` as `Files::system_and_repository` found them, the
+/// date in UTC. In the first message only: the system prompt stays byte-identical
+/// across runs and days (prompt cache).
+pub fn environment(
+    workdir: &Path,
+    skills_dir: &Path,
+    system: &str,
+    repository: Option<&Path>,
+    now: std::time::SystemTime,
+) -> String {
+    let mut out = format!(
+        "<environment>\ncwd: {}\nos: {system}\nshell: bash (each command runs in a fresh bash -c)\ndate: {} (UTC)\n",
+        workdir.display(),
+        utc_date(now)
+    );
+    if let Some(root) = repository {
+        out.push_str(&format!("git repository: {}\n", root.display()));
     }
-    format!("{out}\n{task}")
+    if !skills_dir.starts_with(workdir) {
+        out.push_str(&format!("skills directory: {}\n", skills_dir.display()));
+    }
+    out.push_str("</environment>");
+    out
+}
+
+/// The first user message of a session: the environment lines, then the task.
+pub fn first_message(environment: &str, task: &str) -> String {
+    format!("{environment}\n\n{task}")
+}
+
+/// `YYYY-MM-DD` of `now` in UTC (days to civil date, proleptic Gregorian).
+fn utc_date(now: std::time::SystemTime) -> String {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + (month <= 2) as i64;
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Read `<skills_dir>/*/SKILL.md` front matter, sorted by name.
@@ -218,15 +275,43 @@ mod tests {
             .collect();
         assert_eq!(prompts[0].as_bytes(), prompts[1].as_bytes());
         assert!(prompts[0].contains("- deploy: How to deploy. (skills/deploy/SKILL.md)"));
-        assert!(!prompts[0].contains("run-a") && !prompts[0].contains("Working directory:"));
-        let first = first_message(&root.join("run-a"), &root.join("run-a/skills"), "Fix it");
+        assert!(!prompts[0].contains("run-a") && !prompts[0].contains("cwd:"));
+        assert!(!prompts[0].contains("Linux") && !prompts[0].contains("macOS"));
+        let work = root.join("run-a");
+        // 2026-12-14T23:59:59Z: the date is UTC.
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_292_799);
+        let env = environment(&work, &work.join("skills"), "SystemX 1.0 (arm)", None, now);
         assert_eq!(
-            first,
+            first_message(&env, "Fix it"),
             format!(
-                "Working directory: {}\n\nFix it",
-                root.join("run-a").display()
+                "<environment>\ncwd: {}\nos: SystemX 1.0 (arm)\nshell: bash (each command runs in a \
+                 fresh bash -c)\ndate: 2026-12-14 (UTC)\n</environment>\n\nFix it",
+                work.display()
             )
         );
+        // The nearest folder holding `.git`, the workdir's or an ancestor's.
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::create_dir(work.join(".git")).unwrap();
+        for dir in [work.clone(), work.join("sub")] {
+            let (system, repository) = Host.system_and_repository(&dir);
+            assert_eq!(repository.as_deref(), Some(work.as_path()));
+            assert!(system.starts_with(if cfg!(target_os = "macos") {
+                "macOS "
+            } else {
+                "Linux "
+            }));
+            let env = environment(
+                &dir,
+                &work.join("skills"),
+                &system,
+                repository.as_deref(),
+                now,
+            );
+            assert!(
+                env.contains(&format!("\ngit repository: {}\n", work.display())),
+                "{env}"
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -252,13 +337,13 @@ mod tests {
             prompts[0]
         );
         let (work, skills) = &runs[0];
-        assert_eq!(
-            first_message(work, skills, "Fix it"),
-            format!(
-                "Working directory: {}\nSkills directory: {}\n\nFix it",
-                work.display(),
+        let env = environment(work, skills, "S", None, std::time::SystemTime::now());
+        assert!(
+            env.ends_with(&format!(
+                "\nskills directory: {}\n</environment>",
                 skills.display()
-            )
+            )),
+            "{env}"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

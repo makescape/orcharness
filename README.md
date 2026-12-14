@@ -71,7 +71,8 @@ orcharness-kernel is a Rust harness that drives coding engines (Claude Code, the
 ### Build a package
 
 A package is the folder or archive orcli installs: `harness.json` (version, `rpcProtocol`, the SHA-256 of each file),
-`bin/orcharness-kerneld` and the Claude bridge beside it. There is no CI: packages are built locally. To build one, clone the
+`bin/orcharness-kerneld` and the Claude bridge beside it, and on macOS and Linux `bin/orcharness-bash` (the Windows
+package ships the Kernel only). There is no CI: packages are built locally. To build one, clone the
 repository and run:
 
 ```sh

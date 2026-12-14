@@ -11,11 +11,10 @@
 //! leaves; request paths are never logged. While `events` is empty (before and
 //! after the run) or when that write fails, nothing is forwarded.
 
+use crate::os::{Listener as UnixListener, Stream as UnixStream};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -377,16 +376,8 @@ fn contains_ci(data: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// Open through the private directory's fd to stay within the Unix socket path limit.
-pub fn at_approval_socket<T>(
-    path: &Path,
-    open: impl FnOnce(&Path) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    let dir = std::fs::File::open(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let short = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
-    open(&short)
-}
+/// Bind or connect an approval socket within the Unix socket path limit.
+pub use crate::os::at_socket_path as at_approval_socket;
 
 pub fn valid_approval_host(host: &str) -> bool {
     host.len() <= 253

@@ -1,26 +1,40 @@
 //! Native OAuth CLI transports. Only the harness executes model-supplied Bash.
 
 use crate::agent::{self, Backend, Config, Harness};
+use crate::os;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const STARTUP: Duration = Duration::from_secs(30);
+/// One Grok request at most (one process per request).
 const WAIT: Duration = Duration::from_secs(600);
+/// Codex silent this long ends its turn: reset by each of its messages, paused while
+/// a tool runs, as Claude's (`ORCHARNESS_BASH_ENGINE_STALL_S` sets it, tests).
+const CODEX_STALL: Duration = Duration::from_secs(1800);
+/// Codex items that are Codex's own tools: one starting means the engine acts outside
+/// `bash`, and the run stops (`tool_check`), as Claude's init check does.
+const CODEX_NATIVE_ITEMS: [&str; 9] = [
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "collabAgentToolCall",
+    "subAgentActivity",
+    "webSearch",
+    "imageView",
+    "imageGeneration",
+    "sleep",
+];
 const EMPTY_WORKSPACE: &str = "/tmp";
 
 pub fn engine_program(engine: &str) -> std::io::Result<PathBuf> {
-    let executable = |path: &PathBuf| {
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    let executable = |path: &PathBuf| path.metadata().is_ok_and(|m| os::is_executable(&m));
     let path = match engine {
         "claude-bash" | "claude" => crate::claude::program().ok().filter(executable),
+        "opencode" => crate::opencode::program().ok(),
         "codex" | "grok" => {
             let cmd = command(engine);
             cmd.get_envs()
@@ -34,7 +48,7 @@ pub fn engine_program(engine: &str) -> std::io::Result<PathBuf> {
         }
         _ => {
             return Err(std::io::Error::other(
-                "Bash supports Claude, Codex and Grok",
+                "Bash supports Claude, Codex, Grok and OpenCode",
             ));
         }
     };
@@ -101,11 +115,19 @@ pub fn login(engine: &str, device: bool) -> Result<(), String> {
     }
 }
 
+/// Host variables an engine CLI gets. macOS adds `USER`: Claude Code looks up
+/// its keychain login under that account name.
+const ENGINE_ENV: &[&str] = if cfg!(target_os = "macos") {
+    &["HOME", "LANG", "TERM", "TMPDIR", "XDG_RUNTIME_DIR", "USER"]
+} else {
+    &["HOME", "LANG", "TERM", "TMPDIR", "XDG_RUNTIME_DIR"]
+};
+
 pub fn command(program: &str) -> Command {
     let mut command = Command::new(program);
     command.env_clear().envs(
-        ["HOME", "LANG", "TERM", "TMPDIR", "XDG_RUNTIME_DIR"]
-            .into_iter()
+        ENGINE_ENV
+            .iter()
             .filter_map(|name| Some((name, std::env::var_os(name)?))),
     );
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -124,6 +146,9 @@ pub fn command(program: &str) -> Command {
         .current_dir(EMPTY_WORKSPACE)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // No controlling terminal, no group or session of the harness's: what the
+    // CLI or its hooks signal there never reaches the daemon or its client.
+    os::new_session(&mut command);
     command
 }
 
@@ -136,11 +161,7 @@ struct Wire {
 
 impl Wire {
     fn start(command: &mut Command) -> Result<Self, String> {
-        crate::daemon::watch_parent(command);
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .process_group(0)
+        let mut child = os::detach(command.stdin(Stdio::piped()).stdout(Stdio::piped()))
             .spawn()
             .map_err(|error| error.to_string())?;
         let input = child.stdin.take().expect("piped input");
@@ -198,10 +219,7 @@ impl Drop for Wire {
     fn drop(&mut self) {
         if self.child.try_wait().is_ok_and(|status| status.is_none()) {
             // This process still owns its group ID.
-            unsafe extern "C" {
-                fn kill(pid: i32, signal: i32) -> i32;
-            }
-            unsafe { kill(-(self.child.id() as i32), 9) };
+            os::kill_group(self.child.id());
             let _ = self.child.wait();
         }
     }
@@ -349,12 +367,14 @@ fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
         if !source.is_file() {
             return Err("Codex OAuth unavailable. Sign in using codex login.".into());
         }
-        std::os::unix::fs::symlink(source, auth_link).map_err(|error| error.to_string())?;
+        os::link(&source, &auth_link).map_err(|error| error.to_string())?;
     }
     Ok(home)
 }
 
-fn codex_bash_catalog(home: &Path) -> Result<std::path::PathBuf, String> {
+/// The catalog with only our tool modes, and the size of each model's own base
+/// instructions, which Codex sends around the harness's prompt.
+fn codex_bash_catalog(home: &Path) -> Result<(std::path::PathBuf, Value), String> {
     let raw = command("codex")
         .env("CODEX_HOME", home)
         .args(["debug", "models"])
@@ -365,7 +385,13 @@ fn codex_bash_catalog(home: &Path) -> Result<std::path::PathBuf, String> {
     let models = catalog["models"]
         .as_array_mut()
         .ok_or("Codex native model catalog is empty")?;
+    let mut instructions = serde_json::Map::new();
     for model in models {
+        if let (Some(slug), Some(text)) =
+            (model["slug"].as_str(), model["base_instructions"].as_str())
+        {
+            instructions.insert(slug.to_owned(), json!(text.len()));
+        }
         model["tool_mode"] = json!("direct");
         model["multi_agent_version"] = json!("disabled");
         model["use_responses_lite"] = json!(false);
@@ -376,12 +402,49 @@ fn codex_bash_catalog(home: &Path) -> Result<std::path::PathBuf, String> {
     }
     let path = home.join("orcharness-bash-models.json");
     std::fs::write(&path, catalog.to_string()).map_err(|error| error.to_string())?;
-    Ok(path)
+    Ok((path, Value::Object(instructions)))
 }
 
 fn codex_tools(cfg: &Config) -> Value {
-    json!([{"type":"function", "name":"bash", "description":agent::tool_description(cfg),
-        "inputSchema":agent::input_schema(cfg)}])
+    let mut tools = json!([{"type":"function", "name":"bash", "description":agent::tool_description(cfg),
+        "inputSchema":agent::input_schema(cfg)}]);
+    if cfg.view_media {
+        tools.as_array_mut().unwrap().push(json!({"type": "function", "name": "view_media",
+            "description": crate::media::description(), "inputSchema": crate::media::input_schema()}));
+    }
+    tools
+}
+
+/// Codex's `TokenUsageBreakdown` fields the journal counts.
+const CODEX_TOKENS: [&str; 4] = [
+    "inputTokens",
+    "cachedInputTokens",
+    "outputTokens",
+    "totalTokens",
+];
+
+/// The thread's counters since `before` (`Null`: zero).
+fn codex_delta(total: &Value, before: &Value) -> Value {
+    let field = |usage: &Value, key: &str| usage[key].as_u64().unwrap_or(0);
+    Value::Object(
+        CODEX_TOKENS
+            .iter()
+            .map(|key| {
+                (
+                    key.to_string(),
+                    json!(field(total, key).saturating_sub(field(before, key))),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The stall timeout of an engine's turn: `ORCHARNESS_BASH_ENGINE_STALL_S`, else `default`.
+fn stall(default: Duration) -> Duration {
+    std::env::var("ORCHARNESS_BASH_ENGINE_STALL_S")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(default, Duration::from_secs)
 }
 
 impl Backend for Codex {
@@ -390,7 +453,7 @@ impl Backend for Codex {
             return Ok("max_turns".into());
         }
         let home = isolated_codex_home(h)?;
-        let catalog = codex_bash_catalog(&home)?;
+        let (catalog, instructions) = codex_bash_catalog(&home)?;
         let cwd = home.join("workspace");
         std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
         let mut wire = codex(Some(&home), Some(&catalog))?;
@@ -406,8 +469,10 @@ impl Backend for Codex {
                 .parent()
                 .map(|dir| dir.join(format!("codex-{id}.thread")))
         });
+        // No automatic compaction, as Freehand (the Kernel's Codex engine sets the same key).
         let mut args = json!({"cwd": cwd, "ephemeral": saved.is_none(), "approvalPolicy": "never",
             "sandbox": "read-only", "environments": [], "experimentalRawEvents": true,
+            "config": {"model_auto_compact_token_limit": i64::MAX},
             "dynamicTools": codex_tools(h.cfg), "developerInstructions": format!("{system}\n\
                 Call the dynamic Bash tool named bash for project work. Its commands run in the actual work folder \
                 under the harness permission mode, regardless of the engine host's read-only policy. \
@@ -431,76 +496,193 @@ impl Backend for Codex {
             .as_str()
             .ok_or("Codex did not open a thread")?;
         if method == "thread/start"
-            && let Some(path) = saved
+            && let Some(path) = &saved
         {
             std::fs::write(path, id).map_err(|error| error.to_string())?;
         }
-        h.write(
-            json!({"role": "start", "backend": "codex", "model": thread["model"], "auth": "oauth"}),
+        // The thread's counters when this run starts: zero for a new thread, the last
+        // ones a run of this session saw otherwise (`None`: unknown, older session).
+        let counters = saved.as_ref().map(|path| path.with_extension("usage"));
+        let mut before = if method == "thread/start" {
+            Some(Value::Null)
+        } else {
+            counters
+                .as_ref()
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        };
+        let text = h.first_message(method == "thread/start");
+        let model = thread["model"].clone();
+        h.start(
+            json!({"backend": "codex", "model": model, "auth": "oauth",
+                "engine_compaction": "off (model_auto_compact_token_limit)",
+                "engine_instructions_bytes": model.as_str().map(|m| instructions[m].clone())}),
+            &agent::tools(h.cfg),
         )?;
-        let turn = h.next_turn();
-        let mut params = json!({"threadId": id, "input": [{"type": "text", "text": h.cfg.task}]});
+        let mut params = json!({"threadId": id, "input": [{"type": "text", "text": text}]});
         if let Some(effort) = &h.cfg.effort {
             params["effort"] = json!(effort);
         }
-        wire.call("turn/start", params)?;
+        let started = wire.call("turn/start", params)?;
+        let turn_id = started["turn"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let interrupt = |wire: &mut Wire| {
+            let _ = wire.start_call("turn/interrupt", json!({"threadId": id, "turnId": turn_id}));
+        };
         let mut answer = String::new();
-        let mut usage = Value::Null;
-        let until = Instant::now() + WAIT;
-        while Instant::now() < until {
+        // The request being answered, from its first sign to its usage.
+        let mut request: Option<u32> = None;
+        let (silence, mut progress) = (stall(CODEX_STALL), Instant::now());
+        loop {
             if stopped(h.cfg) {
                 return Ok("stopped".into());
+            }
+            if progress.elapsed() > silence {
+                let error = format!("Codex sent nothing for {} s", silence.as_secs());
+                h.write(json!({"role": "error", "error": error}))?;
+                return Err(error);
             }
             let frame = match wire.output.recv_timeout(Duration::from_millis(100)) {
                 Ok(frame) => frame,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err("Codex exited before its turn completed".into()),
             };
+            progress = Instant::now();
             let p = &frame["params"];
-            match frame["method"].as_str() {
-                Some("item/tool/call") if p["tool"] == "bash" => {
-                    let Some((output, error)) = h.bash(&p["arguments"], None)? else {
+            let method = frame["method"].as_str().unwrap_or_default();
+            let item = &p["item"]["type"];
+            let ours = p["turnId"].as_str().is_none_or(|t| t == turn_id);
+            let opens = match method {
+                "item/tool/call" | "item/agentMessage/delta" => ours,
+                "item/started" => ours && item != "userMessage",
+                _ => false,
+            };
+            if opens && request.is_none() {
+                let Some(turn) = codex_request(h) else {
+                    interrupt(&mut wire);
+                    return Ok("max_turns".into());
+                };
+                request = Some(turn);
+            }
+            match method {
+                "item/tool/call" if p["tool"] == "bash" => {
+                    let Some((mut output, error)) = h.bash(&p["arguments"], None)? else {
+                        interrupt(&mut wire);
                         return Ok("max_tool_calls".into());
                     };
+                    h.append_meter(&mut output)?;
                     wire.send(json!({"id": frame["id"], "result": {"success": !error,
                         "contentItems": [{"type": "inputText", "text": output}]}}))?;
+                    // The command's time is not Codex's silence.
+                    progress = Instant::now();
                 }
-                Some("item/completed") if p["item"]["type"] == "agentMessage" => {
+                "item/tool/call" if p["tool"] == "view_media" && h.cfg.view_media => {
+                    let Some(viewed) = h.view_media(&p["arguments"])? else {
+                        interrupt(&mut wire);
+                        return Ok("max_tool_calls".into());
+                    };
+                    let (mut items, success) = match viewed {
+                        Ok(image) => (
+                            json!([{"type": "inputImage",
+                            "imageUrl": format!("data:{};base64,{}", image.media_type, image.data)}]),
+                            true,
+                        ),
+                        Err(error) => (
+                            json!([{"type": "inputText", "text": format!("error: {error}")}]),
+                            false,
+                        ),
+                    };
+                    let mut meter = String::new();
+                    h.append_meter(&mut meter)?;
+                    if !meter.is_empty() {
+                        items
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"type": "inputText", "text": meter}));
+                    }
+                    wire.send(json!({"id": frame["id"], "result": {"success": success, "contentItems": items}}))?;
+                    progress = Instant::now();
+                }
+                "item/started"
+                    if CODEX_NATIVE_ITEMS.contains(&item.as_str().unwrap_or_default()) =>
+                {
+                    interrupt(&mut wire);
+                    h.write(
+                        json!({"role": "error", "turn": h.totals.turns, "phase": "tool_check",
+                        "error": format!("Codex started a tool of its own: {item}")}),
+                    )?;
+                    return Ok("tool_check".into());
+                }
+                "item/completed" if item == "contextCompaction" => {
+                    h.write(json!({"role": "engine_compaction", "turn": h.totals.turns}))?;
+                }
+                "item/completed" if item == "agentMessage" => {
                     if let Some(text) = p["item"]["text"].as_str() {
                         answer = text.to_owned();
                     }
                 }
-                Some("item/agentMessage/delta")
+                "item/agentMessage/delta"
                     if h.cfg.stop_file.is_some() && h.cfg.policy.secrets.is_empty() =>
                 {
                     h.write(json!({"role": "text_delta", "text": p["delta"]}))?;
                 }
-                Some("thread/tokenUsage/updated") => usage = p["tokenUsage"].clone(),
-                Some("turn/completed") => {
-                    let clean = p["turn"]["status"] == "completed";
-                    let window = usage["modelContextWindow"].as_u64();
-                    let usage = &usage["last"];
-                    let read = usage["cachedInputTokens"].as_u64().unwrap_or(0);
-                    let counts = json!({"input_tokens": usage["inputTokens"].as_u64().unwrap_or(0).saturating_sub(read),
-                        "output_tokens": usage["outputTokens"], "cache_read_input_tokens": read});
+                // One per model request: `total` is the thread's running count, so each
+                // request is its difference with the previous one (a repeat adds nothing).
+                "thread/tokenUsage/updated" if ours => {
+                    let usage = &p["tokenUsage"];
+                    let delta = match &before {
+                        Some(before) => codex_delta(&usage["total"], before),
+                        // A resumed thread whose earlier counters are unknown: its last request.
+                        None => codex_delta(&usage["last"], &Value::Null),
+                    };
+                    if delta["totalTokens"] == 0 {
+                        continue;
+                    }
+                    before = Some(usage["total"].clone());
+                    if let Some(path) = &counters {
+                        std::fs::write(path, usage["total"].to_string())
+                            .map_err(|error| format!("Codex usage state: {error}"))?;
+                    }
+                    // A request seen only by its usage is billed: journaled, then capped.
+                    let turn = request.take().unwrap_or_else(|| h.next_turn());
+                    let n = |key: &str| delta[key].as_u64().unwrap_or(0);
+                    let read = n("cachedInputTokens");
+                    let counts = json!({"input_tokens": n("inputTokens").saturating_sub(read),
+                        "output_tokens": n("outputTokens"), "cache_read_input_tokens": read});
                     h.log_request(
                         turn,
                         &counts,
                         &Value::Null,
-                        json!({"model": thread["model"], "message_id": id,
-                            "request_tokens": usage["totalTokens"], "context_window": window}),
+                        json!({"model": model, "message_id": format!("{turn_id}:{turn}"),
+                            "request_tokens": n("totalTokens"),
+                            "context_window": usage["modelContextWindow"],
+                            "thread_tokens": usage["total"]["totalTokens"]}),
                     )?;
+                    if turn > h.cfg.max_turns {
+                        interrupt(&mut wire);
+                        return Ok("max_turns".into());
+                    }
+                }
+                "turn/completed" => {
+                    let clean = p["turn"]["status"] == "completed";
                     h.write(json!({"role": "result", "text": answer, "is_error": !clean}))?;
                     return Ok(if clean { "end_turn" } else { "model_error" }.into());
                 }
-                Some(_) if frame.get("id").is_some() => {
+                _ if frame.get("id").is_some() && frame.get("method").is_some() => {
                     wire.send(json!({"id": frame["id"], "error": {"code": -32601, "message": "Only Bash is available"}}))?;
                 }
                 _ => {}
             }
         }
-        Err("Codex turn timed out".into())
     }
+}
+
+/// Open the next Codex request; `None` past `max_turns`.
+fn codex_request(h: &mut Harness) -> Option<u32> {
+    let turn = h.next_turn();
+    (turn <= h.cfg.max_turns).then_some(turn)
 }
 
 fn stopped(config: &Config) -> bool {
@@ -516,6 +698,26 @@ workflow,enter_plan_mode,exit_plan_mode,ask_user_question,send_feedback,image_ge
 image_to_video,reference_to_video,write,Agent";
 
 pub struct Grok;
+
+/// Grok reads Claude Code's and Cursor's user configuration by default
+/// (`[compat.claude]`, `[compat.cursor]`), hooks included: a user's
+/// `SessionEnd` hook in `~/.claude/settings.json` then runs at the end of every
+/// turn, as a descendant of the daemon. All of it is off, as the rest of the
+/// user's configuration is (private `GROK_HOME`).
+const GROK_ENV: [(&str, &str); 12] = [
+    ("GROK_CLAUDE_HOOKS_ENABLED", "0"),
+    ("GROK_CLAUDE_MCPS_ENABLED", "0"),
+    ("GROK_CLAUDE_SKILLS_ENABLED", "0"),
+    ("GROK_CLAUDE_RULES_ENABLED", "0"),
+    ("GROK_CLAUDE_AGENTS_ENABLED", "0"),
+    ("GROK_CURSOR_HOOKS_ENABLED", "0"),
+    ("GROK_CURSOR_MCPS_ENABLED", "0"),
+    ("GROK_CURSOR_SKILLS_ENABLED", "0"),
+    ("GROK_CURSOR_RULES_ENABLED", "0"),
+    ("GROK_CURSOR_AGENTS_ENABLED", "0"),
+    ("GROK_DISABLE_AUTOUPDATER", "1"),
+    ("GROK_TELEMETRY_ENABLED", "0"),
+];
 
 /// This CLI runs in its own temporary GROK_HOME. Only its selected model's
 /// numeric default is eligible, never the largest of the alternative windows.
@@ -551,10 +753,13 @@ fn grok_schema(cfg: &Config) -> (&'static str, Value) {
 
 #[test]
 fn code_mode_has_the_same_program_field_for_codex_and_grok() {
-    for (cfg, expected) in [
+    for (mut cfg, expected) in [
         (agent::tests::cfg(false), "command"),
         (agent::tests::code_config(), "code"),
     ] {
+        let media = codex_tools(&cfg);
+        assert_eq!(media[1]["name"], "view_media");
+        cfg.view_media = false;
         let tools = codex_tools(&cfg);
         assert_eq!(tools.as_array().unwrap().len(), 1);
         assert_eq!(tools[0]["name"], "bash");
@@ -582,8 +787,7 @@ impl Backend for Grok {
         let grok_data = h.run_dir.join("grok");
         std::fs::create_dir(&grok_data).map_err(|error| error.to_string())?;
         // The CLI opens the login itself, with no inherited tools or user configuration.
-        std::os::unix::fs::symlink(account, grok_data.join("auth.json"))
-            .map_err(|error| error.to_string())?;
+        os::link(&account, &grok_data.join("auth.json")).map_err(|error| error.to_string())?;
         let profile = h.run_dir.join("grok-agent.md");
         std::fs::write(&profile, GROK_PROFILE).map_err(|error| error.to_string())?;
         let system_file = h.run_dir.join("grok-system.md");
@@ -617,7 +821,8 @@ impl Backend for Grok {
         } else {
             Vec::new()
         };
-        history.push(json!({"role": "user", "text": h.redactor.apply(&h.cfg.task)}));
+        let text = h.first_message(history.is_empty());
+        history.push(json!({"role": "user", "text": h.redactor.apply(&text)}));
         let mut cost = None::<f64>;
         for _ in 0..h.cfg.max_turns {
             let turn = h.next_turn();
@@ -629,12 +834,7 @@ impl Backend for Grok {
             std::fs::write(&prompt_file, &prompt).map_err(|error| error.to_string())?;
             let mut program = command("grok");
             program.env("GROK_HOME", &grok_data).current_dir(&h.run_dir);
-            program.envs([
-                ("GROK_CLAUDE_MCPS_ENABLED", "0"),
-                ("GROK_CURSOR_MCPS_ENABLED", "0"),
-                ("GROK_DISABLE_AUTOUPDATER", "1"),
-                ("GROK_TELEMETRY_ENABLED", "0"),
-            ]);
+            program.envs(GROK_ENV);
             program
                 .arg("--agent")
                 .arg(&profile)
@@ -696,7 +896,11 @@ impl Backend for Grok {
                         }
                         model = frame["model"].as_str().map(str::to_owned);
                         if turn == 1 {
-                            h.write(json!({"role": "start", "backend": "grok", "model": model, "auth": "oauth"}))?;
+                            h.start(
+                                json!({"backend": "grok", "model": model, "auth": "oauth",
+                                    "engine_compaction": "none (one request per process, the harness keeps the history)"}),
+                                &agent::tools(h.cfg),
+                            )?;
                         }
                     }
                     Some("result") => break frame,
@@ -726,7 +930,8 @@ impl Backend for Grok {
                 &Value::Null,
                 json!({"model": model, "message_id": result["uuid"],
                     "request_tokens":result["usage"]["total_tokens"],
-                    "context_window":grok_window(&grok_data, &model)}),
+                    "context_window":grok_window(&grok_data, &model),
+                    "cost_usd": result["total_cost_usd"]}),
             )?;
             let action = &result["structured_output"];
             let answer = action["answer"]
@@ -743,9 +948,10 @@ impl Backend for Grok {
                     return Ok("end_turn".into());
                 }
                 (true, false) => {
-                    let Some((output, error)) = h.bash(action, None)? else {
+                    let Some((mut output, error)) = h.bash(action, None)? else {
                         return Ok("max_tool_calls".into());
                     };
+                    h.append_meter(&mut output)?;
                     history.push(json!({"role": "bash", "command": h.redactor.apply(command),
                         "error": error, "output": output}));
                     save_grok_context(context.as_deref(), &history)?;
@@ -762,13 +968,14 @@ fn save_grok_context(path: Option<&Path>, history: &[Value]) -> Result<(), Strin
         return Ok(());
     };
     let temp = path.with_extension("next");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|error| error.to_string())?;
+    let mut file = os::private(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .open(&temp)
+    .map_err(|error| error.to_string())?;
     serde_json::to_writer(&mut file, history).map_err(|error| error.to_string())?;
     std::fs::rename(temp, path).map_err(|error| error.to_string())
 }

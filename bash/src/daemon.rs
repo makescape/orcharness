@@ -1,16 +1,19 @@
-//! Local RPC transport for using the same Bash runner from a terminal client.
+//! Local RPC for using the same Bash runner from a client (orcli, inser): the
+//! JSON lines of `orcharness-rpc` (one request, response or event per line),
+//! over one of two transports with the same code path. `--data <dir>` serves
+//! clients on the Unix socket `<dir>/orcharness-kerneld.sock`; `--data <dir>
+//! --stdio` serves the one client that started it on its standard streams, as
+//! `orcharness-kerneld --stdio` does: no socket, logs on stderr, and the end of
+//! stdin stops the running turns, then the daemon. Each turn runs in a child
+//! `run` process in the platform's sandbox (`sandbox::Backend::native`).
 
+use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
 use crate::proxy::{self, APPROVAL_TIMEOUT};
 use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::AnswerCard};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(target_os = "linux")]
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,16 +26,51 @@ const LOCK: &str = "termorch-kerneld.lock";
 const MARKER: &str = "orcharness-bash.data";
 const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
 const ENGINE: &str = "claude-bash";
-const ENGINES: [(&str, &str, &str); 3] = [
-    (ENGINE, "Claude Code (Bash)", "claude"),
-    ("codex", "Codex (Bash)", "chatgpt"),
-    ("grok", "Grok (Bash)", "grok"),
+/// Id, name, provider id and provider name of each engine.
+const ENGINES: [(&str, &str, &str, &str); 4] = [
+    (ENGINE, "Claude Code (Bash)", "claude", "Claude"),
+    ("codex", "Codex (Bash)", "chatgpt", "ChatGPT"),
+    ("grok", "Grok (Bash)", "grok", "Grok"),
+    ("opencode", "OpenCode (Bash)", "opencode", "OpenCode"),
 ];
 pub(crate) const HANDOFF_FILE: &str = "ORCHARNESS_BASH_HANDOFF_FILE";
 pub(crate) const WATCH_PARENT: &str = "ORCHARNESS_BASH_WATCH_PARENT";
 
-type Writer = Mutex<UnixStream>;
+type Writer = Mutex<Output>;
 type Answer = Result<Value, String>;
+
+/// Where a client's responses and events go.
+enum Output {
+    Socket(UnixStream),
+    /// The process's real standard output (`os::take_stdout`).
+    Stdio(File),
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Output::Socket(socket) => socket.write(bytes),
+            Output::Stdio(file) => file.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Output::Socket(socket) => socket.flush(),
+            Output::Stdio(file) => file.flush(),
+        }
+    }
+}
+
+impl Output {
+    /// After a failed write: the socket's reader ends too. Standard output
+    /// stays, its client is gone when stdin ends.
+    fn close(&self) {
+        if let Output::Socket(socket) = self {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
 
 struct Session {
     // Chosen again on resume. The session file format stays unchanged.
@@ -79,12 +117,8 @@ impl Session {
             "running": self.state == "running",
         });
         let temp = self.runs.join("session.next");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut file =
+            os::private(OpenOptions::new().write(true).create(true).truncate(true)).open(&temp)?;
         serde_json::to_writer(&mut file, &record)?;
         fs::rename(temp, self.runs.join("session.json"))
     }
@@ -127,11 +161,13 @@ impl Session {
         ))
     }
 
-    fn record_usage(&mut self, id: &str, summary: &Value, seq: &mut u64) {
+    /// `at`: when the turn's usage was known (milliseconds), as every event's `tsMs`.
+    fn record_usage(&mut self, id: &str, summary: &Value, seq: &mut u64, at: u64) {
         let mut events = usage(id, self.turns, &self.engine, summary);
         for event in &mut events {
             *seq += 1;
             event["seq"] = json!(*seq);
+            event["tsMs"] = json!(at);
         }
         self.usage.extend(events);
     }
@@ -163,9 +199,6 @@ struct Daemon {
 }
 
 pub fn entry(args: &[String]) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Err("The Bash daemon requires Linux and Bubblewrap".into());
-    }
     match args {
         [flag, rest @ ..]
             if flag == "--version"
@@ -190,49 +223,54 @@ pub fn entry(args: &[String]) -> Result<(), String> {
             println!("{PROTOCOL_VERSION}");
             Ok(())
         }
-        [flag, path] if flag == "--data" => serve(Path::new(path)),
-        _ => Err("expected --data <dedicated Bash data directory>".into()),
+        [flag, path] if flag == "--data" => serve(Path::new(path), false),
+        [flag, path, stdio] | [stdio, flag, path] if flag == "--data" && stdio == "--stdio" => {
+            serve(Path::new(path), true)
+        }
+        _ => Err("expected --data <dedicated Bash data directory> [--stdio]".into()),
     }
 }
 
-fn serve(folder: &Path) -> Result<(), String> {
+/// `stdio`: serve the client on the standard streams instead of the socket.
+fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     let checked = (|| -> std::io::Result<_> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(folder)?;
+        os::private_dir(DirBuilder::new().recursive(true)).create(folder)?;
         let info = fs::symlink_metadata(folder)?;
-        if !info.is_dir() || info.uid() != user_id() {
+        if !info.is_dir() || !os::owned(&info) {
             return Err(std::io::Error::other(
                 "expected an owned Bash data directory",
             ));
         }
         let folder = folder.canonicalize()?;
-        if crate::sandbox::SYSTEM_DIRS.iter().any(|system| {
-            Path::new(system)
-                .canonicalize()
-                .is_ok_and(|system| folder.starts_with(system))
-        }) {
+        if crate::sandbox::exposed(&folder) {
             return Err(std::io::Error::other(
-                "Bash data cannot be within its system mounts",
+                "Bash data cannot be within what its sandbox reads",
             ));
         }
-        const O_NOFOLLOW: i32 = 0o400000;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .truncate(false)
-            .custom_flags(O_NOFOLLOW)
-            .open(folder.join(LOCK))?;
-        lock_local_data(&lock)?;
+        let lock = os::nofollow(os::private(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        ))
+        .open(folder.join(LOCK))?;
+        os::lock(&lock)?;
         Ok((folder, lock))
     })();
     let (data, _lock) = checked.map_err(|error| format!("Bash data directory: {error}"))?;
     let socket = data.join(SOCKET);
+    let length = socket.as_os_str().len();
+    if !stdio && length > os::SOCKET_PATH_MAX {
+        return Err(format!(
+            "the socket path {} is {length} bytes, over the {} this system allows: choose a \
+             shorter --data folder, or serve one client with --stdio",
+            socket.display(),
+            os::SOCKET_PATH_MAX
+        ));
+    }
     let marked = match fs::symlink_metadata(data.join(MARKER)) {
-        Ok(info) if info.is_file() && info.uid() == user_id() => true,
+        Ok(info) if info.is_file() && os::owned(&info) => true,
         Ok(_) => return Err("Invalid Bash data marker".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.to_string()),
@@ -255,14 +293,25 @@ fn serve(folder: &Path) -> Result<(), String> {
         }
         File::create_new(data.join(MARKER)).map_err(|error| error.to_string())?;
     }
-    fs::set_permissions(&data, fs::Permissions::from_mode(0o700))
-        .map_err(|error| error.to_string())?;
-    if fs::symlink_metadata(&socket).is_ok_and(|info| info.file_type().is_socket()) {
+    os::set_private_dir(&data).map_err(|error| error.to_string())?;
+    if stdio {
+        // Taken before any child starts: none can write into the RPC stream.
+        let output = os::take_stdout().map_err(|error| error.to_string())?;
+        let daemon = Arc::new(Daemon {
+            state: Mutex::new(read_sessions(&data)?),
+            data,
+            settled: Condvar::new(),
+        });
+        let writer = Arc::new(Mutex::new(Output::Stdio(output)));
+        let served = Arc::clone(&daemon).connection(std::io::stdin().lock(), &writer);
+        daemon.stop_turns();
+        return served.map_err(|error| error.to_string());
+    }
+    if fs::symlink_metadata(&socket).is_ok_and(|info| os::is_socket(&info.file_type())) {
         fs::remove_file(&socket).map_err(|error| error.to_string())?;
     }
     let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
-        .map_err(|error| error.to_string())?;
+    os::set_private_file(&socket).map_err(|error| error.to_string())?;
     let state = read_sessions(&data)?;
     let outcome = listen(
         listener,
@@ -357,7 +406,13 @@ fn read_sessions(data: &Path) -> Result<State, String> {
     for (id, finished) in recovered {
         let session = state.sessions.get_mut(&id).expect("recovered Bash session");
         session.resumable |= finished.started;
-        session.record_usage(&id, &finished.summary, &mut state.sequence);
+        // Recovered at start-up: the turn ended when its journal was last written.
+        let ended = fs::metadata(session.runs.join(format!("{}.jsonl", session.turns)))
+            .and_then(|info| info.modified())
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or_else(now_millis, |time| time.as_millis() as u64);
+        session.record_usage(&id, &finished.summary, &mut state.sequence, ended);
         read_progress(
             &session.runs.join(format!("{}.jsonl", session.turns)),
             &mut 0,
@@ -374,55 +429,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
     Ok(state)
 }
 
-fn user_id() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid takes no arguments and returns the effective user ID.
-    unsafe { geteuid() }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn watch_parent(command: &mut Command) {
-    const PR_SET_PDEATHSIG: i32 = 1;
-    const SIGKILL: usize = 9;
-    let parent = std::process::id();
-    unsafe extern "C" {
-        fn prctl(option: i32, value: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
-        fn getppid() -> i32;
-    }
-    // SAFETY: this pre-exec hook makes only Linux process-control calls. The
-    // parent is captured before spawn so an exit before the hook also aborts.
-    unsafe {
-        command.pre_exec(move || {
-            if prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if getppid() as u32 != parent {
-                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn watch_parent(_: &mut Command) {}
-
-fn lock_local_data(file: &File) -> std::io::Result<()> {
-    // Match the Kernel's flock on this path. File::try_lock requires Rust 1.89.
-    unsafe extern "C" {
-        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    const LOCK_EX: std::ffi::c_int = 2;
-    const LOCK_NB: std::ffi::c_int = 4;
-    // The open file stays owned by serve for the daemon's lifetime.
-    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
+pub(crate) use crate::os::watch_parent;
 
 fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
     listener
@@ -433,7 +440,12 @@ fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
             Ok((socket, _)) => {
                 let daemon = Arc::clone(&daemon);
                 thread::spawn(move || {
-                    let _ = daemon.connection(socket);
+                    let _ = (|| {
+                        let socket = os::accepted(socket)?;
+                        let writer = Arc::new(Mutex::new(Output::Socket(socket.try_clone()?)));
+                        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+                        daemon.connection(BufReader::new(socket), &writer)
+                    })();
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -452,10 +464,14 @@ fn send(writer: &Writer, line: &[u8]) -> std::io::Result<()> {
 }
 
 impl Daemon {
-    fn connection(self: Arc<Self>, socket: UnixStream) -> std::io::Result<()> {
-        let writer = Arc::new(Mutex::new(socket.try_clone()?));
-        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
-        for line in BufReader::new(socket).lines() {
+    /// One client: requests from `input`, answers and events to `writer`,
+    /// until its input ends or it shuts the daemon down.
+    fn connection(
+        self: Arc<Self>,
+        input: impl BufRead,
+        writer: &Arc<Writer>,
+    ) -> std::io::Result<()> {
+        for line in input.lines() {
             let Ok(request) = serde_json::from_str::<Request>(&line?) else {
                 continue;
             };
@@ -463,25 +479,42 @@ impl Daemon {
                 request.method.as_str(),
                 "server_shutdown" | "server_shutdown_for_update"
             );
-            let outcome = self.request(&request.method, &request.params, &writer);
+            let outcome = self.request(&request.method, &request.params, writer);
             if shutdown && outcome.is_ok() {
                 let mut state = self.state.lock().unwrap();
                 // Reserve shutdown before a second client can start a turn.
                 if state.sessions.values().any(|task| task.state == "running") {
                     let response =
                         Response::of(request.id, Err("Bash still has a running turn".into()));
-                    send(&writer, &serde_json::to_vec(&response)?)?;
+                    send(writer, &serde_json::to_vec(&response)?)?;
                     continue;
                 }
                 let response = Response::of(request.id, outcome);
-                send(&writer, &serde_json::to_vec(&response)?)?;
+                send(writer, &serde_json::to_vec(&response)?)?;
                 state.shutdown = true;
                 return Ok(());
             }
             let response = Response::of(request.id, outcome);
-            send(&writer, &serde_json::to_vec(&response)?)?;
+            send(writer, &serde_json::to_vec(&response)?)?;
         }
         Ok(())
+    }
+
+    /// The client is gone (`--stdio`): no new turn, and each running one is
+    /// stopped as `harness_stop` does, its end awaited.
+    fn stop_turns(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.shutdown = true;
+        for session in state.sessions.values() {
+            if session.state == "running" {
+                let _ = File::create(session.stop_file());
+            }
+        }
+        let _ = self
+            .settled
+            .wait_timeout_while(state, Duration::from_secs(40), |state| {
+                state.sessions.values().any(|task| task.state == "running")
+            });
     }
 
     fn request(self: &Arc<Self>, method: &str, params: &Value, writer: &Arc<Writer>) -> Answer {
@@ -496,14 +529,14 @@ impl Daemon {
             "server_version" => Ok(json!(VERSION)),
             "server_shutdown" | "server_shutdown_for_update" => Ok(Value::Null),
             "harness_status" => {
-                let ready = crate::native::command("bwrap")
-                    .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
-                    .status()
-                    .is_ok_and(|status| status.success());
-                let mut status = json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": "bwrap",
+                let sandbox = crate::sandbox::Backend::native();
+                let reason = crate::sandbox::probe(&sandbox).err();
+                let ready = reason.is_none();
+                let mut status = json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": sandbox.name(),
+                    "dataDir": self.data,
                     "workersProtocol": 0, "engineSwitchProtocol": 1,
                     "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
-                    "sandboxReason": (!ready).then_some("Bubblewrap or user namespaces unavailable")});
+                    "sandboxReason": reason});
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -512,10 +545,13 @@ impl Daemon {
             "harness_engines" => Ok(json!(
                 ENGINES
                     .iter()
-                    .map(|(id, name, provider)| json!({
-                        "id": id, "name": name, "provider": provider,
+                    // `native`: the model acts through Bash's own tool and sandbox, never
+                    // the Kernel's isolation (the contract's only other value).
+                    .map(|(id, name, provider, provider_name)| json!({
+                        "id": id, "name": name, "provider": provider, "providerName": provider_name,
                         "enabled": crate::native::engine_program(id).is_ok(),
-                        "accounts": true, "logo": if *id == ENGINE {"claude"} else {id}
+                        "accounts": true, "logo": if *id == ENGINE {"claude"} else {id},
+                        "isolation": "native",
                     }))
                     .collect::<Vec<_>>()
             )),
@@ -638,11 +674,9 @@ impl Daemon {
                 fs::canonicalize(params["repo"].as_str().ok_or("Expected a project folder")?)
                     .map_err(|error| error.to_string())?;
             validate_project(&origin, &self.data)?;
-            let claude_id = fs::read_to_string("/proc/sys/kernel/random/uuid")
-                .map_err(|error| error.to_string())?;
+            let claude_id = os::uuid().map_err(|error| error.to_string())?;
             let runs = self.data.join(claude_id.trim());
-            DirBuilder::new()
-                .mode(0o700)
+            os::private_dir(&mut DirBuilder::new())
                 .create(&runs)
                 .map_err(|error| error.to_string())?;
             let (folder, base) = if params["placement"] == "worktree" {
@@ -693,8 +727,7 @@ impl Daemon {
             if !account(&engine)?["connected"].as_bool().unwrap_or(false) {
                 return Err(format!("Sign in to {engine} before switching Bash engines"));
             }
-            let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")
-                .map_err(|error| error.to_string())?;
+            let uuid = os::uuid().map_err(|error| error.to_string())?;
             (Some(handoff), uuid.trim().to_owned())
         } else {
             (session.active_handoff.clone(), session.native_id.clone())
@@ -844,7 +877,11 @@ impl Daemon {
         let stop = self.state.lock().unwrap().sessions[task].stop_file();
         while !done.load(Ordering::Acquire) && !stop.exists() {
             match listener.accept() {
-                Ok((stream, _)) => self.network_card(task, turn, stream),
+                Ok((stream, _)) => {
+                    if let Ok(stream) = os::accepted(stream) {
+                        self.network_card(task, turn, stream);
+                    }
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(40));
                 }
@@ -937,7 +974,7 @@ impl Daemon {
         let (entry, mut error) = match result {
             Ok(finished) => {
                 session.resumable |= finished.started;
-                session.record_usage(id, &finished.summary, &mut sequence);
+                session.record_usage(id, &finished.summary, &mut sequence, now_millis());
                 (finished.entry(turn), finished.error)
             }
             Err(error) => (None, Some(error)),
@@ -1025,18 +1062,30 @@ fn engine_name(name: Option<&str>) -> Result<&'static str, String> {
         None | Some("claude" | "claude-bash") => Ok(ENGINE),
         Some("codex" | "chatgpt") => Ok("codex"),
         Some("grok") => Ok("grok"),
-        _ => Err("Bash supports Claude, Codex and Grok".into()),
+        Some("opencode") => Ok("opencode"),
+        _ => Err("Bash supports Claude, Codex, Grok and OpenCode".into()),
     }
 }
 
+/// `runtime`: whether the engine's CLI is there (`ready`, `missing`). Bash checks no
+/// version but OpenCode's (`outdated` below its minimum).
 pub fn account(engine: &str) -> Answer {
+    let provider = ENGINES
+        .iter()
+        .find(|entry| entry.0 == engine)
+        .map_or(engine, |entry| entry.2);
+    let runtime = |state: &str| json!({"state": state, "expected": ""});
     let program = match crate::native::engine_program(engine) {
         Ok(program) => program,
-        Err(error) => return Ok(json!({"connected": false, "error": error.to_string()})),
+        Err(error) => {
+            return Ok(json!({"provider": provider, "connected": false,
+                "error": error.to_string(), "runtime": runtime("missing")}));
+        }
     };
     let connected = match engine {
         "codex" => crate::native::codex_account(),
         "grok" => crate::native::grok_account(),
+        "opencode" => crate::opencode::account(),
         _ => crate::native::command(program.to_str().ok_or("Invalid Claude executable path")?)
             .args(["auth", "status", "--json"])
             .output()
@@ -1047,9 +1096,17 @@ pub fn account(engine: &str) -> Answer {
                     .map_err(|_| "Claude Code did not report login status".into())
             }),
     };
+    let state = match &connected {
+        Err(error) if error.starts_with("OpenCode ") && error.contains(" or newer is required") => {
+            "outdated"
+        }
+        _ => "ready",
+    };
     Ok(match connected {
-        Ok(connected) => json!({"connected": connected, "borrowed": connected}),
-        Err(error) => json!({"connected": false, "error": error}),
+        Ok(connected) => json!({"provider": provider, "connected": connected,
+            "borrowed": connected, "runtime": runtime(state)}),
+        Err(error) => json!({"provider": provider, "connected": false, "error": error,
+            "runtime": runtime(state)}),
     })
 }
 
@@ -1057,6 +1114,7 @@ fn models(engine: &str) -> Answer {
     let models = match engine {
         "codex" => crate::native::codex_models()?,
         "grok" => crate::native::grok_models()?,
+        "opencode" => crate::opencode::models()?,
         _ => [
             ("opus", "Claude Opus"),
             ("sonnet", "Claude Sonnet"),
@@ -1135,7 +1193,7 @@ fn emit(state: &State, event: Value) {
     let frame = serde_json::to_vec(&Event { event }).expect("JSON value");
     for writer in state.subscribers.iter().filter_map(Weak::upgrade) {
         if send(&writer, &frame).is_err() {
-            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+            writer.lock().unwrap().close();
         }
     }
 }
@@ -1151,8 +1209,18 @@ fn turn_stop_file(runs: &Path, turn: usize) -> PathBuf {
     runs.join(format!("{turn}.stop"))
 }
 
+/// Linux reaches it in the session folder whatever its length
+/// (`os::at_socket_path`). Elsewhere `sockaddr_un` holds 104 bytes: it is in
+/// the per-user temporary folder, named after the session.
 fn approval_socket(runs: &Path, turn: usize) -> PathBuf {
-    runs.join(format!("{turn}.approval.sock"))
+    if cfg!(target_os = "linux") {
+        return runs.join(format!("{turn}.approval.sock"));
+    }
+    let session: String = runs
+        .file_name()
+        .map(|name| name.to_string_lossy().chars().take(13).collect())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("obash-{session}-{turn}.sock"))
 }
 
 fn task_id(params: &Value) -> Result<&str, String> {
@@ -1201,6 +1269,10 @@ fn usage(id: &str, turn: usize, engine: &str, summary: &Value) -> Vec<Value> {
         let window = &request["contextWindow"];
         let (kind, payload) = match engine {
             "grok" => ("engine.grok.usage", json!({"usage":request})),
+            "opencode" => (
+                "engine.opencode.context",
+                json!({"measured":true, "used":tokens, "size":window}),
+            ),
             "codex" => (
                 "engine.codex.usage",
                 json!({"tokenUsage":{
@@ -1270,12 +1342,14 @@ struct TurnEngine<'a> {
     handoff: Option<&'a str>,
 }
 
-#[test]
-fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
-    let runs =
-        std::env::temp_dir().join(format!("orcharness-code-mode-turn-{}", std::process::id()));
-    DirBuilder::new().mode(0o700).create(&runs).unwrap();
-    let _cleanup = crate::agent::RunDir(runs.clone());
+/// A session in a private temporary folder, removed with the guard.
+#[cfg(test)]
+fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
+    let runs = std::env::temp_dir().join(format!("orcharness-{tag}-{}", std::process::id()));
+    os::private_dir(&mut DirBuilder::new())
+        .create(&runs)
+        .unwrap();
+    let cleanup = crate::agent::RunDir(runs.clone());
     let folder = runs.join("project");
     fs::create_dir(&folder).unwrap();
     let session = Session {
@@ -1298,7 +1372,26 @@ fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
         resumable: false,
         state: "idle",
     };
-    for (name, _, _) in ENGINES {
+    (session, cleanup)
+}
+
+/// The runner's argv for one turn of `session` on `engine`, without starting it; the
+/// turn keeps its task file while it lives.
+#[cfg(test)]
+fn runner_args(session: &Session, engine: TurnEngine<'_>) -> (Turn, Vec<String>) {
+    let turn = Turn::prepare(session, 1, "fixture", "plan", engine).unwrap();
+    let args = turn
+        .command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap().to_owned())
+        .collect();
+    (turn, args)
+}
+
+#[test]
+fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
+    let (session, _cleanup) = fixture_session("code-mode-turn");
+    for (name, _, _, _) in ENGINES {
         for enabled in [false, true] {
             let engine = TurnEngine {
                 code_mode: enabled,
@@ -1310,18 +1403,66 @@ fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
                 handoff: None,
             };
             // Only inspect the command. No engine process, credentials or sockets.
-            let turn = Turn::prepare(&session, 1, "fixture", "plan", engine).unwrap();
-            let args = turn
-                .command
-                .get_args()
-                .map(|arg| arg.to_str().unwrap().to_owned())
-                .collect::<Vec<_>>();
+            let (_turn, args) = runner_args(&session, engine);
             let cfg = crate::parse(&args).unwrap().0;
             assert_eq!(cfg.code_mode, enabled);
-            assert!(cfg.read_only && cfg.sandbox == crate::sandbox::Backend::Bwrap);
-            assert!(cfg.stop_file.is_some() && !cfg.view_media);
+            assert!(cfg.read_only && cfg.sandbox == crate::sandbox::Backend::native());
+            assert!(cfg.stop_file.is_some());
+            // view_media wherever the engine's transport carries an image.
+            assert_eq!(cfg.view_media, matches!(name, ENGINE | "codex"), "{name}");
         }
     }
+}
+
+/// The flags of the bench's `launch_args` (bench/orcharness_bash_agent.py) besides its
+/// per-trial paths, model and container; bench/test_bench.py pins the same list.
+#[cfg(test)]
+const BENCH_FLAGS: [&str; 4] = ["--backend", "claude", "--max-tool-calls", "300"];
+
+#[test]
+fn the_daemon_runs_the_benchs_profile() {
+    let (session, _cleanup) = fixture_session("bench-profile");
+    let engine = TurnEngine {
+        code_mode: false,
+        name: ENGINE,
+        native_id: &session.native_id,
+        resume: false,
+        model: None,
+        effort: None,
+        handoff: None,
+    };
+    let (_turn, args) = runner_args(&session, engine);
+    let daemon = crate::parse(&args).unwrap().0;
+    let task = session.runs.join("bench-task.txt");
+    fs::write(&task, "fixture").unwrap();
+    let mut bench = vec!["run".to_owned()];
+    bench.extend(BENCH_FLAGS.map(String::from));
+    for arg in [
+        "--task-file",
+        task.to_str().unwrap(),
+        "--journal",
+        session.runs.join("bench.jsonl").to_str().unwrap(),
+        "--model",
+        "claude-opus-5-5",
+        "--sandbox",
+        "docker:task-container",
+        "--workdir",
+        "/app",
+    ] {
+        bench.push(arg.to_owned());
+    }
+    let bench = crate::parse(&bench).unwrap().0;
+    assert_eq!(
+        crate::agent::profile(&daemon),
+        crate::agent::profile(&bench)
+    );
+    // The comparison profile: no request cap, the meter on, view_media offered.
+    let flags = &crate::agent::profile(&daemon)["flags"];
+    assert_eq!(flags["max_turns"], Value::Null);
+    assert_eq!(
+        (&flags["meter"], &flags["view_media"]),
+        (&json!(true), &json!(true))
+    );
 }
 
 impl Drop for Turn {
@@ -1349,10 +1490,7 @@ impl Turn {
         let stop_file = turn_stop_file(&session.runs, turn);
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         let mut command = Command::new(program);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut file = os::private(OpenOptions::new().write(true).create_new(true))
             .open(&prompt_file)
             .map_err(|error| error.to_string())?;
         if let Err(error) = file.write_all(prompt.as_bytes()) {
@@ -1377,7 +1515,9 @@ impl Turn {
             .arg(&journal)
             .arg("--stop-file")
             .arg(&stop_file)
-            .args(["--sandbox", "bwrap", "--no-view-media"]);
+            // The bench's profile (P0-3): view_media where the engine carries images,
+            // no request cap, the meter on; only the sandbox and the mode differ.
+            .args(["--sandbox", crate::sandbox::Backend::native().name()]);
         if engine.code_mode {
             command.arg("--code-mode");
         }
@@ -1421,6 +1561,10 @@ impl Turn {
             .env_remove(crate::claude::TOKEN_VAR)
             .env(WATCH_PARENT, "1")
             .stdin(Stdio::null());
+        // The runner and the engine it starts stay out of the daemon's group
+        // and session: a signal sent there (an engine, a terminal) leaves the
+        // daemon and its client alone. Stop goes through the stop file.
+        os::new_session(&mut command);
         watch_parent(&mut command);
         let mut run = Self {
             command,
@@ -1433,10 +1577,7 @@ impl Turn {
         run.command.env_remove(HANDOFF_FILE);
         if let Some(handoff) = engine.handoff {
             let path = session.runs.join(format!("{turn}.handoff"));
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
+            let mut file = os::private(OpenOptions::new().write(true).create_new(true))
                 .open(&path)
                 .map_err(|error| error.to_string())?;
             run.handoff_file = Some(path.clone());
@@ -1456,11 +1597,15 @@ impl Turn {
             error: (!output.status.success()).then(|| {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if let Some(reason) = stderr.lines().filter_map(|line| line.strip_prefix("error: "))
-                    .find(|line| line.starts_with("Codex ") || line.starts_with("Grok ")) {
+                    .find(|line| ["Codex ", "Grok ", "OpenCode "].iter().any(|name| line.starts_with(name))) {
                     return reason.chars().take(400).collect();
                 }
                 if stderr.lines().any(|line| line.starts_with("error: sandbox ")) {
-                    "Bash could not start Bubblewrap. Check that Bubblewrap and user namespaces are available."
+                    if cfg!(target_os = "macos") {
+                        "Bash could not start its macOS sandbox (sandbox-exec)."
+                    } else {
+                        "Bash could not start Bubblewrap. Check that Bubblewrap and user namespaces are available."
+                    }
                 } else {
                     "Bash could not finish the turn. Check the engine connection with orcli doctor."
                 }.into()

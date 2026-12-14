@@ -1,14 +1,19 @@
-//! Where bash runs. `Bwrap`: one bubblewrap session per run (new user, mount,
+//! Where bash runs. `Bwrap` (Linux): one bubblewrap session per run (new user, mount,
 //! pid, net, ipc and uts namespaces), system directories read-only, empty
 //! tmpfs for `/`, `/tmp` and `$HOME`, the workdir the only host path writable.
+//! `Seatbelt` (macOS): one `sandbox-exec` session per run under a profile written
+//! for it (`seatbelt.rs`, which states what differs from bwrap). `Backend::native`
+//! is the platform's own: a new platform adds its backend here and in `probe`.
 //! Inside, this binary runs as `sandbox-init`: it reads one JSON command per
 //! line on stdin, runs it with `bash::run` and answers one JSON line, so
-//! background processes outlive a call as without sandbox. The sandbox has
+//! background processes outlive a call as without sandbox. The bwrap sandbox has
 //! no network; init relays its 127.0.0.1 port to the proxy's Unix socket,
-//! bound in at `/run/lh/proxy.sock`. `None`: bash runs on the host, with the
-//! same relay and tokens (for a harness already inside a task container), but
-//! no isolation: bash can read the environment of any process of this user.
-//! Host Unix sockets are covered with `/dev/null`, so bash cannot reach a host
+//! bound in at `/run/lh/proxy.sock`. Under Seatbelt the runner holds that relay
+//! on the host loopback, the one destination the profile allows. `None`: bash
+//! runs on the host, with the same relay and tokens (for a harness already inside
+//! a task container), but no isolation: bash can read the environment of any
+//! process of this user.
+//! Host Unix sockets are covered with `/dev/null` under bwrap, so bash cannot reach a host
 //! service by its path: every socket under the mounts (workdir included) when
 //! the sandbox is created, then those bound later in the host network
 //! namespace under the workdir or skills dir (`/proc/self/net/unix`, absolute
@@ -16,7 +21,7 @@
 //! the session, which covers it; its background processes are lost. A socket
 //! the sandbox binds lives in its own namespace and stays usable. A host
 //! socket bound later in another namespace (a container), or under a system
-//! directory, is not covered.
+//! directory, is not covered. Seatbelt refuses every Unix socket connection.
 //! `Docker("[user@]container")`: each command runs in a running container
 //! through `docker exec`, as `user` when given, with `timeout` inside
 //! (stopping the `docker` client does not stop the process in the container).
@@ -25,12 +30,10 @@
 //! on stdin to a private, temporary directory in the same container.
 
 use crate::context::{self, Files};
-use crate::{bash, proxy};
+use crate::{bash, os, proxy};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -39,8 +42,67 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Backend {
     Bwrap,
+    Seatbelt,
     None,
     Docker(String),
+}
+
+impl Backend {
+    /// The platform's isolated sandbox: Bubblewrap on Linux, Seatbelt on macOS.
+    pub fn native() -> Self {
+        if cfg!(target_os = "macos") {
+            Backend::Seatbelt
+        } else {
+            Backend::Bwrap
+        }
+    }
+
+    /// A sandbox of this machine that confines the files, network and processes.
+    pub fn isolated(&self) -> bool {
+        matches!(self, Backend::Bwrap | Backend::Seatbelt)
+    }
+
+    /// The `--sandbox` value.
+    pub fn name(&self) -> &str {
+        match self {
+            Backend::Bwrap => "bwrap",
+            Backend::Seatbelt => "seatbelt",
+            Backend::None => "none",
+            Backend::Docker(spec) => spec,
+        }
+    }
+}
+
+/// Whether `backend` can start here: `Err` gives the reason, for `harness_status`.
+pub fn probe(backend: &Backend) -> Result<(), String> {
+    match backend {
+        Backend::Bwrap => crate::native::command("bwrap")
+            .args(["--unshare-all", "--ro-bind", "/", "/", "/usr/bin/true"])
+            .status()
+            .is_ok_and(|status| status.success())
+            .then_some(())
+            .ok_or_else(|| "Bubblewrap or user namespaces unavailable".into()),
+        #[cfg(target_os = "macos")]
+        Backend::Seatbelt => crate::seatbelt::probe(),
+        #[cfg(not(target_os = "macos"))]
+        Backend::Seatbelt => Err("Seatbelt is the macOS sandbox".into()),
+        Backend::None | Backend::Docker(_) => Ok(()),
+    }
+}
+
+/// Whether bash, in the platform's sandbox, could read `path` (data the daemon
+/// keeps from it): under the system mounts with bwrap, outside the denied
+/// roots with Seatbelt.
+pub fn exposed(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if Backend::native() == Backend::Seatbelt {
+        return crate::seatbelt::readable(path);
+    }
+    SYSTEM_DIRS.iter().any(|system| {
+        Path::new(system)
+            .canonicalize()
+            .is_ok_and(|system| path.starts_with(system))
+    })
 }
 
 /// Set on each `docker exec`: whoever stops the run (bench/orcharness_bash_agent.py)
@@ -68,24 +130,43 @@ const DOCKER_ENV: &[&str] = &["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"];
 /// removed, the exit code kept. Still running: the log so far is printed and
 /// the job stays in the background, its log ending with its exit code. The
 /// last line is always `\x1flh-bg <group> <log>`, log `-` when it is over.
+/// Bash 3.2 (macOS) and no GNU tool: no `timeout`, `wait -n` nor `mktemp`
+/// suffix; the timers are `sleep` subshells that signal the waiting shell.
 const BACKGROUND: &str = r#"d=${TMPDIR:-/tmp}/lh-bg-$(id -u)
-mkdir -p "$d" && log=$(mktemp "$d/XXXXXX.log") || exit 125
+mkdir -p "$d" || exit 125
+log=
+for _ in 1 2 3 4 5; do
+  log=$d/$$-$RANDOM$RANDOM.log
+  (umask 077; set -C; : >"$log") 2>/dev/null && break
+  log=
+done
+[ -n "$log" ] || exit 125
 (
-  (ulimit -f "$4"; trap '' XFSZ; exec timeout --foreground -s KILL "$3" bash -c "$1")
+  (ulimit -f "$4"; trap '' XFSZ
+   bash -c "$1" &
+   c=$!
+   (trap 'kill $t 2>/dev/null; exit' TERM; sleep "$3" & t=$!; wait $t && kill -KILL "$c") </dev/null >/dev/null 2>&1 &
+   w=$!
+   wait "$c"; s=$?; kill "$w" 2>/dev/null; exit "$s")
   s=$?
-  [ "$(wc -c <"$log")" -ge $(($4 * 1024)) ] && echo "[log cut at $(($4 * 1024)) bytes]"
+  [ $(($(wc -c <"$log"))) -ge $(($4 * 1024)) ] && echo "[log cut at $(($4 * 1024)) bytes]"
   kill -0 $$ 2>/dev/null && exit "$s"
-  if [ "$s" = 124 ] && [ "$SECONDS" -ge "$3" ]; then echo "[killed after ${3}s: --max-timeout reached]"; kill -KILL 0; fi
+  if [ "$s" = 137 ] && [ "$SECONDS" -ge "$3" ]; then echo "[killed after ${3}s: --max-timeout reached]"; kill -KILL 0; fi
   echo "[exit code: $s]"
 ) </dev/null >"$log" 2>&1 &
 job=$!
-sleep "$2" &
+late=
+trap 'late=1' USR1
+(trap 'kill $t 2>/dev/null; exit' TERM; sleep "$2" & t=$!; wait $t && kill -USR1 $$) </dev/null >/dev/null 2>&1 &
 timer=$!
-wait -n
+wait "$job" 2>/dev/null; s=$?; cut=$late
 kill "$timer" 2>/dev/null
-group=$(cut -d' ' -f5 /proc/$$/stat)
+group=$( (cut -d' ' -f5 /proc/$$/stat || ps -o pgid= -p $$) 2>/dev/null)
+group=${group// /}
+[ -n "$group" ] || group=0
 if kill -0 "$job" 2>/dev/null; then cat "$log"; printf '\n\037lh-bg %s %s\n' "$group" "$log"; exit 0; fi
-wait "$job"; s=$?
+# A wait the timer cut short did not collect the status; one that ended first did.
+if [ -n "$cut" ] && [ "$s" -gt 128 ]; then wait "$job" 2>/dev/null; r=$?; [ "$r" = 127 ] || s=$r; fi
 cat "$log"; rm -f "$log"
 printf '\n\037lh-bg %s -\n' "$group"
 exit "$s""#;
@@ -108,12 +189,8 @@ pub const SYSTEM_DIRS: &[&str] = &[
 
 /// A local user manager can enforce aggregate limits without giving Bash its socket.
 pub fn scoped_resources() -> bool {
-    let uid = unsafe { geteuid() };
-    still_socket(Path::new(&format!("/run/user/{uid}/bus")))
-}
-
-unsafe extern "C" {
-    fn geteuid() -> u32;
+    cfg!(target_os = "linux")
+        && still_socket(Path::new(&format!("/run/user/{}/bus", os::user_id())))
 }
 
 pub struct Sandbox {
@@ -139,6 +216,13 @@ pub struct Sandbox {
     /// Process groups of the commands run, and logs of those backgrounded.
     jobs: Vec<u32>,
     logs: Vec<String>,
+    /// Seatbelt: the proxy relay's port on the host loopback, the run's
+    /// private folder (its `tmp` and `home`), and the process group init
+    /// reported for the last command (the marker's comes from the sandbox).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    relay: Option<u16>,
+    private: Option<PathBuf>,
+    last_group: Option<u32>,
 }
 
 struct DockerOutputs {
@@ -279,6 +363,8 @@ struct Session {
     child: Arc<Mutex<Child>>,
     /// Host sockets covered in this session.
     masked: Vec<PathBuf>,
+    /// The commands' process groups die with the session only if killed (Seatbelt).
+    groups: bool,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -291,7 +377,7 @@ fn start_relay(socket: PathBuf) -> std::io::Result<u16> {
         for tcp in listener.incoming().flatten() {
             let socket = socket.clone();
             std::thread::spawn(move || {
-                if let Ok(unix) = UnixStream::connect(&socket) {
+                if let Ok(unix) = os::Stream::connect(&socket) {
                     proxy::splice(unix, tcp);
                 }
             });
@@ -320,7 +406,7 @@ fn find_sockets(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         match entry.file_type() {
             Ok(t) if t.is_dir() => find_sockets(&entry.path(), out),
-            Ok(t) if t.is_socket() => out.push(entry.path()),
+            Ok(t) if os::is_socket(&t) => out.push(entry.path()),
             _ => {}
         }
     }
@@ -369,7 +455,7 @@ fn host_bound_sockets() -> Vec<PathBuf> {
 
 fn still_socket(path: &Path) -> bool {
     path.symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_socket())
+        .is_ok_and(|m| os::is_socket(&m.file_type()))
 }
 
 fn output_json(out: &bash::Output) -> Value {
@@ -384,12 +470,18 @@ fn output_json(out: &bash::Output) -> Value {
     })
 }
 
-/// `orcharness-bash sandbox-init <proxy socket> <workdir> <credential> [secret names...]`.
+/// `orcharness-bash sandbox-init <proxy> <workdir> <credential> [secret names...]`:
+/// `<proxy>` is the proxy's Unix socket, relayed from the sandbox's own
+/// loopback (bwrap), or `127.0.0.1:<port>`, the relay the runner already holds
+/// on the host (Seatbelt). Each answer carries the command's process group.
 pub fn init(args: &[String]) -> Result<(), String> {
-    let [socket, workdir, credential, names @ ..] = args else {
-        return Err("usage: sandbox-init <socket> <workdir> <credential> [names...]".into());
+    let [proxy, workdir, credential, names @ ..] = args else {
+        return Err("usage: sandbox-init <proxy> <workdir> <credential> [names...]".into());
     };
-    let port = start_relay(PathBuf::from(socket)).map_err(|e| format!("relay: {e}"))?;
+    let port = match proxy.strip_prefix("127.0.0.1:") {
+        Some(port) => port.parse().map_err(|_| "relay: bad port".to_string())?,
+        None => start_relay(PathBuf::from(proxy)).map_err(|e| format!("relay: {e}"))?,
+    };
     let env = extra_env(port, credential, names);
     // The session is killed with its pid namespace at the end of the run;
     // this also kills the groups when init exits on its own.
@@ -401,7 +493,11 @@ pub fn init(args: &[String]) -> Result<(), String> {
         let command = req["command"].as_str().unwrap_or_default();
         let timeout = Duration::from_millis(req["timeout_ms"].as_u64().unwrap_or(0));
         let reply = match bash::run(command, Path::new(workdir), timeout, &env, &mut groups) {
-            Ok(out) => output_json(&out),
+            Ok(out) => {
+                let mut reply = output_json(&out);
+                reply["group"] = json!(groups.last());
+                reply
+            }
             Err(e) => json!({"error": e.to_string()}),
         };
         writeln!(stdout, "{reply}")
@@ -420,9 +516,21 @@ impl Sandbox {
         credential: &str,
         names: Vec<String>,
     ) -> std::io::Result<Self> {
+        let mut relay = None;
+        let mut private = None;
         let env = match backend {
             Backend::None => extra_env(start_relay(socket.to_path_buf())?, credential, &names),
             Backend::Bwrap => Vec::new(),
+            Backend::Seatbelt => {
+                relay = Some(start_relay(socket.to_path_buf())?);
+                // The run's private directory, removed with it: `tmp` and `home`.
+                let dir = socket.parent().unwrap_or(Path::new(".")).to_path_buf();
+                for name in ["tmp", "home"] {
+                    os::private_dir(&mut std::fs::DirBuilder::new()).create(dir.join(name))?;
+                }
+                private = Some(dir);
+                Vec::new()
+            }
             Backend::Docker(_) => DOCKER_ENV
                 .iter()
                 .filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?)))
@@ -463,6 +571,9 @@ impl Sandbox {
             context_file: None,
             jobs: Vec::new(),
             logs: Vec::new(),
+            relay,
+            private,
+            last_group: None,
         })
     }
 
@@ -486,7 +597,13 @@ impl Sandbox {
         };
         let marker = out.text.split_off(at);
         let (group, log) = marker[8..].trim_end().split_once(' ').unwrap_or(("0", "-"));
-        let group = group.parse().ok().filter(|&g: &u32| g > 1);
+        let group = if self.backend == Backend::Seatbelt {
+            // Groups the host kills: only those init reported, never the sandbox's text.
+            self.last_group.take()
+        } else {
+            group.parse().ok()
+        }
+        .filter(|&g: &u32| g > 1);
         self.jobs.extend(group);
         let log = (log != "-").then(|| log.to_string());
         self.logs.extend(log.clone());
@@ -496,6 +613,11 @@ impl Sandbox {
     /// Kill the process groups left running (the Stop, end of task);
     /// `remove_logs` also deletes the background logs.
     pub fn end_background(&mut self, remove_logs: bool) {
+        if self.backend == Backend::Seatbelt {
+            // From the host: a new session could not signal a former one's processes.
+            self.forget_jobs(remove_logs);
+            return;
+        }
         let mut script: String = self.jobs.drain(..).map(|g| format!(" -{g}")).collect();
         if !script.is_empty() {
             script = format!("kill -KILL --{script} 2>/dev/null;");
@@ -507,6 +629,28 @@ impl Sandbox {
         }
         if !script.is_empty() {
             let _ = self.exec(&format!("{script} true"), Duration::from_secs(10));
+        }
+    }
+
+    /// Seatbelt: kill the recorded groups from the host and, with `remove_logs`,
+    /// delete the logs that lie in the run's private `tmp`.
+    fn forget_jobs(&mut self, remove_logs: bool) {
+        for group in self.jobs.drain(..) {
+            os::kill_group(group);
+        }
+        let tmp = self
+            .private
+            .as_ref()
+            .and_then(|dir| dir.join("tmp").canonicalize().ok());
+        for log in self.logs.drain(..) {
+            let log = Path::new(&log);
+            let inside = log
+                .parent()
+                .and_then(|dir| dir.canonicalize().ok())
+                .is_some_and(|dir| tmp.as_ref().is_some_and(|tmp| dir.starts_with(tmp)));
+            if remove_logs && inside && log.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(log);
+            }
         }
     }
 
@@ -528,6 +672,9 @@ impl Sandbox {
     }
 
     fn spawn(&self) -> std::io::Result<Session> {
+        if self.backend == Backend::Seatbelt {
+            return self.spawn_seatbelt();
+        }
         let exe = std::env::current_exe()?;
         let inner_exe = format!("{INNER_DIR}/orcharness-bash");
         let inner_socket = format!("{INNER_DIR}/proxy.sock");
@@ -635,20 +782,52 @@ impl Sandbox {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if scoped {
-            cmd.env(
-                "XDG_RUNTIME_DIR",
-                format!("/run/user/{}", unsafe { geteuid() }),
-            );
+            cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{}", os::user_id()));
         }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Ok(Session {
-            child: Arc::new(Mutex::new(child)),
-            masked,
-            stdin,
-            stdout,
+        Session::start(cmd, masked, false)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn spawn_seatbelt(&self) -> std::io::Result<Session> {
+        Err(std::io::Error::other("Seatbelt is the macOS sandbox"))
+    }
+
+    /// `sandbox-exec` running init under the profile of `seatbelt.rs`.
+    #[cfg(target_os = "macos")]
+    fn spawn_seatbelt(&self) -> std::io::Result<Session> {
+        let exe = std::env::current_exe()?;
+        let private = self.private.as_ref().expect("Seatbelt private directory");
+        let (tmp, home) = (private.join("tmp"), private.join("home"));
+        let mut guards = Vec::new();
+        project_guards(&self.workdir, &self.workdir, &mut guards);
+        let profile = crate::seatbelt::profile(&crate::seatbelt::Grants {
+            workdir: &self.workdir,
+            skills: &self.skills_dir,
+            read_only: self.read_only,
+            tmp: &tmp,
+            home: &home,
+            outputs: self.outputs.as_deref(),
+            exe: &exe,
+            port: self.relay.expect("Seatbelt relay"),
+            guards: &guards,
         })
+        .map_err(std::io::Error::other)?;
+        let mut cmd = crate::seatbelt::command(&profile, &exe);
+        cmd.arg("sandbox-init")
+            .arg(format!("127.0.0.1:{}", self.relay.unwrap_or_default()))
+            .arg(&self.workdir)
+            .arg(&self.credential)
+            .args(&self.names)
+            .current_dir(&self.workdir)
+            .env_clear()
+            .envs(
+                bash::ENV_ALLOWLIST
+                    .iter()
+                    .filter_map(|k| Some((k, std::env::var_os(k)?))),
+            )
+            .env("TMPDIR", &tmp)
+            .env("HOME", &home);
+        Session::start(cmd, Vec::new(), true)
     }
 
     pub fn exec(&mut self, command: &str, timeout: Duration) -> std::io::Result<bash::Output> {
@@ -725,9 +904,9 @@ exit "$status""#;
             .as_ref()
             .is_none_or(|s| !matches!(s.child.lock().unwrap().try_wait(), Ok(None)) || exposed(s))
         {
-            // Background jobs died with the previous session, if any.
-            self.jobs.clear();
-            self.logs.clear();
+            // Background jobs died with the previous session, if any; under
+            // Seatbelt, which has no pid namespace, they are killed here.
+            self.forget_jobs(false);
             self.session = Some(self.spawn()?);
         }
         let s = self.session.as_mut().expect("session");
@@ -736,6 +915,7 @@ exit "$status""#;
         let limit = timeout + EXCHANGE_GRACE;
         let (done, wait) = mpsc::channel::<()>();
         let child = Arc::clone(&s.child);
+        let groups = s.groups;
         let stop_file = self.stop_file.clone();
         let started = Instant::now();
         // Some(true): out of time; Some(false): stopped by the stop file. Both kill the session.
@@ -756,7 +936,7 @@ exit "$status""#;
                 }
             };
             if why.is_some() {
-                let _ = child.lock().unwrap().kill();
+                end(&child, groups);
             }
             why
         });
@@ -791,6 +971,7 @@ exit "$status""#;
             return Err(std::io::Error::other("the sandbox exited"));
         }
         let v: Value = serde_json::from_str(&line).map_err(std::io::Error::other)?;
+        self.last_group = v["group"].as_u64().and_then(|g| u32::try_from(g).ok());
         if let Some(e) = v["error"].as_str() {
             return Err(std::io::Error::other(e.to_string()));
         }
@@ -808,7 +989,8 @@ exit "$status""#;
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        // A bwrap session takes its processes and its /tmp with it.
+        // A bwrap session takes its processes and its /tmp with it. Under
+        // Seatbelt the run's directory goes with the run.
         if self.backend != Backend::Bwrap {
             self.end_background(true);
         }
@@ -821,9 +1003,10 @@ impl Drop for Sandbox {
 
 /// Bash that prints `path` if it is a file under `root`, links resolved. The
 /// root gets one trailing slash: under `/`, the pattern is `/*`, not `//*`.
+/// No `realpath -e` (GNU): both paths must exist, checked after resolution.
 fn confined_cat(path: &Path, root: &Path) -> String {
     format!(
-        "p=$(realpath -e -- {}) && r=$(realpath -e -- {}) && r=${{r%/}}/ && [ -f \"$p\" ] && \
+        "p=$(realpath -- {}) && r=$(realpath -- {}) && [ -d \"$r\" ] && r=${{r%/}}/ && [ -f \"$p\" ] && \
          case \"$p\" in \"$r\"*) cat -- \"$p\" ;; *) exit 3 ;; esac",
         quote(&path.to_string_lossy()),
         quote(&root.to_string_lossy())
@@ -855,14 +1038,63 @@ impl Files for Sandbox {
             _ => Vec::new(),
         }
     }
+
+    /// With docker, one command in the container: its kernel, then the repository.
+    fn system_and_repository(&mut self, workdir: &Path) -> (String, Option<PathBuf>) {
+        if !matches!(self.backend, Backend::Docker(_)) {
+            return context::Host.system_and_repository(workdir);
+        }
+        let script = format!(
+            "uname -sr; d={}; while :; do [ -e \"$d/.git\" ] && {{ printf '%s\\n' \"$d\"; break; }}; \
+             [ \"$d\" = / ] && break; d=$(dirname -- \"$d\"); done",
+            quote(&workdir.to_string_lossy())
+        );
+        let text = match self.exec(&script, Duration::from_secs(30)) {
+            Ok(out) if out.exit_code == Some(0) && out.dropped == 0 => out.text,
+            _ => String::new(),
+        };
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let system = lines.next().unwrap_or("unknown").to_owned();
+        (system, lines.next().map(PathBuf::from))
+    }
+}
+
+impl Session {
+    /// `groups`: the session shares the host's pid space (Seatbelt), and its
+    /// commands' process groups are killed with it.
+    fn start(mut cmd: Command, masked: Vec<PathBuf>, groups: bool) -> std::io::Result<Self> {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        Ok(Session {
+            child: Arc::new(Mutex::new(child)),
+            masked,
+            groups,
+            stdin,
+            stdout,
+        })
+    }
+}
+
+/// Kill a session: bwrap takes its pid namespace with it; under Seatbelt, the
+/// groups its init leads the commands in go first.
+fn end(child: &Mutex<Child>, groups: bool) {
+    let mut child = child.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    if groups && matches!(child.try_wait(), Ok(None)) {
+        for group in os::child_groups(child.id()) {
+            os::kill_group(group);
+        }
+    }
+    let _ = groups;
+    let _ = child.kill();
 }
 
 /// Every session dropped (end of run, timeout, crash) is killed and reaped.
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut child = self.child.lock().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
+        end(&self.child, self.groups);
+        let _ = self.child.lock().unwrap().wait();
     }
 }
 

@@ -2,7 +2,6 @@
 //! directly with `x-api-key`, and the agent loop around it.
 
 use crate::agent::{self, Backend, Config, Harness};
-use crate::context;
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, Write};
@@ -283,9 +282,13 @@ impl Backend for Client {
             .transpose()
             .map_err(|e| format!("open editable context: {e}"))?;
         let tools = tool_definitions(cfg);
-        h.write(json!({"role": "start", "backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl,
-            "system_bytes": system.len(), "tools_bytes": tools.to_string().len()}))?;
-        let text = context::first_message(&cfg.workdir, &cfg.skills_dir, &cfg.task);
+        let text = h.first_message(true);
+        h.start(
+            json!({"backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl,
+                "system_bytes": system.len(), "tools_bytes": tools.to_string().len(),
+                "engine_compaction": "none (the harness sends the history)"}),
+            &crate::agent::tools(cfg),
+        )?;
         let mut messages =
             vec![json!({"role": "user", "content": [{"type": "text", "text": text}]})];
         let mut empty_replies = 0;
@@ -448,7 +451,7 @@ impl Backend for Client {
                 if let Some(note) = edit_note {
                     text.push_str(&format!("\n[harness] {note}"));
                 }
-                h.append_meter(&mut text);
+                h.append_meter(&mut text)?;
                 match &mut last["content"] {
                     Value::String(output) => output.push_str(&text),
                     Value::Array(blocks) if !text.is_empty() => {

@@ -109,11 +109,13 @@ fi
 def launch_args(*, binary: Path, task_file: Path, journal: Path, model: str, max_tool_calls: int,
                 cache: bool, skills_dir: str | None, container: str, workdir: str,
                 user: str | None = None) -> list[str]:
-    """`--max-turns` is one more than the tool calls: a request without a tool call ends the
-    run, so the tool-call limit, the one orcharness-kernel applies, always binds first."""
+    """The product's profile (the one orcharness-bash's daemon runs, checked by its test
+    `the_daemon_runs_the_benchs_profile`): no request cap (orcharness-kernel has none), the
+    meter on, view_media offered. The tool-call limit is the contract's common limit, the
+    one orcharness-kernel applies."""
     args = [str(binary), "run", "--backend", "claude", "--task-file", str(task_file),
             "--journal", str(journal), "--model", model,
-            "--max-tool-calls", str(max_tool_calls), "--max-turns", str(max_tool_calls + 1),
+            "--max-tool-calls", str(max_tool_calls),
             "--sandbox", f"docker:{user + '@' if user else ''}{container}", "--workdir", workdir]
     if not cache:
         args.append("--no-cache")

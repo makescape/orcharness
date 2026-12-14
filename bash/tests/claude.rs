@@ -142,9 +142,22 @@ fn read_jsonl(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The first user message: the workdir path, then the task.
-fn prompt(t: &Trial) -> String {
-    format!("Working directory: {}\n\nCreate out.txt", t.work.display())
+/// The first user message of a new session: Freehand's environment lines (the
+/// workdir, this system, the shell, the date), then the task.
+fn assert_first_message(t: &Trial, text: &Value) {
+    let text = text.as_str().unwrap();
+    let head = format!("<environment>\ncwd: {}\nos: ", t.work.display());
+    let system = if cfg!(target_os = "macos") {
+        "macOS "
+    } else {
+        "Linux "
+    };
+    assert!(text.starts_with(&format!("{head}{system}")), "{text}");
+    assert!(text.contains("\nshell: bash (each command runs in a fresh bash -c)\ndate: "));
+    assert!(text.ends_with("</environment>\n\nCreate out.txt"), "{text}");
+    if cfg!(target_os = "macos") {
+        assert!(!text.contains("Linux"), "{text}");
+    }
 }
 
 fn stderr(out: &Output) -> String {
@@ -213,8 +226,6 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
         "stdio",
         "--system-prompt-file",
         system_file,
-        "--max-turns",
-        "50",
         "--model",
         "claude-opus-5-5",
     ];
@@ -227,7 +238,9 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert!(!system.contains("SKILL BODY MARKER") && !system.contains("Create out.txt"));
     // Stable prefix (PRD 06): the workdir path comes with the task, not in the system prompt.
     assert!(!system.contains(t.work.to_str().unwrap()), "{system}");
-    assert_eq!(t.find("prompt"), [json!(prompt(&t))]);
+    let prompts = t.find("prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_first_message(&t, &prompts[0]);
     let env = &t.find("env")[0];
     assert_eq!(env["CLAUDE_CODE_PROMPT_CACHE_TTL"], "5m");
     assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "4000");
@@ -256,7 +269,13 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(permissions[1]["behavior"], "allow");
     let answers = t.find("tool_answer");
     let results = t.results();
-    assert!(results[0].contains("done") && results[0].ends_with("[exit code: 0]"));
+    // The meter is on by default: one line on the request's first result.
+    assert!(
+        results[0].contains("done\n\n[exit code: 0]\n[harness] turn 1 | context "),
+        "{}",
+        results[0]
+    );
+    assert!(!results[1].contains("[harness]"), "{}", results[1]);
     assert_eq!(answers[1]["result"]["isError"], true);
     assert!(results[1].contains("unknown tool other"), "{}", results[1]);
     assert!(results[2].starts_with("hello"));
@@ -276,10 +295,12 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
             "assistant",
             "assistant",
             "tool",
+            "meter",
             "tool",
             "assistant",
             "assistant",
             "tool",
+            "meter",
             "assistant",
             "assistant",
             "result",
@@ -298,7 +319,7 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     assert_eq!(journal[0]["tools_bytes"], tools.to_string().len());
     // A request's line comes before its first tool call runs, which carries its turn.
     assert_eq!(
-        (&journal[4]["turn"], &journal[8]["turn"]),
+        (&journal[4]["turn"], &journal[9]["turn"]),
         (&json!(1), &json!(2))
     );
     // Its first frame is journaled as soon as it comes, then its revision.
@@ -319,10 +340,10 @@ fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     );
     assert_eq!(first["cache_write_tokens"], 50);
     assert_eq!(first["cache_write_5m_tokens"], 50);
-    assert_eq!(journal[7]["cache_read_tokens"], 200);
-    assert_eq!(journal[10]["text"], "Done.");
+    assert_eq!(journal[8]["cache_read_tokens"], 200);
+    assert_eq!(journal[12]["text"], "Done.");
     assert_eq!(
-        journal[12]["gaps"]["output_tokens"],
+        journal[14]["gaps"]["output_tokens"],
         json!({"requests": 45, "result": 99})
     );
     let summary = journal.last().unwrap();
@@ -359,8 +380,13 @@ fn meter_and_trace_report_only_the_sdk_boundary_and_observed_usage() {
     let outputs = t.results();
     assert_eq!(record["content"], outputs[0]);
     assert!(outputs[0].contains("[REDACTED]") && !outputs[0].contains(FAKE_TOKEN));
-    assert!(outputs[0].contains("153 tokens on request 1"));
-    assert!(outputs[0].contains("estimated for observed usage"));
+    // Freehand's meter line: no window yet (Claude Code says it at the end), a priced cost.
+    assert!(
+        outputs[0].contains("\n[harness] turn 1 | context 153 tokens | total in 153 (cached "),
+        "{}",
+        outputs[0]
+    );
+    assert!(outputs[0].contains(" | $0.") && outputs[0].ends_with(" min elapsed"));
     assert!(!journal.iter().any(|line| line["role"] == "request_trace"));
     let meter = &journal.last().unwrap()["meter"];
     assert_eq!(meter["context_window_tokens"], 200000);
@@ -585,7 +611,8 @@ fn a_request_past_max_turns_interrupts_the_turn() {
 #[test]
 fn credentials_stay_out_of_bash_the_journal_and_the_model() {
     // Everything bash can read, reversed so redaction cannot hide a leak.
-    let dump = "{ env; for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do tr '\\0' '\\n' < $f; echo; done; \
+    // `ps -E` (macOS): the environment of every process the sandbox may inspect.
+    let dump = "{ env; ps -ax -E -ww -o command; for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do tr '\\0' '\\n' < $f; echo; done; \
                 cat ~/.claude/.credentials.json; find \"$PWD\" /tmp \"$HOME\" /run -type f ! -name orcharness-bash \
                 -exec cat {} + ; } 2>/dev/null | rev";
     let t = Trial::new(
@@ -613,16 +640,20 @@ fn credentials_stay_out_of_bash_the_journal_and_the_model() {
         .map(String::as_str)
         .collect();
     names.retain(|n| !["PATH", "HOME", "LANG", "TERM", "TMPDIR"].contains(n));
+    // macOS: Claude Code finds its keychain login under `USER`.
+    names.retain(|n| !(cfg!(target_os = "macos") && *n == "USER"));
     names.sort();
-    // Python adds LC_CTYPE on its own when LANG is unset.
-    names.retain(|n| *n != "LC_CTYPE");
+    // Python adds LC_CTYPE on its own when LANG is unset, and on macOS the
+    // system's text encoding.
+    names.retain(|n| !["LC_CTYPE", "__CF_USER_TEXT_ENCODING"].contains(n));
     assert_eq!(
         names,
         [
             "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_PROMPT_CACHE_TTL",
-            "DISABLE_AUTOUPDATER"
+            "DISABLE_AUTOUPDATER",
+            "DISABLE_AUTO_COMPACT"
         ]
     );
     let argv = t.find("argv")[0].to_string();
@@ -670,6 +701,8 @@ fn bash_on_the_host_is_refused() {
     assert!(t.log().is_empty(), "claude was started");
 }
 
+// The stand-in `docker` runs GNU `timeout`, as a Linux container does.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
     let t = Trial::new(
@@ -706,19 +739,21 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
     assert!(t.work.join("in-container.txt").exists());
     assert!(t.results()[0].starts_with(t.work.to_str().unwrap()));
     let calls = std::fs::read_to_string(calls).unwrap();
-    // The sandbox check, AGENTS.md, the skills listing and SKILL.md, the command through
+    // The sandbox check, AGENTS.md, the skills listing and SKILL.md, the environment
+    // lines (the container's system and repository, one command), the command through
     // the background wrapper (a multi-line script), then the kill of its process group at
     // the end of the task, each under `timeout`.
     let execs: Vec<_> = calls.lines().filter(|l| l.starts_with("exec ")).collect();
-    assert_eq!(execs.len(), 6, "{calls}");
+    assert_eq!(execs.len(), 7, "{calls}");
+    assert!(execs[4].contains(" bash -c uname -sr; d="), "{calls}");
     assert!(
         execs
             .iter()
             .all(|l| l.contains(" trial-1 timeout -s KILL ")),
         "{calls}"
     );
-    assert!(execs[4].ends_with("bash -c bash -c 'd=${TMPDIR:-/tmp}/lh-bg-$(id -u)"));
-    assert!(execs[5].contains(" bash -c kill -KILL -- -"), "{calls}");
+    assert!(execs[5].ends_with("bash -c bash -c 'd=${TMPDIR:-/tmp}/lh-bg-$(id -u)"));
+    assert!(execs[6].contains(" bash -c kill -KILL -- -"), "{calls}");
     assert!(
         calls.contains("AGENTS.md") && calls.contains("SKILL.md"),
         "{calls}"
@@ -730,12 +765,12 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
 }
 
 #[test]
-fn a_long_command_goes_on_in_the_background_of_the_bwrap_session() {
+fn a_long_command_goes_on_in_the_background_of_the_sandbox_session() {
     let t = Trial::new(
         "background",
         json!({"steps": [
             {"command": "echo up; sleep 2; echo fin", "input": {"async_after": 1}},
-            {"command": "sleep 3; cat /tmp/lh-bg-*/*.log"},
+            {"command": "sleep 3; cat $TMPDIR/lh-bg-*/*.log"},
             {"text": "Done."}
         ]}),
     );
@@ -743,7 +778,13 @@ fn a_long_command_goes_on_in_the_background_of_the_bwrap_session() {
     assert!(out.status.success(), "{}", stderr(&out));
     let results = t.results();
     assert!(results[0].starts_with("up\n\n[still running after 1s, in the background: pid "));
-    assert!(results[0].contains(", log /tmp/lh-bg-"), "{results:?}");
+    // bwrap: the session's own /tmp; Seatbelt: the run's private folder.
+    let logs = if cfg!(target_os = "macos") {
+        "/tmp/lh-bg-"
+    } else {
+        ", log /tmp/lh-bg-"
+    };
+    assert!(results[0].contains(logs), "{results:?}");
     assert!(
         results[1].starts_with("up\nfin\n[exit code: 0]\n"),
         "{results:?}"
@@ -757,8 +798,11 @@ fn a_long_command_goes_on_in_the_background_of_the_bwrap_session() {
         (&tool["backgrounded"], &tool["description"]),
         (&json!(true), &json!("step"))
     );
+    let log = tool["log"].as_str().unwrap();
+    assert!(tool["pid"].as_u64().is_some() && log.ends_with(".log"));
     assert!(
-        tool["pid"].as_u64().is_some() && tool["log"].as_str().unwrap().starts_with("/tmp/lh-bg-")
+        log.starts_with("/tmp/lh-bg-") || cfg!(target_os = "macos"),
+        "{log}"
     );
 }
 
@@ -1024,7 +1068,9 @@ fn a_relative_claude_path_names_the_callers_program_not_the_workdirs() {
     let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE", "fake/claude")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!decoy.join("decoy-ran").exists());
-    assert_eq!(t.find("prompt"), [json!(prompt(&t))]);
+    let prompts = t.find("prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_first_message(&t, &prompts[0]);
 }
 
 #[test]
@@ -1245,7 +1291,10 @@ fn a_stop_file_cuts_the_command_interrupts_the_turn_and_then_continues_in_the_sa
     assert!(!t.work.join("never").exists() && !stop.exists());
     assert_eq!(t.find("interrupt").len(), 1);
     // The second message reached the same process, which ran its turn.
-    assert_eq!(t.find("prompt"), [json!(prompt(&t)), json!("continue")]);
+    let prompts = t.find("prompt");
+    assert_eq!(prompts.len(), 2);
+    assert_first_message(&t, &prompts[0]);
+    assert_eq!(prompts[1], "continue");
     assert_eq!(t.find("argv").len(), 1);
     assert!(t.work.join("resumed.txt").exists());
     let journal = t.journal();

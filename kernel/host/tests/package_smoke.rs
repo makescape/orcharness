@@ -1,6 +1,8 @@
 //! The built harness package, installed as Codescape installs it, runs a full turn: Claude
 //! through the packaged SDK bridge and Codex, each with a `run_code` call, against scripted
-//! agents (`fake_claude.py`, `daemon_codex.py`), so no model runs.
+//! agents (`fake_claude.py`, `daemon_codex.py`), so no model runs. The packaged
+//! `orcharness-bash` (macOS and Linux) answers its identity flags and `harness_status` over
+//! `--stdio`, then exits when its stdin closes: no turn, no engine.
 //!
 //!   ORCHARNESS_KERNEL_PACKAGE=<archive .tar.gz | package folder> \
 //!     cargo test -p orcharness-kernel-host --test package_smoke
@@ -17,6 +19,7 @@ use orcharness_kernel_host::daemon::local::{self, Connection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,7 @@ const FAKE_CODEX: &str = concat!(
     "/tests/fixtures/daemon_codex.py"
 );
 const BRIDGE: &str = "bin/orcharness-kernel-claude-sdk";
+const BASH: &str = "bin/orcharness-bash";
 /// The whole cycle of one test, from the daemon's start to its exit and that of every process
 /// it started: a turn that hangs (0.2.0) fails here instead of waiting for the engine's own
 /// 15-minute limit, and no step (RPC, turn, shutdown, exit) waits beyond it.
@@ -43,14 +47,20 @@ const CYCLE: Duration = Duration::from_secs(180);
 /// After the cycle, or a failure: the wait for the killed process tree to be gone.
 const KILL_WAIT: Duration = Duration::from_secs(10);
 
-/// The package, its interpreter for the scripted agents, or why the test is skipped.
-fn ready() -> Option<(PathBuf, PathBuf)> {
-    let Some(package) = std::env::var_os(PACKAGE_ENV).map(PathBuf::from) else {
+/// The package under test, or why the test is skipped.
+fn package() -> Option<PathBuf> {
+    let package = std::env::var_os(PACKAGE_ENV).map(PathBuf::from);
+    if package.is_none() {
         orcharness_kernel_sandbox::testing::skip(format_args!(
             "{PACKAGE_ENV} missing: bun scripts-package.ts --archive, then {PACKAGE_ENV}=<archive>"
         ));
-        return None;
-    };
+    }
+    package
+}
+
+/// The package, its interpreter for the scripted agents, or why the test is skipped.
+fn ready() -> Option<(PathBuf, PathBuf)> {
+    let package = package()?;
     orcharness_kernel_sandbox::testing::backend_or_skip()?;
     let Some(python) = orcharness_kernel_python::find_python() else {
         orcharness_kernel_sandbox::testing::skip(
@@ -91,19 +101,6 @@ fn install(package: &Path, dir: &Path) -> (PathBuf, Value) {
         files.contains_key("bin/orcharness-kerneld") && files.contains_key(BRIDGE),
         "{manifest}"
     );
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(files["bin/orcharness-bash"]["executable"], true);
-        let bash = root.join("bin/orcharness-bash");
-        for (flag, expected) in [
-            ("--harness-id", "orcharness-bash".to_owned()),
-            ("--rpc-protocol", manifest["rpcProtocol"].to_string()),
-        ] {
-            let reply = Command::new(&bash).arg(flag).output().unwrap();
-            assert!(reply.status.success(), "{bash:?} {flag}");
-            assert_eq!(String::from_utf8_lossy(&reply.stdout).trim(), expected);
-        }
-    }
     // The licence, the notice and the text of the one bundled file under another licence
     // travel with every copy; each is read and hashed with the others below.
     for notice in ["LICENSE", "NOTICE", "LICENSE.models-dev"] {
@@ -671,4 +668,131 @@ fn the_packaged_daemon_runs_a_codex_turn_with_run_code() {
         "bonjour\n"
     );
     daemon.shut_down(&window, &deadline);
+}
+
+/// The packaged `orcharness-bash`, as a client that offers it starts it: its identity flags
+/// answer without data, and `--data <new folder> --stdio` answers `harness_status` on its
+/// standard streams, creates no socket and exits once its stdin closes. No turn, no engine.
+#[test]
+fn the_packaged_bash_harness_answers_on_its_standard_streams() {
+    let Some(package) = package() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (root, manifest) = install(&package, dir.path());
+    let Some(entry) = manifest["files"].get(BASH) else {
+        orcharness_kernel_sandbox::testing::skip(format_args!(
+            "the package pins no {BASH} (Windows, or built before macOS shipped it)"
+        ));
+        return;
+    };
+    assert_eq!(entry["executable"], true, "{BASH}: {entry}");
+    let bash = root.join(BASH);
+    let answer = |flag: &str| {
+        let reply = Command::new(&bash)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("{} : {e}", bash.display()));
+        assert!(
+            reply.status.success(),
+            "{BASH} {flag}: {}\n{}",
+            reply.status,
+            String::from_utf8_lossy(&reply.stderr)
+        );
+        String::from_utf8_lossy(&reply.stdout).trim().to_owned()
+    };
+    let version = answer("--version");
+    assert!(version.starts_with("orcharness-bash "), "{version}");
+    assert_eq!(answer("--harness-id"), "orcharness-bash");
+    assert_eq!(
+        answer("--rpc-protocol"),
+        manifest["rpcProtocol"].to_string()
+    );
+
+    let data = dir.path().join("bash-data");
+    let deadline = Deadline::new(Duration::from_secs(60));
+    let log = std::fs::File::create(dir.path().join("orcharness-bash.log")).unwrap();
+    let mut child = Command::new(&bash)
+        .arg("--data")
+        .arg(&data)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(log)
+        .spawn()
+        .unwrap_or_else(|e| panic!("{} : {e}", bash.display()));
+    // Killed on every way out; a no-op once it has exited.
+    struct Kill<'a>(&'a mut Child);
+    impl Drop for Kill<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let guard = Kill(&mut child);
+    let explain = |what: String| {
+        format!(
+            "{what}\n--- orcharness-bash.log ---\n{}",
+            std::fs::read_to_string(dir.path().join("orcharness-bash.log")).unwrap_or_default()
+        )
+    };
+    let (sender, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    writeln!(
+        input,
+        "{}",
+        json!({"id": 1, "method": "harness_status", "params": null})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let status = loop {
+        let left = deadline.left(|| explain("no harness_status answer".into()));
+        let line = lines
+            .recv_timeout(left)
+            .unwrap_or_else(|e| panic!("{}", explain(format!("harness_status: {e}"))));
+        let frame: Value = serde_json::from_str(&line)
+            .unwrap_or_else(|_| panic!("{}", explain(format!("not a JSON line: {line}"))));
+        // Events may come first; the answer carries the request's id.
+        if frame.get("event").is_none() {
+            assert_eq!(frame["id"], 1, "{}", explain(frame.to_string()));
+            assert!(
+                frame.get("error").is_none(),
+                "{}",
+                explain(frame.to_string())
+            );
+            break frame["result"].clone();
+        }
+    };
+    assert_eq!(status["rpcProtocol"], manifest["rpcProtocol"], "{status}");
+    assert_eq!(status["version"], version.as_str(), "{status}");
+    assert!(!local::socket(&data).exists(), "--stdio created a socket");
+
+    drop(input);
+    loop {
+        if let Some(exit) = guard.0.try_wait().unwrap() {
+            assert!(exit.success(), "{}", explain(exit.to_string()));
+            break;
+        }
+        deadline.left(|| explain("orcharness-bash did not exit when its stdin closed".into()));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Its stdout closed with it: the reader saw the end.
+    assert!(
+        matches!(
+            lines.recv_timeout(deadline.left(|| explain("stdout still open".into()))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "{}",
+        explain("a line after harness_status, or stdout still open".into())
+    );
 }

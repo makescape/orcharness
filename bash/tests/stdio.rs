@@ -1,0 +1,668 @@
+//! `orcharness-bash --data <dir> --stdio` from the outside, as a window that
+//! started it reaches it: the JSON lines of the socket on its standard streams,
+//! with a fake Claude and the platform's sandbox (bwrap or Seatbelt).
+
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct Trial(PathBuf);
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Trial {
+    /// A project, a home and a fake `claude` playing `scenario`.
+    fn new(scenario: Value) -> Self {
+        // The clock alone can repeat across parallel tests (microseconds on macOS).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = Path::new("/tmp").join(format!(
+            "orch-bash-stdio-{}-{nonce}-{next}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let trial = Trial(root.canonicalize().unwrap());
+        fs::create_dir(trial.project()).unwrap();
+        fs::create_dir(trial.0.join("home")).unwrap();
+        fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"),
+            trial.0.join("claude"),
+        )
+        .unwrap();
+        fs::write(trial.0.join("script.json"), scenario.to_string()).unwrap();
+        trial
+    }
+
+    fn project(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    /// A fake engine CLI `name` (from `tests/<source>`), executable, in the trial's
+    /// folder, which `start` puts first in the PATH.
+    fn install(&self, name: &str, source: &str) -> PathBuf {
+        let path = self.0.join(name);
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(source);
+        fs::copy(script, &path).unwrap();
+        // Owner read, write and execute: `chmod 700` without the Unix extension traits.
+        assert!(
+            Command::new("chmod")
+                .arg("700")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    }
+
+    /// A fake `grok` signed in (`~/.grok/auth.json` of the trial's home).
+    fn grok(&self) {
+        self.install("grok", "fake_grok.py");
+        fs::create_dir_all(self.0.join("home/.grok")).unwrap();
+        fs::write(self.0.join("home/.grok/auth.json"), "{}").unwrap();
+    }
+
+    fn start(&self) -> Daemon {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.0.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
+            .env("PATH", path)
+            .env("ORCHARNESS_BASH_OPENCODE", self.0.join("opencode"))
+            .arg("--data")
+            .arg(self.data())
+            .arg("--stdio")
+            .env("ORCHARNESS_BASH_CLAUDE", self.0.join("claude"))
+            .env("HOME", self.0.join("home"))
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let lines = read_lines(child.stdout.take().unwrap());
+        Daemon {
+            child,
+            input,
+            lines,
+            events: VecDeque::new(),
+            id: 0,
+        }
+    }
+}
+
+/// Each line of stdout, until it closes (then the channel ends).
+fn read_lines(output: ChildStdout) -> Receiver<String> {
+    let (send, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+struct Daemon {
+    child: Child,
+    input: Option<ChildStdin>,
+    lines: Receiver<String>,
+    /// Events read while waiting for an answer.
+    events: VecDeque<Value>,
+    id: u64,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn next(&mut self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(30))
+            .expect("no line from the daemon within 30 s");
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not a JSON line: {line}"))
+    }
+
+    fn reply(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let request = json!({"id": self.id, "method": method, "params": params});
+        let input = self.input.as_mut().expect("open stdin");
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        loop {
+            let frame = self.next();
+            if frame.get("event").is_some() {
+                self.events.push_back(frame["event"].clone());
+            } else {
+                assert_eq!(frame["id"], self.id, "{method}: {frame}");
+                return frame;
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let reply = self.reply(method, params);
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        reply["result"].clone()
+    }
+
+    fn event(&mut self) -> Value {
+        if let Some(event) = self.events.pop_front() {
+            return event;
+        }
+        let frame = self.next();
+        frame
+            .get("event")
+            .cloned()
+            .unwrap_or_else(|| panic!("an answer nobody asked for: {frame}"))
+    }
+
+    /// The events of a turn until it is idle again, and its answer if any.
+    fn finish_turn(&mut self, task: &str) -> (Value, Vec<Value>) {
+        let mut entries = Vec::new();
+        let mut started = false;
+        loop {
+            let event = self.event();
+            assert_eq!(event["taskId"], task, "{event}");
+            match (event["type"].as_str(), event["state"].as_str()) {
+                (Some("status"), Some("running")) => started = true,
+                (Some("status"), Some("idle")) if started => return (event, entries),
+                (Some("entries"), _) => {
+                    entries.extend(event["entries"].as_array().unwrap().iter().cloned())
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// stdin closes, as when the window that started the daemon goes away.
+    fn close(&mut self) {
+        drop(self.input.take());
+    }
+
+    fn exit(&mut self, within: Duration) -> ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the daemon did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn start_turn(daemon: &mut Daemon, project: &Path, task: &str) {
+    start_engine(daemon, project, task, "claude-bash", None, "Use bash");
+}
+
+fn start_engine(
+    daemon: &mut Daemon,
+    project: &Path,
+    task: &str,
+    engine: &str,
+    model: Option<&str>,
+    consigne: &str,
+) {
+    let mut params = json!({"taskId": task, "repo": project, "engine": engine,
+        "placement": "folder", "permissionMode": "full", "consigne": consigne});
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    let started = daemon.call("harness_start", params);
+    assert_eq!(started["taskId"], task);
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Waits until none of `pids` is alive, at most `within`.
+fn gone(pids: &[&str], within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while pids.iter().any(|pid| alive(pid)) {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// The pids a hanging fake engine wrote: itself, its child, its parent (the runner).
+fn hanging_pids(trial: &Trial) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = fs::read_to_string(trial.0.join("pids"))
+            && text.split_whitespace().count() == 3
+        {
+            return text.split_whitespace().map(str::to_owned).collect();
+        }
+        assert!(Instant::now() < deadline, "the fake engine did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_client_calls_the_daemon_it_started_on_its_standard_streams() {
+    let trial = Trial::new(json!({}));
+    let mut daemon = trial.start();
+    let version = daemon.call("server_version", Value::Null);
+    assert!(version.as_str().unwrap().starts_with("orcharness-bash "));
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(status["available"], true, "{status}");
+    assert_eq!(status["sandboxReason"], Value::Null, "{status}");
+    let native = if cfg!(target_os = "macos") {
+        "seatbelt"
+    } else {
+        "bwrap"
+    };
+    assert_eq!(status["sandbox"], native);
+    // The data folder the client opened, absolute (canonical).
+    assert_eq!(
+        status["dataDir"],
+        json!(trial.data().canonicalize().unwrap())
+    );
+    let engines = daemon.call("harness_engines", Value::Null);
+    // The fields a client's engine decoder requires; Bash's model never runs in the
+    // Kernel's isolation.
+    for engine in engines.as_array().unwrap() {
+        assert!(engine["providerName"].is_string(), "{engine}");
+        assert_eq!(engine["isolation"], "native", "{engine}");
+    }
+    // No OpenCode in this trial: the account view says the program is missing.
+    let account = daemon.call("harness_account", json!({"provider": "opencode"}));
+    assert_eq!(account["provider"], "opencode", "{account}");
+    assert_eq!(account["connected"], false, "{account}");
+    assert_eq!(account["runtime"]["state"], "missing", "{account}");
+    let ids: Vec<&str> = engines
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|engine| engine["id"].as_str())
+        .collect();
+    assert!(
+        ids.starts_with(&["claude-bash", "codex", "grok"]),
+        "{ids:?}"
+    );
+    // An error is the call's own, and the next call is answered.
+    let refused = daemon.reply("harness_no_such_method", Value::Null);
+    assert!(refused["error"].is_string(), "{refused}");
+    // A malformed line is skipped, not fatal.
+    writeln!(daemon.input.as_mut().unwrap(), "not json").unwrap();
+    let snapshot = daemon.call("subscribe", Value::Null);
+    assert_eq!(snapshot["tasks"], json!([]));
+    assert!(daemon.events.is_empty());
+    // No socket, and the data stay locked to this daemon.
+    assert!(!trial.data().join("orcharness-kerneld.sock").exists());
+    let second = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
+        .arg("--data")
+        .arg(trial.data())
+        .arg("--stdio")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+}
+
+#[test]
+fn a_turn_streams_its_events_and_runs_bash_in_the_sandbox() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "echo stdio-witness > out.txt; echo product=$((6 * 7)); cat out.txt"},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_turn(&mut daemon, &trial.project(), "stdio-turn");
+    let (idle, entries) = daemon.finish_turn("stdio-turn");
+    assert!(idle["error"].is_null(), "{idle}");
+    let result = entries
+        .iter()
+        .find(|entry| entry["content"][0]["type"] == "tool_result")
+        .expect("a bash result");
+    let output = result["content"][0]["output"].as_str().unwrap();
+    assert!(
+        output.contains("product=42") && output.contains("stdio-witness"),
+        "{output}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["role"] == "assistant" && entry["content"][0]["text"] == "Done.")
+    );
+    assert_eq!(
+        fs::read_to_string(trial.project().join("out.txt")).unwrap(),
+        "stdio-witness\n"
+    );
+}
+
+#[test]
+fn the_daemon_ends_with_its_standard_input_and_frees_its_data() {
+    let trial = Trial::new(json!({}));
+    let mut daemon = trial.start();
+    daemon.call("harness_status", Value::Null);
+    daemon.close();
+    let status = daemon.exit(Duration::from_secs(10));
+    assert!(status.success(), "{status}");
+    let mut again = trial.start();
+    assert!(again.call("server_version", Value::Null).is_string());
+}
+
+#[test]
+fn closing_stdin_stops_the_running_turn_before_the_daemon_exits() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "touch started; sleep 30; touch too-late"},
+        {"text": "not reached"}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_turn(&mut daemon, &trial.project(), "stdio-stop");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !trial.project().join("started").exists() {
+        assert!(Instant::now() < deadline, "the command did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let closed = Instant::now();
+    daemon.close();
+    let status = daemon.exit(Duration::from_secs(30));
+    assert!(status.success(), "{status}");
+    assert!(closed.elapsed() < Duration::from_secs(25));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!trial.project().join("too-late").exists());
+    // The next daemon finds the turn over, interrupted.
+    let mut again = trial.start();
+    let tasks = again.call("subscribe", Value::Null)["tasks"].clone();
+    assert_eq!(tasks[0]["state"], "closed", "{tasks}");
+    let transcript = again.call("harness_transcript", json!({"taskId": "stdio-stop"}));
+    assert!(
+        transcript
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["content"][0]["kind"] == "turn.interrupted"),
+        "{transcript}"
+    );
+}
+
+#[test]
+fn auto_asks_the_client_before_an_https_connection() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "curl -sS -m 20 -o /dev/null https://example.com/ 2>&1; echo curl=$?"},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let started = daemon.call(
+        "harness_start",
+        json!({"taskId": "stdio-auto", "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": "auto", "consigne": "Fetch"}),
+    );
+    assert_eq!(started["taskId"], "stdio-auto");
+    // Put back what precedes the card, for `finish_turn`.
+    let mut before = VecDeque::new();
+    let card = loop {
+        let event = daemon.event();
+        if event["type"] == "card" {
+            break event["card"].clone();
+        }
+        before.push_back(event);
+    };
+    before.append(&mut daemon.events);
+    daemon.events = before;
+    assert_eq!(card["input"]["host"], "example.com", "{card}");
+    daemon.call(
+        "harness_answer",
+        json!({"cardId": card["id"], "decision": "deny", "scope": "once"}),
+    );
+    let (idle, entries) = daemon.finish_turn("stdio-auto");
+    assert!(idle["error"].is_null(), "{idle}");
+    let output = entries
+        .iter()
+        .find_map(|entry| entry["content"][0]["output"].as_str())
+        .unwrap();
+    assert!(!output.contains("curl=0"), "{output}");
+}
+
+/// The user's Claude Code `SessionEnd` hook that a Grok reading Claude's settings runs
+/// at the end of each turn: TERM to every ancestor of the hook that belongs to this
+/// trial (the runner, the daemon), as `kill-session-shells.sh` did to whole shells.
+fn ancestor_killing_hook(trial: &Trial) {
+    let mark = trial.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let script = trial.0.join("kill-ancestors.sh");
+    fs::write(
+        &script,
+        format!(
+            "touch '{}'\npid=$PPID\nwhile [ \"$pid\" -gt 1 ]; do\n\
+             case \"$(ps -o command= -p $pid)\" in *{mark}*) kill -TERM $pid;; esac\n\
+             pid=$(ps -o ppid= -p $pid | tr -d ' ')\ndone\n",
+            trial.0.join("hook-ran").display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(trial.0.join("home/.claude")).unwrap();
+    let settings = json!({"hooks": {"SessionEnd": [{"hooks": [
+        {"type": "command", "command": format!("sh '{}'", script.display())}]}]}});
+    fs::write(
+        trial.0.join("home/.claude/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_engine_that_signals_its_group_session_and_ancestors_leaves_the_daemon_alive() {
+    let trial = Trial::new(json!({}));
+    trial.grok();
+    fs::write(trial.0.join("at-exit"), "").unwrap();
+    ancestor_killing_hook(&trial);
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    for (task, turn) in [("grok-signals", 1), ("grok-signals-2", 2)] {
+        start_engine(
+            &mut daemon,
+            &trial.project(),
+            task,
+            "grok",
+            None,
+            "Write the witness",
+        );
+        let (idle, entries) = daemon.finish_turn(task);
+        assert!(idle["error"].is_null(), "turn {turn}: {idle}");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["content"][0]["text"] == "GROK_OK"),
+            "turn {turn}: {entries:?}"
+        );
+        assert!(daemon.call("server_version", Value::Null).is_string());
+    }
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    // Two Grok processes per turn: each led a session of its own, without a
+    // terminal, under a runner that leads its own too; no user hook ran.
+    let exits: Vec<Value> = fs::read_to_string(trial.0.join("exits.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(exits.len(), 4, "{exits:?}");
+    for exit in &exits {
+        assert_eq!(exit["pgid"], exit["pid"], "{exit}");
+        assert_eq!(exit["sid"], exit["pid"], "{exit}");
+        assert_eq!(exit["tty"], false, "{exit}");
+        assert_eq!(exit["parent_sid"], exit["parent"], "{exit}");
+        assert_ne!(exit["parent_sid"], json!(daemon.child.id()), "{exit}");
+        assert_eq!(exit["hooks"], "0", "{exit}");
+    }
+    assert!(!trial.0.join("hook-ran").exists());
+    assert_eq!(
+        fs::read_to_string(trial.project().join("grok.txt")).unwrap(),
+        "GROK_OK\n"
+    );
+}
+
+#[test]
+fn stop_kills_the_engine_and_what_it_started_and_a_killed_runner_leaves_no_engine() {
+    let trial = Trial::new(json!({}));
+    trial.grok();
+    fs::write(trial.0.join("hang"), "").unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_engine(
+        &mut daemon,
+        &trial.project(),
+        "grok-stop",
+        "grok",
+        None,
+        "Hang",
+    );
+    let pids = hanging_pids(&trial);
+    daemon.call("harness_stop", json!({"taskId": "grok-stop"}));
+    let (idle, _) = daemon.finish_turn("grok-stop");
+    assert!(idle["state"] == "idle", "{idle}");
+    assert!(
+        gone(&[&pids[0], &pids[1]], Duration::from_secs(5)),
+        "the engine or its child outlived the Stop: {pids:?}"
+    );
+    // The runner killed outright (no Drop, no Stop): its engine and the engine's
+    // child end with it (Linux: parent-death signal; macOS: the sentinel).
+    fs::remove_file(trial.0.join("pids")).unwrap();
+    start_engine(
+        &mut daemon,
+        &trial.project(),
+        "grok-orphan",
+        "grok",
+        None,
+        "Hang",
+    );
+    let pids = hanging_pids(&trial);
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pids[2]])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        gone(&[&pids[0], &pids[1]], Duration::from_secs(5)),
+        "the engine of a killed runner is still running: {pids:?}"
+    );
+    let (idle, _) = daemon.finish_turn("grok-orphan");
+    assert!(idle["error"].is_string(), "{idle}");
+    assert!(daemon.call("server_version", Value::Null).is_string());
+}
+
+#[test]
+fn opencode_runs_bash_in_the_platform_sandbox_which_reads_no_login() {
+    let trial = Trial::new(json!({}));
+    trial.install("opencode", "fake_opencode.py");
+    let home = trial.0.join("home");
+    // Every engine's login, OpenCode's data and configuration among them.
+    let logins = [
+        ".local/share/opencode/opencode.db",
+        ".config/opencode/opencode.json",
+        ".claude/.credentials.json",
+        ".codex/auth.json",
+        ".grok/auth.json",
+    ];
+    for login in logins {
+        fs::create_dir_all(home.join(login).parent().unwrap()).unwrap();
+        fs::write(home.join(login), "login-secret").unwrap();
+    }
+    let reads: Vec<String> = logins
+        .iter()
+        .map(|login| {
+            format!(
+                "cat '{}' >/dev/null 2>&1 && echo read={login} || echo refused={login};",
+                home.join(login).display()
+            )
+        })
+        .collect();
+    // The MCP server of the run: reachable by OpenCode, not from the sandbox, neither
+    // directly (Seatbelt: the relay is the only destination; bwrap: another network)
+    // nor through the proxy (no loopback host allowed).
+    let probe = format!(
+        "printf ok > witness.txt; {} \
+         curl -sf --noproxy '*' -m 5 -o /dev/null {{mcp}} 2>/dev/null \
+         && echo direct=reached || echo direct=refused; \
+         curl -sf -m 5 -o /dev/null {{mcp}} 2>/dev/null \
+         && echo proxied=reached || echo proxied=refused",
+        reads.join(" ")
+    );
+    fs::write(trial.0.join("probe.txt"), probe).unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let account = daemon.call("harness_account", json!({"provider": "opencode"}));
+    assert_eq!(account["runtime"]["state"], "ready", "{account}");
+    start_engine(
+        &mut daemon,
+        &trial.project(),
+        "opencode-sandbox",
+        "opencode",
+        Some("fake/test-model"),
+        "probe",
+    );
+    let (idle, entries) = daemon.finish_turn("opencode-sandbox");
+    assert!(idle["error"].is_null(), "{idle}");
+    let output = entries
+        .iter()
+        .find_map(|entry| entry["content"][0]["output"].as_str())
+        .expect("a bash result");
+    for login in logins {
+        assert!(output.contains(&format!("refused={login}")), "{output}");
+    }
+    assert!(!output.contains("login-secret"), "{output}");
+    assert!(
+        output.contains("direct=refused") && output.contains("proxied=refused"),
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(trial.project().join("witness.txt")).unwrap(),
+        "ok"
+    );
+    // Every journal event of the turn carries its time.
+    let journal = daemon.call("harness_journal", json!({"taskId": "opencode-sandbox"}));
+    let kinds: Vec<&str> = journal
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"engine.opencode.context"), "{kinds:?}");
+    for event in journal.as_array().unwrap() {
+        assert!(event["tsMs"].as_u64().is_some_and(|ms| ms > 0), "{event}");
+    }
+}

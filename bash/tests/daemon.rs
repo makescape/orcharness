@@ -126,6 +126,15 @@ fn start_daemon(scenario: Value) -> (TrialDirectory, Daemon, PathBuf, Rpc, Rpc) 
         .unwrap();
         command.env("PATH", path);
     }
+    if scenario["opencode"] == true {
+        let opencode = trial.0.join("opencode");
+        fs::write(&opencode, include_str!("fake_opencode.py")).unwrap();
+        fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700)).unwrap();
+        let connected =
+            json!([{"id": "fake", "connections": [{"type": "credential", "id": "c1"}]}]);
+        fs::write(trial.0.join("auth.json"), connected.to_string()).unwrap();
+        command.env("ORCHARNESS_BASH_OPENCODE", &opencode);
+    }
     let child = command
         .arg("--data")
         .arg(&data)
@@ -204,6 +213,74 @@ fn grok_auto_runs_the_harness_command_without_native_plan_mode() {
     assert_eq!(usage["model"], "grok-fixture");
     assert_eq!(usage["totalTokens"], 7038);
     assert_eq!(usage["contextWindow"], 256000);
+}
+
+#[test]
+fn opencode_runs_bash_in_bubblewrap_and_keeps_its_session_across_turns() {
+    let (trial, _daemon, project, mut rpc, mut events) = start_daemon(json!({"opencode": true}));
+    let engines = rpc.call("harness_engines", Value::Null);
+    let opencode = engines
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "opencode")
+        .unwrap();
+    assert_eq!(
+        (&opencode["enabled"], &opencode["provider"]),
+        (&json!(true), &json!("opencode"))
+    );
+    assert_eq!(
+        rpc.call("harness_account", json!({"provider": "opencode"}))["connected"],
+        true
+    );
+    let models = rpc.call("harness_models", json!({"engine": "opencode"}));
+    assert_eq!(
+        models,
+        json!([{"id": "opencode/big-pickle", "name": "opencode/big-pickle"},
+        {"id": "fake/test-model", "name": "fake/test-model"},
+        {"id": "fake/other", "name": "fake/other"}])
+    );
+    let task = "opencode-auto";
+    rpc.call(
+        "harness_start",
+        json!({"taskId": task, "repo": project, "placement": "folder", "engine": "opencode",
+            "model": "fake/test-model", "consigne": "bash witness", "permissionMode": "auto"}),
+    );
+    let (idle, answer) = events.finish_turn(task);
+    assert!(idle["error"].is_null(), "{idle}");
+    assert_eq!(
+        fs::read_to_string(project.join("witness.txt")).unwrap(),
+        "hi"
+    );
+    assert_eq!(answer.unwrap()["content"][0]["text"], "done: hi");
+    // OpenCode names the session on the first turn (the fake: `ses_fake`), the next
+    // turn continues it.
+    let session = |trial: &TrialDirectory| {
+        let seen: Value =
+            serde_json::from_str(&fs::read_to_string(trial.0.join("observed.json")).unwrap())
+                .unwrap();
+        let args = seen["args"].as_array().unwrap().clone();
+        let at = args.iter().position(|a| a == "--session");
+        (at.map(|at| args[at + 1].clone()), args[6].clone())
+    };
+    let (first, model) = session(&trial);
+    assert_eq!(first, None);
+    assert_eq!(model, "fake/test-model");
+    let context = rpc.call(
+        "harness_journal",
+        json!({"taskId": task, "kinds": ["engine.opencode.context"]}),
+    );
+    assert_eq!(
+        context[0]["payload"],
+        json!({"measured": true, "used": 324, "size": null})
+    );
+    rpc.call(
+        "harness_send",
+        json!({"taskId": task, "consigne": "bash again", "permissionMode": "auto"}),
+    );
+    let (idle, _) = events.finish_turn(task);
+    assert!(idle["error"].is_null(), "{idle}");
+    assert_eq!(session(&trial).0, Some(json!("ses_fake")));
 }
 
 #[test]

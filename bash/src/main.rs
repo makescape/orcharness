@@ -1,7 +1,9 @@
 //! The `orcharness-bash` command: parses the options of `run`, takes the credential and the
 //! secrets out of the environment by re-executing itself with them on a pipe, starts the
 //! egress proxy and the sandbox, then hands the task to the chosen backend (`claude` or `api`).
-//! The `sandbox-init` entry is the same binary running inside bubblewrap.
+//! The `sandbox-init` entry is the same binary running inside the sandbox (bubblewrap
+//! on Linux, Seatbelt on macOS). `--data <dir>` serves the local RPC (`daemon.rs`).
+//! What differs between operating systems is in `os.rs`.
 #![deny(missing_docs)]
 
 mod agent;
@@ -15,37 +17,45 @@ mod daemon;
 mod media;
 mod meter;
 mod native;
+mod opencode;
+mod os;
 mod proxy;
 mod sandbox;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 
 use std::io::{Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: orcharness-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
-       orcharness-bash login <claude|codex|grok> [device]
+       orcharness-bash login <claude|codex|grok|opencode> [device]
+       orcharness-bash --data <dir> [--stdio]
        orcharness-bash --version
 
 options:
-  --backend <claude|codex|grok|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
+  --backend <claude|codex|grok|opencode|api>  claude (default): the `claude -p` CLI ($ORCHARNESS_BASH_CLAUDE, else `claude` in
                           the PATH) on the host's Claude login, or the token in CLAUDE_CODE_OAUTH_TOKEN;
-                          codex and grok: the installed CLI's OAuth login, with Bash running in Bubblewrap;
+                          codex and grok: the installed CLI's OAuth login, with Bash in the platform sandbox;
+                          opencode: `opencode run` ($ORCHARNESS_BASH_OPENCODE, else the PATH) on its own login,
+                          --model provider/model, --effort as its variant, Bash in the platform sandbox;
                           api: direct Messages API calls with ANTHROPIC_API_KEY (feature `api`)
-  --max-turns <n>         turn limit: requests to the model (default 50)
+  --max-turns <n>         turn limit: requests to the model (default: no limit, as orcharness-kernel)
   --max-tool-calls <n>    bash calls run at most; the next one is not run and the run stops
                           (default: no limit)
   --model <id>            model for the selected backend (default Claude model: claude-opus-5-5)
   --max-tokens <n>        max output tokens per request (api default 8192, claude: Claude Code's)
   --temperature <f>       sampling temperature (api only; default: API default)
-  --meter                  add context, elapsed time and available costs to results and journal
+  --no-meter               do not add the meter line (turn, context, tokens, known cost, elapsed time) to
+                          the first tool result of each request (ablation; on by default)
   --cache-history          keep recent cache breakpoints (direct API only)
   --editable-context       let bash edit prior exchanges (direct API and bwrap)
   --no-keep-outputs        do not keep a copy of cut bash output (kept by default: bwrap, Docker or api + none)
   --no-background          kill a command at its delay instead of moving it to the background (ablation)
-  --no-view-media          offer only the bash tool, not view_media (ablation)
+  --no-view-media          offer only the bash tool, not view_media (ablation; Grok and OpenCode never
+                          get view_media: their transport carries no image)
   --trace                  journal the sanitized API request changes or SDK tool results
   --no-python-rule         omit the Python large-integer rule from the system prompt
   --no-cache              disable prompt caching
@@ -60,8 +70,10 @@ options:
   --journal <file>        new JSONL journal, outside the workdir (default ./orcharness-bash-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
   --base-url <url>        api only: base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
-  --sandbox <kind>        where bash runs: bwrap (default: namespaces, read-only system dirs, workdir
-                          the only writable host path, network only through the egress proxy);
+  --sandbox <kind>        where bash runs: bwrap (default on Linux: namespaces, read-only system dirs,
+                          workdir the only writable host path, network only through the egress proxy);
+                          seatbelt (default on macOS: sandbox-exec, the same confinement as far as
+                          Seatbelt allows; see README);
                           none (api only: on the host, same proxy, no isolation);
                           docker:[<user>@]<container> (each command through `docker exec` in that
                           running container, as <user> if given, --workdir being a path in the
@@ -128,7 +140,8 @@ fn read_secrets(cred: &str, required: bool, names: &[String]) -> Result<Vec<Stri
     // re-executed harness reads: no write waits on a reader that has not
     // started yet, whatever the pipe capacity.
     let (reader, writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-    let mut relay = Command::new("/proc/self/exe")
+    let exe = os::self_exe().map_err(|e| format!("this executable: {e}"))?;
+    let mut relay = Command::new(&exe)
         .arg("secrets-relay")
         .env_clear()
         .stdin(Stdio::piped())
@@ -143,12 +156,13 @@ fn read_secrets(cred: &str, required: bool, names: &[String]) -> Result<Vec<Stri
         .write_all(json.as_bytes())
         .map_err(|e| format!("secrets relay: {e}"))?;
     let mut args = std::env::args_os();
-    let mut cmd = Command::new("/proc/self/exe");
-    cmd.arg0(args.next().unwrap_or_default()).args(args);
+    let mut cmd = Command::new(&exe);
+    let arg0 = args.next().unwrap_or_default();
+    cmd.args(args);
     for name in all.into_iter().chain(CREDENTIALS) {
         cmd.env_remove(name);
     }
-    let err = cmd.env(KEY_ON_STDIN, "1").stdin(reader).exec();
+    let err = os::exec(cmd.env(KEY_ON_STDIN, "1").stdin(reader), arg0);
     Err(format!("re-exec without the secrets failed: {err}"))
 }
 
@@ -203,22 +217,6 @@ fn exposes(dir: &Path, user: bool, home: &Path, tmpfs_home: &Path, secrets: &[Pa
     }
 }
 
-/// The account's home directory (`getent passwd <uid>`), whatever $HOME says.
-fn account_home() -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    let out = Command::new("getent")
-        .args(["passwd", &uid.to_string()])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let line = String::from_utf8(out.stdout).ok()?;
-    let home = line.trim_end().split(':').nth(5)?;
-    (!home.is_empty()).then(|| PathBuf::from(home))
-}
-
 /// Config, base URL (api backend), secret specs.
 type Parsed = (agent::Config, String, Vec<(String, Vec<String>)>);
 
@@ -234,7 +232,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         journal: PathBuf::new(),
         backend: agent::BackendKind::Claude,
         model: "claude-opus-5-5".into(),
-        max_turns: 50,
+        max_turns: agent::NO_LIMIT,
         max_tool_calls: None,
         max_tokens: None,
         temperature: None,
@@ -245,7 +243,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         default_timeout: 120,
         max_timeout: 600,
         max_async_after: 0,
-        sandbox: sandbox::Backend::Bwrap,
+        sandbox: sandbox::Backend::native(),
         read_only: false,
         approval_socket: None,
         policy: Arc::default(),
@@ -254,7 +252,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         stop_file: None,
         then: None,
         refusal_fallback: false,
-        meter: false,
+        meter: true,
         cache_history: false,
         editable_context: false,
         keep_outputs: true,
@@ -295,8 +293,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cfg.read_only = true;
                 continue;
             }
-            "--meter" => {
-                cfg.meter = true;
+            // `--meter` is the default, still accepted.
+            "--meter" | "--no-meter" => {
+                cfg.meter = flag == "--meter";
                 continue;
             }
             "--cache-history" => {
@@ -359,6 +358,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     "claude" => agent::BackendKind::Claude,
                     "codex" => agent::BackendKind::Codex,
                     "grok" => agent::BackendKind::Grok,
+                    "opencode" => agent::BackendKind::OpenCode,
                     "api" if cfg!(feature = "api") => agent::BackendKind::Api,
                     "api" => return Err("--backend api: built without the `api` feature".into()),
                     _ => return Err("--backend: expected claude, codex, grok or api".into()),
@@ -376,6 +376,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--sandbox" => {
                 cfg.sandbox = match value.as_str() {
                     "bwrap" => sandbox::Backend::Bwrap,
+                    "seatbelt" if cfg!(target_os = "macos") => sandbox::Backend::Seatbelt,
+                    "seatbelt" => return Err("--sandbox seatbelt: macOS only".into()),
                     "none" => sandbox::Backend::None,
                     v => {
                         // Each part an option-free word: `docker exec` gets them as arguments.
@@ -392,7 +394,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                                 sandbox::Backend::Docker(spec.into())
                             }
                             _ => {
-                                return Err("--sandbox: expected bwrap, none or \
+                                return Err("--sandbox: expected bwrap, seatbelt, none or \
                                             docker:[<user>@]<container>"
                                     .into());
                             }
@@ -435,7 +437,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     let native_bash = matches!(
         cfg.backend,
-        agent::BackendKind::Codex | agent::BackendKind::Grok
+        agent::BackendKind::Codex | agent::BackendKind::Grok | agent::BackendKind::OpenCode
     );
     if let Some(model) = selected_model {
         cfg.model = model;
@@ -443,10 +445,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         cfg.model.clear();
     }
     if native_bash {
-        if cfg.sandbox != sandbox::Backend::Bwrap {
-            return Err("Codex and Grok require Bubblewrap".into());
+        if !cfg.sandbox.isolated() {
+            return Err("Codex, Grok and OpenCode require the bwrap or seatbelt sandbox".into());
         }
-        cfg.view_media = false;
+        // Codex's dynamic tools return images; Grok's answer schema and OpenCode's MCP
+        // relay carry none.
+        if cfg.backend != agent::BackendKind::Codex {
+            cfg.view_media = false;
+        }
     }
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
@@ -468,12 +474,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         return Err("Code Mode requires an isolated Bash sandbox".into());
     }
     if (cfg.read_only || cfg.approval_socket.is_some())
-        && (cfg.sandbox != sandbox::Backend::Bwrap
+        && (!cfg.sandbox.isolated()
             || !secrets.is_empty()
             || !allow_hosts.is_empty()
             || cfg.read_only && cfg.approval_socket.is_some())
     {
-        return Err("Plan and Auto require Bubblewrap without preset network access".into());
+        return Err(
+            "Plan and Auto require the bwrap or seatbelt sandbox without preset network access"
+                .into(),
+        );
     }
     if cfg.backend == agent::BackendKind::Api && cfg.effort.is_some() {
         return Err("--effort applies to the Claude, Codex and Grok backends".into());
@@ -483,7 +492,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         if cfg.sandbox == sandbox::Backend::None {
             return Err(
                 "--sandbox none is refused with --backend claude: bash could read \
-                        ~/.claude; use bwrap or docker:<container>"
+                        ~/.claude; use bwrap, seatbelt or docker:<container>"
                     .into(),
             );
         }
@@ -508,7 +517,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             || base_url.is_some())
     {
         return Err(
-            "Codex and Grok do not support Claude continuation flags or API connection options"
+            "Codex, Grok and OpenCode do not support Claude continuation flags or API connection options"
                 .into(),
         );
     }
@@ -586,23 +595,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     let raw_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     // Both possible homes: $HOME and the account database's fallback.
-    let mut homes: Vec<PathBuf> = [raw_home.clone(), account_home().unwrap_or_default()]
+    let mut homes: Vec<PathBuf> = [raw_home.clone(), os::account_home().unwrap_or_default()]
         .iter()
         .filter(|h| h.is_absolute())
         .filter_map(|h| h.canonicalize().ok())
         .collect();
     homes.dedup();
-    if cfg.sandbox == sandbox::Backend::Bwrap && homes.is_empty() {
-        return Err(
-            "--sandbox bwrap: neither $HOME nor the account's home directory resolves, so \
-             the mounts cannot be checked against the CLI login stores; set HOME"
-                .into(),
-        );
+    if cfg.sandbox.isolated() && homes.is_empty() {
+        return Err(format!(
+            "--sandbox {}: neither $HOME nor the account's home directory resolves, so \
+             the mounts cannot be checked against the CLI login stores; set HOME",
+            cfg.sandbox.name()
+        ));
     }
-    for home in homes
-        .iter()
-        .filter(|_| cfg.sandbox == sandbox::Backend::Bwrap)
-    {
+    for home in homes.iter().filter(|_| cfg.sandbox.isolated()) {
         // The CLI homes and credentials, including legacy files behind symlinks.
         let login = home.join(".claude");
         let mut secrets = vec![login.canonicalize().unwrap_or(login.clone())];
@@ -612,6 +618,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             secrets.push(directory.canonicalize().unwrap_or(directory));
             secrets.push(auth.canonicalize().unwrap_or(auth));
         }
+        secrets.extend(opencode::login_paths(home));
         for entry in std::fs::read_dir(&login).into_iter().flatten().flatten() {
             if entry
                 .file_name()
@@ -626,8 +633,19 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             ("--workdir", &cfg.workdir),
             ("--skills-dir", &cfg.skills_dir),
         ];
+        // Seatbelt reads the whole system but the denied roots: a login store
+        // outside them (linked out of the home) is exposed wherever it lies.
+        if cfg.sandbox == sandbox::Backend::Seatbelt
+            && let Some(open) = secrets.iter().find(|s| sandbox::exposed(s))
+        {
+            return Err(format!(
+                "{}: a CLI login store outside the home would be readable in the sandbox",
+                open.display()
+            ));
+        }
         let system = sandbox::SYSTEM_DIRS
             .iter()
+            .filter(|_| cfg.sandbox == sandbox::Backend::Bwrap)
             .map(|d| ("a system mount of the sandbox", Path::new(d)));
         for (flag, dir) in user
             .map(|(f, d)| (f, d.as_path()))
@@ -658,9 +676,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "login") {
         let result = match &args[1..] {
+            [engine] if engine == "opencode" => opencode::login(),
             [engine] => native::login(engine, false),
             [engine, device] if device == "device" => native::login(engine, true),
-            _ => Err("usage: orcharness-bash login <claude|codex|grok> [device]".into()),
+            _ => Err("usage: orcharness-bash login <claude|codex|grok|opencode> [device]".into()),
         };
         if let Err(error) = result {
             eprintln!("error: {error}");
@@ -732,6 +751,7 @@ fn main() -> ExitCode {
         }),
         agent::BackendKind::Codex => Box::new(native::Codex),
         agent::BackendKind::Grok => Box::new(native::Grok),
+        agent::BackendKind::OpenCode => Box::<opencode::OpenCode>::default(),
         #[cfg(feature = "api")]
         agent::BackendKind::Api => match api::Client::new(&base_url, credential.clone()) {
             Ok(client) => Box::new(client),
@@ -743,6 +763,9 @@ fn main() -> ExitCode {
         #[cfg(not(feature = "api"))]
         agent::BackendKind::Api => unreachable!("refused by parse: {base_url}"),
     };
+    if std::env::var_os(daemon::WATCH_PARENT).is_some() {
+        os::follow_parent(cfg.stop_file.as_deref());
+    }
     eprintln!("journal: {}", cfg.journal.display());
     match agent::run(&cfg, backend.as_mut(), &credential) {
         Ok((stop, summary)) => {
@@ -1068,7 +1091,7 @@ mod tests {
         assert_eq!(secrets[0].0, "GH_TOKEN");
         assert_eq!(secrets[0].1, ["api.github.com", "uploads.github.com"]);
         assert_eq!(cfg.policy.allow_hosts, ["pypi.org"]);
-        assert_eq!(cfg.sandbox, sandbox::Backend::Bwrap);
+        assert_eq!(cfg.sandbox, sandbox::Backend::native());
         for bad in [
             "ANTHROPIC_API_KEY=a.b",
             "CLAUDE_CODE_OAUTH_TOKEN=a.b",

@@ -4,13 +4,12 @@
 
 mod code_mode;
 
+use crate::context::{self, Files};
 use crate::sandbox::{self, Sandbox};
-use crate::{bash, context, meter::Meter, proxy};
+use crate::{bash, meter::Meter, proxy};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -21,6 +20,8 @@ pub enum BackendKind {
     Claude,
     Codex,
     Grok,
+    /// `opencode run` with its own login; `bash` is its only tool, served over MCP.
+    OpenCode,
     /// Direct Messages API calls with `x-api-key` (feature `api`).
     Api,
 }
@@ -32,6 +33,7 @@ pub struct Config {
     pub journal: PathBuf,
     pub backend: BackendKind,
     pub model: String,
+    /// Requests to the model at most; `NO_LIMIT` (the default) caps none, as orcharness-kernel.
     pub max_turns: u32,
     /// Bash calls run at most; the call past it is not run and the run stops.
     pub max_tool_calls: Option<u32>,
@@ -75,8 +77,12 @@ pub struct Config {
     pub python_rule: bool,
 }
 
-/// A model provider. It gets the task (`h.cfg.task`) and the system prompt,
-/// runs `h.bash` for each tool call, journals each request with
+/// `max_turns` without a cap.
+pub const NO_LIMIT: u32 = u32::MAX;
+
+/// A model provider. It gets the system prompt, sends `h.first_message` as the
+/// user's text, journals its `start` line with `h.start`, runs `h.bash` for each
+/// tool call (and appends `h.append_meter` to its result), journals each request with
 /// `h.log_request` (its turn from `h.next_turn`), and returns the stop reason (`end_turn`, `max_turns`,
 /// `max_tool_calls`, or an error reason).
 pub trait Backend {
@@ -201,6 +207,57 @@ pub fn tool_description(cfg: &Config) -> String {
     )
 }
 
+/// The tools the model sees, by their harness names: `bash`, and `view_media` when offered.
+pub fn tools(cfg: &Config) -> Vec<&'static str> {
+    let mut tools = vec!["bash"];
+    if cfg.view_media {
+        tools.push("view_media");
+    }
+    tools
+}
+
+/// FNV-1a (64 bits) of `bytes`, in hex: tells two prompts apart, nothing more.
+pub fn fnv1a64(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// What a comparison pairs runs on (bench/bench_results.py): the harness's prompt and
+/// tool definitions by their hashes, and the flags that change what the model sees or
+/// may do. The same for the daemon's runs and the bench's (P0-3 of the Freehand audit);
+/// the project's AGENTS.md, skills and the run's limits are journaled beside it.
+pub fn profile(cfg: &Config) -> Value {
+    let mut definitions = json!([{"name": "bash", "description": tool_description(cfg),
+        "input_schema": input_schema(cfg)}]);
+    if cfg.view_media {
+        definitions.as_array_mut().unwrap().push(json!({"name": "view_media",
+            "description": crate::media::description(), "input_schema": crate::media::input_schema()}));
+    }
+    json!({
+        "prompt_fnv1a64": fnv1a64(context::base_prompt(cfg.python_rule).as_bytes()),
+        "tools_fnv1a64": fnv1a64(definitions.to_string().as_bytes()),
+        "flags": {
+            "meter": cfg.meter,
+            "view_media": cfg.view_media,
+            "background": cfg.background,
+            "keep_outputs": cfg.keep_outputs,
+            "code_mode": cfg.code_mode,
+            "python_rule": cfg.python_rule,
+            "editable_context": cfg.editable_context,
+            "cache": cfg.cache,
+            "cache_ttl": cfg.cache_ttl,
+            "cache_history": cfg.cache_history,
+            "refusal_fallback": cfg.refusal_fallback,
+            "max_output_bytes": cfg.max_output_bytes,
+            "timeout": cfg.default_timeout,
+            "max_timeout": cfg.max_timeout,
+            "max_turns": (cfg.max_turns != NO_LIMIT).then_some(cfg.max_turns),
+        },
+    })
+}
+
 pub fn input_schema(cfg: &Config) -> Value {
     if cfg.code_mode {
         return code_mode::schema();
@@ -234,6 +291,16 @@ pub struct Harness<'a> {
     started: Instant,
     pub meter: Option<Meter>,
     metered_turn: Option<u32>,
+    /// Freehand's environment lines (`context::environment`), for a new session's first message.
+    environment: String,
+    /// What the comparison pairs on (`profile`), journaled on the `start` line.
+    profile: Value,
+    /// Whether the engine's session is new (the first message carries the environment).
+    new_session: bool,
+    /// Prompt tokens of the run's first request: the turn-0 size when the session is new.
+    first_request: Option<u64>,
+    /// Sizes and hash of what the harness sends, added to the `start` line.
+    start_facts: Value,
     pub(crate) sandbox: Sandbox,
     journal: Arc<Mutex<Journal>>,
 }
@@ -242,6 +309,37 @@ impl Harness<'_> {
     pub fn write(&self, mut record: Value) -> Result<(), String> {
         let written = self.journal.lock().unwrap().write(&mut record);
         written.map_err(|e| format!("journal write failed: {e}"))
+    }
+
+    /// The user's text of this run: the environment lines then the task for a new
+    /// session (`new_session`), the task alone for a session the engine continues.
+    pub fn first_message(&mut self, new_session: bool) -> String {
+        self.new_session = new_session;
+        if new_session {
+            context::first_message(&self.environment, &self.cfg.task)
+        } else {
+            self.cfg.task.clone()
+        }
+    }
+
+    /// The `start` line: the backend's `record` with the comparison profile, the tools
+    /// the model sees (`tools`, harness names) and what the harness sends around the task.
+    pub fn start(&self, mut record: Value, tools: &[&str]) -> Result<(), String> {
+        let mut profile = self.profile.clone();
+        profile["tools"] = json!(tools);
+        record["role"] = json!("start");
+        record["profile"] = profile;
+        record["new_session"] = json!(self.new_session);
+        // The environment lines as the first message carried them (none: a continued session).
+        record["environment"] = json!(self.new_session.then_some(&self.environment));
+        record["max_tool_calls"] = json!(self.cfg.max_tool_calls);
+        record["sandbox"] = json!(self.cfg.sandbox.name());
+        if let (Value::Object(map), Value::Object(facts)) = (&mut record, &self.start_facts) {
+            for (key, value) in facts {
+                map.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        self.write(record)
     }
 
     /// Open the next turn: tool and proxy lines from here carry its number.
@@ -265,7 +363,15 @@ impl Harness<'_> {
         let delta = |k: &str| tokens(k).saturating_sub(replaces[k].as_u64().unwrap_or(0));
         if let Some(meter) = &mut self.meter {
             let model = extra["model"].as_str().unwrap_or(&self.cfg.model);
-            meter.request(turn, model, usage, replaces, &self.cfg.cache_ttl);
+            meter.request(turn, model, usage, replaces, &self.cfg.cache_ttl, &extra);
+        }
+        if turn == 1 && usage["input_tokens"].is_u64() {
+            let prompt = [
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ];
+            self.first_request = Some(prompt.iter().map(|k| tokens(k)).sum());
         }
         let t = &mut self.totals;
         t.input_tokens += delta("input_tokens");
@@ -286,37 +392,36 @@ impl Harness<'_> {
         self.write(record)
     }
 
-    pub fn append_meter(&mut self, text: &mut String) {
+    /// The meter line, once per request, added to `text` and journaled (`meter`).
+    pub fn append_meter(&mut self, text: &mut String) -> Result<(), String> {
         if let Some(meter) = &self.meter
             && self.metered_turn != Some(self.totals.turns)
         {
-            text.push_str(&meter.text(&self.totals, self.started));
+            let line = meter.text(&self.totals, self.started);
+            text.push_str(&line);
             self.metered_turn = Some(self.totals.turns);
+            let turn = self.totals.turns;
+            self.write(json!({"role": "meter", "turn": turn, "text": line.trim_start()}))?;
         }
+        Ok(())
     }
 
     fn keep_local_output(&self, text: &str) -> Option<PathBuf> {
         let dir = self.outputs.as_ref()?;
         let name = format!("{}.txt", self.totals.tool_calls);
         // Pin the original parent in the unconfined sandbox. Never overwrite an entry.
-        let target = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(&name);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(target)
+        crate::os::create_in(dir, &name)
             .and_then(|mut file| file.write_all(text.as_bytes()))
             .ok()?;
         let host_path = self.run_dir.join("outputs");
-        let fixed = dir.metadata().ok()?;
         let visible = host_path.symlink_metadata().ok()?;
-        if fixed.dev() != visible.dev() || fixed.ino() != visible.ino() {
+        if !crate::os::same_file(&dir.metadata().ok()?, &visible) {
             return None;
         }
-        let path = if self.cfg.sandbox == sandbox::Backend::None {
-            host_path
-        } else {
+        let path = if self.cfg.sandbox == sandbox::Backend::Bwrap {
             PathBuf::from("/run/lh/outputs")
+        } else {
+            host_path
         };
         Some(path.join(name))
     }
@@ -381,7 +486,7 @@ impl Harness<'_> {
                     self.keep_local_output(&text)
                 };
                 if let Some(path) = path {
-                    let access = if cfg.sandbox == sandbox::Backend::Bwrap {
+                    let access = if cfg.sandbox.isolated() {
                         "read-only copy"
                     } else {
                         "modifiable copy"
@@ -572,8 +677,7 @@ pub fn run(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     )));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
+    crate::os::private_dir(&mut std::fs::DirBuilder::new())
         .create(&run_dir.0)
         .map_err(|e| format!("cannot create {}: {e}", run_dir.0.display()))?;
     let socket = run_dir.0.join("proxy.sock");
@@ -612,17 +716,14 @@ pub fn run(
         Ok(out) => return Err(format!("sandbox check failed: {}", out.text)),
         Err(e) => {
             return Err(format!(
-                "sandbox unusable ({e}): install bubblewrap with user namespaces allowed, \
-                 or pass --sandbox none (no isolation)"
+                "sandbox unusable ({e}): install bubblewrap with user namespaces allowed \
+                 (Linux), check sandbox-exec (macOS), or pass --sandbox none (no isolation)"
             ));
         }
     }
 
     // 0600 from creation: the journal holds commands and outputs.
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let file = crate::os::private(OpenOptions::new().write(true).create_new(true))
         .open(&cfg.journal)
         .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
     let journal = Arc::new(Mutex::new(Journal {
@@ -644,7 +745,7 @@ pub fn run(
         note = "Plan mode: inspect the project and propose a plan. The project is read-only and network access is blocked.\n".into();
     } else if cfg.approval_socket.is_some() {
         note = "Auto mode: work inside the project. Each connection to a public HTTPS host needs the user's approval. If refused, continue without that connection.\n".into();
-    } else if note.is_empty() && cfg.sandbox == sandbox::Backend::Bwrap {
+    } else if note.is_empty() && cfg.sandbox.isolated() {
         note = "The sandbox has no network access.\n".into();
     }
     // AGENTS.md and the skills index are read where bash runs.
@@ -654,6 +755,15 @@ pub fn run(
         &cfg.skills_dir,
         &note,
         cfg.python_rule,
+    );
+    // Where bash runs: the host, or the container with docker.
+    let (system_name, repository) = sandbox.system_and_repository(&cfg.workdir);
+    let environment = context::environment(
+        &cfg.workdir,
+        &cfg.skills_dir,
+        &system_name,
+        repository.as_deref(),
+        SystemTime::now(),
     );
     let mut h = Harness {
         cfg,
@@ -665,6 +775,11 @@ pub fn run(
         started,
         meter: cfg.meter.then(Meter::default),
         metered_turn: None,
+        environment,
+        profile: profile(cfg),
+        new_session: false,
+        first_request: None,
+        start_facts: Value::Null,
         sandbox,
         journal,
     };
@@ -676,12 +791,19 @@ pub fn run(
             system.push_str(&h.redactor.apply(&handoff));
         }
     }
+    h.start_facts = json!({
+        "system_bytes": system.len(),
+        "system_fnv1a64": fnv1a64(system.as_bytes()),
+        "environment_bytes": h.environment.len(),
+    });
     let stop = backend.run(&mut h, &system);
     let Harness {
         sandbox,
         journal,
         mut totals,
         meter,
+        new_session,
+        first_request,
         ..
     } = h;
     let stop = stop?;
@@ -702,6 +824,9 @@ pub fn run(
             "tool_errors": totals.tool_errors,
             "proxy_denied": totals.proxy_denied,
             "duration_s": started.elapsed().as_secs_f64(),
+            // Turn 0 when `new_session`: the prompt of the first request, as the engine counted it.
+            "first_request_input_tokens": first_request,
+            "new_session": new_session,
     });
     if !totals.models.is_null() {
         summary["models"] = totals.models;

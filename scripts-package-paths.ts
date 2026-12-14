@@ -15,8 +15,8 @@ export function packageBuildFlags(target: string, home: string, env: NodeJS.Proc
   }
   const rustFlags = [flags, ...Array.from(prefixes, prefix => `--remap-path-prefix=${prefix}=/build`)]
   const buildEnv: Record<string, string> = {}
-  if (target.includes('-linux-')) {
-    // The Linux package includes Bash. QuickJS is compiled by cc-rs, so
+  if (!target.includes('-windows-')) {
+    // The macOS and Linux packages include Bash. QuickJS is compiled by cc-rs, so
     // rustc's path remapping cannot change its C __FILE__ strings.
     const key = `CFLAGS_${target.replaceAll('-', '_')}`
     let map = `-ffile-prefix-map=${home}=/build`

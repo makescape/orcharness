@@ -35,12 +35,12 @@ test('packaging uses the explicit Rust flag source in Cargo precedence order', (
 test.each(['aarch64-apple-darwin', 'x86_64-unknown-linux-gnu'])('packaging on %s keeps the Unix build settings', target => {
   expect(packageBuildFlags(target, '/home/builder', { RUSTFLAGS: '-C opt-level=2', _CL_: '/guard:cf' })).toEqual({
     CARGO_ENCODED_RUSTFLAGS: ['-C', 'opt-level=2', '--remap-path-prefix=/home/builder=/build'].join(encoded),
-    ...(target.includes('-linux-') ? { CFLAGS_x86_64_unknown_linux_gnu: '-ffile-prefix-map=/home/builder=/build' } : {}),
+    [`CFLAGS_${target.replaceAll('-', '_')}`]: '-ffile-prefix-map=/home/builder=/build',
   })
   expect(containsBuilderHome(Buffer.from('/home/builder/test'), '/home/builder')).toBe(true)
 })
 
-test('Linux packaging remaps QuickJS C sources without losing target flags or splitting the home', () => {
+test('Unix packaging remaps QuickJS C sources without losing target flags or splitting the home', () => {
   const env = packageBuildFlags('aarch64-unknown-linux-gnu', '/srv/Build User', {
     CFLAGS: '-fPIC',
     CFLAGS_aarch64_unknown_linux_gnu: '-g0',

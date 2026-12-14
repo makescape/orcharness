@@ -222,6 +222,11 @@ mod tests {
             started: Instant::now(),
             meter: None,
             metered_turn: None,
+            environment: String::new(),
+            profile: serde_json::Value::Null,
+            new_session: true,
+            first_request: None,
+            start_facts: serde_json::Value::Null,
             sandbox: Sandbox::new(
                 Backend::None,
                 &tmp,
@@ -289,14 +294,9 @@ mod tests {
     #[test]
     fn code_mode_journals_each_masked_command_without_mixing_intermediate_output_into_the_result() {
         use std::io::{Read, Seek};
-        use std::os::unix::fs::OpenOptionsExt;
         let stem =
             std::env::temp_dir().join(format!("orcharness-code-mode-test-{}", std::process::id()));
-        let mut file = File::options()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
+        let mut file = crate::os::private(File::options().create_new(true).read(true).write(true))
             .open(&stem)
             .unwrap();
         std::fs::remove_file(&stem).unwrap();

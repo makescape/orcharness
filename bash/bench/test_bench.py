@@ -117,8 +117,13 @@ class PureParts(unittest.TestCase):
                                  workdir="/app", user="1000:1000")
         command = " ".join(args)
         self.assertIn("run --backend claude --task-file /tmp/x/task.md", command)
-        # The tool-call limit binds, as orcharness-kernel's: one request more is never reached.
-        self.assertIn("--max-tool-calls 7 --max-turns 8", command)
+        # The tool-call limit binds, as orcharness-kernel's; no request cap, no profile flag: the
+        # same flags as the daemon's runner (BENCH_FLAGS of src/daemon.rs pins this list).
+        self.assertIn("run --backend claude --task-file", command)
+        self.assertIn("--max-tool-calls 7 --sandbox", command)
+        flags = [a for a in args if a.startswith("--")]
+        self.assertEqual(flags, ["--backend", "--task-file", "--journal", "--model", "--max-tool-calls",
+                                 "--sandbox", "--workdir", "--no-cache", "--skills-dir"])
         self.assertIn(f"--sandbox docker:1000:1000@{'c' * 64} --workdir /app", command)
         self.assertIn("--no-cache --skills-dir /skills", command)
         self.assertNotIn("api", args)
@@ -238,6 +243,23 @@ class PureParts(unittest.TestCase):
                                   capture_output=True, text=True, timeout=30)
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertIn("no task judged", done.stderr)
+
+    def test_runs_of_different_orcharness_bash_profiles_are_never_paired(self):
+        ten = [f"t{i}" for i in range(10)]
+        meter = {"prompt_fnv1a64": "a", "tools_fnv1a64": "b", "flags": {"meter": True, "max_turns": None}}
+        ablation = {**meter, "flags": {"meter": False, "max_turns": None}}
+        first = [dict(line("orcharness-bash", t, True, 1), profile=meter) for t in ten]
+        second = [dict(line("orcharness-bash", t, True, 1), profile=ablation) for t in ten]
+        ok, message = bench_results.repro(first, second)
+        self.assertFalse(ok)
+        self.assertIn("2 different orcharness-bash profiles", message)
+        self.assertTrue(bench_results.repro(first, [dict(r) for r in first])[0])
+        # One arm mixing two profiles is not a measure of one harness.
+        kernel = [line("orcharness-kernel", t, True, 1) for t in ten]
+        with self.assertRaises(ValueError) as refused:
+            bench_results.report([first[:5] + second[5:], kernel])
+        self.assertIn("arm orcharness-bash", str(refused.exception))
+        self.assertIn("Tasks compared: 10", bench_results.report([first, kernel]))
 
     def test_repro_needs_the_same_harness_and_common_judged_tasks(self):
         run = lambda harness, tasks, n: [line(harness, t, i < n, 1) for i, t in enumerate(tasks)]  # noqa: E731
@@ -728,7 +750,8 @@ class SimulatedTask(unittest.TestCase):
             else:
                 self.fail(f"{name} {pid} still runs after the cancellation")
         said = (trial / "agent" / "orcharness-bash.txt").read_text()
-        self.assertRegex(said, r"in the container: stopped [2-9]\d* unreadable \d+ \(exit 0\)")
+        # At least two (the service and the command); a host shared with other runs can show more.
+        self.assertRegex(said, r"in the container: stopped (?:[2-9]|[1-9]\d+) unreadable \d+ \(exit 0\)")
         # orcharness-bash, killed, could not remove its run directory: the agent's private one went.
         tmpdir = Path(self.claude_log(root)[0]["env"]["TMPDIR"])
         self.assertTrue(tmpdir.is_absolute() and not tmpdir.exists(), tmpdir)
@@ -774,7 +797,7 @@ class SimulatedTask(unittest.TestCase):
         # Claude Code got the token, the task as its first message, and orcharness-bash's flags.
         self.assertEqual(log[0]["env"]["CLAUDE_CODE_OAUTH_TOKEN"], REAL_TOKEN)
         self.assertIn("--setting-sources=", log[0]["argv"])
-        self.assertTrue(any(e.get("prompt", "").startswith("Working directory: ")
+        self.assertTrue(any(e.get("prompt", "").startswith("<environment>\ncwd: ")
                             and e["prompt"].endswith("\n\nCreate hello.txt containing hello.") for e in log))
         # The token reached `claude` and nothing else: not the model's context, not a file of the trial.
         to_model = json.dumps([e for e in log if "received" in e])

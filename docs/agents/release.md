@@ -19,7 +19,8 @@ Packaging remaps the builder's home in Rust source paths, preserving explicit Ru
 On Windows it maps both slash forms, strips the profile prefix from MSVC C and C++ source paths, and records
 only the PDB filename in the executable's debug directory. This covers native sources such as AWS-LC, which
 passes `__FILE__` to its error library. Cargo diagnostics containing the profile path are withheld on Windows.
-Every packaged executable is checked for the builder's home before copying. The Windows check also recognizes
+On macOS and Linux it also maps the home in C source paths (`-ffile-prefix-map`): `orcharness-bash` embeds QuickJS,
+which cc-rs compiles outside rustc's remapping. Every packaged executable is checked for the builder's home before copying. The Windows check also recognizes
 case and separator variants and UTF-16LE strings, and reports only the package member on failure.
 
 Release tags are `vX.Y.Z` on the source commit of that version (`v0.2.0`, `v0.2.1` and `v0.2.2` exist; 0.2.3, the first with a Windows package, and 0.2.4, since 30/11/2026; 0.2.5 is cut from `fe5039b` on the branch `release/0.2.5`, apart from the work then on `main`;
@@ -38,7 +39,12 @@ embeds), and a `harness.json` manifest that pins each file by SHA-256 and
 executable bit, with the build id, the target triple, the launch program, the RPC protocol and the bridge's SDK
 version.
 
-Linux packages also include `bin/orcharness-bash` and its digest in `harness.json`. The Bash crate declares its own binary version.
+macOS and Linux packages also include `bin/orcharness-bash`, the minimal harness, pinned in `harness.json` `files` like the
+other binaries (digest and executable bit); a client offers the Bash harness when that file is pinned. `launch.program`
+stays `bin/orcharness-kerneld`, and no other manifest field names it: a client starts it itself
+(`orcharness-bash --data <its own folder> --stdio`, or the socket without `--stdio`). The Bash crate declares its own
+binary version (`orcharness-bash --version`). Linux packages ship it since 0.4.1, macOS packages since 0.6.0.
+The Windows package ships the Kernel only: orcharness-bash has no Windows sandbox yet.
 
 ```sh
 bun run --cwd kernel/claude-sdk build
@@ -87,7 +93,8 @@ On Linux the test binary confines through `target/debug/orcharness-kernel-sandbo
 first (`cargo build -p orcharness-kernel-sandbox --bin orcharness-kernel-sandbox-launch`), otherwise the required run fails
 with "launcher orcharness-kernel-sandbox-launch not found".
 
-What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs three tests against scripted agents
+What runs: the test file is `#![cfg(unix)]`, so on Windows it compiles to zero tests. On macOS or Linux, with a package, it runs four
+tests. Three run the Kernel daemon against scripted agents
 (`fake_claude.py`, `daemon_codex.py`: no model call, no account), each daemon started as Codescape starts it
 (`--orcharness-kerneld --data <folder>`) in a throwaway folder, with `engine.sandbox` and `kernel.python_env` off in its
 data (the scripted agents live in the checkout, which the engine profile denies); the kernel stays in the machine's
@@ -108,6 +115,13 @@ sandbox. What each asserts:
   `server_shutdown`, the daemon's exit and the exit of every process it started. Processes are found by polling `ps`
   every 100 ms from the daemon's process group and parent links: a process that starts and leaves the tree (a
   double fork reparented between two samples) can be missed, and then is neither waited for nor reported.
+- **Bash** (`the_packaged_bash_harness_answers_on_its_standard_streams`): once the package is installed and checked as
+  above, `bin/orcharness-bash` is marked executable; `--version` starts with `orcharness-bash `, `--harness-id` answers
+  `orcharness-bash` and `--rpc-protocol` the manifest's `rpcProtocol`; `--data <new folder> --stdio` answers
+  `harness_status` with that `rpcProtocol` and the same version, creates no socket, and exits successfully with its
+  stdout closed once its stdin closes, all within 60 s. No engine and no sandboxed command run: `available` (whether
+  Seatbelt or Bubblewrap works here) is not asserted. A package that pins no `bin/orcharness-bash` skips it, so
+  `ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1` fails it.
 - **Hang** (`a_bridge_that_hangs_fails_within_the_cycle_and_leaves_no_process`): the installed bridge is replaced by
   a script that never reads and keeps a child. The test passes if the cycle fails in any way within 20 s plus the
   kill wait, both pids were sampled, and neither is alive after. It does not check why the cycle failed: an early,
@@ -115,7 +129,7 @@ sandbox. What each asserts:
 
 What it does not prove: the real Claude Code and Codex releases (the contract tests cover
 those), a sign-in, a model answer, the engine sandbox, the Python environment download,
-orcli's installer and upgrade path, or any target but the runner's.
+a Bash turn or the Bash sandbox, orcli's installer and upgrade path, or any target but the runner's.
 
 A green smoke test, green contracts and green SDK checks are not enough. Before a release, run one real turn per
 engine through the candidate package itself, installed for orcli and run on a disposable data folder
@@ -146,8 +160,10 @@ bun scripts-release.ts prepare vX.Y.Z --out dist/release/prepared path/to/macos.
 
 The command checks the tag's build ID and RPC protocol, the launch configuration, the archive members and their
 SHA-256 digests before writing the release filenames above. The Windows manifest names the `.exe` binaries and
-launches the daemon with `--stdio`. The macOS manifest names the Unix binaries. Linux archives can be included in
-the same invocation and keep their existing filenames and layout.
+launches the daemon with `--stdio`; a Windows archive that ships `orcharness-bash` is refused. The macOS manifest
+names the Unix binaries. A macOS or Linux archive may pin `bin/orcharness-bash` (executable, its digest checked like
+the others) or, from an older tag, not ship it at all; a member the manifest does not pin is refused. Linux archives
+can be included in the same invocation and keep their existing filenames and layout.
 
 The two native archives must be produced on an Apple Silicon Mac and an x64 Windows machine, respectively. Before
 advertising either one, use the matching orcli package on a clean installation of that OS. Verify both installers'
@@ -171,8 +187,9 @@ Run it on each machine that builds a target, one after the other: Linux (`x86_64
 (`aarch64-apple-darwin`), Windows (`x86_64-pc-windows-msvc`, where the smoke test compiles to zero tests). An archive
 built elsewhere can also be added with `--add`.
 
-`bun test ./scripts-release.test.ts` checks the rules (`SHA256SUMS` merge, asset names, versions, notes) and that an
-archive of another build is refused before any build.
+`bun test ./scripts-release.test.ts` checks the rules (`SHA256SUMS` merge, asset names, versions, notes), that an
+archive of another build is refused before any build, and the package layouts `prepare` accepts: Bash on macOS and
+Linux or (older tags) not, never on Windows, and a tampered, missing, unpinned or non-executable Bash binary refused.
 
 ## Contract drift
 
@@ -216,3 +233,8 @@ a pin automatically.
   fixture answers without running a cell. Run the package smoke test (`run_code`) on macOS too before publishing.
   0.5.1 to 0.5.3 were never published: Windows did not compile, and Linux refused kernels started over SSH
   ([kernel limits](kernel-limits.md)).
+- 14/12/2026, `v0.6.0`: orcharness-bash 0.2.0 runs on macOS (Seatbelt sandbox) as well as Linux, serves one client on
+  `--stdio`, adds the `opencode` engine and follows Microsoft Freehand's model on every engine (true first message,
+  meter on by default, cumulative Codex accounting, one profile for the daemon and the bench). macOS packages ship
+  it. Before these changes Codex usage counted only the last request of a turn: Bash numbers of earlier versions are
+  not comparable.

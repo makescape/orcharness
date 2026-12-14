@@ -15,10 +15,9 @@
 //! an output limit for instance), which stays a judged trial.
 
 use crate::agent::{Backend, Config, Harness};
-use crate::{context, sandbox};
+use crate::sandbox;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -31,7 +30,11 @@ const TOOL: &str = "mcp__lean__bash";
 const MEDIA_TOOL: &str = "mcp__lean__view_media";
 /// The only host variables `claude` gets (plus `DISABLE_AUTOUPDATER` and the
 /// settings below): an inherited `CLAUDE*` or `ANTHROPIC*` never reaches it.
+/// On macOS `USER` too: Claude Code finds its keychain login under that account.
+#[cfg(not(target_os = "macos"))]
 const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
+#[cfg(target_os = "macos")]
+const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER"];
 /// After an interrupt, how long Claude Code gets to end its turn.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
 /// Time without progress that ends the session: until `system/init`, then
@@ -53,7 +56,7 @@ pub struct Claude {
 pub fn args(
     model: &str,
     system_file: &Path,
-    max_turns: u32,
+    max_turns: Option<u32>,
     effort: Option<&str>,
     session: Option<(&str, bool)>,
     view_media: bool,
@@ -91,13 +94,14 @@ pub fn args(
         "stdio",
         "--system-prompt-file",
         system_file.to_string_lossy().as_ref(),
-        // Claude Code stops before the request past it: no extra request billed.
-        "--max-turns",
-        max_turns.to_string().as_str(),
         "--model",
         model,
     ] {
         args.push(a.to_string());
+    }
+    // Claude Code stops before the request past it: no extra request billed.
+    if let Some(max) = max_turns {
+        args.extend(["--max-turns".to_string(), max.to_string()]);
     }
     if let Some((id, resume)) = session {
         let flag = if resume { "--resume" } else { "--session-id" };
@@ -249,7 +253,8 @@ impl Drop for Session {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = self.child.kill();
+        // Its whole group, what it started included (`Claude::command`).
+        crate::os::kill_group(self.child.id());
         let _ = self.child.wait();
     }
 }
@@ -330,10 +335,7 @@ pub(crate) fn program() -> std::io::Result<PathBuf> {
         return std::path::absolute(&name);
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let executable = |p: &PathBuf| {
-        p.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
+    let executable = |p: &PathBuf| p.metadata().is_ok_and(|m| crate::os::is_executable(&m));
     match std::env::split_paths(&path)
         .map(|dir| dir.join(&name))
         .find(executable)
@@ -356,15 +358,20 @@ impl Claude {
         restarted: bool,
     ) -> std::io::Result<Command> {
         let mut cmd = Command::new(program()?);
+        // A session of its own either way: Stop kills its group, and nothing it
+        // signals reaches the runner's terminal, group or session.
         if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
-            crate::daemon::watch_parent(&mut cmd);
+            crate::os::detach(&mut cmd);
+        } else {
+            crate::os::new_session(&mut cmd);
         }
         let cfg = h.cfg;
         let session = cfg.session.as_deref().filter(|_| !restarted);
         let args = args(
             &cfg.model,
             system_file,
-            cfg.max_turns.saturating_sub(h.totals.turns),
+            (cfg.max_turns != crate::agent::NO_LIMIT)
+                .then(|| cfg.max_turns.saturating_sub(h.totals.turns)),
             cfg.effort.as_deref(),
             session.map(|id| (id, cfg.resume)),
             cfg.view_media,
@@ -376,6 +383,9 @@ impl Claude {
             }
         }
         cmd.env("DISABLE_AUTOUPDATER", "1");
+        // Freehand's loop has no automatic compaction: neither has Claude Code's here
+        // (its `DISABLE_AUTO_COMPACT`; one that happens anyway is journaled).
+        cmd.env("DISABLE_AUTO_COMPACT", "1");
         // By default a refused answer is not retried on another model: the run
         // stays on `--model`, as orcharness-kernel's Claude engine does by default.
         // `--refusal-fallback`: Claude Code 2.1.336 routes a refusal by its category
@@ -732,8 +742,7 @@ impl Claude {
                         stop = Some("claude_error".into());
                         break;
                     }
-                    let mut text =
-                        context::first_message(&h.cfg.workdir, &h.cfg.skills_dir, &h.cfg.task);
+                    let mut text = h.first_message(!h.cfg.resume || restarted);
                     if restarted {
                         text = format!("{RESTART_NOTE}\n\n{text}");
                     }
@@ -746,19 +755,22 @@ impl Claude {
                 "system" if msg["subtype"] == "init" => {
                     let tools = &msg["tools"];
                     let system_bytes = std::fs::metadata(system_file).map_or(0, |m| m.len());
-                    h.write(json!({
-                        "role": "start",
-                        "backend": "claude",
-                        "claude_code_version": msg["claude_code_version"],
-                        "model": msg["model"],
-                        "api_key_source": msg["apiKeySource"],
-                        "session_id": msg["session_id"],
-                        "tools": tools,
-                        "cache_ttl": h.cfg.cache_ttl,
-                        "effort": h.cfg.effort,
-                        "system_bytes": system_bytes,
-                        "tools_bytes": mcp_tools(cfg).to_string().len(),
-                    }))?;
+                    h.start(
+                        json!({
+                            "backend": "claude",
+                            "claude_code_version": msg["claude_code_version"],
+                            "model": msg["model"],
+                            "api_key_source": msg["apiKeySource"],
+                            "session_id": msg["session_id"],
+                            "tools": tools,
+                            "cache_ttl": h.cfg.cache_ttl,
+                            "effort": h.cfg.effort,
+                            "system_bytes": system_bytes,
+                            "tools_bytes": mcp_tools(cfg).to_string().len(),
+                            "engine_compaction": "off (DISABLE_AUTO_COMPACT)",
+                        }),
+                        &crate::agent::tools(cfg),
+                    )?;
                     let expected = allowed(cfg.view_media);
                     if !same_tools(tools, &expected) {
                         let error = format!("system/init lists {tools}, expected {expected:?}");
@@ -793,6 +805,11 @@ impl Claude {
                         "category": msg["api_refusal_category"],
                     }))?;
                     answering = Some(msg["fallback_model"].clone());
+                }
+                // Claude Code compacted its context although asked not to: said, not hidden.
+                "system" if msg["subtype"] == "compact_boundary" => {
+                    h.write(json!({"role": "engine_compaction", "turn": h.totals.turns,
+                        "detail": msg["compact_metadata"]}))?;
                 }
                 "system" if msg["subtype"] == "model_refusal_no_fallback" => {
                     if refused != Some(h.totals.turns) {
@@ -939,7 +956,7 @@ impl Claude {
                             match answer {
                                 Some((mut content, is_error)) => {
                                     let mut meter = String::new();
-                                    h.append_meter(&mut meter);
+                                    h.append_meter(&mut meter)?;
                                     if !meter.is_empty() {
                                         let blocks = content.as_array_mut().unwrap();
                                         match blocks[0]["text"].as_str() {
@@ -1121,15 +1138,39 @@ mod tests {
 
     #[test]
     fn flags_never_include_bare_and_keep_one_tool() {
-        let plain = args("m", Path::new("/s"), 1, None, None, false);
+        let plain = args("m", Path::new("/s"), Some(1), None, None, false);
         assert!(!plain.contains(&"--effort".to_string()));
         assert!(plain.contains(&"--no-session-persistence".to_string()));
-        let kept = args("m", Path::new("/s"), 1, None, Some(("id", false)), false);
+        // No request cap by default (`agent::NO_LIMIT`): no `--max-turns` at all.
+        let uncapped = args("m", Path::new("/s"), None, None, None, false);
+        assert!(!uncapped.contains(&"--max-turns".to_string()));
+        let kept = args(
+            "m",
+            Path::new("/s"),
+            Some(1),
+            None,
+            Some(("id", false)),
+            false,
+        );
         assert!(!kept.contains(&"--no-session-persistence".to_string()));
         assert!(kept.windows(2).any(|w| w == ["--session-id", "id"]));
-        let resumed = args("m", Path::new("/s"), 1, None, Some(("id", true)), false);
+        let resumed = args(
+            "m",
+            Path::new("/s"),
+            Some(1),
+            None,
+            Some(("id", true)),
+            false,
+        );
         assert!(resumed.windows(2).any(|w| w == ["--resume", "id"]));
-        let a = args("m", Path::new("/run/sys.md"), 7, Some("low"), None, false);
+        let a = args(
+            "m",
+            Path::new("/run/sys.md"),
+            Some(7),
+            Some("low"),
+            None,
+            false,
+        );
         assert!(!a.contains(&"--bare".to_string()));
         assert_eq!(a[a.len() - 2..], ["--effort", "low"]);
         let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
@@ -1165,7 +1206,7 @@ mod tests {
 
     #[test]
     fn view_media_is_listed_allowed_and_checked_only_when_enabled() {
-        let a = args("m", Path::new("/s"), 1, None, None, true);
+        let a = args("m", Path::new("/s"), Some(1), None, None, true);
         let at = a.iter().position(|x| x == "--allowedTools").unwrap() + 1;
         assert_eq!(a[at], "mcp__lean__bash,mcp__lean__view_media");
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});

@@ -6,7 +6,7 @@ built to be compared **on equal terms** with `orcharness-kernel` on Terminal-Ben
 - One tool exposed to the model: `bash`.
 - Behavior lives in files: `AGENTS.md` + `skills/<name>/SKILL.md` (loaded on demand).
 - Thin loop, JSONL journal, secrets never inside the sandbox (egress proxy).
-- Native sign-in through Claude Code, Codex or Grok. Claude also has a direct API fallback.
+- Native sign-in through Claude Code, Codex, Grok or OpenCode. Claude also has a direct API fallback.
 
 ## Code Mode
 
@@ -53,16 +53,18 @@ The journal is a new file (never overwritten), and must be outside the workdir;
 by default `./orcharness-bash-<unix timestamp>-<pid>.jsonl`, or in the temporary folder when the current folder
 is inside the workdir. Its path is printed on stderr at startup.
 
-Options: `--backend claude|codex|grok|api` (see below), `--task-file` (the task read from a file, out of the process list),
+Options: `--backend claude|codex|grok|opencode|api` (see below), `--task-file` (the task read from a file, out of the process list),
 `--max-tool-calls` (bash commands run at most; the next one is not run and the run stops, code 3), `--model` (default `claude-opus-5-5`), `--max-tokens`, `--temperature` (api only), `--no-cache`,
 `--cache-ttl 5m|1h` (prompt cache lifetime, default `5m`, written in the journal's `start` line),
 `--effort <level>` (passed to the native engine, refused with `--backend api`),
 `--max-output-bytes` (bash output kept, head + tail), `--timeout` (default `async_after`, in seconds, default 120),
 `--max-timeout` (lifetime of a background command, and the cap of `async_after` with `--no-background`, default 600),
 `--no-background` (ablation: a command is killed at `async_after` instead of moving to the background),
-`--no-keep-outputs` (no full copy of cut outputs), `--no-view-media` (ablation: the model sees only `bash`),
+`--no-keep-outputs` (no full copy of cut outputs), `--no-view-media` (ablation: the model sees only `bash`;
+Grok and OpenCode never get `view_media`, their transport carries no image), `--no-meter` (ablation: no meter
+line), `--max-turns` (requests to the model, default: no limit),
 `--skills-dir` (default `<workdir>/skills`), `--base-url` (api only, default `$ANTHROPIC_BASE_URL`),
-`--sandbox bwrap|none|docker:<container>`, `--secret NAME=host1,host2`, `--allow-host host1,host2` (see below).
+`--sandbox bwrap|seatbelt|none|docker:<container>` (default: `bwrap` on Linux, `seatbelt` on macOS), `--secret NAME=host1,host2`, `--allow-host host1,host2` (see below).
 Native sessions: `--session-id <uuid>` opens a session and `--resume <uuid>` continues it in a new process,
 using the same session journal directory for Codex and Grok.
 `--stop-file <path>` (the Stop: when the file appears, the running bash command is stopped with bwrap
@@ -95,6 +97,80 @@ for a command moved to the background; the `result` line carries `safety_stops` 
 (`null` when it does not give them: the `refusal` line cannot carry that count, known only at the end).
 The detailed trace of requests or tool results is optional.
 `cargo run -p orcharness-bash -- run` without an argument prints the full help.
+
+### Serve a client: socket or standard streams
+
+`orcharness-bash --data <dir>` serves the local RPC of `orcharness-rpc` (JSON lines: one request,
+response or event per line) on the Unix socket `<dir>/orcharness-kerneld.sock`, for any number of clients.
+`orcharness-bash --data <dir> --stdio` (or `--stdio --data <dir>`) serves the one client that started it on
+its standard streams, with the same lines as `orcharness-kerneld --stdio`: no socket is created, diagnostics
+go to stderr, child processes cannot write into stdout, and when stdin closes the running turns are stopped
+(as `harness_stop`), then the daemon exits. A desktop client starts it this way on every platform:
+
+```sh
+orcharness-bash --data "$HOME/Library/Application Support/dev.inser.app/orcharness-bash" --stdio
+```
+
+`<dir>` is a data directory of its own (never the Kernel's), owned by the user, locked by one daemon at a
+time, and kept out of what the sandbox reads. `--version`, `--harness-id` and `--rpc-protocol` answer without
+opening it. The socket path must fit `sockaddr_un` (103 bytes on macOS, 107 on Linux): a longer one is refused at
+start with that advice; use a shorter `<dir>` or `--stdio`. A socket connection carries any number of requests.
+
+`harness_status` gives `dataDir` (the absolute data directory) besides `version`, `rpcProtocol`, `sandbox`
+(`bwrap` or `seatbelt`), `available` and `sandboxReason`. Each `harness_engines` entry has `providerName` and
+`isolation: "native"` (the model acts through Bash's tool and sandbox, never the Kernel's isolation);
+`harness_account` gives `provider` and `runtime` (`state`: `ready`, `missing`, or `outdated` for an OpenCode
+below 2.4.5). Every journal event carries `tsMs`, the usage events (`budget.usage`, `tool.requested`,
+`engine.claude.context`, `engine.codex.usage`, `engine.grok.usage`, `engine.opencode.context`) the time the
+daemon recorded the turn's usage.
+
+Engine CLIs never reach the daemon or its client: each engine CLI (and each runner) leads a session of its
+own, without a terminal, so what it signals to its process group, its session or a terminal stays there; Stop
+kills its whole group. It also dies with its runner, even a runner killed outright: Linux's parent-death signal,
+and on macOS a sentinel process in the engine's group that kills the group when the runner exits. No engine runs
+the user's hooks: Claude Code gets no setting source, Codex has its `hooks` feature off, OpenCode a private
+configuration, and Grok its Claude Code and Cursor compatibility off (`GROK_CLAUDE_*_ENABLED=0`,
+`GROK_CURSOR_*_ENABLED=0`): by default Grok runs the `SessionEnd` hooks of `~/.claude/settings.json` as a
+descendant of the daemon, and a hook that stops its caller's shells took the daemon down.
+
+### macOS
+
+The daemon and `run` work on macOS with the Seatbelt sandbox (`sandbox-exec`, present on every Mac),
+the default there. Claude Code keeps its macOS login in the keychain under the account `$USER`: the
+harness gives `claude` (and `claude auth status`) the `USER` variable on macOS and nothing more; Codex and
+Grok read `~/.codex/auth.json` and `~/.grok/auth.json` as on Linux; OpenCode 2.x keeps its login in
+`~/.local/share/opencode/opencode.db` and its configuration in `~/.config/opencode` on macOS too (nothing under
+`~/Library`). None of these ever reaches the sandbox (the whole home is denied, and a login folder set outside
+it with `XDG_DATA_HOME` or `XDG_CONFIG_HOME` is refused). OpenCode's MCP port on `127.0.0.1` is not reachable
+from the sandbox: the relay is its only destination, and the proxy forwards to no loopback host. A graphical
+app started from the Finder has a short `PATH`: pass the engines' folder (`/opt/homebrew/bin` for OpenCode)
+in `PATH` or `ORCHARNESS_BASH_OPENCODE`.
+
+What the macOS sandbox guarantees, as bwrap does: the project folder is the only writable host path
+(read-only in Plan); everything else of the user is unreadable, contents and metadata (`/Users`, so
+`$HOME` with `~/.claude`, `~/.codex`, `~/.grok`, `~/.ssh`; the per-user temporary folders; `/private/tmp`;
+`/Volumes`; `$HOME` and the account's home wherever they lie), except the project, the skills folder and the
+kept outputs (read-only) and two private folders of the run given as `$TMPDIR` and `$HOME`; existing `.env`
+files are neither readable nor writable, Git metadata is read-only, and the folders between the project and
+them cannot be renamed (no way to carry a `.env` out of its rule); the one network destination is the
+egress proxy's relay on `127.0.0.1` (no other TCP or UDP, no Unix socket, no DNS); no keychain, no
+preferences daemon, no pasteboard (Mach services are denied but the user database, certificate checks,
+notifications and the system log); signals and process inspection reach only the session's own processes
+(`ps` cannot read the engine CLI's arguments or environment); background processes outlive their call, and
+the Stop or the end of the task kills the running command and the background jobs.
+
+Where Seatbelt differs from bwrap:
+
+- no pid, network or mount namespace: paths are the host's; `/tmp` is not writable (use `$TMPDIR`); there is
+  no `/run/lh` (kept outputs are under the run's folder); the system (`/usr`, `/opt`, `/Applications`,
+  `/Library`...) is readable as a whole, not only `/usr /bin /sbin /lib* /etc /opt`;
+- a denied path fails with `Operation not permitted`, where bwrap shows an empty folder or an empty `.env`;
+- a TCP server a command starts cannot be reached, even from the sandbox: there is no private loopback;
+- processes are ended through their process groups, killed from the host: a process that leaves its group
+  (`setsid`, `setpgid`) outlives the Stop and the end of the task, where bwrap's pid namespace takes it;
+- no cgroup limits on CPU, memory or tasks, and no 1 GiB cap on the temporary folder;
+- `.env` files and `.git` folders created after the session started are not covered (as with bwrap);
+- a setuid program (`/bin/ps`) cannot run; `--editable-context` stays bwrap only.
 
 ### Use the Bash harness in orcli on Linux
 
@@ -131,10 +207,16 @@ between turns to load the new binary on the next launch.
 
 ### Measurement and context options
 
-- `--meter` adds to one bash result per request the last measured input tokens (cache included),
-  the share of the prompt read back from the cache, the four cumulative counters and the elapsed time. The dollar estimate applies the
-  benchmark's fixed price to the observed requests. A model without a price gives an unknown cost. The `summary.meter` field
-  also gives the context window and the cost of Claude Code's last result when those data are available.
+- The meter (Freehand's third pillar, on by default on every engine; `--no-meter` is the ablation) adds one line,
+  in Freehand's format, to the first tool result of each request:
+  `[harness] turn 3 | context 12345 / 272000 tokens | total in 40000 (cached 30000) out 900 | $0.0123 | 1.5 min elapsed`.
+  `context` is the prompt of the latest request the engine reported (input, cache read and write), `/ window` the
+  engine's context window when it says it (Codex, Grok; Claude Code only at the end of its session, OpenCode never),
+  `total in` the run's prompt tokens with the cached part, `out` its output tokens. The cost is the provider's when it
+  reports one (Grok, OpenCode), else the benchmark's fixed tariff for the model (Claude models only); a request with
+  neither leaves the cost out of the line, never guessed (Codex reports none). An engine that reports a request's usage
+  after its tool call (Codex sometimes, OpenCode always) shows the previous request's context on that call. The
+  `summary.meter` field gives the same figures at the end, with Claude Code's own cost when its result has one.
 - By default (PRD 07), a masked copy of truncated outputs is kept in the run's temporary folder,
   up to 64 MiB in total; `--no-keep-outputs` removes it. The result gives the path of the copy when it is reachable. Bash can read it
   under `/run/lh/outputs` with bwrap (read only) and change it with Docker or under `--backend api --sandbox none`.
@@ -158,10 +240,53 @@ between turns to load the new binary on the next launch.
   The benchmark can then isolate the effect of that rule alone.
 
 Stable prefix (PRD 06): the system prompt (instructions, `AGENTS.md`, skills index with paths
-relative to the workdir) holds no data specific to the run; the workdir path opens the first
-user message (`Working directory: <path>`, then the task). Two runs on two workdirs with the same
-content therefore share the cache from the first turn. Api backend: `cache_control` carries `"ttl": "1h"` only
+relative to the workdir) holds no data specific to the run nor to the platform. The first user message of a
+new session, the same on every engine, opens with Freehand's environment lines, then the task:
+
+```
+<environment>
+cwd: /path/to/project
+os: macOS 26.6 (aarch64)
+shell: bash (each command runs in a fresh bash -c)
+date: 2026-12-14 (UTC)
+git repository: /path/to/project
+skills directory: /path/to/skills
+</environment>
+
+<task>
+```
+
+`os` is the host's system (its version read from the system, never assumed; with `docker`, the
+container's kernel), `git repository` the nearest folder at or above the workdir holding `.git`, and
+`skills directory` appears only when it is outside the workdir. A session the engine continues
+(`--resume`, a Codex thread, an OpenCode session, a Grok history) gets the task alone. Two runs on two
+workdirs with the same content therefore share the cache from the first turn. Api backend: `cache_control` carries `"ttl": "1h"` only
 with `--cache-ttl 1h`, and a `start` line (`backend`, `model`, `cache_ttl`) opens the journal.
+
+### Comparison profile, turn 0 and the engines' own harness
+
+Every journal's `start` line carries `profile`, what a comparison pairs runs on: `prompt_fnv1a64` (FNV-1a
+of the harness's own prompt, before the project's `AGENTS.md`, skills and network note), `tools_fnv1a64` (the
+tool definitions), `tools` (what the model sees, by the harness's names) and `flags` (meter, view_media,
+background, kept outputs, Code Mode, Python rule, cache, output and time limits, `max_turns`, null for none).
+Beside it: `system_bytes` and `system_fnv1a64` (the system prompt as built for this project), `environment` (the
+environment lines the first message carried, null for a continued session) and `environment_bytes`,
+`new_session`, `max_tool_calls`, `sandbox` and `engine_compaction`. Each meter line is journaled too (`meter`, with
+its turn). The daemon's runs (inser, orcli) and the
+bench's run the same profile (no request cap, meter on, view_media where the engine carries images; test
+`the_daemon_runs_the_benchs_profile`); `bench/bench_results.py` refuses a report arm or a `repro` pair that mixes
+profiles. The `summary` gives `first_request_input_tokens`, the prompt of the run's first request as the engine
+counted it: the turn-0 size when `new_session` is true (otherwise it includes the session's history).
+
+What each engine adds around the harness's prompt, and its automatic compaction (Freehand has none):
+
+| Engine | Around the harness's prompt | Automatic compaction |
+| --- | --- | --- |
+| `claude` | replaced by `--system-prompt-file`; what Claude Code adds is not readable, only the turn-0 tokens | off (`DISABLE_AUTO_COMPACT=1`); a `compact_boundary` is journaled (`engine_compaction`) |
+| `codex` | the model's own base instructions stay (their size: `engine_instructions_bytes` on `start`, from Codex's catalog); the harness's prompt goes as developer instructions | off (`model_auto_compact_token_limit` at its maximum, as orcharness-kernel's Codex engine); a `contextCompaction` item is journaled |
+| `grok` | replaced by `--system-prompt-file`, plus the one-line agent profile and the answer schema | none: one request per process, the harness keeps the history |
+| `opencode` | the agent's `system` replaces OpenCode's prompt; OpenCode adds its environment lines (not readable), and on OpenCode Zen the refused `read` definition | off (`compaction.auto` and `compaction.background` false); a compaction event is journaled |
+| `api` | nothing | none |
 
 ### Backends (PRD 05)
 
@@ -179,7 +304,8 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   tool, the session stops before any call (code 1, stop `tool_check`), and a success without `system/init` is also
   `tool_check`; any other permission is refused
   (`denied` line), and any other control request too (`refused` line). `--max-tool-calls` counts the
-  `tools/call` (the call over the limit is not run) and `--max-turns` the requests to the model: it is passed to `claude`,
+  `tools/call` (the call over the limit is not run) and `--max-turns` the requests to the model (no limit by default,
+  as orcharness-kernel): when set, it is passed to `claude`,
   which stops before the request over the limit (code 3), and orcharness-bash also interrupts the turn if it sees more requests
   (distinct message identifiers) than the limit; `--max-turns 0` does not start `claude`. `--max-tokens` becomes
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`, `--cache-ttl` `CLAUDE_CODE_PROMPT_CACHE_TTL` (always set,
@@ -207,11 +333,45 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   `ANTHROPIC_API_KEY` (`x-api-key`). The client follows no redirect and accepts an `http://` base only toward the
   local loopback.
 
-- `codex` uses the native app-server with the installed CLI's ChatGPT sign-in. Its dynamic Bash tool
-  runs in the harness, and its session directory stores the native thread.
+- `codex` uses the native app-server with the installed CLI's ChatGPT sign-in. Its dynamic tools (`bash`, and
+  `view_media`, whose image goes back as an `inputImage`) run in the harness, and its session directory stores
+  the native thread. Each model request is journaled once, from `thread/tokenUsage/updated`: Codex sends the
+  thread's running `total`, so a request is the difference with the previous total (a repeated notification adds
+  nothing; the total is kept next to the thread, so a resumed thread's first request is not charged with the earlier
+  turns; a thread resumed without it falls back to Codex's `last`). `--max-turns` counts these requests and
+  interrupts the turn past it. The turn has no overall deadline: Codex silent for 30 min ends it (the delay restarts
+  at each message and after each tool call). Codex starting one of its own tools (`commandExecution`, `fileChange`,
+  MCP, web search, sub-agents and the like) interrupts the turn and stops the run (`tool_check`).
 - `grok` uses the installed Grok CLI's OAuth sign-in and a structured response that selects either one
   Bash action or a final answer. The harness keeps the conversation in its session directory. Each
   inference uses a profile with no native tools, so an engine resume cannot rediscover them.
+- `opencode` (`src/opencode.rs`) runs `opencode run --standalone --format json --archived` per turn
+  (`$ORCHARNESS_BASH_OPENCODE`, else `opencode` in an absolute `PATH` entry; OpenCode 2.4.5 or newer,
+  validated on 2.4.5 (macOS) and 2.5.1 (Linux), an older version is refused). OpenCode drives the model with its own login and
+  providers: `--model provider/model`, `--effort` becomes its variant (`provider/model#high`, sent as the
+  provider's reasoning effort). The model's only tool is `bash` (`lean_bash`), which orcharness-bash serves
+  as a Streamable HTTP MCP server on `127.0.0.1` with a bearer token of the run. `OPENCODE_CONFIG_CONTENT`
+  denies every tool but `lean_bash` (a tool whose last matching rule denies `*` is not sent to the model),
+  disables OpenCode's other agents and its title requests, and replaces OpenCode's system prompt with the
+  harness's. OpenCode keeps its login and sessions in `$XDG_DATA_HOME/opencode` (default
+  `~/.local/share/opencode`, sessions archived); its `HOME`, `TMPDIR`, configuration, state, cache and working
+  folder are private to the Bash session (`<journal dir>/opencode`), so neither the user's OpenCode
+  configuration (plugins, MCP servers, agents) nor the project's is read, and OpenCode never writes in the
+  project. A call of another tool, refused or not, stops the run (`tool_check`). OpenCode names the session on
+  the first turn and the next turns continue it (`--session`, kept in `<journal dir>/opencode/session`). Each
+  step is one journaled request:
+  input, output plus reasoning, cache read and written tokens, and its cost; OpenCode reports no context
+  window. `harness_account` lists OpenCode's connections (`auth list`), `harness_models` its
+  `provider/model` ids, OpenCode Zen's free `opencode/*` models included without a sign-in. Zen answers
+  `provider.free-limit` (HTTP 429) to a request without a `read` tool definition, and to a session whose id
+  OpenCode did not mint (measured on 2.4.5): for `opencode/*` models only, the rules keep `read` defined but
+  allowed on a path that never exists (`/nonexistent-orcharness-bash-never/*`), so the model sees `read` and
+  `lean_bash`, any `read` call is refused by OpenCode and stops the run, and the start line of the journal
+  says `defined_tools: ["lean_bash","read"]`. That definition costs the first request about 200 tokens (an
+  estimate from its size; Zen refuses the request without it, so it cannot be measured there): runs on Zen are
+  transport-dependent. Other providers keep `lean_bash` alone. Sign in with `opencode auth login` (or
+  `orcharness-bash login opencode`) for the other providers. Bubblewrap mounts none of OpenCode's folders, and
+  a workdir containing them is refused.
 
 `--sandbox docker:[<user>@]<container>` (bench): each command becomes
 `docker exec -i -e ORCHARNESS_BASH_EXEC=1 [-u <user>] -w <workdir> <container> timeout -s KILL <s> bash -c <command>`;
@@ -258,7 +418,7 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
     sandbox; bwrap with the session).
   With `--no-background`, the process group is killed at the delay and the model reads it after the truncated output,
   with the maximum it can ask for (``[timed out after 120s: rerun with a larger `async_after`, up to 600s]``).
-- Sandbox (PRD 02, `--sandbox bwrap`, default): one bubblewrap session per run, with new
+- Sandbox (PRD 02, `--sandbox bwrap`, default on Linux; macOS: `seatbelt`, see above): one bubblewrap session per run, with new
   user, mount, pid, net, ipc and uts namespaces. The root is an empty tmpfs: only `/usr /bin /sbin /lib*
   /etc /opt` come from the host, read only (no `/home`, `/srv`, `/var` or `/mnt`). The host's Unix sockets
   found under these mounts, under the workdir and under the skills folder when the sandbox is created are
@@ -334,10 +494,15 @@ cargo clippy -p orcharness-bash --all-targets --features api -- -D warnings && c
 
 The tests never call a real model: the `claude` backend is tested against `tests/fake_claude.py`, a fake
 `claude -p` that replays stream-json (`tests/claude.rs`), and the `api` backend against a local HTTP server that imitates
-the API (`tests/e2e.rs`, with `--features api`). The tests require `bwrap` and user namespaces, like the default
-mode. Core budget (AGENTS.md, decision 1 of PRD 07): the loop, the bash tool and context loading,
+the API (`tests/e2e.rs`, with `--features api`). The `opencode` backend is tested against `tests/fake_opencode.py`, a
+fake `opencode run` that calls the harness's MCP server (`src/opencode/tests.rs`, platform-independent, `--sandbox none`
+inside the test only); `ORCHARNESS_BASH_OPENCODE_REAL=<opencode>` also runs the real program against a local fake
+model provider, with a private data home. The tests require the platform's sandbox, like the default
+mode: `bwrap` and user namespaces on Linux, `sandbox-exec` on macOS (`tests/seatbelt.rs` checks its refusals;
+`tests/stdio.rs` drives the `--stdio` transport on both, with fake Claude, Grok and OpenCode CLIs;
+`tests/socket.rs` the socket on both). Core budget (AGENTS.md, decision 1 of PRD 07): the loop, the bash tool and context loading,
 that is `src/agent.rs`, `src/bash.rs` and `src/context.rs`, tests included, at most 1,500 lines. Out of budget:
-`src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/api.rs` and `src/media.rs`.
+`src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/opencode.rs`, `src/api.rs` and `src/media.rs`.
 
 ```sh
 wc -l bash/src/agent.rs bash/src/bash.rs bash/src/context.rs

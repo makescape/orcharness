@@ -10,6 +10,10 @@
 //
 // A Windows package names `.exe` files and launches `orcharness-kerneld --stdio`: the daemon has no socket
 // there, it serves the process that started it on its standard streams (`launch.args`).
+//
+// macOS and Linux packages also ship `orcharness-bash`, the minimal harness, pinned in `files` like the others:
+// a client offers it when that file is pinned. `launch.program` stays the Kernel daemon. Not on Windows yet:
+// orcharness-bash has no Windows sandbox, so the Windows package ships the Kernel only.
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
@@ -68,7 +72,7 @@ const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
 const programs: [string, string][] = [['orcharness-kernel-host', 'orcharness-kerneld']]
-if (target.includes('linux')) programs.push(['orcharness-bash', 'orcharness-bash'])
+if (!windows) programs.push(['orcharness-bash', 'orcharness-bash'])
 const binaries = new Set(programs.map(([, program]) => program))
 const builderHome = (windows ? process.env.USERPROFILE : undefined) || process.env.HOME
 const privatePath = windows && builderHome ? windowsHomePattern(builderHome) : undefined

@@ -176,8 +176,9 @@ function readPackage(archive: string, build: string, protocol: number): Package 
     'LICENSE.models-dev': false,
   }
   const files = read.files ?? {}
-  // The first Orcharness release did not ship the Bash harness.
-  if (target.includes('linux') && Object.hasOwn(files, 'bin/orcharness-bash')) expectedFiles['bin/orcharness-bash'] = true
+  // macOS and Linux packages ship the Bash harness, but not those of older tags (Linux since 0.4.1, macOS since
+  // 0.6.0). The Windows package ships the Kernel only: orcharness-bash has no Windows sandbox.
+  if (!windows && Object.hasOwn(files, 'bin/orcharness-bash')) expectedFiles['bin/orcharness-bash'] = true
   const paths = Object.keys(expectedFiles)
   const entries = tar('-tzf').toString('utf8').trimEnd().split(/\r?\n/).sort()
   if (Object.keys(files).length !== paths.length || entries.join('\n') !== ['harness.json', ...paths].sort().join('\n')) {

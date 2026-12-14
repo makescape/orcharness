@@ -88,27 +88,38 @@ const mac = 'aarch64-apple-darwin'
 const windows = 'x86_64-pc-windows-msvc'
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
 
-function fixture(target: string, defect?: 'rpc' | 'launch' | 'missing' | 'digest') {
+type Defect = 'rpc' | 'launch' | 'missing' | 'digest' | 'unpinned' | 'mode'
+
+/**
+ * A native archive for `target`. `bash` ships `bin/orcharness-bash` (macOS and Linux by default, as
+ * `scripts-package.ts` builds them; `false` is an older tag's layout). A file defect (`missing` from the
+ * archive, a `digest` that does not match, `unpinned` in the manifest, the wrong executable `mode`)
+ * applies to `subject`, the bridge unless named.
+ */
+function fixture(target: string, defect?: Defect, { bash = target !== windows, subject }: { bash?: boolean; subject?: string } = {}) {
   const dir = mkdtempSync(join(scratch, 'native-'))
   mkdirSync(join(dir, 'bin'))
   const suffix = target === windows ? '.exe' : ''
   const program = `bin/orcharness-kerneld${suffix}`
   const bridge = `bin/orcharness-kernel-claude-sdk${suffix}`
-  const programs = [program, bridge, ...(target === linux ? ['bin/orcharness-bash'] : [])]
+  const broken = subject ?? bridge
+  const programs = [program, bridge, ...(bash ? [`bin/orcharness-bash${suffix}`] : [])]
   const names = [...programs, 'bin/bridge.json', 'LICENSE', 'NOTICE', 'LICENSE.models-dev']
   const files = Object.fromEntries(names.map(name => {
     const contents = `fixture for ${name} on ${target}\n`
-    if (defect !== 'missing' || name !== bridge) writeFileSync(join(dir, name), contents)
-    return [name, { sha256: digest(contents), executable: programs.includes(name) }]
+    if (defect !== 'missing' || name !== broken) writeFileSync(join(dir, name), contents)
+    const executable = programs.includes(name) !== (defect === 'mode' && name === broken)
+    return [name, { sha256: digest(contents), executable }]
   }))
-  if (defect === 'digest') writeFileSync(join(dir, bridge), 'unexpected contents')
+  if (defect === 'digest') writeFileSync(join(dir, broken), 'unexpected contents')
+  if (defect === 'unpinned') delete files[broken]
   const manifest = JSON.stringify({
     format: 1, id: 'orcharness', version: build, target, rpcProtocol: defect === 'rpc' ? 3 : 4,
     launch: { protocol: 1, program, ...(target === windows && defect !== 'launch' ? { args: ['--stdio'] } : {}) },
     files,
   }, null, 2) + '\n'
   writeFileSync(join(dir, 'harness.json'), manifest)
-  const members = defect === 'missing' ? names.filter(name => name !== bridge) : names
+  const members = defect === 'missing' ? names.filter(name => name !== broken) : names
   const tar = Bun.spawnSync(['tar', '-czf', 'package.tar.gz', 'harness.json', ...members], {
     cwd: dir, env: { ...process.env, COPYFILE_DISABLE: '1' },
   })
@@ -123,7 +134,7 @@ function prepare(out: string, ...archives: string[]) {
 }
 
 describe('prepare release assets', () => {
-  test('stages the exact manifests and checksums for the three runtime targets', () => {
+  test('stages the exact manifests and checksums for the three runtime targets, Bash on macOS and Linux', () => {
     const targets = [linux, mac, windows]
     const packages = targets.map(target => fixture(target))
     const out = join(scratch, 'prepared')
@@ -146,6 +157,44 @@ describe('prepare release assets', () => {
     expect(readFileSync(join(out, 'SHA256SUMS'), 'utf8')).toBe(
       checksums.sort().map(([name, hash]) => `${hash}  ${name}\n`).join(''),
     )
+  })
+
+  test('accepts macOS and Linux archives of an older tag, without the Bash harness', () => {
+    const packages = [fixture(linux, undefined, { bash: false }), fixture(mac, undefined, { bash: false })]
+    const out = join(scratch, 'without-bash')
+    const run = prepare(out, ...packages.map(pkg => pkg.archive))
+    expect(run.stderr.toString()).toContain('release assets prepared')
+    expect(run.exitCode).toBe(0)
+    expect(readFileSync(join(out, `orcharness-kernel-${mac}.json`), 'utf8')).toBe(packages[1]!.manifest)
+  })
+
+  test.each([
+    ['digest', 'SHA-256 mismatch for bin/orcharness-bash'],
+    ['missing', 'files do not match'],
+    ['unpinned', 'files do not match'],
+    ['mode', 'invalid manifest entry for bin/orcharness-bash'],
+  ] as const)('refuses a macOS package whose Bash harness has a %s defect', (defect, message) => {
+    const out = join(scratch, `bash-${defect}`)
+    const run = prepare(out, fixture(linux).archive, fixture(mac, defect, { subject: 'bin/orcharness-bash' }).archive)
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr.toString()).toContain(message)
+    expect(existsSync(out)).toBe(false)
+  })
+
+  test('refuses a Linux package with a tampered Bash harness', () => {
+    const out = join(scratch, 'linux-bash-digest')
+    const run = prepare(out, fixture(linux, 'digest', { subject: 'bin/orcharness-bash' }).archive)
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr.toString()).toContain('SHA-256 mismatch for bin/orcharness-bash')
+    expect(existsSync(out)).toBe(false)
+  })
+
+  test('refuses a Windows package that ships the Bash harness', () => {
+    const out = join(scratch, 'windows-bash')
+    const run = prepare(out, fixture(windows, undefined, { bash: true }).archive)
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr.toString()).toContain('files do not match')
+    expect(existsSync(out)).toBe(false)
   })
 
   test.each([

@@ -80,6 +80,7 @@ fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Captured>>) {
 
 /// Bash setting `h` to the harness pid: an ancestor of the command (the background
 /// wrapper sits between), re-executed with this marker in its environment.
+#[cfg(target_os = "linux")]
 const HARNESS_PID: &str = "h=$PPID; while [ \"$h\" -gt 1 ] && ! grep -qa ORCHARNESS_BASH_KEY_ON_STDIN /proc/$h/environ; \
      do h=$(cut -d' ' -f4 /proc/$h/stat); done; ";
 
@@ -144,6 +145,8 @@ fn run_env(
         .arg("--journal")
         .arg(&journal)
         .args(["--base-url", url])
+        // These tests read tool results byte for byte: the meter only where they ask for it.
+        .arg("--no-meter")
         .args(extra)
         .env("ANTHROPIC_API_KEY", FAKE_KEY)
         // A dead proxy: requests to the local mock must not go through it.
@@ -172,6 +175,8 @@ fn run_env(
     (out, lines)
 }
 
+// Linux: reads the harness environment through /proc.
+#[cfg(target_os = "linux")]
 #[test]
 fn solves_simple_task_end_to_end() {
     let dir = workdir("ok");
@@ -217,8 +222,11 @@ fn solves_simple_task_end_to_end() {
     // Stable prefix (PRD 06): the workdir path opens the first message instead.
     let workdir = dir.canonicalize().unwrap();
     assert!(!system.contains(workdir.to_str().unwrap()), "{system}");
-    let task = format!("Working directory: {}\n\nCreate out.txt", workdir.display());
-    assert_eq!(first["messages"][0]["content"][0]["text"], task);
+    // Freehand's environment lines, then the task.
+    let text = first["messages"][0]["content"][0]["text"].as_str().unwrap();
+    let head = format!("<environment>\ncwd: {}\nos: ", workdir.display());
+    assert!(text.starts_with(&head), "{text}");
+    assert!(text.ends_with("</environment>\n\nCreate out.txt"), "{text}");
     assert_eq!(first["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(first["system"], cap.bodies[1]["system"]);
     assert_eq!(first["tools"], cap.bodies[1]["tools"]);
@@ -307,12 +315,20 @@ fn stops_at_max_turns_and_truncates_output() {
         .unwrap();
     assert!(content.starts_with("1\n2\n") && content.contains("bytes omitted"));
     // The whole output is kept by default (PRD 07, US3).
-    let end = "\n[exit code: 7]\n[captured output (read-only copy): /run/lh/outputs/1.txt]";
+    // bwrap mounts the copies at /run/lh/outputs; Seatbelt reads them where they are.
+    let end = if cfg!(target_os = "macos") {
+        "/outputs/1.txt]"
+    } else {
+        "\n[exit code: 7]\n[captured output (read-only copy): /run/lh/outputs/1.txt]"
+    };
     assert!(
-        content.contains("5000\n") && content.ends_with(end),
+        content.contains("5000\n")
+            && content.contains("\n[exit code: 7]\n[captured output (read-only copy): /")
+            && content.ends_with(end),
         "{content}"
     );
-    assert!(content.len() <= 200 + end.len(), "output over budget");
+    let trailer = &content[content.rfind("\n[exit code: 7]").unwrap()..];
+    assert!(content.len() <= 200 + trailer.len(), "output over budget");
     let summary = journal.last().unwrap();
     assert_eq!(summary["stop"], "max_turns");
     assert_eq!(summary["turns"], 2);
@@ -426,7 +442,12 @@ fn missing_key_fails_without_request() {
 fn background_process_is_killed_when_the_task_ends() {
     // A PID printed in the sandbox belongs to its own pid namespace: watch a
     // heartbeat file in the workdir instead, for both backends.
-    for backend in ["bwrap", "none"] {
+    let native = if cfg!(target_os = "macos") {
+        "seatbelt"
+    } else {
+        "bwrap"
+    };
+    for backend in [native, "none"] {
         let dir = workdir(&format!("bg-{backend}"));
         // The mock can end the turn as soon as the foreground command finishes.
         let cmd = "(while :; do date +%s%N > beat; sleep 0.05; done) >/dev/null 2>&1 & \
@@ -462,6 +483,8 @@ fn remote_plain_http_is_refused() {
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+// Linux: --editable-context is bwrap only.
+#[cfg(target_os = "linux")]
 #[test]
 fn editable_history_changes_the_next_request_and_keeps_the_task() {
     let dir = workdir("context-edit");
@@ -519,9 +542,11 @@ PYTHON"#;
         530
     );
     let tool = after[4]["content"][0]["content"].as_str().unwrap();
-    assert!(tool.contains("600 tokens on request 2"));
-    assert!(tool.contains("latest cache read: 0/600 prompt tokens (0.0%)"));
-    assert!(tool.contains("$0.006600 estimated"));
+    assert!(
+        tool.contains("\n[harness] turn 2 | context 600 tokens | total in "),
+        "{tool}"
+    );
+    assert!(tool.contains(" | $0.0066 | "), "{tool}");
     let archive_dir = workdir("context-export");
     let archive = archive_dir.join("trace.jsonl");
     std::fs::rename(dir.parent().unwrap().join("journal.jsonl"), &archive).unwrap();
@@ -548,6 +573,8 @@ PYTHON"#;
     std::fs::remove_dir_all(archive_dir.parent().unwrap()).unwrap();
 }
 
+// Linux: --editable-context is bwrap only.
+#[cfg(target_os = "linux")]
 #[test]
 fn malformed_context_edits_recover_and_the_next_edit_can_drop_a_whole_pair() {
     let dir = workdir("context-recovery");
@@ -585,6 +612,8 @@ PYTHON"#;
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+// Linux: finds the harness through /proc.
+#[cfg(target_os = "linux")]
 #[test]
 fn writable_retained_output_records_capture_loss_and_never_follows_a_symlink() {
     let dir = workdir("retained-output-none");
@@ -943,6 +972,8 @@ fn unusable_sandbox_fails_before_any_api_call() {
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+// Linux: bwrap's mounts; tests/seatbelt.rs checks the macOS sandbox.
+#[cfg(target_os = "linux")]
 #[test]
 fn sandbox_writes_only_the_workdir() {
     let dir = workdir("ro");
@@ -1041,6 +1072,8 @@ fn secrets_larger_than_a_pipe_buffer_do_not_block_start() {
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+// Linux: bwrap covers host sockets; Seatbelt refuses every Unix socket.
+#[cfg(target_os = "linux")]
 #[test]
 fn host_sockets_are_hidden_in_the_sandbox() {
     let dir = workdir("sock");
@@ -1071,6 +1104,8 @@ fn host_sockets_are_hidden_in_the_sandbox() {
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+// Linux: pkill cannot list processes under Seatbelt.
+#[cfg(target_os = "linux")]
 #[test]
 fn stuck_sandbox_is_killed_and_replaced() {
     let dir = workdir("stuck");
@@ -1105,6 +1140,8 @@ fn stuck_sandbox_is_killed_and_replaced() {
     std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
 }
 
+// Linux: bwrap covers host sockets; Seatbelt refuses every Unix socket.
+#[cfg(target_os = "linux")]
 #[test]
 fn host_sockets_in_the_workdir_are_hidden_even_when_bound_later() {
     use std::os::unix::net::UnixListener;

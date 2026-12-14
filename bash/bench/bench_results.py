@@ -7,7 +7,8 @@
     python3 -I bench/bench_results.py witness <FreeHand job> <reference arm> <reference job> <model> <FreeHand effort>
 
 One JSON line per trial: harness, task_id, success, turns, input_tokens, output_tokens,
-cache_read_tokens, cache_write_tokens, cost_usd, duration_s, tool_errors, plus `journal`
+cache_read_tokens, cache_write_tokens, cost_usd, duration_s, tool_errors, `profile` (the harness
+profile of orcharness-bash's `start` line: prompt and tool hashes, flags; null otherwise), plus `journal`
 (path of the trial's journal), `infra_error` (Harbor exception, ApiError, ClaudeError, ToolCheck
 or NoJournal, null
 when none) and `stop` (orcharness-bash's stop reason, null for orcharness-kernel).
@@ -337,6 +338,7 @@ def collect(harness: str, job: Path) -> list[dict]:
             line.update(totals, journal=str(journal))
             start = next((r for r in records if r.get("role") == "start"), {})
             line["effort"] = start.get("effort", line["effort"])
+            line["profile"] = start.get("profile")
             if start.get("backend") == "api":
                 line["transport"] = "anthropic-messages"
         elif harness == "orcharness-bash":
@@ -367,6 +369,18 @@ def collect(harness: str, job: Path) -> list[dict]:
             line["outcome"] = "task_failure"
         lines.append(line)
     return lines
+
+
+def profiles(lines: list[dict]) -> set[str]:
+    """The distinct harness profiles of `lines` (null: a journal without one, or another harness)."""
+    return {json.dumps(line.get("profile"), sort_keys=True) for line in lines}
+
+
+def one_profile(lines: list[dict], what: str) -> None:
+    """Runs of orcharness-bash compare only when they ran the same harness: the same prompt,
+    tools and flags (its `start` line's `profile`)."""
+    if len(found := profiles(lines)) > 1:
+        raise ValueError(f"{what}: {len(found)} different orcharness-bash profiles ({'; '.join(sorted(found))})")
 
 
 # Harbor kwargs that may differ without changing the measure: where the binary sits on the host,
@@ -511,6 +525,8 @@ def report(runs: list[list[dict]], exit_points: int | None = None) -> str:
     arms = [h for h in HARNESSES if h in by] + sorted(h for h in by if h not in HARNESSES)
     if len(arms) not in (2, 3):
         raise ValueError(f"report: two or three arms expected, found {arms}")
+    for arm in arms:
+        one_profile(list(by[arm].values()), f"report: arm {arm}")
     # Same tasks, without an infrastructure error in any arm: the fair comparison.
     shared = sorted(t for t in by[arms[0]] if all(t in by[h] and not by[h][t]["infra_error"] for h in arms))
     excluded = sorted(set().union(*(by[h] for h in arms)) - set(shared))
@@ -623,6 +639,10 @@ def repro(first: list[dict], second: list[dict]) -> tuple[bool, str]:
         return False, f"harness: a single and identical one expected on both sides, found {harnesses}"
     if twice := duplicates(first) + duplicates(second):
         return False, f"duplicate attempts: {', '.join(twice)}"
+    try:
+        one_profile(first + second, "profile")
+    except ValueError as e:
+        return False, str(e)
     tasks =[{r["task_id"] for r in run} for run in (first, second)]
     if tasks[0] != tasks[1]:
         return False, (f"different scopes: {len(tasks[0])} then {len(tasks[1])} tasks, "

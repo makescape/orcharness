@@ -166,6 +166,10 @@ be written and `compare.sh` fails): success, total cost and
 cost per successful task, median and p90 (nearest rank) of turns, tokens, cost, duration and tool errors, the exit
 rule (`orcharness-kernel-verify` against `orcharness-kernel`, on the tasks judged for these two arms), then the
 5 tasks with the largest gap (different verdict first, then gap in total tokens) with the path of their journals.
+An orcharness-bash arm must hold one harness profile (the `profile` of its journals' `start` line: prompt and tool
+hashes, flags), and `repro` pairs two runs only when their profiles are the same: a run with another prompt, the meter
+off or another request cap is another harness. The bench runs the daemon's profile (no request cap, meter on,
+view_media offered), so product and bench journals describe the same harness.
 
 ## Secrets
 
