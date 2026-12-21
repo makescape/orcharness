@@ -123,6 +123,19 @@ pub fn readable(path: &Path) -> bool {
     !denied_roots().iter().any(|root| path.starts_with(root))
 }
 
+/// pnpm records the store path in node_modules. Its normal macOS default
+/// points into the throwaway HOME and breaks the next turn's pnpm add.
+/// A relative default in the run's private preferences follows the project
+/// (also with --dir). Explicit workspace and command-line settings still win.
+pub fn prepare_pnpm(home: &Path) -> std::io::Result<()> {
+    let prefs = home.join("Library/Preferences/pnpm");
+    std::fs::create_dir_all(&prefs)?;
+    std::fs::write(
+        prefs.join("config.yaml"),
+        "storeDir: node_modules/.pnpm-store\n",
+    )
+}
+
 /// Run inside the profile, after installing the optional MCP command. A spawn
 /// search through denied home directories can give pnpm two Node versions
 /// even though Bash itself only finds one. Keep the visible tools in order.

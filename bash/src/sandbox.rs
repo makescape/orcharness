@@ -535,6 +535,8 @@ impl Sandbox {
                 for name in ["tmp", "home"] {
                     os::private_dir(&mut std::fs::DirBuilder::new()).create(dir.join(name))?;
                 }
+                #[cfg(target_os = "macos")]
+                crate::seatbelt::prepare_pnpm(&dir.join("home"))?;
                 private = Some(dir);
                 Vec::new()
             }

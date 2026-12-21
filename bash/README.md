@@ -172,7 +172,10 @@ notifications and the system log); signals and process inspection reach only the
 the Stop or the end of the task kills the running command and the background jobs.
 
 Package managers see the run's private temporary folder as `XDG_RUNTIME_DIR`, so pnpm 12
-can create its per-user store locks. Bash searches only absolute PATH directories visible
+can create its per-user store locks. The run's private pnpm preferences default to
+`node_modules/.pnpm-store` in the project. Later turns can add packages to that same
+installation even though the sandbox home changes. Project settings and explicit
+store paths take precedence. Bash searches only absolute PATH directories visible
 inside Seatbelt. Install the tools in a readable location such as `/opt/homebrew/bin`.
 The session does not inherit personal npm credentials or a user-wide package cache.
 The package manager still enforces the project's policy for dependency build scripts.
@@ -214,6 +217,8 @@ orcli --harness bash doctor
 Orcli uses a dedicated Bash data directory. It receives command starts and bounded output previews
 when they are journaled and can read them again through the transcript after reconnecting. `--placement
 worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
+In folder mode a directory outside Git has an empty diff. A missing folder and a repository
+with unreadable or damaged Git metadata still report their respective errors.
 Bubblewrap masks existing `.env` files and mounts existing Git metadata read-only. Where the Linux user
 manager is available, a scope caps CPU, memory and tasks, and the sandbox's `/tmp` is capped at 1 GiB.
 For a comparison, use
@@ -570,8 +575,8 @@ cargo clippy -p orcharness-bash --all-targets --features api -- -D warnings && c
 ```
 
 To verify a real installation on macOS or Linux, put pnpm and Node 22 or newer on the
-sandbox's PATH and sign in to Claude Code. The following **paid** test makes a real model
-call and downloads Hono in a disposable project. It checks the proxy journal, model usage,
+sandbox's PATH and sign in to Claude Code. The following **paid** test makes two real model
+calls and installs Hono, then Zod, in a disposable project. It checks the proxy journal, model usage,
 command result, lockfile and installed package.
 
 ```sh

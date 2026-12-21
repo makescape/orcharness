@@ -90,6 +90,14 @@ pub fn read(folder: &Path) -> Result<Value, String> {
         result.state = ChangesState::FolderMissing;
         return serde_json::to_value(result).map_err(|error| error.to_string());
     }
+    // Folder mode also accepts ordinary directories. Only skip Git when
+    // every ancestor is known to lack a marker. A .git file can name a
+    // worktree, and unreadable or damaged metadata must still report errors.
+    if folder.ancestors().all(|dir| {
+        matches!(dir.join(".git").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        return none(folder);
+    }
     result.base = head(folder)?.unwrap_or_default();
     let (listed, truncated) = capture(
         git(folder).args(["status", "--porcelain=v1", "-z", "--no-renames", "-uall"]),
@@ -241,5 +249,46 @@ fn parse_patch(file: &mut FileChange, patch: &str, remaining: &mut usize, trunca
                 text: line[1..].into(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_plain_folder_has_no_diff_but_a_broken_repository_still_fails() {
+        let root = std::env::temp_dir().join(crate::os::uuid().unwrap());
+        fs::create_dir(&root).unwrap();
+        let folder = root.join("project");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("file.txt"), "first line\n").unwrap();
+        assert_eq!(read(&folder).unwrap(), none(&folder).unwrap());
+
+        // A linked worktree has a .git file, not a directory.
+        let metadata = root.join("metadata");
+        let init = git(&folder)
+            .args(["init", "--quiet", "--separate-git-dir"])
+            .arg(&metadata)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        assert!(folder.join(".git").is_file());
+        assert_eq!(read(&folder).unwrap()["files"][0]["path"], "file.txt");
+        let nested = folder.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(
+            git(&folder)
+                .args(["add", "file.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(read(&nested).unwrap()["files"][0]["path"], "file.txt");
+        fs::write(folder.join(".git"), "gitdir: missing\n").unwrap();
+        assert!(read(&folder).is_err());
+        assert!(read(&nested).is_err());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
