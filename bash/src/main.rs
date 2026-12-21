@@ -88,6 +88,7 @@ options:
                           proxy swaps it for the value in credential headers of http:// requests to
                           h1, h2 (sent over HTTPS)
   --allow-host <h1,h2>    hosts reachable through the proxy without secrets (HTTPS tunnels allowed)
+  --npm-registry          allow CONNECT only to the public npm registry on port 443
   --session-id <uuid>     create a persistent session for Claude, Codex or Grok
   --resume <uuid>         continue that session in this new process (excludes --session-id)
   --stop-file <path>      the Stop: once the file exists, the running command is killed (bwrap or Docker), the
@@ -273,12 +274,17 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         python_rule: true,
     };
     let (mut secrets, mut allow_hosts) = (Vec::new(), Vec::new());
+    let mut npm_registry = false;
     let mut base_url = None;
     let mut skills_dir = None;
     let mut journal = None;
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
+            "--npm-registry" => {
+                npm_registry = true;
+                continue;
+            }
             "--code-mode" => {
                 cfg.code_mode = true;
                 continue;
@@ -490,8 +496,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if cfg.code_mode && cfg.sandbox == sandbox::Backend::None {
         return Err("Code Mode requires an isolated Bash sandbox".into());
     }
+    if npm_registry && (!cfg.sandbox.isolated() || !secrets.is_empty() || !allow_hosts.is_empty()) {
+        return Err(
+            "--npm-registry requires an isolated sandbox without other preset hosts or secrets"
+                .into(),
+        );
+    }
     if (cfg.read_only || cfg.approval_socket.is_some())
         && (!cfg.sandbox.isolated()
+            || npm_registry
             || !secrets.is_empty()
             || !allow_hosts.is_empty()
             || cfg.read_only && cfg.approval_socket.is_some())
@@ -692,6 +705,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     cfg.policy = Arc::new(proxy::Policy {
         secrets: Vec::new(),
         allow_hosts,
+        npm_registry,
     });
     let base_url = base_url
         .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
@@ -784,6 +798,7 @@ fn main() -> ExitCode {
             .map(|((name, hosts), value)| proxy::Secret { name, value, hosts })
             .collect(),
         allow_hosts: cfg.policy.allow_hosts.clone(),
+        npm_registry: cfg.policy.npm_registry,
     });
     let mut backend: Box<dyn agent::Backend> = match cfg.backend {
         agent::BackendKind::Claude => Box::new(claude::Claude {
@@ -831,6 +846,23 @@ mod tests {
         let tmp = std::env::temp_dir();
         let base = ["run", "--task", "t", "--workdir", tmp.to_str().unwrap()];
         base.iter().chain(extra).map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn npm_registry_is_explicit_and_never_combines_with_plan_auto_or_secrets() {
+        assert!(!parse(&args(&[])).unwrap().0.policy.npm_registry);
+        let cfg = parse(&args(&["--npm-registry"])).unwrap().0;
+        assert!(cfg.policy.npm_registry && cfg.policy.allow_hosts.is_empty());
+        assert!(cfg.policy.prompt_note().contains(proxy::NPM_REGISTRY));
+        for flags in [
+            &["--npm-registry", "--read-only-project"][..],
+            &["--npm-registry", "--approval-socket", "approval.sock"],
+            &["--npm-registry", "--secret", "KEY=registry.npmjs.org"],
+            &["--npm-registry", "--allow-host", "registry.npmjs.org"],
+            &["--npm-registry", "--sandbox", "docker:container"],
+        ] {
+            assert!(parse(&args(flags)).is_err(), "{flags:?}");
+        }
     }
 
     #[test]

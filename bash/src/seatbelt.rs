@@ -123,6 +123,32 @@ pub fn readable(path: &Path) -> bool {
     !denied_roots().iter().any(|root| path.starts_with(root))
 }
 
+/// Run inside the profile, after installing the optional MCP command. A spawn
+/// search through denied home directories can give pnpm two Node versions
+/// even though Bash itself only finds one. Keep the visible tools in order.
+pub fn command_env(env: &mut Vec<(String, String)>) -> Result<(), String> {
+    let path = env
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    let visible: Vec<_> = path
+        .split(':')
+        .filter(|dir| Path::new(dir).is_absolute() && Path::new(dir).is_dir())
+        .collect();
+    if visible.is_empty() {
+        return Err("no accessible directory in the sandbox PATH".into());
+    }
+    env.retain(|(key, _)| key != "PATH" && key != "XDG_RUNTIME_DIR");
+    env.push(("PATH".into(), visible.join(":")));
+    // pnpm's per-user locks use XDG_RUNTIME_DIR, otherwise the host /tmp.
+    // Use the run's owner-only directory without granting access to /tmp.
+    let tmp = std::env::var("TMPDIR").map_err(|e| format!("private TMPDIR: {e}"))?;
+    env.push(("XDG_RUNTIME_DIR".into(), tmp));
+    Ok(())
+}
+
 /// A path as a quoted Seatbelt string.
 fn quoted(path: &Path) -> Result<String, String> {
     let text = path
@@ -299,6 +325,20 @@ mod tests {
         assert!(!readable(&std::env::temp_dir()));
         assert!(readable(Path::new("/usr/bin/true")));
         assert!(quoted(Path::new("/a\"b")).is_err());
+    }
+
+    #[test]
+    fn command_path_uses_visible_tools_and_locks_use_the_run_directory() {
+        let mut env = vec![
+            ("PATH".into(), "/bin:.:/dev/null:/usr/bin::".into()),
+            ("XDG_RUNTIME_DIR".into(), "/tmp".into()),
+        ];
+        command_env(&mut env).unwrap();
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[0], ("PATH".into(), "/bin:/usr/bin".into()));
+        assert_eq!(env[1].0, "XDG_RUNTIME_DIR");
+        assert_eq!(Path::new(&env[1].1), std::env::temp_dir());
+        assert!(command_env(&mut vec![("PATH".into(), ".:/dev/null".into())]).is_err());
     }
 
     #[test]

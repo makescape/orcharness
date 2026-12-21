@@ -124,6 +124,18 @@ below 2.4.5). Every journal event carries `tsMs`, the usage events (`budget.usag
 `engine.claude.context`, `engine.codex.usage`, `engine.grok.usage`, `engine.opencode.context`) the time the
 daemon recorded the turn's usage.
 
+With `npmRegistryProtocol: 1` in `harness_status`, a client can request `npmRegistry: true`
+on a single `full` turn (`harness_start`, `harness_send` or `harness_resume`). Omission keeps the
+network blocked. The request never carries over to another turn and has no effect in Plan or Auto.
+The runner's equivalent is `--npm-registry`. It accepts only CONNECT to `registry.npmjs.org:443`
+through the public IPv4 check. This grants access to the host, including the ability to send data.
+The proxy cannot inspect the encrypted request or restrict it to downloads.
+
+In Auto, a `bash.https` card for that exact registry can advertise `input.allowForTurn: true`.
+The user can still deny or allow a single connection. An explicit `allow` with scope `turn`
+also covers the registry's parallel requests and later connections in this turn. No other
+host accepts this scope and no HTTPS card accepts a session-wide grant.
+
 Engine CLIs never reach the daemon or its client: each engine CLI (and each runner) leads a session of its
 own, without a terminal, so what it signals to its process group, its session or a terminal stays there; Stop
 kills its whole group. It also dies with its runner, even a runner killed outright: Linux's parent-death signal,
@@ -158,6 +170,12 @@ preferences daemon, no pasteboard (Mach services are denied but the user databas
 notifications and the system log); signals and process inspection reach only the session's own processes
 (`ps` cannot read the engine CLI's arguments or environment); background processes outlive their call, and
 the Stop or the end of the task kills the running command and the background jobs.
+
+Package managers see the run's private temporary folder as `XDG_RUNTIME_DIR`, so pnpm 12
+can create its per-user store locks. Bash searches only absolute PATH directories visible
+inside Seatbelt. Install the tools in a readable location such as `/opt/homebrew/bin`.
+The session does not inherit personal npm credentials or a user-wide package cache.
+The package manager still enforces the project's policy for dependency build scripts.
 
 Where Seatbelt differs from bwrap:
 
@@ -516,7 +534,8 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
   Toward a local loopback address, the proxy and the API client ignore `HTTP_PROXY`, `ALL_PROXY`, etc.: this
   cleartext traffic never goes through an external proxy. Two secret names where one is a prefix of the other are refused. The model therefore calls
   `http://api.github.com/...`; the system prompt tells it so. An HTTPS tunnel (`CONNECT`) cannot carry a
-  secret: it is allowed only toward an `--allow-host` host. Everything else is refused (403), like a token sent
+  secret. Tunnels require an `--allow-host` host, user approval, or the limited npm grant described
+  above. Other requests are refused (403), like a token sent
   toward a host not declared for it. The API key stays on the host side: the loop calls the API, never the sandbox. The
   values are also masked (`[REDACTED]`) in outputs and in the journal, as defense in depth.
 - JSONL journal: one `assistant` line per request to the model (input, output, cache read and written tokens, duration, stop
@@ -550,7 +569,16 @@ cargo fmt --all --check && cargo clippy -p orcharness-bash --all-targets -- -D w
 cargo clippy -p orcharness-bash --all-targets --features api -- -D warnings && cargo test -p orcharness-bash --features api
 ```
 
-The tests never call a real model: the `claude` backend is tested against `tests/fake_claude.py`, a fake
+To verify a real installation on macOS or Linux, put pnpm and Node 22 or newer on the
+sandbox's PATH and sign in to Claude Code. The following **paid** test makes a real model
+call and downloads Hono in a disposable project. It checks the proxy journal, model usage,
+command result, lockfile and installed package.
+
+```sh
+cargo test -p orcharness-bash --test npm_registry -- --ignored
+```
+
+By default the tests do not call a real model. The `claude` backend is tested against `tests/fake_claude.py`, a fake
 `claude -p` that replays stream-json (`tests/claude.rs`), and the `api` backend against a local HTTP server that imitates
 the API (`tests/e2e.rs`, with `--features api`). The `opencode` backend is tested against `tests/fake_opencode.py`, a
 fake `opencode run` that calls the harness's MCP server (`src/opencode/tests.rs`, platform-independent, `--sandbox none`

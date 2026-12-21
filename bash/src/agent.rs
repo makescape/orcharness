@@ -754,7 +754,7 @@ pub fn run(
     if cfg.read_only {
         note = "Plan mode: inspect the project and propose a plan. The project is read-only and network access is blocked.\n".into();
     } else if cfg.approval_socket.is_some() {
-        note = "Auto mode: work inside the project. Each connection to a public HTTPS host needs the user's approval. If refused, continue without that connection.\n".into();
+        note = "Auto mode: work inside the project. Public HTTPS connections need the user's approval. The user can allow the public npm registry for this turn. If refused, continue without that connection.\n".into();
     } else if note.is_empty() && cfg.sandbox.isolated() {
         note = "The sandbox has no network access.\n".into();
     }

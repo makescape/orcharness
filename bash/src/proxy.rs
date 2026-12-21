@@ -4,9 +4,9 @@
 //! headers only (never the URL, body or other headers, which an API could store and serve
 //! back in another encoding), sends the request over HTTPS and turns the
 //! value back into the token in the reply; a reply holding a value in another
-//! form (hex, base64, escaped, other case) is refused. Every other destination is
-//! refused, except `--allow-host` hosts, reachable without any secret (CONNECT
-//! tunnels included). Clients must present the per-run proxy credential.
+//! form (hex, base64, escaped, other case) is refused. Other destinations need
+//! an explicit `--allow-host`, a public HTTPS approval, or the limited npm
+//! registry grant. Clients must present the per-run proxy credential.
 //! Each decision is written to the journal through `events` before the request
 //! leaves; request paths are never logged. While `events` is empty (before and
 //! after the run) or when that write fails, nothing is forwarded.
@@ -37,6 +37,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// User name of the proxy credential (`http://lh:<credential>@127.0.0.1:<port>`).
 pub const USER: &str = "lh";
+pub const NPM_REGISTRY: &str = "registry.npmjs.org";
+
+/// One byte on the private daemon-to-proxy approval socket.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Decision {
+    Deny = b'0',
+    Allow = b'1',
+    AllowNpmTurn = b'2',
+}
 
 pub struct Secret {
     pub name: String,
@@ -48,6 +58,8 @@ pub struct Secret {
 pub struct Policy {
     pub secrets: Vec<Secret>,
     pub allow_hosts: Vec<String>,
+    /// Only a CONNECT to the public registry on port 443, never a general allow-host.
+    pub npm_registry: bool,
 }
 
 pub fn token(name: &str) -> String {
@@ -58,6 +70,9 @@ impl Policy {
     /// Network section of the system prompt; empty when nothing is reachable.
     pub fn prompt_note(&self) -> String {
         let mut out = String::new();
+        if self.npm_registry {
+            out.push_str("The public npm registry is reachable via the HTTPS proxy at https://registry.npmjs.org/ for package installs.\n");
+        }
         if !self.allow_hosts.is_empty() {
             out.push_str(&format!(
                 "Reachable hosts (through the proxy, HTTPS allowed): {}.\n",
@@ -147,6 +162,7 @@ pub fn start(
     let shared = Arc::new(Shared {
         policy,
         approval_socket,
+        npm_granted: Mutex::new(false),
         mcp_socket,
         // An upstream can close an idle connection just after ureq probes it.
         agents: [false, true].map(|loopback| {
@@ -184,6 +200,9 @@ pub fn start(
 struct Shared {
     policy: Arc<Policy>,
     approval_socket: Option<std::path::PathBuf>,
+    /// A proxy lives for one turn. Serialize the registry's parallel requests
+    /// only while a card is pending, never while transferring packages.
+    npm_granted: Mutex<bool>,
     /// The daemon's socket for the MCP calls of the turn (`mcp`).
     mcp_socket: Option<std::path::PathBuf>,
     agents: [ureq::Agent; 2],
@@ -398,14 +417,24 @@ pub fn valid_approval_host(host: &str) -> bool {
         })
 }
 
-fn approved(path: &Path, host: &str) -> std::io::Result<bool> {
+fn approved(path: &Path, host: &str, npm_granted: &Mutex<bool>) -> std::io::Result<bool> {
+    let grant = (host == NPM_REGISTRY).then(|| npm_granted.lock().unwrap());
+    if grant.as_deref() == Some(&true) {
+        return Ok(true);
+    }
     let mut socket = at_approval_socket(path, |path| UnixStream::connect(path))?;
     socket.set_write_timeout(Some(READ_TIMEOUT))?;
     socket.set_read_timeout(Some(APPROVAL_TIMEOUT + READ_TIMEOUT))?;
     writeln!(socket, "{host}")?;
     let mut decision = [0];
     socket.read_exact(&mut decision)?;
-    Ok(decision[0] == b'1')
+    if decision[0] == Decision::AllowNpmTurn as u8
+        && let Some(mut granted) = grant
+    {
+        *granted = true;
+        return Ok(true);
+    }
+    Ok(decision[0] == Decision::Allow as u8)
 }
 
 fn public_ipv4(ip: Ipv4Addr) -> bool {
@@ -505,11 +534,12 @@ fn handle(mut client: UnixStream, shared: &Shared) {
 
     if connect {
         let preset = policy.allowed(&host);
+        let npm = policy.npm_registry && host == NPM_REGISTRY && port == 443;
         let approvable = shared
             .approval_socket
             .as_ref()
             .filter(|_| port == 443 && valid_approval_host(&host));
-        if !preset && approvable.is_none() {
+        if !preset && !npm && approvable.is_none() {
             let reason = if policy.secret_host(&host) {
                 "HTTPS tunnels cannot carry secrets: use a plain http:// URL, the proxy adds TLS"
             } else {
@@ -518,12 +548,16 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             decide(&mut client, false, reason, &[]);
             return;
         }
-        let allowed =
-            preset || approvable.is_some_and(|socket| matches!(approved(socket, &host), Ok(true)));
-        let reason = match (preset, allowed) {
-            (true, _) => "allow-host tunnel",
-            (false, true) => "user approved HTTPS tunnel",
-            (false, false) => "HTTPS access was refused",
+        let allowed = preset
+            || npm
+            || approvable.is_some_and(|socket| {
+                matches!(approved(socket, &host, &shared.npm_granted), Ok(true))
+            });
+        let reason = match (preset, npm, allowed) {
+            (true, _, _) => "allow-host tunnel",
+            (_, true, _) => "public npm registry tunnel",
+            (_, _, true) => "user approved HTTPS tunnel",
+            _ => "HTTPS access was refused",
         };
         if !decide(&mut client, allowed, reason, &[]) {
             return;
@@ -909,6 +943,38 @@ mod tests {
     }
 
     #[test]
+    fn npm_registry_never_allows_cleartext_other_hosts_or_other_ports() {
+        let policy = Policy {
+            npm_registry: true,
+            ..Policy::default()
+        };
+        let (socket, auth, events, _slot) = start_proxy("npm-only", policy);
+        for head in [
+            "GET http://registry.npmjs.org/hono HTTP/1.1",
+            "CONNECT registry.npmjs.org:8443 HTTP/1.1",
+            "CONNECT registry.npmjs.org.example:443 HTTP/1.1",
+            "CONNECT example.org:443 HTTP/1.1",
+            "CONNECT 127.0.0.1:443 HTTP/1.1",
+        ] {
+            assert!(
+                send(&socket, head, &auth).starts_with("HTTP/1.1 403"),
+                "{head}"
+            );
+            assert_eq!(events.try_recv().unwrap()["decision"], "denied");
+        }
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn npm_registry_turn_grant_cannot_approve_another_host_or_a_fresh_turn() {
+        let missing = Path::new("/dev/null/approval.sock");
+        let granted = Mutex::new(true);
+        assert!(approved(missing, NPM_REGISTRY, &granted).unwrap());
+        assert!(approved(missing, "example.org", &granted).is_err());
+        assert!(approved(missing, NPM_REGISTRY, &Mutex::new(false)).is_err());
+    }
+
+    #[test]
     fn relays_next_request_when_upstream_closes_on_reuse() {
         let policy = Policy {
             allow_hosts: vec!["127.0.0.1".into()],
@@ -942,6 +1008,7 @@ mod tests {
                 },
             ],
             allow_hosts: vec!["localhost".into()],
+            ..Policy::default()
         };
         let (socket, auth, events, _slot) = start_proxy("swap", policy);
         let (port, seen, _) = upstream();
@@ -1039,8 +1106,8 @@ mod tests {
     #[test]
     fn relays_valid_exchanges_and_logs_before_sending() {
         let policy = Policy {
-            secrets: Vec::new(),
             allow_hosts: vec!["127.0.0.1".into()],
+            ..Policy::default()
         };
         let (socket, auth, events, slot) = start_proxy("exchanges", policy);
         let (port, seen, release) = upstream();

@@ -8,7 +8,7 @@
 //! `run` process in the platform's sandbox (`sandbox::Backend::native`).
 
 use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
-use crate::proxy::{self, APPROVAL_TIMEOUT};
+use crate::proxy::{self, APPROVAL_TIMEOUT, Decision};
 use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::AnswerCard};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -649,6 +649,8 @@ impl Daemon {
                 // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
                 // journal tells the mode and the model of a session.
                 status["composerProtocol"] = json!(1);
+                // A client opts in for each full turn. Older clients stay offline.
+                status["npmRegistryProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -948,6 +950,9 @@ impl Daemon {
                 handoff: handoff.as_deref(),
             },
         )?;
+        if mode == "full" && params["npmRegistry"] == true {
+            run.command.arg("--npm-registry");
+        }
         let previous = (
             std::mem::replace(&mut session.engine, engine),
             std::mem::replace(&mut session.native_id, native_id),
@@ -1252,7 +1257,7 @@ impl Daemon {
             if gone() || Instant::now() > deadline {
                 let mut state = self.state.lock().unwrap();
                 if state.cards.contains_key(&id) {
-                    let _ = finish_card(&mut state, &id, false);
+                    let _ = finish_card(&mut state, &id, Decision::Deny);
                 }
                 return false;
             }
@@ -1325,10 +1330,14 @@ impl Daemon {
         }
         state.sequence += 1;
         let id = format!("{task}-https-{turn}-{}", state.sequence);
+        let mut input = json!({"host": host, "port": 443});
+        if host == proxy::NPM_REGISTRY {
+            input["allowForTurn"] = json!(true);
+        }
         let card = json!({
             "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": "bash.https",
             "summary": format!("Allow one HTTPS connection to {host}:443? Bash can send project data to this host."),
-            "input": {"host": host, "port": 443}, "groupable": false,
+            "input": input, "groupable": false,
         });
         state.cards.insert(
             id,
@@ -1353,7 +1362,7 @@ impl Daemon {
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            let _ = finish_card(&mut state, &id, false);
+            let _ = finish_card(&mut state, &id, Decision::Deny);
         }
     }
 
@@ -1361,27 +1370,29 @@ impl Daemon {
         let answer: AnswerCard =
             serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
         let mut state = self.state.lock().unwrap();
-        let mcp = state.cards.get(&answer.card_id);
-        let mcp = mcp.is_some_and(|card| matches!(card.reply, Reply::Mcp(_)));
-        let scope = match answer.scope.as_str() {
-            "once" => true,
-            // This tool, for the rest of the turn or of the session: an MCP call only.
-            "turn" | "task" => mcp && answer.decision == "allow",
-            _ => false,
-        };
-        if !scope || !matches!(answer.decision.as_str(), "allow" | "deny") {
-            return Err("A Bash HTTPS card accepts a single allow or deny".into());
-        }
         let pending = state
             .cards
             .get(&answer.card_id)
             .ok_or("Bash approval already handled or unknown")?;
         let task = pending.card["taskId"].as_str().expect("Bash card task");
         if pending.deadline <= Instant::now() || state.sessions[task].stop_file().exists() {
-            let _ = finish_card(&mut state, &answer.card_id, false);
+            let _ = finish_card(&mut state, &answer.card_id, Decision::Deny);
             return Err("Bash approval expired or the turn stopped".into());
         }
-        if answer.scope != "once" {
+        let mcp = matches!(pending.reply, Reply::Mcp(_));
+        let decision = match (answer.decision.as_str(), answer.scope.as_str()) {
+            ("deny", "once") => Decision::Deny,
+            ("allow", "once") => Decision::Allow,
+            ("allow", "turn" | "task") if mcp => Decision::Allow,
+            ("allow", "turn")
+                if pending.card["input"]["host"] == proxy::NPM_REGISTRY
+                    && pending.card["input"]["allowForTurn"] == true =>
+            {
+                Decision::AllowNpmTurn
+            }
+            _ => return Err("A Bash HTTPS card accepts a single allow or deny".into()),
+        };
+        if mcp && answer.scope != "once" {
             let input = &pending.card["input"];
             let grant = McpGrant {
                 server: input["server"].as_str().unwrap_or_default().to_owned(),
@@ -1394,8 +1405,7 @@ impl Daemon {
                 session.mcp_grants.push(grant);
             }
         }
-        finish_card(&mut state, &answer.card_id, answer.decision == "allow")
-            .map_err(|error| error.to_string())?;
+        finish_card(&mut state, &answer.card_id, decision).map_err(|error| error.to_string())?;
         Ok(Value::Null)
     }
 
@@ -1512,14 +1522,16 @@ impl McpClient {
     }
 }
 
-fn finish_card(state: &mut State, id: &str, allow: bool) -> std::io::Result<()> {
+fn finish_card(state: &mut State, id: &str, decision: Decision) -> std::io::Result<()> {
     let pending = state.cards.remove(id).expect("pending card under lock");
     let result = match pending.reply {
         Reply::Https(mut stream) => {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            stream.write_all(if allow { b"1" } else { b"0" })
+            stream.write_all(&[decision as u8])
         }
-        Reply::Mcp(decided) => decided.send(allow).map_err(std::io::Error::other),
+        Reply::Mcp(decided) => decided
+            .send(decision == Decision::Allow)
+            .map_err(std::io::Error::other),
     };
     emit(
         state,

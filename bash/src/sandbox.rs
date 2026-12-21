@@ -488,6 +488,8 @@ pub fn init(args: &[String]) -> Result<(), String> {
     if std::env::var_os(crate::mcp::ENABLED).is_some() {
         env.extend(crate::mcp::install().map_err(|e| format!("mcp command: {e}"))?);
     }
+    #[cfg(target_os = "macos")]
+    crate::seatbelt::command_env(&mut env)?;
     // The session is killed with its pid namespace at the end of the run;
     // this also kills the groups when init exits on its own.
     let mut groups = bash::Groups::default();
