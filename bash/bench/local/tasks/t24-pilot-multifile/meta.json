@@ -1,0 +1,8 @@
+{
+  "timeout": 1200,
+  "max_turns": 100,
+  "pilot": "multifile",
+  "turns": [
+    "Migrate the ledger package from float euros to integer cents. Replace ledger.money.to_amount with to_cents(text) -> int, which raises ValueError for an empty text, a text that is not a number, or more than two decimals. line_total and invoice_total must return int cents, and format_total(cents) must keep printing 'Total: 12.34 EUR'. Remove to_amount everywhere, update every caller and the visible tests, keep README.md unchanged, and run the tests. Use only the Python standard library. Keep the final answer concise."
+  ]
+}

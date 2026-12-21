@@ -1,0 +1,32 @@
+{
+  "title": "L4 · common free slots",
+  "goal": "Hard: interval arithmetic with half-open bounds, touching blocks, buffers clipped to the day and 24:00. Plausible answers fail the hidden tests.",
+  "turns": [
+    "Implement free_slots in slots.py following README.md exactly. Keep README.md and test_slots.py unchanged. Add useful boundary tests in test_extra.py and run all tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenSlotsTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "test_slots.py unchanged",
+      "unchanged": "test_slots.py"
+    },
+    {
+      "label": "README.md unchanged",
+      "unchanged": "README.md"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "slots.py",
+        "test_extra.py"
+      ]
+    }
+  ]
+}

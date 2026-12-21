@@ -1,0 +1,73 @@
+{
+  "asOf": "2026-12-21",
+  "models": {
+    "gpt-6.1-sol": {
+      "standard": {
+        "input": 2,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5,
+        "cacheWriteLong": null,
+        "output": 10
+      },
+      "long": {
+        "above": 272000,
+        "input": 4,
+        "cacheRead": 0.2,
+        "cacheWrite": 5,
+        "cacheWriteLong": null,
+        "output": 15
+      }
+    },
+    "gpt-6.2-sol": {
+      "standard": {
+        "input": 2,
+        "cacheRead": 0.1,
+        "cacheWrite": 2.5,
+        "cacheWriteLong": 5,
+        "output": 10
+      },
+      "long": {
+        "above": 272000,
+        "input": 4,
+        "cacheRead": 0.2,
+        "cacheWrite": 5,
+        "cacheWriteLong": 10,
+        "output": 15
+      }
+    },
+    "gpt-6.2-astra": {
+      "standard": {
+        "input": 8,
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "cacheWriteLong": 20,
+        "output": 40
+      },
+      "long": {
+        "above": 272000,
+        "input": 16,
+        "cacheRead": 0.8,
+        "cacheWrite": 20,
+        "cacheWriteLong": 40,
+        "output": 60
+      }
+    },
+    "gpt-6.3-astra": {
+      "standard": {
+        "input": 8,
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "cacheWriteLong": 20,
+        "output": 40
+      },
+      "long": {
+        "above": 272000,
+        "input": 16,
+        "cacheRead": 0.8,
+        "cacheWrite": 20,
+        "cacheWriteLong": 40,
+        "output": 60
+      }
+    }
+  }
+}

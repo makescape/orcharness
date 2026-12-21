@@ -1,0 +1,8 @@
+{
+  "timeout": 1200,
+  "max_turns": 100,
+  "pilot": "tool-heavy",
+  "turns": [
+    "In services/, find every call to legacy_fetch( (services/net.py excluded). First write audit.json at the repository root: a JSON list of objects {\"file\": \"services/<name>.py\", \"function\": <name of the enclosing function>, \"line\": <1-based line of the call>}, sorted by file then line, as the files are now. Then replace each of those calls by fetch_v2 with the same arguments. Do not change services/net.py or README.md. Run the tests. Keep the final answer concise."
+  ]
+}

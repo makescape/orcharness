@@ -1,0 +1,10 @@
+# Test fixtures create Git commits and tags. A developer whose Git configuration signs them
+# (`commit.gpgsign` with an SSH or GPG key) needs an agent the test processes may not have, and every
+# such fixture then fails. Signing is off for what cargo runs here; the product already turns it off
+# for its own commits, and these values do not replace variables already set in the environment.
+[env]
+GIT_CONFIG_COUNT = "2"
+GIT_CONFIG_KEY_0 = "commit.gpgsign"
+GIT_CONFIG_VALUE_0 = "false"
+GIT_CONFIG_KEY_1 = "tag.gpgsign"
+GIT_CONFIG_VALUE_1 = "false"

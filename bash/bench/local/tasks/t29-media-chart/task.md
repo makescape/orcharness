@@ -1,0 +1,1 @@
+`chart.png` is a bar chart of monthly signups. Write a file `answer.txt` (in the current directory) with the month label of the tallest bar and the number printed above that bar, separated by one space, exactly as they appear on the chart (for example `JAN 123`).

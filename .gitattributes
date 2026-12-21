@@ -1,0 +1,3 @@
+# Sources are read byte for byte (embedded scripts, snapshots, tests that parse them):
+# LF in every checkout, whatever core.autocrlf says on the machine.
+* text=auto eol=lf

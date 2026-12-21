@@ -1,0 +1,53 @@
+[package]
+name = "orcharness-kernel"
+description = "orcharness v2 harness: CLI, use cases, and benchmark on top of the schema crates."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["orchestration"]
+# Workers, orchestration plans and the experimental review loop (orcharness-kernel-core).
+orchestration = ["orcharness-kernel-core/orchestration"]
+# Bench binary only (Terminal-Bench, Linux musl): compiles in the `container` sandbox
+# mode (ORCHARNESS_KERNEL_SANDBOX=container, `run --in-place`) and the operator's Claude Code OAuth
+# token (`--claude-oauth-token-file`). Never in a build for the user.
+tbench = ["orcharness-kernel-sandbox/container", "orcharness-kernel-engine-claude/tbench"]
+# Antigravity (`agy`), the native ACP agent on standby: built only on request
+# (`cargo build --features agy`, docs/agents/acp-native-agents.md). Never in a build for the user.
+agy = ["orcharness-kernel-host/agy", "orcharness-kernel-engine-acp/agy"]
+
+[dependencies]
+orcharness-kernel-api.workspace = true
+orcharness-kernel-bench.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-kernel-core.workspace = true
+orcharness-kernel-engine-acp.workspace = true
+orcharness-kernel-engine-claude.workspace = true
+orcharness-kernel-engine-codex.workspace = true
+orcharness-kernel-git.workspace = true
+# The machine's vault, for `secret set|remove|list` (the secret broker's identities).
+orcharness-kernel-host.workspace = true
+orcharness-kernel-python.workspace = true
+orcharness-kernel-mcp.workspace = true
+orcharness-kernel-frames.workspace = true
+orcharness-kernel-sandbox.workspace = true
+orcharness-kernel-search.workspace = true
+orcharness-kernel-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+# `secret set` reads a value from the terminal without echo (termios).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+rcgen.workspace = true
+# A crash between two journal entries, made by cutting the journal (`plan_combine`).
+rusqlite.workspace = true
+rustls.workspace = true
+tempfile.workspace = true

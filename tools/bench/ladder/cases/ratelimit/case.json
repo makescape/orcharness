@@ -1,0 +1,32 @@
+{
+  "title": "L3 · sliding-window rate limiter",
+  "goal": "Medium: a small stateful class. Hidden tests cover the half-open window edge, refused requests, retry_after and the clock contract.",
+  "turns": [
+    "Implement Limiter in ratelimit.py following README.md exactly. Keep README.md and test_ratelimit.py unchanged. Add useful boundary tests in test_extra.py and run all tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenLimiterTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "test_ratelimit.py unchanged",
+      "unchanged": "test_ratelimit.py"
+    },
+    {
+      "label": "README.md unchanged",
+      "unchanged": "README.md"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "ratelimit.py",
+        "test_extra.py"
+      ]
+    }
+  ]
+}

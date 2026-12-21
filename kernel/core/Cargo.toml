@@ -1,0 +1,50 @@
+[package]
+name = "orcharness-kernel-core"
+description = "Harness: turn orchestration, Engine trait, permissions, and cards."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["orchestration"]
+# Experimental pending the decisive benchmark (`docs/agents/architecture.md`): writing workers
+# (`spawn_task`, `wait`, `result`), orchestration plans (`plan_tasks`), and the review,
+# verification and compaction of the experimental task loop. Off, the core still reads
+# what past sessions journaled about them.
+orchestration = []
+
+[dependencies]
+aho-corasick.workspace = true
+orcharness-kernel-platform.workspace = true
+orcharness-kernel-git.workspace = true
+orcharness-kernel-python.workspace = true
+orcharness-kernel-mcp.workspace = true
+orcharness-kernel-frames.workspace = true
+orcharness-kernel-sandbox.workspace = true
+orcharness-kernel-search.workspace = true
+orcharness-kernel-store.workspace = true
+ignore.workspace = true
+image.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8.7"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+icu_casemap = "2.4"
+icu_normalizer = "2.4"
+
+[dev-dependencies]
+orcharness-kernel-store = { workspace = true, features = ["journal-read-counter"] }
+# The secret broker's tests: a local TLS server under a certificate authority of their own.
+rcgen.workspace = true
+rustls.workspace = true
+rusqlite.workspace = true

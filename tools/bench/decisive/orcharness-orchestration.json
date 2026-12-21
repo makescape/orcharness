@@ -1,0 +1,13 @@
+{
+  "format": "orcharness-orchestration-campaign/1",
+  "purpose": "exploratory matched live measurements",
+  "arms": ["solo", "delegation"],
+  "families": ["simple", "independent", "late"],
+  "seeds": [31, 47, 59, 71],
+  "orderSeed": 271828,
+  "permissionMode": "auto",
+  "budget": {"tokens": 120000, "usd": 3.0, "seconds": 420},
+  "campaignUsd": 144.0,
+  "operator": "Required for discretionary approvals; no automatic approval of a model request",
+  "conclusion": "Descriptive paired differences only; missing or invalid pairs make the comparison incomplete."
+}

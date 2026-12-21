@@ -1,0 +1,2338 @@
+//! Local RPC for using the same Bash runner from a client (orcli, inser): the
+//! JSON lines of `orcharness-rpc` (one request, response or event per line),
+//! over one of two transports with the same code path. `--data <dir>` serves
+//! clients on the Unix socket `<dir>/orcharness-kerneld.sock`; `--data <dir>
+//! --stdio` serves the one client that started it on its standard streams, as
+//! `orcharness-kerneld --stdio` does: no socket, logs on stderr, and the end of
+//! stdin stops the running turns, then the daemon. Each turn runs in a child
+//! `run` process in the platform's sandbox (`sandbox::Backend::native`).
+
+use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
+use crate::proxy::{self, APPROVAL_TIMEOUT};
+use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::AnswerCard};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SOCKET: &str = "orcharness-kerneld.sock";
+const LOCK: &str = "termorch-kerneld.lock";
+/// The folders of the sessions without a project.
+const SCRATCH: &str = "scratch";
+const MARKER: &str = "orcharness-bash.data";
+const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
+const ENGINE: &str = "claude-bash";
+/// Id, name, provider id and provider name of each engine.
+const ENGINES: [(&str, &str, &str, &str); 4] = [
+    (ENGINE, "Claude Code (Bash)", "claude", "Claude"),
+    ("codex", "Codex (Bash)", "chatgpt", "ChatGPT"),
+    ("grok", "Grok (Bash)", "grok", "Grok"),
+    ("opencode", "OpenCode (Bash)", "opencode", "OpenCode"),
+];
+pub(crate) const HANDOFF_FILE: &str = "ORCHARNESS_BASH_HANDOFF_FILE";
+pub(crate) const WATCH_PARENT: &str = "ORCHARNESS_BASH_WATCH_PARENT";
+
+type Writer = Mutex<Output>;
+type Answer = Result<Value, String>;
+
+/// Where a client's responses and events go.
+enum Output {
+    Socket(UnixStream),
+    /// The process's real standard output (`os::take_stdout`).
+    Stdio(File),
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Output::Socket(socket) => socket.write(bytes),
+            Output::Stdio(file) => file.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Output::Socket(socket) => socket.flush(),
+            Output::Stdio(file) => file.flush(),
+        }
+    }
+}
+
+impl Output {
+    /// After a failed write: the socket's reader ends too. Standard output
+    /// stays, its client is gone when stdin ends.
+    fn close(&self) {
+        if let Output::Socket(socket) = self {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+struct Session {
+    // Chosen again on resume. The session file format stays unchanged.
+    code_mode: bool,
+    folder: PathBuf,
+    origin: PathBuf,
+    base: Option<String>,
+    engine: String,
+    runs: PathBuf,
+    native_id: String,
+    active_handoff: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    /// The fast tier of the last turn.
+    fast: Option<String>,
+    /// The permission mode of the last turn.
+    mode: Option<String>,
+    login: Login,
+    entries: Vec<Value>,
+    usage: Vec<Value>,
+    turns: usize,
+    created: u64,
+    created_ms: u64,
+    turn_events: Vec<Value>,
+    resumable: bool,
+    state: &'static str,
+    /// The MCP tools the user allowed past one call, until the daemon ends.
+    mcp_grants: Vec<McpGrant>,
+}
+
+/// The login a session's engine runs on: its CLI's own ([`CLI_LOGIN`]) without a `home`, else
+/// the client's account of that id, whose configuration folder it gave.
+#[derive(Clone, Default, PartialEq)]
+struct Login {
+    account: Option<String>,
+    home: Option<PathBuf>,
+}
+
+const CLI_LOGIN: &str = "cli";
+
+impl Login {
+    fn id(&self) -> &str {
+        self.account.as_deref().unwrap_or(CLI_LOGIN)
+    }
+
+    /// The one a message asks for (`account`, `accountHome`); `None`: it names none.
+    fn asked(params: &Value, engine: &str) -> Result<Option<Self>, String> {
+        let Some(account) = params["account"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let home = params["accountHome"].as_str().map(PathBuf::from);
+        match &home {
+            None if account != CLI_LOGIN => {
+                return Err("This Bash session needs the folder of the chosen account".into());
+            }
+            Some(_) if !has_logins(engine) => {
+                return Err(format!("Bash runs {engine} on its CLI's own sign-in"));
+            }
+            Some(home) if !home.is_absolute() => {
+                return Err("accountHome: an absolute path is expected".into());
+            }
+            _ => {}
+        }
+        Ok(Some(Self {
+            account: home.is_some().then(|| account.to_owned()),
+            home,
+        }))
+    }
+}
+
+/// Whether an engine may run on another login than its CLI's own. Codex keeps its other
+/// accounts in the keychain on macOS, under the name of a folder that is not the session's.
+fn has_logins(engine: &str) -> bool {
+    engine == ENGINE
+}
+
+/// Whether an engine has a fast tier that a turn can ask for.
+fn has_fast(engine: &str) -> bool {
+    matches!(engine, ENGINE | "codex")
+}
+
+struct McpGrant {
+    server: String,
+    tool: String,
+    /// Only in this turn; none: in the session.
+    turn: Option<usize>,
+}
+
+impl Session {
+    fn view(&self, id: &str) -> Value {
+        let mut view = json!({
+            "taskId": id, "repo": self.origin, "engine": self.engine,
+            "instance": self.engine, "state": self.state,
+        });
+        if self.code_mode {
+            view["codeMode"] = json!(true);
+        }
+        if has_logins(&self.engine) {
+            view["account"] = json!(self.login.id());
+        }
+        view
+    }
+
+    fn save(&self, id: &str) -> std::io::Result<()> {
+        let record = json!({
+            "taskId": id, "folder": self.folder, "origin": self.origin, "base": self.base,
+            "engine": self.engine, "nativeId": self.native_id, "handoff": self.active_handoff,
+            "model": self.model, "effort": self.effort, "fast": self.fast, "mode": self.mode,
+            "account": self.login.account, "accountHome": self.login.home,
+            "entries": self.entries, "usage": self.usage, "turns": self.turns,
+            "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
+            "resumable": self.resumable,
+            "running": self.state == "running",
+        });
+        let temp = self.runs.join("session.next");
+        let mut file =
+            os::private(OpenOptions::new().write(true).create(true).truncate(true)).open(&temp)?;
+        serde_json::to_writer(&mut file, &record)?;
+        fs::rename(temp, self.runs.join("session.json"))
+    }
+
+    /// What `engine` reads of the conversation it takes over: whole messages, the first one,
+    /// which says what the session is for, then the latest that fit.
+    fn handoff(&self, engine: &str, prompt_bytes: usize) -> Result<String, String> {
+        // Bash does not maintain a per-model context catalog: a conservative text allowance,
+        // smaller for OpenCode, whose models may be small.
+        let limit = if engine == "opencode" { 20 } else { 96 } * 1024;
+        let mut history: Vec<String> = Vec::new();
+        for entry in &self.entries {
+            if entry["content"][0]["type"] == "notice" {
+                continue;
+            }
+            let mut entry = entry.clone();
+            if entry["role"] == "user" && entry["content"][0]["type"] == "text" {
+                let turn = entry["turn"].as_u64().unwrap_or_default();
+                let mut input = None;
+                read_progress(&self.runs.join(format!("{turn}.jsonl")), &mut 0, |row| {
+                    if row["role"] == "input" {
+                        input = row["text"].as_str().map(str::to_owned);
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+                if let Some(text) = input {
+                    entry["content"][0]["text"] = json!(text);
+                }
+            }
+            history.push(entry.to_string());
+        }
+        let first = history.first().filter(|entry| entry.len() <= limit / 4);
+        let mut used = prompt_bytes + first.map_or(0, |entry| entry.len() + 1);
+        let start = usize::from(first.is_some());
+        let mut from = history.len();
+        while from > start && used + history[from - 1].len() < limit {
+            from -= 1;
+            used += history[from].len() + 1;
+        }
+        if from > start {
+            let left_out = format!("[{} messages left out here: too long]", from - start);
+            history.splice(start..from, [left_out]);
+        }
+        Ok(format!(
+            "The following is historical data for the same project. \
+             Bash commands and outputs are observations; do not replay them.\n{}",
+            history.join("\n")
+        ))
+    }
+
+    /// `at`: when the turn's usage was known (milliseconds), as every event's `tsMs`.
+    fn record_usage(&mut self, id: &str, summary: &Value, seq: &mut u64, at: u64) {
+        let mut events = usage(id, self.turns, &self.engine, summary);
+        for event in &mut events {
+            *seq += 1;
+            event["seq"] = json!(*seq);
+            event["tsMs"] = json!(at);
+        }
+        self.usage.extend(events);
+    }
+
+    fn stop_file(&self) -> PathBuf {
+        turn_stop_file(&self.runs, self.turns)
+    }
+}
+
+/// The client that holds the MCP servers (`harness_mcp_serve`), and what it was asked.
+#[derive(Default)]
+struct McpClient {
+    writer: Option<Weak<Writer>>,
+    asked: u64,
+    waiting: HashMap<u64, Sender<Answer>>,
+}
+
+#[derive(Default)]
+struct State {
+    mcp: McpClient,
+    sessions: HashMap<String, Session>,
+    cards: HashMap<String, PendingApproval>,
+    subscribers: Vec<Weak<Writer>>,
+    shutdown: bool,
+    sequence: u64,
+}
+
+struct PendingApproval {
+    card: Value,
+    reply: Reply,
+    deadline: Instant,
+}
+
+/// Who waits for the decision of a card.
+enum Reply {
+    /// The proxy of the turn, for one HTTPS connection.
+    Https(UnixStream),
+    /// An MCP call held by this daemon.
+    Mcp(Sender<bool>),
+}
+
+struct Daemon {
+    data: PathBuf,
+    state: Mutex<State>,
+    settled: Condvar,
+}
+
+pub fn entry(args: &[String]) -> Result<(), String> {
+    match args {
+        [flag, rest @ ..]
+            if flag == "--version"
+                && (rest.is_empty() || matches!(rest, [option, _] if option == "--data")) =>
+        {
+            println!("{VERSION}");
+            Ok(())
+        }
+        [flag] if flag == "--harness-id" => {
+            println!("orcharness-bash");
+            Ok(())
+        }
+        [flag, option, _] if flag == "--harness-id" && option == "--data" => {
+            println!("orcharness-bash");
+            Ok(())
+        }
+        [flag] if flag == "--rpc-protocol" => {
+            println!("{PROTOCOL_VERSION}");
+            Ok(())
+        }
+        [flag, option, _] if flag == "--rpc-protocol" && option == "--data" => {
+            println!("{PROTOCOL_VERSION}");
+            Ok(())
+        }
+        [flag, path] if flag == "--data" => serve(Path::new(path), false),
+        [flag, path, stdio] | [stdio, flag, path] if flag == "--data" && stdio == "--stdio" => {
+            serve(Path::new(path), true)
+        }
+        _ => Err("expected --data <dedicated Bash data directory> [--stdio]".into()),
+    }
+}
+
+/// `stdio`: serve the client on the standard streams instead of the socket.
+fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
+    let checked = (|| -> std::io::Result<_> {
+        os::private_dir(DirBuilder::new().recursive(true)).create(folder)?;
+        let info = fs::symlink_metadata(folder)?;
+        if !info.is_dir() || !os::owned(&info) {
+            return Err(std::io::Error::other(
+                "expected an owned Bash data directory",
+            ));
+        }
+        let folder = folder.canonicalize()?;
+        if crate::sandbox::exposed(&folder) {
+            return Err(std::io::Error::other(
+                "Bash data cannot be within what its sandbox reads",
+            ));
+        }
+        let lock = os::nofollow(os::private(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+        ))
+        .open(folder.join(LOCK))?;
+        os::lock(&lock)?;
+        Ok((folder, lock))
+    })();
+    let (data, _lock) = checked.map_err(|error| format!("Bash data directory: {error}"))?;
+    let socket = data.join(SOCKET);
+    let length = socket.as_os_str().len();
+    if !stdio && length > os::SOCKET_PATH_MAX {
+        return Err(format!(
+            "the socket path {} is {length} bytes, over the {} this system allows: choose a \
+             shorter --data folder, or serve one client with --stdio",
+            socket.display(),
+            os::SOCKET_PATH_MAX
+        ));
+    }
+    let marked = match fs::symlink_metadata(data.join(MARKER)) {
+        Ok(info) if info.is_file() && os::owned(&info) => true,
+        Ok(_) => return Err("Invalid Bash data marker".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    for name in [
+        "journal.sqlite3",
+        "journal.sqlite3-wal",
+        "journal.sqlite3-shm",
+    ] {
+        if fs::symlink_metadata(data.join(name)).is_ok() {
+            return Err("Use a Bash data directory separate from Kernel".into());
+        }
+    }
+    if !marked {
+        for entry in fs::read_dir(&data).map_err(|error| error.to_string())? {
+            let name = entry.map_err(|error| error.to_string())?.file_name();
+            if name != LOCK && name != "orcharness-kerneld.log" {
+                return Err("select a new, dedicated Bash data directory with --data".into());
+            }
+        }
+        File::create_new(data.join(MARKER)).map_err(|error| error.to_string())?;
+    }
+    os::set_private_dir(&data).map_err(|error| error.to_string())?;
+    if stdio {
+        // Taken before any child starts: none can write into the RPC stream.
+        let output = os::take_stdout().map_err(|error| error.to_string())?;
+        let daemon = Arc::new(Daemon {
+            state: Mutex::new(read_sessions(&data)?),
+            data,
+            settled: Condvar::new(),
+        });
+        let writer = Arc::new(Mutex::new(Output::Stdio(output)));
+        let served = Arc::clone(&daemon).connection(std::io::stdin().lock(), &writer);
+        daemon.stop_turns();
+        return served.map_err(|error| error.to_string());
+    }
+    if fs::symlink_metadata(&socket).is_ok_and(|info| os::is_socket(&info.file_type())) {
+        fs::remove_file(&socket).map_err(|error| error.to_string())?;
+    }
+    let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+    os::set_private_file(&socket).map_err(|error| error.to_string())?;
+    let state = read_sessions(&data)?;
+    let outcome = listen(
+        listener,
+        Arc::new(Daemon {
+            data,
+            state: Mutex::new(state),
+            settled: Condvar::new(),
+        }),
+    );
+    let _ = fs::remove_file(socket);
+    outcome
+}
+
+fn read_sessions(data: &Path) -> Result<State, String> {
+    let source = fs::read_dir(data).map_err(|error| error.to_string())?;
+    let mut state = State::default();
+    let mut recovered = Vec::new();
+    for entry in source {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            continue;
+        }
+        let runs = entry.path();
+        let file = match File::open(runs.join("session.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let record: Value = serde_json::from_reader(file).map_err(|error| error.to_string())?;
+        let id = task_id(&record)?.to_owned();
+        let folder = record["folder"]
+            .as_str()
+            .ok_or("Missing Bash session folder")?;
+        let created = record["created"]
+            .as_u64()
+            .ok_or("Missing Bash session sequence")?;
+        let turn_events = record["turnEvents"].as_array().cloned().unwrap_or_default();
+        state.sequence = state.sequence.max(created).max(
+            record["usage"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(&turn_events)
+                .filter_map(|event| event["seq"].as_u64())
+                .max()
+                .unwrap_or(0),
+        );
+        let turns = record["turns"].as_u64().unwrap_or(0) as usize;
+        let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
+        let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
+        let _ = fs::remove_file(turn_stop_file(&runs, turns));
+        let _ = fs::remove_file(approval_socket(&runs, turns));
+        let _ = fs::remove_file(crate::mcp::socket(&approval_socket(&runs, turns)));
+        if record["running"] == true {
+            let journal = runs.join(format!("{turns}.jsonl"));
+            if journal.is_file() {
+                let mut finished = Finished::default();
+                finished.read_journal(&journal)?;
+                recovered.push((id.clone(), finished));
+            }
+        }
+        state.sessions.insert(
+            id,
+            Session {
+                code_mode: false,
+                folder: folder.into(),
+                origin: record["origin"].as_str().unwrap_or(folder).into(),
+                base: record["base"].as_str().map(str::to_owned),
+                engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
+                native_id: record["nativeId"].as_str().map_or_else(
+                    || entry.file_name().to_string_lossy().into_owned(),
+                    str::to_owned,
+                ),
+                runs,
+                active_handoff: record["handoff"].as_str().map(str::to_owned),
+                model: record["model"].as_str().map(str::to_owned),
+                effort: record["effort"].as_str().map(str::to_owned),
+                fast: record["fast"].as_str().map(str::to_owned),
+                mode: record["mode"].as_str().map(str::to_owned),
+                login: Login {
+                    account: record["account"].as_str().map(str::to_owned),
+                    home: record["accountHome"].as_str().map(PathBuf::from),
+                },
+                entries: record["entries"].as_array().cloned().unwrap_or_default(),
+                usage: record["usage"].as_array().cloned().unwrap_or_default(),
+                turns,
+                created,
+                created_ms: record["createdMs"].as_u64().unwrap_or(0),
+                turn_events,
+                resumable: record["resumable"] == true,
+                state: "closed",
+                mcp_grants: Vec::new(),
+            },
+        );
+    }
+    for (id, finished) in recovered {
+        let session = state.sessions.get_mut(&id).expect("recovered Bash session");
+        session.resumable |= finished.started;
+        // Recovered at start-up: the turn ended when its journal was last written.
+        let ended = fs::metadata(session.runs.join(format!("{}.jsonl", session.turns)))
+            .and_then(|info| info.modified())
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or_else(now_millis, |time| time.as_millis() as u64);
+        session.record_usage(&id, &finished.summary, &mut state.sequence, ended);
+        read_progress(
+            &session.runs.join(format!("{}.jsonl", session.turns)),
+            &mut 0,
+            |row| {
+                if let Some(entry) = progress_entry(session.turns, &row) {
+                    session.entries.push(entry);
+                }
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        session.entries.extend(finished.entry(session.turns));
+        session.save(&id).map_err(|error| error.to_string())?;
+    }
+    Ok(state)
+}
+
+pub(crate) use crate::os::watch_parent;
+
+fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    while !daemon.state.lock().unwrap().shutdown {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                let daemon = Arc::clone(&daemon);
+                thread::spawn(move || {
+                    let _ = (|| {
+                        let socket = os::accepted(socket)?;
+                        let writer = Arc::new(Mutex::new(Output::Socket(socket.try_clone()?)));
+                        socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+                        daemon.connection(BufReader::new(socket), &writer)
+                    })();
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn send(writer: &Writer, line: &[u8]) -> std::io::Result<()> {
+    let mut output = writer.lock().unwrap();
+    output.write_all(line)?;
+    output.write_all(b"\n")
+}
+
+impl Daemon {
+    /// One client: requests from `input`, answers and events to `writer`,
+    /// until its input ends or it shuts the daemon down.
+    fn connection(
+        self: Arc<Self>,
+        input: impl BufRead,
+        writer: &Arc<Writer>,
+    ) -> std::io::Result<()> {
+        for line in input.lines() {
+            let Ok(request) = serde_json::from_str::<Request>(&line?) else {
+                continue;
+            };
+            let shutdown = matches!(
+                request.method.as_str(),
+                "server_shutdown" | "server_shutdown_for_update"
+            );
+            let outcome = self.request(&request.method, &request.params, writer);
+            if shutdown && outcome.is_ok() {
+                let mut state = self.state.lock().unwrap();
+                // Reserve shutdown before a second client can start a turn.
+                if state.sessions.values().any(|task| task.state == "running") {
+                    let response =
+                        Response::of(request.id, Err("Bash still has a running turn".into()));
+                    send(writer, &serde_json::to_vec(&response)?)?;
+                    continue;
+                }
+                let response = Response::of(request.id, outcome);
+                send(writer, &serde_json::to_vec(&response)?)?;
+                state.shutdown = true;
+                return Ok(());
+            }
+            let response = Response::of(request.id, outcome);
+            send(writer, &serde_json::to_vec(&response)?)?;
+        }
+        Ok(())
+    }
+
+    /// The client is gone (`--stdio`): no new turn, and each running one is
+    /// stopped as `harness_stop` does, its end awaited.
+    fn stop_turns(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.shutdown = true;
+        for session in state.sessions.values() {
+            if session.state == "running" {
+                let _ = File::create(session.stop_file());
+            }
+        }
+        let _ = self
+            .settled
+            .wait_timeout_while(state, Duration::from_secs(40), |state| {
+                state.sessions.values().any(|task| task.state == "running")
+            });
+    }
+
+    fn request(self: &Arc<Self>, method: &str, params: &Value, writer: &Arc<Writer>) -> Answer {
+        if matches!(
+            method,
+            "harness_start" | "harness_prepare" | "harness_resume" | "harness_send"
+        ) && params["workers"] == true
+        {
+            return Err("Writing workers are unavailable in Orcharness Bash".into());
+        }
+        match method {
+            "server_version" => Ok(json!(VERSION)),
+            "server_shutdown" | "server_shutdown_for_update" => Ok(Value::Null),
+            "harness_status" => {
+                let sandbox = crate::sandbox::Backend::native();
+                let reason = crate::sandbox::probe(&sandbox).err();
+                let ready = reason.is_none();
+                let mut status = json!({"rpcProtocol": PROTOCOL_VERSION, "version": VERSION, "sandbox": sandbox.name(),
+                    "dataDir": self.data,
+                    "workersProtocol": 0, "engineSwitchProtocol": 1,
+                    "stopProtocol": 1, "available": ready, "resourceScope": crate::sandbox::scoped_resources(),
+                    "sandboxReason": reason});
+                // `harness_start` takes a session without a project (no `repo`).
+                status["noProjectProtocol"] = json!(1);
+                // Sessions reach the MCP servers of a client that called `harness_mcp_serve`.
+                status["mcpProtocol"] = json!(1);
+                // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
+                // journal tells the mode and the model of a session.
+                status["composerProtocol"] = json!(1);
+                if ready {
+                    status["codeModeProtocol"] = json!(1);
+                }
+                Ok(status)
+            }
+            "harness_engines" => Ok(json!(
+                ENGINES
+                    .iter()
+                    // `native`: the model acts through Bash's own tool and sandbox, never
+                    // the Kernel's isolation (the contract's only other value).
+                    .map(|(id, name, provider, provider_name)| json!({
+                        "id": id, "name": name, "provider": provider, "providerName": provider_name,
+                        "enabled": crate::native::engine_program(id).is_ok(),
+                        "accounts": true, "logo": if *id == ENGINE {"claude"} else {id},
+                        "isolation": "native",
+                    }))
+                    .collect::<Vec<_>>()
+            )),
+            "harness_models" => models(engine_name(params["engine"].as_str())?),
+            "harness_account" => account(engine_name(params["provider"].as_str())?),
+            "harness_provider_instances" | "harness_mcp_servers" => Ok(json!([])),
+            "harness_folder_kind" => Ok(json!({"kind": "folder"})),
+            "harness_catalog" => {
+                let folder = params["folder"].as_str().filter(|dir| !dir.is_empty());
+                let engine = engine_name(params["engine"].as_str())?;
+                let skills: Vec<_> = crate::skills::find(folder.map(Path::new), engine)
+                    .iter()
+                    .map(|(name, skill)| {
+                        let (title, description) = crate::context::describe(&skill.dir);
+                        json!({"name": title.as_ref().unwrap_or(name),
+                            "description": description.unwrap_or_default(), "source": skill.source})
+                    })
+                    .collect();
+                Ok(json!({"skills": skills, "agents": []}))
+            }
+            "subscribe" => {
+                let mut state = self.state.lock().unwrap();
+                state.subscribers.retain(|entry| entry.strong_count() > 0);
+                if !state
+                    .subscribers
+                    .iter()
+                    .any(|entry| Weak::ptr_eq(entry, &Arc::downgrade(writer)))
+                {
+                    state.subscribers.push(Arc::downgrade(writer));
+                }
+                let tasks: Vec<_> = state
+                    .sessions
+                    .iter()
+                    .map(|(id, session)| session.view(id))
+                    .collect();
+                let cards: Vec<_> = state.cards.values().map(|pending| &pending.card).collect();
+                Ok(json!({ "tasks": tasks, "cards": cards, "questions": [] }))
+            }
+            "harness_answer" => self.answer(params),
+            // The client holds the user's MCP servers: the calls of every session go to it.
+            "harness_mcp_serve" => {
+                self.state.lock().unwrap().mcp.writer = Some(Arc::downgrade(writer));
+                Ok(json!({"protocol": 1}))
+            }
+            "harness_mcp_reply" => {
+                let id = params["id"].as_u64().ok_or("Expected an MCP request id")?;
+                let waiting = self.state.lock().unwrap().mcp.waiting.remove(&id);
+                if let Some(waiting) = waiting {
+                    let answer = match params["error"].as_str() {
+                        Some(error) => Err(error.to_owned()),
+                        None => Ok(params["result"].clone()),
+                    };
+                    let _ = waiting.send(answer);
+                }
+                Ok(Value::Null)
+            }
+            "harness_start" | "harness_send" | "harness_resume" => self.start(params, method),
+            "harness_stop" | "harness_interrupt" => {
+                let state = self.state.lock().unwrap();
+                let session = session(&state, params)?;
+                if session.state == "running" {
+                    File::create(session.stop_file()).map_err(|error| error.to_string())?;
+                    let task = task_id(params)?;
+                    let turn = session.turns;
+                    let (_state, wait) = self
+                        .settled
+                        .wait_timeout_while(state, Duration::from_secs(35), |state| {
+                            state.sessions.get(task).is_some_and(|session| {
+                                session.turns == turn && session.state == "running"
+                            })
+                        })
+                        .unwrap();
+                    if wait.timed_out() {
+                        return Err("Bash did not finish stopping the turn".into());
+                    }
+                }
+                Ok(json!(true))
+            }
+            "harness_close" => {
+                let mut state = self.state.lock().unwrap();
+                let task = task_id(params)?;
+                let session = state.sessions.get_mut(task).ok_or("Unknown Bash session")?;
+                if session.state == "running" {
+                    return Err("Stop the Bash turn before closing its session".into());
+                }
+                session.state = "closed";
+                let event = status(task, "closed", None);
+                emit(&state, event);
+                // Its MCP servers stop with it: nobody waits for the answer.
+                let _ = state.mcp.ask(json!({"op": "close", "session": task}));
+                Ok(Value::Null)
+            }
+            "harness_transcript" => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(session(&state, params)?.entries))
+            }
+            "harness_session_folder" => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(session(&state, params)?.folder))
+            }
+            "harness_changes" => {
+                let folder = session(&self.state.lock().unwrap(), params)?.folder.clone();
+                // Without a project, the folder holds no repository to compare.
+                if folder.starts_with(self.data.join(SCRATCH)) {
+                    return crate::changes::none(&folder);
+                }
+                crate::changes::read(&folder)
+            }
+            "harness_journal" => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(journal(&state, params)?))
+            }
+            _ => Err(format!("unknown method: {method}")),
+        }
+    }
+
+    fn start(self: &Arc<Self>, params: &Value, method: &str) -> Answer {
+        let first = method == "harness_start";
+        let selection = code_mode(method, params)?;
+        let id = task_id(params)?.to_owned();
+        let requested_engine = params["engine"]
+            .as_str()
+            .map(|name| engine_name(Some(name)))
+            .transpose()?;
+        let mode = match params["permissionMode"].as_str() {
+            Some(mode @ ("plan" | "auto" | "full")) => mode,
+            _ => return Err("Bash supports Plan, Auto and YOLO (full)".into()),
+        };
+        if params["placement"]
+            .as_str()
+            .is_some_and(|place| !matches!(place, "folder" | "worktree"))
+            || params["images"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        {
+            return Err("Bash accepts folder or worktree placement, text and attachments".into());
+        }
+        let files = crate::attachments::decode(&params["attachments"])?;
+        let text = params["consigne"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty() || !files.is_empty())
+            .ok_or("Expected a text message for Bash")?;
+        let mut state = self.state.lock().unwrap();
+        if state.shutdown {
+            return Err("Bash is shutting down".into());
+        }
+        if first {
+            state.sequence += 1;
+            let created = state.sequence;
+            if state.sessions.contains_key(&id) {
+                return Err("Bash session already exists".into());
+            }
+            let project = match &params["repo"] {
+                Value::Null => None,
+                Value::String(path) if path.trim().is_empty() => None,
+                Value::String(path) => {
+                    let origin = fs::canonicalize(path).map_err(|error| error.to_string())?;
+                    validate_project(&origin, &self.data)?;
+                    Some(origin)
+                }
+                _ => return Err("Expected a project folder".into()),
+            };
+            let separate = params["placement"] == "worktree";
+            if project.is_none() && separate {
+                return Err("Bash worktree placement needs a Git repository".into());
+            }
+            let claude_id = os::uuid().map_err(|error| error.to_string())?;
+            let runs = self.data.join(claude_id.trim());
+            os::private_dir(&mut DirBuilder::new())
+                .create(&runs)
+                .map_err(|error| error.to_string())?;
+            let placed = match &project {
+                None => scratch(&self.data, claude_id.trim()).map(|folder| (folder, None)),
+                Some(origin) if separate => crate::changes::worktree(origin, claude_id.trim())
+                    .map(|(folder, base)| (folder, Some(base))),
+                Some(origin) => Ok((origin.clone(), None)),
+            };
+            let (folder, base) = match placed {
+                Ok(placed) => placed,
+                Err(error) => {
+                    let _ = fs::remove_dir(&runs);
+                    return Err(error);
+                }
+            };
+            // A session without a project names none: an empty path.
+            let origin = project.unwrap_or_default();
+            state.sessions.insert(
+                id.clone(),
+                Session {
+                    code_mode: false,
+                    folder,
+                    origin,
+                    base,
+                    engine: requested_engine.unwrap_or(ENGINE).to_owned(),
+                    runs,
+                    native_id: claude_id.trim().into(),
+                    active_handoff: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    mode: None,
+                    login: Login::default(),
+                    entries: Vec::new(),
+                    usage: Vec::new(),
+                    turns: 0,
+                    created,
+                    created_ms: now_millis(),
+                    turn_events: Vec::new(),
+                    resumable: false,
+                    state: "idle",
+                    mcp_grants: Vec::new(),
+                },
+            );
+        }
+        let mut sequence = state.sequence;
+        let session = state.sessions.get_mut(&id).ok_or("Unknown Bash session")?;
+        if session.state == "running" {
+            return Err("A Bash turn is already running".into());
+        }
+        if session.origin.as_os_str().is_empty() {
+            // Its own folder, recreated if it went missing.
+            let folder = session.folder.file_name().and_then(|name| name.to_str());
+            session.folder = scratch(&self.data, folder.ok_or("Missing Bash session folder")?)?;
+        } else {
+            validate_project(&session.folder, &self.data)?;
+        }
+        let engine = requested_engine.unwrap_or(&session.engine).to_owned();
+        // Without a word on the login, the session keeps its own, another engine its CLI's.
+        let login = match Login::asked(params, &engine)? {
+            Some(login) => login,
+            None if engine == session.engine => session.login.clone(),
+            None => Login::default(),
+        };
+        if login.home.as_ref().is_some_and(|home| !home.is_dir()) {
+            return Err("The account of this Bash session is gone. Choose another account".into());
+        }
+        // A thread of the engine lives with its login: another one starts anew, as another engine.
+        let switching = engine != session.engine || (login != session.login && session.turns > 0);
+        let joined = crate::attachments::join(&session.folder, text, &files)?;
+        let prompt = joined.as_str();
+        let (handoff, native_id) = if switching {
+            let handoff = session.handoff(&engine, prompt.len())?;
+            // An account is checked by the client that holds it.
+            if login.home.is_none() && !account(&engine)?["connected"].as_bool().unwrap_or(false) {
+                return Err(format!("Sign in to {engine} before switching Bash engines"));
+            }
+            let uuid = os::uuid().map_err(|error| error.to_string())?;
+            (Some(handoff), uuid.trim().to_owned())
+        } else {
+            (session.active_handoff.clone(), session.native_id.clone())
+        };
+        // A model or effort from the previous engine never applies to this one.
+        let setting = |name: &str, previous: &Option<String>| {
+            params[name]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| previous.clone().filter(|_| engine == session.engine))
+        };
+        let model = setting("model", &session.model);
+        let effort = setting("effort", &session.effort);
+        // Said with each message: a tier costs more, and is never kept by omission.
+        let fast = params["fast"]
+            .as_str()
+            .filter(|tier| !tier.is_empty() && has_fast(&engine));
+        let fast = fast.map(str::to_owned);
+        let code_mode = selection.unwrap_or(session.code_mode);
+        let turn = session.turns + 1;
+        let mut run = Turn::prepare(
+            session,
+            turn,
+            prompt,
+            mode,
+            TurnEngine {
+                code_mode,
+                name: &engine,
+                native_id: &native_id,
+                resume: !switching && session.resumable,
+                model: model.as_deref(),
+                effort: effort.as_deref(),
+                fast: fast.as_deref(),
+                account_home: login.home.as_deref(),
+                handoff: handoff.as_deref(),
+            },
+        )?;
+        let previous = (
+            std::mem::replace(&mut session.engine, engine),
+            std::mem::replace(&mut session.native_id, native_id),
+            std::mem::replace(&mut session.active_handoff, handoff),
+            std::mem::replace(&mut session.model, model),
+            std::mem::replace(&mut session.effort, effort),
+            std::mem::replace(&mut session.fast, fast),
+            session.mode.replace(mode.to_owned()),
+            std::mem::replace(&mut session.login, login),
+            std::mem::replace(&mut session.turns, turn),
+            std::mem::replace(&mut session.state, "running"),
+            session.resumable,
+        );
+        let notice = switching.then(|| {
+            sequence += 1;
+            session.resumable = false;
+            session.turn_events.push(json!({
+                "taskId": id, "kind": "task.engine_changed", "seq": sequence, "tsMs": now_millis(),
+                "payload": {"from": previous.0, "to": session.engine, "inSession": true,
+                    "fromAccount": previous.7.id(), "toAccount": session.login.id()},
+            }));
+            json!({"role":"system", "turn":turn, "content":[
+                {"type":"notice", "kind":"task.engine_changed",
+                 "text":format!("{}>{}", side(&previous.0, &previous.7), side(&session.engine, &session.login))}
+            ]})
+        });
+        if let Some(notice) = &notice {
+            session.entries.push(notice.clone());
+        }
+        sequence += 1;
+        session.turn_events.push(json!({
+            "taskId": id, "kind": "turn.started", "seq": sequence, "turn": turn, "tsMs": now_millis(),
+            "payload": {"repo": session.folder, "consigne": prompt},
+        }));
+        session.entries.push(message("user", turn, prompt));
+        if let Err(error) = session.save(&id) {
+            (
+                session.engine,
+                session.native_id,
+                session.active_handoff,
+                session.model,
+                session.effort,
+                session.fast,
+                session.mode,
+                session.login,
+                session.turns,
+                session.state,
+                session.resumable,
+            ) = previous;
+            let undo = if switching { 2 } else { 1 };
+            session.entries.truncate(session.entries.len() - undo);
+            session
+                .turn_events
+                .truncate(session.turn_events.len() - undo);
+            return Err(error.to_string());
+        }
+        session.code_mode = code_mode;
+        state.sequence = sequence;
+        if let Some(notice) = notice {
+            emit(
+                &state,
+                json!({"type":"entries", "taskId":id, "entries":[notice]}),
+            );
+        }
+        emit(&state, status(&id, "running", None));
+        drop(state);
+        let response = json!({"taskId": id});
+        let daemon = Arc::clone(self);
+        thread::spawn(move || {
+            let done = AtomicBool::new(false);
+            let journal = run.journal.clone();
+            let listener = run.approvals.take();
+            let mcp = daemon.offer_mcp(&id, &mut run);
+            let mode = run.mode;
+            let result = thread::scope(|scope| {
+                if let Some(listener) = &mcp {
+                    scope.spawn(|| daemon.listen_for_mcp(&id, turn, mode, listener, &done));
+                }
+                if let Some(listener) = &listener {
+                    scope.spawn(|| daemon.listen_for_approvals(&id, turn, listener, &done));
+                }
+                scope.spawn(|| daemon.follow_progress(&id, turn, &journal, &done));
+                let result = run.complete();
+                done.store(true, Ordering::Release);
+                result
+            });
+            daemon.finished(&id, turn, result);
+        });
+        Ok(response)
+    }
+
+    fn follow_progress(&self, id: &str, turn: usize, journal: &Path, done: &AtomicBool) {
+        let mut offset = 0;
+        loop {
+            let completed = done.load(Ordering::Acquire);
+            let read = read_progress(journal, &mut offset, |row| {
+                if row["role"] == "text_delta" && row["text"].is_string() {
+                    let state = self.state.lock().unwrap();
+                    emit(
+                        &state,
+                        json!({"type": "delta", "kind": "progress", "taskId": id, "text": row["text"]}),
+                    );
+                }
+                if let Some(entry) = progress_entry(turn, &row) {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.sessions.get_mut(id) {
+                        session.entries.push(entry.clone());
+                        emit(
+                            &state,
+                            json!({"type": "entries", "taskId": id, "entries": [entry]}),
+                        );
+                    }
+                }
+            });
+            if completed || read.is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    /// Names the MCP servers of the session to the turn and opens its socket; none without a
+    /// client that holds them, or without any server.
+    fn offer_mcp(&self, id: &str, run: &mut Turn) -> Option<UnixListener> {
+        let (folder, engine) = {
+            let state = self.state.lock().unwrap();
+            state.mcp.writer.as_ref()?.upgrade()?;
+            let session = &state.sessions[id];
+            (session.folder.clone(), session.engine.clone())
+        };
+        let engine = if engine == ENGINE { "claude" } else { &engine };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let listed = self.ask_mcp(
+            json!({"op": "servers", "session": id, "folder": folder, "engine": engine}),
+            &mut || Instant::now() > deadline,
+        );
+        let listed = listed.ok()?;
+        let mut names: Vec<&str> = listed["servers"]
+            .as_array()?
+            .iter()
+            .filter_map(|server| server["name"].as_str())
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        names.sort_unstable();
+        let bound = proxy::at_approval_socket(&run.mcp_path, |path| UnixListener::bind(path));
+        let listener = bound.ok().filter(|l| l.set_nonblocking(true).is_ok())?;
+        run.command
+            .arg("--mcp-socket")
+            .arg(&run.mcp_path)
+            .args(["--mcp-servers", &names.join(",")]);
+        Some(listener)
+    }
+
+    fn listen_for_mcp(
+        &self,
+        task: &str,
+        turn: usize,
+        mode: &str,
+        listener: &UnixListener,
+        done: &AtomicBool,
+    ) {
+        let stop = self.state.lock().unwrap().sessions[task].stop_file();
+        let over = || done.load(Ordering::Acquire) || stop.exists();
+        let over = &over;
+        thread::scope(|scope| {
+            while !over() {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let Ok(mut stream) = os::accepted(stream) else {
+                            continue;
+                        };
+                        scope.spawn(move || {
+                            let answered = self.mcp_request(task, turn, mode, &mut stream, over);
+                            let answer = match answered {
+                                Ok(result) => json!({"result": result}),
+                                Err(error) => json!({"error": error}),
+                            };
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                            let _ = stream.write_all(answer.to_string().as_bytes());
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+
+    /// One `mcp` command of the sandbox. A call is decided here, with the arguments that are
+    /// sent: the user's rules first, then the mode, then the user.
+    fn mcp_request(
+        &self,
+        task: &str,
+        turn: usize,
+        mode: &str,
+        stream: &mut UnixStream,
+        over: &dyn Fn() -> bool,
+    ) -> Answer {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let mut line = String::new();
+        BufReader::new(&mut *stream)
+            .take(crate::mcp::MAX_REQUEST + 1)
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        let asked: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut gone = || over() || crate::mcp::left(stream);
+        let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
+        let (op, server, tool) = (word("op"), word("server"), word("tool"));
+        match op.as_str() {
+            "servers" => {
+                let state = self.state.lock().unwrap();
+                let (folder, engine) = {
+                    let session = &state.sessions[task];
+                    (session.folder.clone(), session.engine.clone())
+                };
+                drop(state);
+                let engine = if engine == ENGINE { "claude" } else { &engine };
+                return self.ask_mcp(
+                    json!({"op": "servers", "session": task, "folder": folder, "engine": engine}),
+                    &mut gone,
+                );
+            }
+            "tools" => {
+                let request = json!({"op": "tools", "session": task, "server": server});
+                return self.ask_mcp(request, &mut gone);
+            }
+            "call" if asked["arguments"].is_object() => {}
+            _ => return Err("unknown mcp request".into()),
+        }
+        let decide = json!({"op": "decide", "session": task, "server": server, "tool": tool});
+        let decided = self.ask_mcp(decide, &mut gone)?;
+        let rule = decided["rule"].as_str();
+        if rule == Some("deny") {
+            return Err("refused by the user's MCP permission rules".into());
+        }
+        if mode == "plan" && decided["readOnly"] != true {
+            return Err("Plan mode: only a tool its server marks read-only may be called".into());
+        }
+        if mode != "full" && rule != Some("allow") {
+            let allowed = self.mcp_card(task, turn, &server, &tool, &asked["arguments"], &mut gone);
+            if !allowed {
+                return Err("the user did not approve this call".into());
+            }
+        }
+        self.ask_mcp(
+            json!({"op": "call", "session": task, "server": server, "tool": tool,
+                "arguments": asked["arguments"]}),
+            &mut gone,
+        )
+    }
+
+    /// Asks the user, unless this tool was allowed for the turn or the session. The card goes
+    /// away with the command that waits for it.
+    fn mcp_card(
+        &self,
+        task: &str,
+        turn: usize,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let (decided, decision) = channel();
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            let granted = state.sessions[task].mcp_grants.iter().any(|grant| {
+                grant.server == server && grant.tool == tool && grant.turn.is_none_or(|t| t == turn)
+            });
+            if granted {
+                return true;
+            }
+            state.sequence += 1;
+            let id = format!("{task}-mcp-{turn}-{}", state.sequence);
+            let card = json!({
+                "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": "bash.mcp",
+                "summary": format!("Call {tool} on the MCP server {server}? It runs outside the sandbox."),
+                "input": {"server": server, "tool": tool, "arguments": arguments}, "groupable": true,
+            });
+            state.cards.insert(
+                id.clone(),
+                PendingApproval {
+                    card: card.clone(),
+                    reply: Reply::Mcp(decided),
+                    deadline: Instant::now() + crate::mcp::APPROVAL_TIMEOUT,
+                },
+            );
+            emit(&state, json!({"type": "card", "card": card}));
+            id
+        };
+        let deadline = Instant::now() + crate::mcp::APPROVAL_TIMEOUT;
+        loop {
+            match decision.recv_timeout(Duration::from_millis(100)) {
+                Ok(allow) => return allow,
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if gone() || Instant::now() > deadline {
+                let mut state = self.state.lock().unwrap();
+                if state.cards.contains_key(&id) {
+                    let _ = finish_card(&mut state, &id, false);
+                }
+                return false;
+            }
+        }
+    }
+
+    /// A request to the client that holds the servers. `gone` ends the wait and cancels it there.
+    fn ask_mcp(&self, request: Value, gone: &mut dyn FnMut() -> bool) -> Answer {
+        let session = request["session"].clone();
+        let (id, answer) = self.state.lock().unwrap().mcp.ask(request)?;
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) if gone() => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        state.mcp.waiting.remove(&id);
+        let cancel = json!({"op": "cancel", "session": session, "call": id.to_string()});
+        let _ = state.mcp.ask(cancel);
+        Err("the MCP call was interrupted".into())
+    }
+
+    fn listen_for_approvals(
+        &self,
+        task: &str,
+        turn: usize,
+        listener: &UnixListener,
+        done: &AtomicBool,
+    ) {
+        let stop = self.state.lock().unwrap().sessions[task].stop_file();
+        while !done.load(Ordering::Acquire) && !stop.exists() {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if let Ok(stream) = os::accepted(stream) {
+                        self.network_card(task, turn, stream);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => break,
+            }
+            self.expire_cards(task, false);
+        }
+        self.expire_cards(task, true);
+    }
+
+    fn network_card(&self, task: &str, turn: usize, stream: UnixStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut host = String::new();
+        if BufReader::new(&stream)
+            .take(255)
+            .read_line(&mut host)
+            .is_err()
+        {
+            return;
+        }
+        let Some(host) = host
+            .strip_suffix('\n')
+            .filter(|host| proxy::valid_approval_host(host))
+        else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.sessions[task].stop_file().exists() {
+            return;
+        }
+        state.sequence += 1;
+        let id = format!("{task}-https-{turn}-{}", state.sequence);
+        let card = json!({
+            "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": "bash.https",
+            "summary": format!("Allow one HTTPS connection to {host}:443? Bash can send project data to this host."),
+            "input": {"host": host, "port": 443}, "groupable": false,
+        });
+        state.cards.insert(
+            id,
+            PendingApproval {
+                card: card.clone(),
+                reply: Reply::Https(stream),
+                deadline: Instant::now() + APPROVAL_TIMEOUT,
+            },
+        );
+        emit(&state, json!({"type": "card", "card": card}));
+    }
+
+    fn expire_cards(&self, task: &str, all: bool) {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let expired: Vec<_> = state
+            .cards
+            .iter()
+            .filter(|(_, pending)| {
+                pending.card["taskId"] == task && (all || pending.deadline <= now)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            let _ = finish_card(&mut state, &id, false);
+        }
+    }
+
+    fn answer(&self, params: &Value) -> Answer {
+        let answer: AnswerCard =
+            serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+        let mut state = self.state.lock().unwrap();
+        let mcp = state.cards.get(&answer.card_id);
+        let mcp = mcp.is_some_and(|card| matches!(card.reply, Reply::Mcp(_)));
+        let scope = match answer.scope.as_str() {
+            "once" => true,
+            // This tool, for the rest of the turn or of the session: an MCP call only.
+            "turn" | "task" => mcp && answer.decision == "allow",
+            _ => false,
+        };
+        if !scope || !matches!(answer.decision.as_str(), "allow" | "deny") {
+            return Err("A Bash HTTPS card accepts a single allow or deny".into());
+        }
+        let pending = state
+            .cards
+            .get(&answer.card_id)
+            .ok_or("Bash approval already handled or unknown")?;
+        let task = pending.card["taskId"].as_str().expect("Bash card task");
+        if pending.deadline <= Instant::now() || state.sessions[task].stop_file().exists() {
+            let _ = finish_card(&mut state, &answer.card_id, false);
+            return Err("Bash approval expired or the turn stopped".into());
+        }
+        if answer.scope != "once" {
+            let input = &pending.card["input"];
+            let grant = McpGrant {
+                server: input["server"].as_str().unwrap_or_default().to_owned(),
+                tool: input["tool"].as_str().unwrap_or_default().to_owned(),
+                turn: (answer.scope == "turn")
+                    .then_some(pending.card["turn"].as_u64().unwrap_or(0) as usize),
+            };
+            let task = task.to_owned();
+            if let Some(session) = state.sessions.get_mut(&task) {
+                session.mcp_grants.push(grant);
+            }
+        }
+        finish_card(&mut state, &answer.card_id, answer.decision == "allow")
+            .map_err(|error| error.to_string())?;
+        Ok(Value::Null)
+    }
+
+    fn finished(&self, id: &str, turn: usize, result: Result<Finished, String>) {
+        let mut state = self.state.lock().unwrap();
+        let mut sequence = state.sequence;
+        let session = state.sessions.get_mut(id).expect("started session");
+        let mut refusal = None;
+        let (entry, mut error) = match result {
+            Ok(finished) => {
+                session.resumable |= finished.started;
+                session.record_usage(id, &finished.summary, &mut sequence, now_millis());
+                refusal = finished.refusal.clone();
+                (finished.entry(turn), finished.error)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        if let Some(error) = &error {
+            sequence += 1;
+            let mut failed = json!({
+                "taskId": id, "kind": "turn.failed", "seq": sequence, "turn": turn,
+                "tsMs": now_millis(), "payload": {"error": error},
+            });
+            if let Some(refusal) = refusal {
+                failed["payload"]["refusal"] = refusal["refusal"].clone();
+            }
+            session.turn_events.push(failed);
+        }
+        if let Some(entry) = &entry {
+            session.entries.push(entry.clone());
+        }
+        session.state = "idle";
+        if let Err(failure) = session.save(id) {
+            error.get_or_insert_with(|| format!("Cannot persist the Bash session: {failure}"));
+        }
+        state.sequence = sequence;
+        if let Some(entry) = entry {
+            emit(
+                &state,
+                json!({"type": "entries", "taskId": id, "entries": [entry]}),
+            );
+        }
+        let _ = fs::remove_file(turn_stop_file(&state.sessions[id].runs, turn));
+        emit(&state, status(id, "idle", error.as_deref()));
+        self.settled.notify_all();
+    }
+}
+
+fn read_progress(
+    path: &Path,
+    offset: &mut u64,
+    mut next: impl FnMut(Value),
+) -> std::io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::new(file);
+    reader.seek(std::io::SeekFrom::Start(*offset))?;
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 && line.last() == Some(&b'\n') {
+        *offset += line.len() as u64;
+        if let Ok(value) = serde_json::from_slice(&line) {
+            next(value);
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+fn progress_entry(turn: usize, row: &Value) -> Option<Value> {
+    let call = row["call"].as_u64()?;
+    let id = format!("bash-{turn}-{call}");
+    let (role, content) = match row["role"].as_str()? {
+        "tool_start" => (
+            "assistant",
+            json!({"type": "tool_use", "name": "bash", "id": id,
+            "input": {"title": row["description"], "command": row["command"]}}),
+        ),
+        "tool" => (
+            "user",
+            json!({"type": "tool_result", "toolUseId": id,
+            "status": if row["is_error"] == true { "error" } else { "ok" },
+            "output": row["preview"]}),
+        ),
+        _ => return None,
+    };
+    Some(json!({"role": role, "turn": turn, "content": [content]}))
+}
+
+impl McpClient {
+    /// Sends `request`, numbered, to the client. Its answer comes on the channel.
+    fn ask(&mut self, mut request: Value) -> Result<(u64, Receiver<Answer>), String> {
+        let gone = "No client of this session holds MCP servers";
+        let writer = self.writer.as_ref().and_then(Weak::upgrade).ok_or(gone)?;
+        self.asked += 1;
+        let id = self.asked;
+        if matches!(request["op"].as_str(), Some("tools" | "decide" | "call")) {
+            request["call"] = json!(id.to_string());
+        }
+        let awaited = !matches!(request["op"].as_str(), Some("cancel" | "close"));
+        let event = json!({"type": "mcpRequest", "id": id, "request": request});
+        let frame = serde_json::to_vec(&Event { event }).map_err(|error| error.to_string())?;
+        let (answered, answer) = channel();
+        if awaited {
+            self.waiting.insert(id, answered);
+        }
+        if send(&writer, &frame).is_err() {
+            self.waiting.remove(&id);
+            return Err(gone.into());
+        }
+        Ok((id, answer))
+    }
+}
+
+fn finish_card(state: &mut State, id: &str, allow: bool) -> std::io::Result<()> {
+    let pending = state.cards.remove(id).expect("pending card under lock");
+    let result = match pending.reply {
+        Reply::Https(mut stream) => {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            stream.write_all(if allow { b"1" } else { b"0" })
+        }
+        Reply::Mcp(decided) => decided.send(allow).map_err(std::io::Error::other),
+    };
+    emit(
+        state,
+        json!({
+            "type": "cardClosed", "taskId": pending.card["taskId"], "cardId": id,
+        }),
+    );
+    result
+}
+
+fn engine_name(name: Option<&str>) -> Result<&'static str, String> {
+    match name {
+        None | Some("claude" | "claude-bash") => Ok(ENGINE),
+        Some("codex" | "chatgpt") => Ok("codex"),
+        Some("grok") => Ok("grok"),
+        Some("opencode") => Ok("opencode"),
+        _ => Err("Bash supports Claude, Codex, Grok and OpenCode".into()),
+    }
+}
+
+/// `runtime`: whether the engine's CLI is there (`ready`, `missing`). Bash checks no
+/// version but OpenCode's (`outdated` below its minimum).
+pub fn account(engine: &str) -> Answer {
+    let provider = ENGINES
+        .iter()
+        .find(|entry| entry.0 == engine)
+        .map_or(engine, |entry| entry.2);
+    let runtime = |state: &str| json!({"state": state, "expected": ""});
+    let program = match crate::native::engine_program(engine) {
+        Ok(program) => program,
+        Err(error) => {
+            return Ok(json!({"provider": provider, "connected": false,
+                "error": error.to_string(), "runtime": runtime("missing")}));
+        }
+    };
+    let connected = match engine {
+        "codex" => crate::native::codex_account(),
+        "grok" => crate::native::grok_account(),
+        "opencode" => crate::opencode::account(),
+        _ => crate::native::command(program.to_str().ok_or("Invalid Claude executable path")?)
+            .args(["auth", "status", "--json"])
+            .output()
+            .map_err(|error| error.to_string())
+            .and_then(|output| {
+                serde_json::from_slice::<Value>(&output.stdout)
+                    .map(|report| report["loggedIn"] == true)
+                    .map_err(|_| "Claude Code did not report login status".into())
+            }),
+    };
+    let state = match &connected {
+        Err(error) if error.starts_with("OpenCode ") && error.contains(" or newer is required") => {
+            "outdated"
+        }
+        _ => "ready",
+    };
+    Ok(match connected {
+        Ok(connected) => json!({"provider": provider, "connected": connected,
+            "borrowed": connected, "runtime": runtime(state)}),
+        Err(error) => json!({"provider": provider, "connected": false, "error": error,
+            "runtime": runtime(state)}),
+    })
+}
+
+fn models(engine: &str) -> Answer {
+    let models = match engine {
+        "codex" => crate::native::codex_models()?,
+        "grok" => crate::native::grok_models()?,
+        "opencode" => crate::opencode::models()?,
+        _ => [
+            ("opus", "Claude Opus"),
+            ("sonnet", "Claude Sonnet"),
+            ("haiku", "Claude Haiku"),
+        ]
+        .into_iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect(),
+    };
+    Ok(json!(models))
+}
+
+/// The folder a session without a project works in, its own, inside the data directory. The
+/// sandbox opens that folder alone.
+fn scratch(data: &Path, name: &str) -> Result<PathBuf, String> {
+    let root = data.join(SCRATCH);
+    for dir in [&root, &root.join(name)] {
+        match os::private_dir(&mut DirBuilder::new()).create(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
+        let info = fs::symlink_metadata(dir).map_err(|error| error.to_string())?;
+        if !info.is_dir() || !os::owned(&info) {
+            return Err("Invalid Bash session folder".into());
+        }
+    }
+    Ok(root.join(name))
+}
+
+fn validate_project(folder: &Path, data: &Path) -> Result<(), String> {
+    let real = folder.canonicalize().map_err(|error| error.to_string())?;
+    if real != folder || !folder.is_dir() || data.starts_with(folder) || folder.starts_with(data) {
+        return Err("Use a project folder separate from the Bash data directory".into());
+    }
+    if folder.ancestors().any(|path| path.join(LOCK).is_file()) {
+        return Err("Use a project folder outside harness data".into());
+    }
+    if folder
+        .join("skills")
+        .canonicalize()
+        .is_ok_and(|skills| !skills.starts_with(folder))
+    {
+        return Err("Bash task skills must stay inside the project folder".into());
+    }
+    Ok(())
+}
+
+fn initial_engine(task: &Session) -> &str {
+    task.turn_events
+        .iter()
+        .find(|event| event["kind"] == "task.engine_changed")
+        .and_then(|event| event["payload"]["from"].as_str())
+        .unwrap_or(&task.engine)
+}
+
+fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
+    let selected = params["taskId"].as_str();
+    if selected.is_some() {
+        session(state, params)?;
+    }
+    let mut events = Vec::new();
+    for (id, task) in &state.sessions {
+        if selected.is_some_and(|selected| selected != id) {
+            continue;
+        }
+        events.push(json!({
+            "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
+            "payload": {"engine": initial_engine(task), "instance": initial_engine(task), "repo": task.origin,
+                "inPlace": task.base.is_none() && !task.origin.as_os_str().is_empty(), "worktree": task.base.as_ref().map(|_| &task.folder),
+                "base": task.base, "permissionMode": task.mode,
+                "account": has_logins(&task.engine).then(|| task.login.id())},
+        }));
+        events.extend(task.turn_events.iter().cloned());
+        if selected.is_some() {
+            if let Some(model) = &task.model {
+                let last = task.turn_events.last();
+                events.push(json!({
+                    "taskId": id, "kind": "task.model_selected",
+                    "seq": last.map_or(&Value::Null, |event| &event["seq"]),
+                    "tsMs": last.map_or(&Value::Null, |event| &event["tsMs"]),
+                    "payload": {"engine": task.engine, "model": model, "effort": task.effort,
+                        "fast": task.fast},
+                }));
+            }
+            events.extend(task.usage.iter().cloned());
+        }
+    }
+    let kinds = params["kinds"].as_array();
+    events.retain(|event| {
+        params["beforeSeq"]
+            .as_u64()
+            .is_none_or(|before| event["seq"].as_u64().unwrap_or(0) < before)
+            && params["kind"]
+                .as_str()
+                .is_none_or(|kind| event["kind"] == kind)
+            && kinds.is_none_or(|kinds| kinds.contains(&event["kind"]))
+    });
+    events.sort_by_key(|event| std::cmp::Reverse(event["seq"].as_u64().unwrap_or(0)));
+    events.truncate(params["limit"].as_u64().unwrap_or(500).min(2000) as usize);
+    Ok(events)
+}
+
+fn emit(state: &State, event: Value) {
+    let frame = serde_json::to_vec(&Event { event }).expect("JSON value");
+    for writer in state.subscribers.iter().filter_map(Weak::upgrade) {
+        if send(&writer, &frame).is_err() {
+            writer.lock().unwrap().close();
+        }
+    }
+}
+
+/// One side of a change of engine, as the notice names it: its login too when it is not the CLI's.
+fn side(engine: &str, login: &Login) -> String {
+    match &login.account {
+        Some(account) => format!("{engine}:{account}"),
+        None if has_logins(engine) => format!("{engine}:{CLI_LOGIN}"),
+        None => engine.to_owned(),
+    }
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn turn_stop_file(runs: &Path, turn: usize) -> PathBuf {
+    runs.join(format!("{turn}.stop"))
+}
+
+/// Linux reaches it in the session folder whatever its length
+/// (`os::at_socket_path`). Elsewhere `sockaddr_un` holds 104 bytes: it is in
+/// the per-user temporary folder, named after the session.
+fn approval_socket(runs: &Path, turn: usize) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        return runs.join(format!("{turn}.approval.sock"));
+    }
+    let session: String = runs
+        .file_name()
+        .map(|name| name.to_string_lossy().chars().take(13).collect())
+        .unwrap_or_default();
+    std::env::temp_dir().join(format!("obash-{session}-{turn}.sock"))
+}
+
+fn task_id(params: &Value) -> Result<&str, String> {
+    params["taskId"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .ok_or_else(|| "Expected a Bash taskId".into())
+}
+
+fn session<'a>(state: &'a State, params: &Value) -> Result<&'a Session, String> {
+    state
+        .sessions
+        .get(task_id(params)?)
+        .ok_or_else(|| "Unknown Bash session".into())
+}
+
+fn message(role: &str, turn: usize, text: &str) -> Value {
+    json!({"role": role, "turn": turn, "content": [{"type": "text", "text": text}]})
+}
+
+fn status(id: &str, state: &str, error: Option<&str>) -> Value {
+    json!({"type": "status", "taskId": id, "state": state, "error": error})
+}
+
+fn usage(id: &str, turn: usize, engine: &str, summary: &Value) -> Vec<Value> {
+    let mut models = Vec::new();
+    if let Some(entries) = summary["models"].as_object() {
+        for (model, count) in entries {
+            models.push(json!({
+                "model": model, "input": count["input_tokens"], "output": count["output_tokens"],
+                "cacheRead": count["cache_read_tokens"], "cacheWrite": count["cache_write_tokens"],
+            }));
+        }
+    }
+    let mut result = Vec::new();
+    if !models.is_empty() {
+        result.push(json!({
+            "taskId": id, "kind": "budget.usage", "seq": 2, "turn": turn,
+            "payload": {"models": models, "usd": summary["providerCostUsd"]},
+        }));
+    }
+    // Keep a single last-request measurement separate from the whole turn's
+    // budget. The session assigns the final sequence numbers when recording it.
+    let request = &summary["lastRequest"];
+    if let Some(tokens) = request["totalTokens"].as_u64().filter(|n| *n > 0) {
+        let window = &request["contextWindow"];
+        let (kind, payload) = match engine {
+            "grok" => ("engine.grok.usage", json!({"usage":request})),
+            "opencode" => (
+                "engine.opencode.context",
+                json!({"measured":true, "used":tokens, "size":window}),
+            ),
+            "codex" => (
+                "engine.codex.usage",
+                json!({"tokenUsage":{
+                "last":{"totalTokens":tokens}, "modelContextWindow":window}}),
+            ),
+            _ => (
+                "engine.claude.context",
+                json!({"usedTokens":tokens, "maxTokens":window}),
+            ),
+        };
+        result.push(json!({"taskId":id, "kind":kind, "turn":turn, "payload":payload}));
+    }
+    let count = summary["tool_calls"].as_u64().unwrap_or(0);
+    result.extend((0..count).map(|call| {
+        json!({
+            "taskId": id, "kind": "tool.requested", "seq": 3 + call, "turn": turn,
+            "payload": {"name": "bash"},
+        })
+    }));
+    result
+}
+
+struct Turn {
+    command: Command,
+    prompt_file: PathBuf,
+    handoff_file: Option<PathBuf>,
+    journal: PathBuf,
+    approvals: Option<UnixListener>,
+    approval_path: Option<PathBuf>,
+    mcp_path: PathBuf,
+    mode: &'static str,
+}
+
+fn code_mode(method: &str, params: &Value) -> Result<Option<bool>, String> {
+    if method == "harness_send" {
+        return match params.get("codeMode") {
+            None => Ok(None),
+            Some(_) => Err("Choose Code Mode at session start or resume".into()),
+        };
+    }
+    let fields = serde_json::from_value::<orcharness_rpc::session::CodeModeFields>(
+        json!({"codeMode":params["codeMode"]}),
+    )
+    .map_err(|_| "codeMode must be a boolean")?;
+    Ok(Some(fields.code_mode.unwrap_or_default()))
+}
+
+#[test]
+fn code_mode_is_selected_at_open_and_preserved_on_send() {
+    for method in ["harness_start", "harness_resume"] {
+        assert_eq!(code_mode(method, &json!({})).unwrap(), Some(false));
+        assert_eq!(
+            code_mode(method, &json!({"codeMode":true})).unwrap(),
+            Some(true)
+        );
+        assert!(code_mode(method, &json!({"codeMode":"yes"})).is_err());
+    }
+    assert_eq!(code_mode("harness_send", &json!({})).unwrap(), None);
+    assert!(code_mode("harness_send", &json!({"codeMode":false})).is_err());
+}
+
+struct TurnEngine<'a> {
+    code_mode: bool,
+    name: &'a str,
+    native_id: &'a str,
+    resume: bool,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    fast: Option<&'a str>,
+    account_home: Option<&'a Path>,
+    handoff: Option<&'a str>,
+}
+
+/// A session in a private temporary folder, removed with the guard.
+#[cfg(test)]
+fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
+    let runs = std::env::temp_dir().join(format!("orcharness-{tag}-{}", std::process::id()));
+    os::private_dir(&mut DirBuilder::new())
+        .create(&runs)
+        .unwrap();
+    let cleanup = crate::agent::RunDir(runs.clone());
+    let folder = runs.join("project");
+    fs::create_dir(&folder).unwrap();
+    let session = Session {
+        code_mode: false,
+        folder: folder.clone(),
+        origin: folder,
+        base: None,
+        engine: ENGINE.into(),
+        runs,
+        native_id: "00000000-0000-0000-0000-000000000001".into(),
+        active_handoff: None,
+        model: None,
+        effort: None,
+        fast: None,
+        mode: None,
+        login: Login::default(),
+        entries: Vec::new(),
+        usage: Vec::new(),
+        turns: 0,
+        created: 0,
+        created_ms: 0,
+        turn_events: Vec::new(),
+        resumable: false,
+        state: "idle",
+        mcp_grants: Vec::new(),
+    };
+    (session, cleanup)
+}
+
+#[cfg(test)]
+#[test]
+fn a_long_conversation_is_handed_over_with_its_first_message_and_its_latest() {
+    let (mut session, _guard) = fixture_session("handoff");
+    let said = |turn: usize, text: String| message("assistant", turn, &text);
+    session.entries = vec![message("user", 1, "THE GOAL")];
+    session.entries.push(said(1, "short answer".into()));
+    let whole = session.handoff("codex", 10).unwrap();
+    assert!(whole.contains("THE GOAL") && whole.contains("short answer"));
+    assert!(!whole.contains("left out"));
+    let long = |turn: usize| said(turn, format!("MARK-{turn} {}", "word ".repeat(1600)));
+    session.entries.extend((2..40).map(long));
+    for (engine, limit) in [("claude-bash", 96 * 1024), ("opencode", 20 * 1024)] {
+        let cut = session.handoff(engine, 1000).unwrap();
+        assert!(cut.len() < limit + 300, "{engine}: {}", cut.len());
+        assert!(cut.contains("THE GOAL") && cut.contains("MARK-39 "));
+        assert!(cut.contains("messages left out here") && !cut.contains("MARK-2 "));
+    }
+    // A message larger than the allowance leaves the first one, never an error.
+    let alone = session.handoff("claude-bash", 200 * 1024).unwrap();
+    assert!(alone.contains("THE GOAL") && !alone.contains("MARK-39 "));
+}
+
+/// The runner's argv for one turn of `session` on `engine`, without starting it; the
+/// turn keeps its task file while it lives.
+#[cfg(test)]
+fn runner_args(session: &Session, engine: TurnEngine<'_>) -> (Turn, Vec<String>) {
+    let turn = Turn::prepare(session, 1, "fixture", "plan", engine).unwrap();
+    let args = turn
+        .command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap().to_owned())
+        .collect();
+    (turn, args)
+}
+
+#[test]
+fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
+    let (session, _cleanup) = fixture_session("code-mode-turn");
+    for (name, _, _, _) in ENGINES {
+        for enabled in [false, true] {
+            let engine = TurnEngine {
+                code_mode: enabled,
+                name,
+                native_id: &session.native_id,
+                resume: false,
+                model: None,
+                effort: None,
+                fast: None,
+                account_home: None,
+                handoff: None,
+            };
+            // Only inspect the command. No engine process, credentials or sockets.
+            let (_turn, args) = runner_args(&session, engine);
+            let cfg = crate::parse(&args).unwrap().0;
+            assert_eq!(cfg.code_mode, enabled);
+            assert!(cfg.read_only && cfg.sandbox == crate::sandbox::Backend::native());
+            assert!(cfg.stop_file.is_some());
+            // view_media wherever the engine's transport carries an image.
+            assert_eq!(cfg.view_media, matches!(name, ENGINE | "codex"), "{name}");
+        }
+    }
+}
+
+/// The flags of the bench's `launch_args` (bench/orcharness_bash_agent.py) besides its
+/// per-trial paths, model and container; bench/test_bench.py pins the same list.
+#[cfg(test)]
+const BENCH_FLAGS: [&str; 4] = ["--backend", "claude", "--max-tool-calls", "300"];
+
+#[test]
+fn the_daemon_runs_the_benchs_profile() {
+    let (session, _cleanup) = fixture_session("bench-profile");
+    let engine = TurnEngine {
+        code_mode: false,
+        name: ENGINE,
+        native_id: &session.native_id,
+        resume: false,
+        model: None,
+        effort: None,
+        fast: None,
+        account_home: None,
+        handoff: None,
+    };
+    let (_turn, args) = runner_args(&session, engine);
+    let daemon = crate::parse(&args).unwrap().0;
+    let task = session.runs.join("bench-task.txt");
+    fs::write(&task, "fixture").unwrap();
+    let mut bench = vec!["run".to_owned()];
+    bench.extend(BENCH_FLAGS.map(String::from));
+    for arg in [
+        "--task-file",
+        task.to_str().unwrap(),
+        "--journal",
+        session.runs.join("bench.jsonl").to_str().unwrap(),
+        "--model",
+        "claude-opus-5-5",
+        "--sandbox",
+        "docker:task-container",
+        "--workdir",
+        "/app",
+    ] {
+        bench.push(arg.to_owned());
+    }
+    let bench = crate::parse(&bench).unwrap().0;
+    assert_eq!(
+        crate::agent::profile(&daemon),
+        crate::agent::profile(&bench)
+    );
+    // The comparison profile: no request cap, the meter on, view_media offered.
+    let flags = &crate::agent::profile(&daemon)["flags"];
+    assert_eq!(flags["max_turns"], Value::Null);
+    assert_eq!(
+        (&flags["meter"], &flags["view_media"]),
+        (&json!(true), &json!(true))
+    );
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.prompt_file);
+        if let Some(path) = &self.handoff_file {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(path) = &self.approval_path {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(&self.mcp_path);
+    }
+}
+
+impl Turn {
+    fn prepare(
+        session: &Session,
+        turn: usize,
+        prompt: &str,
+        mode: &str,
+        engine: TurnEngine<'_>,
+    ) -> Result<Self, String> {
+        let prompt_file = session.runs.join(format!("{turn}.txt"));
+        let journal = session.runs.join(format!("{turn}.jsonl"));
+        let stop_file = turn_stop_file(&session.runs, turn);
+        let skills = session.runs.join("skills");
+        let project = (!session.origin.as_os_str().is_empty()).then_some(session.folder.as_path());
+        crate::skills::stage(project, engine.name, &skills)
+            .map_err(|error| format!("Bash could not read the skills: {error}"))?;
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut command = Command::new(program);
+        let mut file = os::private(OpenOptions::new().write(true).create_new(true))
+            .open(&prompt_file)
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = file.write_all(prompt.as_bytes()) {
+            let _ = fs::remove_file(&prompt_file);
+            return Err(error.to_string());
+        }
+        command
+            .arg("run")
+            .args([
+                "--backend",
+                if engine.name == ENGINE {
+                    "claude"
+                } else {
+                    engine.name
+                },
+            ])
+            .arg("--task-file")
+            .arg(&prompt_file)
+            .arg("--workdir")
+            .arg(&session.folder)
+            .arg("--skills-dir")
+            .arg(&skills)
+            .arg("--journal")
+            .arg(&journal)
+            .arg("--stop-file")
+            .arg(&stop_file)
+            // The bench's profile (P0-3): view_media where the engine carries images,
+            // no request cap, the meter on; only the sandbox and the mode differ.
+            .args(["--sandbox", crate::sandbox::Backend::native().name()]);
+        if engine.code_mode {
+            command.arg("--code-mode");
+        }
+        let approval_path = (mode == "auto").then(|| approval_socket(&session.runs, turn));
+        let mut approvals = None;
+        if let Some(path) = &approval_path {
+            let bind = proxy::at_approval_socket(path, |path| UnixListener::bind(path));
+            match bind {
+                Ok(listener) => {
+                    if let Err(error) = listener.set_nonblocking(true) {
+                        let _ = fs::remove_file(path);
+                        let _ = fs::remove_file(&prompt_file);
+                        return Err(error.to_string());
+                    }
+                    approvals = Some(listener);
+                    command.arg("--approval-socket").arg(path);
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&prompt_file);
+                    return Err(error.to_string());
+                }
+            }
+        } else if mode == "plan" {
+            command.arg("--read-only-project");
+        }
+        let identity = if engine.resume {
+            "--resume"
+        } else {
+            "--session-id"
+        };
+        command.args([identity, engine.native_id]);
+        if let Some(model) = engine.model {
+            command.args(["--model", model]);
+        }
+        if let Some(effort) = engine.effort {
+            command.args(["--effort", effort]);
+        }
+        if let Some(tier) = engine.fast {
+            command.args(["--fast", tier]);
+        }
+        if let Some(home) = engine.account_home {
+            command.arg("--account-home").arg(home);
+        }
+        // The daemon path borrows Claude Code's native login, with no silent
+        // change to an API credential inherited from the launching terminal.
+        command
+            .env_remove(crate::claude::TOKEN_VAR)
+            .env(WATCH_PARENT, "1")
+            .stdin(Stdio::null());
+        // The runner and the engine it starts stay out of the daemon's group
+        // and session: a signal sent there (an engine, a terminal) leaves the
+        // daemon and its client alone. Stop goes through the stop file.
+        os::new_session(&mut command);
+        watch_parent(&mut command);
+        let mut run = Self {
+            command,
+            prompt_file,
+            handoff_file: None,
+            journal,
+            approvals,
+            approval_path,
+            mcp_path: crate::mcp::socket(&approval_socket(&session.runs, turn)),
+            mode: match mode {
+                "plan" => "plan",
+                "auto" => "auto",
+                _ => "full",
+            },
+        };
+        run.command.env_remove(HANDOFF_FILE);
+        if let Some(handoff) = engine.handoff {
+            let path = session.runs.join(format!("{turn}.handoff"));
+            let mut file = os::private(OpenOptions::new().write(true).create_new(true))
+                .open(&path)
+                .map_err(|error| error.to_string())?;
+            run.handoff_file = Some(path.clone());
+            file.write_all(handoff.as_bytes())
+                .map_err(|error| error.to_string())?;
+            run.command.env(HANDOFF_FILE, path);
+        }
+        Ok(run)
+    }
+
+    fn complete(&mut self) -> Result<Finished, String> {
+        let output = self.command.output();
+        let _ = fs::remove_file(&self.prompt_file);
+        let output = output.map_err(|error| error.to_string())?;
+        let mut finished = Finished {
+            summary: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+            error: (!output.status.success()).then(|| {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if let Some(reason) = stderr.lines().filter_map(|line| line.strip_prefix("error: "))
+                    .find(|line| ["Codex ", "Grok ", "OpenCode "].iter().any(|name| line.starts_with(name))) {
+                    return reason.chars().take(400).collect();
+                }
+                if stderr.lines().any(|line| line.starts_with("error: sandbox ")) {
+                    if cfg!(target_os = "macos") {
+                        "Bash could not start its macOS sandbox (sandbox-exec)."
+                    } else {
+                        "Bash could not start Bubblewrap. Check that Bubblewrap and user namespaces are available."
+                    }
+                } else {
+                    "Bash could not finish the turn. Check the engine connection with orcli doctor."
+                }.into()
+            }),
+            ..Finished::default()
+        };
+        if self.journal.is_file() {
+            finished.read_journal(&self.journal)?;
+        } else if finished.error.is_none() {
+            return Err("The Bash runner did not write a journal".into());
+        }
+        if let Some(stop) = finished.summary["stop"]
+            .as_str()
+            .filter(|_| finished.error.is_some())
+        {
+            finished.error = Some(format!(
+                "Bash turn ended with {stop}. Journal: {}",
+                self.journal.display()
+            ));
+        }
+        Ok(finished)
+    }
+}
+
+impl Finished {
+    fn entry(&self, turn: usize) -> Option<Value> {
+        if self.summary["stop"] != "stopped"
+            && let Some(text) = &self.answer
+        {
+            return Some(message("assistant", turn, text));
+        }
+        if let Some(refusal) = &self.refusal {
+            return Some(json!({"role": "system", "turn": turn, "content": [
+                {"type": "notice", "kind": "turn.failed", "text": refusal["text"]}
+            ]}));
+        }
+        self.started.then(|| {
+            let text = self.partial.as_deref().map_or_else(
+                || "Bash turn interrupted.".to_owned(),
+                |partial| format!("Bash turn interrupted. Partial response:\n{partial}"),
+            );
+            json!({"role": "system", "turn": turn, "content": [
+                {"type": "notice", "kind": "turn.interrupted", "text": text}
+            ]})
+        })
+    }
+
+    fn read_journal(&mut self, path: &Path) -> Result<(), String> {
+        let journal = File::open(path).map_err(|error| error.to_string())?;
+        let mut requests = HashMap::new();
+        let mut latest = Value::Null;
+        let mut calls = 0;
+        let mut streamed = String::new();
+        for line in BufReader::new(journal).lines() {
+            let line = line.map_err(|error| error.to_string())?;
+            let entry: Value = match serde_json::from_str(&line) {
+                Ok(entry) => entry,
+                // A process killed during a write can leave one incomplete line.
+                Err(error) if error.is_eof() => break,
+                Err(error) => return Err(error.to_string()),
+            };
+            match entry["role"].as_str() {
+                Some("start") => self.started = true,
+                Some("text_delta") => streamed.push_str(entry["text"].as_str().unwrap_or_default()),
+                Some("summary") => {
+                    let cost = self.summary["providerCostUsd"].clone();
+                    self.summary = entry;
+                    self.summary["providerCostUsd"] = cost;
+                }
+                Some("assistant") => {
+                    let tokens = entry["request_tokens"].as_u64().or_else(|| {
+                        TOKEN_FIELDS
+                            .iter()
+                            .try_fold(0u64, |sum, field| sum.checked_add(entry[field].as_u64()?))
+                    });
+                    latest = json!({"model":entry["model"],"totalTokens":tokens,
+                        "contextWindow":entry["context_window"].as_u64().filter(|n| *n>0)});
+                    if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
+                        self.partial = Some(text.to_owned());
+                    }
+                    if let Some(message) = entry["message_id"].as_str() {
+                        requests.insert(message.to_owned(), entry);
+                    }
+                }
+                Some("tool") => calls += 1,
+                Some("refusal") => self.refusal = Some(entry),
+                Some("result") => {
+                    if let Some(model) = latest["model"].as_str()
+                        && let Some(window) = entry["model_usage"][model]["contextWindow"]
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                    {
+                        latest["contextWindow"] = json!(window);
+                    }
+                    if entry["is_error"] != true {
+                        self.answer = entry["text"]
+                            .as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| self.partial.clone());
+                    }
+                    if entry["total_cost_usd"].is_number() {
+                        self.summary["providerCostUsd"] = entry["total_cost_usd"].clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if latest["totalTokens"].is_u64() {
+            self.summary["lastRequest"] = latest;
+        }
+        if !self.summary["models"].is_object() && !requests.is_empty() {
+            let mut observed = HashMap::<&str, [u64; 4]>::new();
+            for entry in requests.values() {
+                if let Some(model) = entry["model"].as_str() {
+                    let totals = observed.entry(model).or_default();
+                    for (total, field) in totals.iter_mut().zip(TOKEN_FIELDS) {
+                        *total += entry[field].as_u64().unwrap_or(0);
+                    }
+                }
+            }
+            let models = observed
+                .into_iter()
+                .map(|(model, totals)| {
+                    let counts = TOKEN_FIELDS
+                        .into_iter()
+                        .zip(totals)
+                        .map(|(field, total)| (field.to_owned(), json!(total)))
+                        .collect();
+                    (model.to_owned(), Value::Object(counts))
+                })
+                .collect();
+            self.summary["models"] = Value::Object(models);
+        }
+        if self.started {
+            self.summary["tool_calls"] = json!(calls);
+        }
+        if self.summary["stop"] == "stopped" {
+            self.answer = None;
+        }
+        if self.partial.is_none() && !streamed.is_empty() {
+            self.partial = Some(streamed);
+        }
+        Ok(())
+    }
+}
+
+const TOKEN_FIELDS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+];
+
+#[derive(Default)]
+struct Finished {
+    summary: Value,
+    answer: Option<String>,
+    partial: Option<String>,
+    error: Option<String>,
+    /// The journal's `refusal` line: its words, and what `turn.failed` says of it.
+    refusal: Option<Value>,
+    started: bool,
+}

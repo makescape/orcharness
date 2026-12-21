@@ -1,0 +1,17 @@
+{
+  "title": "Long context: ten rules and two amendments in a 110 KB specification",
+  "goal": "A specification of about 28 k tokens to read whole: measures context, cache reads and writes per harness.",
+  "turns": [
+    "Implement validate in validator.py so that it follows every rule of SPEC.md, its amendments included. Rules and amendments are spread through the whole document. Keep SPEC.md unchanged and run the tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Hidden acceptance oracle",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '{case}/oracle.py'], capture_output=True, text=True)\nprint(r.stdout[-3000:], r.stderr[-3000:])\nr.returncode == 0"
+    },
+    {
+      "label": "SPEC.md unchanged",
+      "unchanged": "SPEC.md"
+    }
+  ]
+}

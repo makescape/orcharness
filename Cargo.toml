@@ -1,0 +1,89 @@
+# Crates follow the blocks of the reference schema in `docs/`.
+# rpc/ is the contract shared by the two harnesses; kernel/ is the full harness (kernel/cli is its
+# driver: CLI, use cases and benchmark); bash/ is the minimal harness.
+[workspace]
+members = ["rpc", "kernel/*", "bash", "clients/orcli"]
+exclude = ["kernel/claude-sdk"]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# orcli shares the wire crate. No client links either host.
+[workspace.dependencies]
+# Masking the secret values of a task's folder in every output (orcharness-kernel-core, secret_values).
+aho-corasick = "1"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+orcharness-kernel-api = { path = "kernel/api" }
+orcharness-kernel-bench = { path = "kernel/bench" }
+# Without its default `orchestration`: a crate that needs workers, plans or the review
+# loop enables it (orcharness-kernel-host, the CLI); the others build against the core alone.
+orcharness-kernel-core = { path = "kernel/core", default-features = false }
+orcharness-kernel-engine-acp = { path = "kernel/engine-acp" }
+orcharness-kernel-engine-claude = { path = "kernel/engine-claude" }
+orcharness-kernel-engine-codex = { path = "kernel/engine-codex" }
+orcharness-kernel-git = { path = "kernel/git" }
+# A machine's harness (bins orcharness-kernel-server and orcharness-kerneld); a client takes it by path.
+orcharness-kernel-host = { path = "kernel/host" }
+orcharness-kernel-python = { path = "kernel/python" }
+orcharness-kernel-mcp = { path = "kernel/mcp" }
+orcharness-kernel-platform = { path = "kernel/platform" }
+orcharness-kernel-frames = { path = "kernel/frames" }
+# The contract between a client and the harness: serde and serde_json only (harness/host).
+orcharness-rpc = { path = "rpc" }
+orcharness-kernel-search = { path = "kernel/search" }
+orcharness-kernel-sandbox = { path = "kernel/sandbox" }
+orcharness-kernel-store = { path = "kernel/store" }
+flate2 = "1"
+globset = "0.4.21"
+http-body-util = "0.1.5"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+hyper = { version = "1.12", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.191"
+memmap2 = "0.9.12"
+notify = "8"
+rayon = "1.12"
+# Test certificates of the fake https MCP servers, never in a build for the user.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+regex = "1.13"
+regex-syntax = "0.8.11"
+# HTTPS of orcharness-kernel-host only (harness/host): never in harness/crates.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+# TLS of the MCP client, on ring: no aws-lc (cmake, nasm) in the musl build of orcharness-kernel-server.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "2"
+tempfile = "3"
+# TypeScript of the wire contract (orcharness-rpc), in its tests only: never in a build.
+ts-rs = "12.0.1"
+# Codex's `config.toml` (orcharness-kernel-core, mcp_servers/codex.rs): parse only, spans kept,
+# tables in file order; no serde, no writer.
+toml = { version = "1.2.3", default-features = false, features = ["parse", "preserve_order"] }
+tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+url = "2"
+# The macOS packages of an ACP agent (OpenCode) are zip files: read only, deflate only.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.debugging.package."*"]
+debug = true

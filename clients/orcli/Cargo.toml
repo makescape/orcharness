@@ -1,0 +1,38 @@
+[package]
+name = "orcli"
+description = "Terminal client of the orcharness-kernel daemon: installs a harness package, starts it and drives it over its RPC."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The installed daemon owns sessions and permissions. Only its RPC types are linked.
+orcharness-rpc.workspace = true
+ratatui = "0.30.2"
+serde.workspace = true
+serde_json.workspace = true
+# Code blocks of answers: the grammars and themes `bat` uses, pure Rust (fancy-regex).
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+unicode-width = "0.2.3"
+# An image too large for the harness is scaled down before it is sent, as OpenCode does.
+image.workspace = true
+# The local time of a message (`12:26 PM`), read from the system's time zone on the three systems.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# `harness update` checks a downloaded package against its SHA256SUMS (owner decision of 10/12/2026).
+sha2 = "0.11"
+
+# Update checks stage downloaded metadata outside the installation.
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Observe the protocol probe's exit without releasing the process group ID.
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Keep the stdio daemon and its engines in orcli's job object.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[[test]]
+name = "install_windows"
+harness = false

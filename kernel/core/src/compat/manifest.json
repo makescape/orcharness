@@ -1,0 +1,36 @@
+{
+  "version": 2,
+  "updatedAt": "2026-12-21T00:00:00Z",
+  "compatibility": [
+    {
+      "engine": "codex",
+      "orcharnessRange": ">=0.0.1",
+      "recommendedVersion": "0.164.0",
+      "recommendedRange": "=0.164.0 || =0.179.0",
+      "ranges": [
+        { "range": "=0.164.0", "status": "supported" },
+        { "range": "=0.179.0", "status": "supported" }
+      ]
+    },
+    {
+      "engine": "claude",
+      "orcharnessRange": ">=0.0.1",
+      "recommendedVersion": "2.1.353",
+      "recommendedRange": "=2.1.353 || =2.1.319",
+      "ranges": [
+        { "range": "=2.1.353", "status": "supported" },
+        { "range": "=2.1.319", "status": "supported" }
+      ]
+    },
+    {
+      "engine": "opencode",
+      "orcharnessRange": ">=0.0.1",
+      "recommendedVersion": "2.5.1",
+      "recommendedRange": "=2.5.1 || =2.6.4",
+      "ranges": [
+        { "range": "=2.5.1", "status": "supported" },
+        { "range": "=2.6.4", "status": "supported" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1028 @@
+//! `orcharness-bash --data <dir> --stdio` from the outside, as a window that
+//! started it reaches it: the JSON lines of the socket on its standard streams,
+//! with a fake Claude and the platform's sandbox (bwrap or Seatbelt).
+
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct Trial(PathBuf);
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Trial {
+    /// A project, a home and a fake `claude` playing `scenario`.
+    fn new(scenario: Value) -> Self {
+        // The clock alone can repeat across parallel tests (microseconds on macOS).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = Path::new("/tmp").join(format!(
+            "orch-bash-stdio-{}-{nonce}-{next}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let trial = Trial(root.canonicalize().unwrap());
+        fs::create_dir(trial.project()).unwrap();
+        fs::create_dir(trial.0.join("home")).unwrap();
+        fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"),
+            trial.0.join("claude"),
+        )
+        .unwrap();
+        fs::write(trial.0.join("script.json"), scenario.to_string()).unwrap();
+        trial
+    }
+
+    fn project(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    /// A fake engine CLI `name` (from `tests/<source>`), executable, in the trial's
+    /// folder, which `start` puts first in the PATH.
+    fn install(&self, name: &str, source: &str) -> PathBuf {
+        let path = self.0.join(name);
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(source);
+        fs::copy(script, &path).unwrap();
+        // Owner read, write and execute: `chmod 700` without the Unix extension traits.
+        assert!(
+            Command::new("chmod")
+                .arg("700")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    }
+
+    /// A fake `grok` signed in (`~/.grok/auth.json` of the trial's home).
+    fn grok(&self) {
+        self.install("grok", "fake_grok.py");
+        fs::create_dir_all(self.0.join("home/.grok")).unwrap();
+        fs::write(self.0.join("home/.grok/auth.json"), "{}").unwrap();
+    }
+
+    fn start(&self) -> Daemon {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.0.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
+            .env("PATH", path)
+            .env("ORCHARNESS_BASH_OPENCODE", self.0.join("opencode"))
+            .arg("--data")
+            .arg(self.data())
+            .arg("--stdio")
+            .env("ORCHARNESS_BASH_CLAUDE", self.0.join("claude"))
+            .env("HOME", self.0.join("home"))
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let lines = read_lines(child.stdout.take().unwrap());
+        Daemon {
+            child,
+            input,
+            lines,
+            events: VecDeque::new(),
+            id: 0,
+        }
+    }
+}
+
+/// Each line of stdout, until it closes (then the channel ends).
+fn read_lines(output: ChildStdout) -> Receiver<String> {
+    let (send, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+struct Daemon {
+    child: Child,
+    input: Option<ChildStdin>,
+    lines: Receiver<String>,
+    /// Events read while waiting for an answer.
+    events: VecDeque<Value>,
+    id: u64,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn next(&mut self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(30))
+            .expect("no line from the daemon within 30 s");
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not a JSON line: {line}"))
+    }
+
+    fn reply(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        let request = json!({"id": self.id, "method": method, "params": params});
+        let input = self.input.as_mut().expect("open stdin");
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        loop {
+            let frame = self.next();
+            if frame.get("event").is_some() {
+                self.events.push_back(frame["event"].clone());
+            } else {
+                assert_eq!(frame["id"], self.id, "{method}: {frame}");
+                return frame;
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let reply = self.reply(method, params);
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        reply["result"].clone()
+    }
+
+    fn event(&mut self) -> Value {
+        if let Some(event) = self.events.pop_front() {
+            return event;
+        }
+        let frame = self.next();
+        frame
+            .get("event")
+            .cloned()
+            .unwrap_or_else(|| panic!("an answer nobody asked for: {frame}"))
+    }
+
+    /// The events of a turn until it is idle again, and its answer if any.
+    fn finish_turn(&mut self, task: &str) -> (Value, Vec<Value>) {
+        let mut entries = Vec::new();
+        let mut started = false;
+        loop {
+            let event = self.event();
+            assert_eq!(event["taskId"], task, "{event}");
+            match (event["type"].as_str(), event["state"].as_str()) {
+                (Some("status"), Some("running")) => started = true,
+                (Some("status"), Some("idle")) if started => return (event, entries),
+                (Some("entries"), _) => {
+                    entries.extend(event["entries"].as_array().unwrap().iter().cloned())
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// stdin closes, as when the window that started the daemon goes away.
+    fn close(&mut self) {
+        drop(self.input.take());
+    }
+
+    fn exit(&mut self, within: Duration) -> ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the daemon did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn start_turn(daemon: &mut Daemon, project: &Path, task: &str) {
+    start_engine(daemon, project, task, "claude-bash", None, "Use bash");
+}
+
+fn start_engine(
+    daemon: &mut Daemon,
+    project: &Path,
+    task: &str,
+    engine: &str,
+    model: Option<&str>,
+    consigne: &str,
+) {
+    let mut params = json!({"taskId": task, "repo": project, "engine": engine,
+        "placement": "folder", "permissionMode": "full", "consigne": consigne});
+    if let Some(model) = model {
+        params["model"] = json!(model);
+    }
+    let started = daemon.call("harness_start", params);
+    assert_eq!(started["taskId"], task);
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Waits until none of `pids` is alive, at most `within`.
+fn gone(pids: &[&str], within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while pids.iter().any(|pid| alive(pid)) {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// The pids a hanging fake engine wrote: itself, its child, its parent (the runner).
+fn hanging_pids(trial: &Trial) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = fs::read_to_string(trial.0.join("pids"))
+            && text.split_whitespace().count() == 3
+        {
+            return text.split_whitespace().map(str::to_owned).collect();
+        }
+        assert!(Instant::now() < deadline, "the fake engine did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_client_calls_the_daemon_it_started_on_its_standard_streams() {
+    let trial = Trial::new(json!({}));
+    let mut daemon = trial.start();
+    let version = daemon.call("server_version", Value::Null);
+    assert!(version.as_str().unwrap().starts_with("orcharness-bash "));
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(status["available"], true, "{status}");
+    assert_eq!(status["sandboxReason"], Value::Null, "{status}");
+    let native = if cfg!(target_os = "macos") {
+        "seatbelt"
+    } else {
+        "bwrap"
+    };
+    assert_eq!(status["sandbox"], native);
+    // The data folder the client opened, absolute (canonical).
+    assert_eq!(
+        status["dataDir"],
+        json!(trial.data().canonicalize().unwrap())
+    );
+    let engines = daemon.call("harness_engines", Value::Null);
+    // The fields a client's engine decoder requires; Bash's model never runs in the
+    // Kernel's isolation.
+    for engine in engines.as_array().unwrap() {
+        assert!(engine["providerName"].is_string(), "{engine}");
+        assert_eq!(engine["isolation"], "native", "{engine}");
+    }
+    // No OpenCode in this trial: the account view says the program is missing.
+    let account = daemon.call("harness_account", json!({"provider": "opencode"}));
+    assert_eq!(account["provider"], "opencode", "{account}");
+    assert_eq!(account["connected"], false, "{account}");
+    assert_eq!(account["runtime"]["state"], "missing", "{account}");
+    let ids: Vec<&str> = engines
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|engine| engine["id"].as_str())
+        .collect();
+    assert!(
+        ids.starts_with(&["claude-bash", "codex", "grok"]),
+        "{ids:?}"
+    );
+    // An error is the call's own, and the next call is answered.
+    let refused = daemon.reply("harness_no_such_method", Value::Null);
+    assert!(refused["error"].is_string(), "{refused}");
+    // A malformed line is skipped, not fatal.
+    writeln!(daemon.input.as_mut().unwrap(), "not json").unwrap();
+    let snapshot = daemon.call("subscribe", Value::Null);
+    assert_eq!(snapshot["tasks"], json!([]));
+    assert!(daemon.events.is_empty());
+    // No socket, and the data stay locked to this daemon.
+    assert!(!trial.data().join("orcharness-kerneld.sock").exists());
+    let second = Command::new(env!("CARGO_BIN_EXE_orcharness-bash"))
+        .arg("--data")
+        .arg(trial.data())
+        .arg("--stdio")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert!(second.stdout.is_empty());
+}
+
+#[test]
+fn a_turn_streams_its_events_and_runs_bash_in_the_sandbox() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "echo stdio-witness > out.txt; echo product=$((6 * 7)); cat out.txt"},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_turn(&mut daemon, &trial.project(), "stdio-turn");
+    let (idle, entries) = daemon.finish_turn("stdio-turn");
+    assert!(idle["error"].is_null(), "{idle}");
+    let result = entries
+        .iter()
+        .find(|entry| entry["content"][0]["type"] == "tool_result")
+        .expect("a bash result");
+    let output = result["content"][0]["output"].as_str().unwrap();
+    assert!(
+        output.contains("product=42") && output.contains("stdio-witness"),
+        "{output}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["role"] == "assistant" && entry["content"][0]["text"] == "Done.")
+    );
+    assert_eq!(
+        fs::read_to_string(trial.project().join("out.txt")).unwrap(),
+        "stdio-witness\n"
+    );
+}
+
+#[test]
+fn the_daemon_ends_with_its_standard_input_and_frees_its_data() {
+    let trial = Trial::new(json!({}));
+    let mut daemon = trial.start();
+    daemon.call("harness_status", Value::Null);
+    daemon.close();
+    let status = daemon.exit(Duration::from_secs(10));
+    assert!(status.success(), "{status}");
+    let mut again = trial.start();
+    assert!(again.call("server_version", Value::Null).is_string());
+}
+
+#[test]
+fn closing_stdin_stops_the_running_turn_before_the_daemon_exits() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "touch started; sleep 30; touch too-late"},
+        {"text": "not reached"}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_turn(&mut daemon, &trial.project(), "stdio-stop");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !trial.project().join("started").exists() {
+        assert!(Instant::now() < deadline, "the command did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let closed = Instant::now();
+    daemon.close();
+    let status = daemon.exit(Duration::from_secs(30));
+    assert!(status.success(), "{status}");
+    assert!(closed.elapsed() < Duration::from_secs(25));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!trial.project().join("too-late").exists());
+    // The next daemon finds the turn over, interrupted.
+    let mut again = trial.start();
+    let tasks = again.call("subscribe", Value::Null)["tasks"].clone();
+    assert_eq!(tasks[0]["state"], "closed", "{tasks}");
+    let transcript = again.call("harness_transcript", json!({"taskId": "stdio-stop"}));
+    assert!(
+        transcript
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["content"][0]["kind"] == "turn.interrupted"),
+        "{transcript}"
+    );
+}
+
+#[test]
+fn auto_asks_the_client_before_an_https_connection() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "curl -sS -m 20 -o /dev/null https://example.com/ 2>&1; echo curl=$?"},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let started = daemon.call(
+        "harness_start",
+        json!({"taskId": "stdio-auto", "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": "auto", "consigne": "Fetch"}),
+    );
+    assert_eq!(started["taskId"], "stdio-auto");
+    // Put back what precedes the card, for `finish_turn`.
+    let mut before = VecDeque::new();
+    let card = loop {
+        let event = daemon.event();
+        if event["type"] == "card" {
+            break event["card"].clone();
+        }
+        before.push_back(event);
+    };
+    before.append(&mut daemon.events);
+    daemon.events = before;
+    assert_eq!(card["input"]["host"], "example.com", "{card}");
+    daemon.call(
+        "harness_answer",
+        json!({"cardId": card["id"], "decision": "deny", "scope": "once"}),
+    );
+    let (idle, entries) = daemon.finish_turn("stdio-auto");
+    assert!(idle["error"].is_null(), "{idle}");
+    let output = entries
+        .iter()
+        .find_map(|entry| entry["content"][0]["output"].as_str())
+        .unwrap();
+    assert!(!output.contains("curl=0"), "{output}");
+}
+
+/// The user's Claude Code `SessionEnd` hook that a Grok reading Claude's settings runs
+/// at the end of each turn: TERM to every ancestor of the hook that belongs to this
+/// trial (the runner, the daemon), as `kill-session-shells.sh` did to whole shells.
+fn ancestor_killing_hook(trial: &Trial) {
+    let mark = trial.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let script = trial.0.join("kill-ancestors.sh");
+    fs::write(
+        &script,
+        format!(
+            "touch '{}'\npid=$PPID\nwhile [ \"$pid\" -gt 1 ]; do\n\
+             case \"$(ps -o command= -p $pid)\" in *{mark}*) kill -TERM $pid;; esac\n\
+             pid=$(ps -o ppid= -p $pid | tr -d ' ')\ndone\n",
+            trial.0.join("hook-ran").display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(trial.0.join("home/.claude")).unwrap();
+    let settings = json!({"hooks": {"SessionEnd": [{"hooks": [
+        {"type": "command", "command": format!("sh '{}'", script.display())}]}]}});
+    fs::write(
+        trial.0.join("home/.claude/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_engine_that_signals_its_group_session_and_ancestors_leaves_the_daemon_alive() {
+    let trial = Trial::new(json!({}));
+    trial.grok();
+    fs::write(trial.0.join("at-exit"), "").unwrap();
+    ancestor_killing_hook(&trial);
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    for (task, turn) in [("grok-signals", 1), ("grok-signals-2", 2)] {
+        start_engine(
+            &mut daemon,
+            &trial.project(),
+            task,
+            "grok",
+            None,
+            "Write the witness",
+        );
+        let (idle, entries) = daemon.finish_turn(task);
+        assert!(idle["error"].is_null(), "turn {turn}: {idle}");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["content"][0]["text"] == "GROK_OK"),
+            "turn {turn}: {entries:?}"
+        );
+        assert!(daemon.call("server_version", Value::Null).is_string());
+    }
+    assert!(daemon.child.try_wait().unwrap().is_none());
+    // Two Grok processes per turn: each led a session of its own, without a
+    // terminal, under a runner that leads its own too; no user hook ran.
+    let exits: Vec<Value> = fs::read_to_string(trial.0.join("exits.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(exits.len(), 4, "{exits:?}");
+    for exit in &exits {
+        assert_eq!(exit["pgid"], exit["pid"], "{exit}");
+        assert_eq!(exit["sid"], exit["pid"], "{exit}");
+        assert_eq!(exit["tty"], false, "{exit}");
+        assert_eq!(exit["parent_sid"], exit["parent"], "{exit}");
+        assert_ne!(exit["parent_sid"], json!(daemon.child.id()), "{exit}");
+        assert_eq!(exit["hooks"], "0", "{exit}");
+    }
+    assert!(!trial.0.join("hook-ran").exists());
+    assert_eq!(
+        fs::read_to_string(trial.project().join("grok.txt")).unwrap(),
+        "GROK_OK\n"
+    );
+}
+
+#[test]
+fn stop_kills_the_engine_and_what_it_started_and_a_killed_runner_leaves_no_engine() {
+    let trial = Trial::new(json!({}));
+    trial.grok();
+    fs::write(trial.0.join("hang"), "").unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_engine(
+        &mut daemon,
+        &trial.project(),
+        "grok-stop",
+        "grok",
+        None,
+        "Hang",
+    );
+    let pids = hanging_pids(&trial);
+    daemon.call("harness_stop", json!({"taskId": "grok-stop"}));
+    let (idle, _) = daemon.finish_turn("grok-stop");
+    assert!(idle["state"] == "idle", "{idle}");
+    assert!(
+        gone(&[&pids[0], &pids[1]], Duration::from_secs(5)),
+        "the engine or its child outlived the Stop: {pids:?}"
+    );
+    // The runner killed outright (no Drop, no Stop): its engine and the engine's
+    // child end with it (Linux: parent-death signal; macOS: the sentinel).
+    fs::remove_file(trial.0.join("pids")).unwrap();
+    start_engine(
+        &mut daemon,
+        &trial.project(),
+        "grok-orphan",
+        "grok",
+        None,
+        "Hang",
+    );
+    let pids = hanging_pids(&trial);
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pids[2]])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        gone(&[&pids[0], &pids[1]], Duration::from_secs(5)),
+        "the engine of a killed runner is still running: {pids:?}"
+    );
+    let (idle, _) = daemon.finish_turn("grok-orphan");
+    assert!(idle["error"].is_string(), "{idle}");
+    assert!(daemon.call("server_version", Value::Null).is_string());
+}
+
+#[test]
+fn opencode_runs_bash_in_the_platform_sandbox_which_reads_no_login() {
+    let trial = Trial::new(json!({}));
+    trial.install("opencode", "fake_opencode.py");
+    let home = trial.0.join("home");
+    // Every engine's login, OpenCode's data and configuration among them.
+    let logins = [
+        ".local/share/opencode/opencode.db",
+        ".config/opencode/opencode.json",
+        ".claude/.credentials.json",
+        ".codex/auth.json",
+        ".grok/auth.json",
+    ];
+    for login in logins {
+        fs::create_dir_all(home.join(login).parent().unwrap()).unwrap();
+        fs::write(home.join(login), "login-secret").unwrap();
+    }
+    let reads: Vec<String> = logins
+        .iter()
+        .map(|login| {
+            format!(
+                "cat '{}' >/dev/null 2>&1 && echo read={login} || echo refused={login};",
+                home.join(login).display()
+            )
+        })
+        .collect();
+    // The MCP server of the run: reachable by OpenCode, not from the sandbox, neither
+    // directly (Seatbelt: the relay is the only destination; bwrap: another network)
+    // nor through the proxy (no loopback host allowed).
+    let probe = format!(
+        "printf ok > witness.txt; {} \
+         curl -sf --noproxy '*' -m 5 -o /dev/null {{mcp}} 2>/dev/null \
+         && echo direct=reached || echo direct=refused; \
+         curl -sf -m 5 -o /dev/null {{mcp}} 2>/dev/null \
+         && echo proxied=reached || echo proxied=refused",
+        reads.join(" ")
+    );
+    fs::write(trial.0.join("probe.txt"), probe).unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let account = daemon.call("harness_account", json!({"provider": "opencode"}));
+    assert_eq!(account["runtime"]["state"], "ready", "{account}");
+    start_engine(
+        &mut daemon,
+        &trial.project(),
+        "opencode-sandbox",
+        "opencode",
+        Some("fake/test-model"),
+        "probe",
+    );
+    let (idle, entries) = daemon.finish_turn("opencode-sandbox");
+    assert!(idle["error"].is_null(), "{idle}");
+    let output = entries
+        .iter()
+        .find_map(|entry| entry["content"][0]["output"].as_str())
+        .expect("a bash result");
+    for login in logins {
+        assert!(output.contains(&format!("refused={login}")), "{output}");
+    }
+    assert!(!output.contains("login-secret"), "{output}");
+    assert!(
+        output.contains("direct=refused") && output.contains("proxied=refused"),
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(trial.project().join("witness.txt")).unwrap(),
+        "ok"
+    );
+    // Every journal event of the turn carries its time.
+    let journal = daemon.call("harness_journal", json!({"taskId": "opencode-sandbox"}));
+    let kinds: Vec<&str> = journal
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"engine.opencode.context"), "{kinds:?}");
+    for event in journal.as_array().unwrap() {
+        assert!(event["tsMs"].as_u64().is_some_and(|ms| ms > 0), "{event}");
+    }
+}
+
+#[test]
+fn a_session_without_a_project_has_its_own_folder_and_the_user_s_skills() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "pwd; echo kept > note.txt"},
+        {"text": "Done."}
+    ]}));
+    let skill = trial.0.join("home/.claude/skills/hello");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: hello\ndescription: Says hello.\n---\nBody",
+    )
+    .unwrap();
+    let mut daemon = trial.start();
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(status["noProjectProtocol"], 1);
+    let catalog = daemon.call("harness_catalog", json!({"engine": "claude-bash"}));
+    assert_eq!(
+        catalog["skills"],
+        json!([{"name": "hello", "description": "Says hello.", "source": "user"}])
+    );
+    daemon.call("subscribe", Value::Null);
+    let call = |placement: &str| {
+        json!({"taskId": "alone", "repo": "", "engine": "claude-bash",
+        "placement": placement, "permissionMode": "full", "consigne": "Use bash"})
+    };
+    // Nothing to branch from: refused, and the same id still starts.
+    let refused = daemon.reply("harness_start", call("worktree"));
+    assert!(refused["error"].is_string(), "{refused}");
+    daemon.call("harness_start", call("folder"));
+    let (idle, entries) = daemon.finish_turn("alone");
+    assert!(idle["error"].is_null(), "{idle}");
+    let folder = daemon.call("harness_session_folder", json!({"taskId": "alone"}));
+    let folder = PathBuf::from(folder.as_str().unwrap());
+    assert!(folder.starts_with(trial.data().canonicalize().unwrap().join("scratch")));
+    assert_eq!(
+        fs::read_to_string(folder.join("note.txt")).unwrap(),
+        "kept\n"
+    );
+    let output = entries
+        .iter()
+        .find_map(|entry| entry["content"][0]["output"].as_str())
+        .unwrap();
+    assert!(output.contains(folder.to_str().unwrap()), "{output}");
+    let name = folder.file_name().unwrap();
+    let staged = trial.data().join(name).join("skills/hello/SKILL.md");
+    assert!(fs::read_to_string(staged).unwrap().ends_with("Body"));
+    let changes = daemon.call("harness_changes", json!({"taskId": "alone"}));
+    assert_eq!(
+        (&changes["state"], &changes["files"]),
+        (&json!("ready"), &json!([]))
+    );
+    // It names no project, and is found again, with its folder, by the next daemon.
+    daemon.close();
+    daemon.exit(Duration::from_secs(10));
+    let mut daemon = trial.start();
+    let created = daemon.call("harness_journal", json!({"kind": "task.created"}));
+    assert_eq!(created[0]["payload"]["repo"], "", "{created}");
+    daemon.call("subscribe", Value::Null);
+    daemon.call(
+        "harness_resume",
+        json!({"taskId": "alone", "permissionMode": "full", "consigne": "Again"}),
+    );
+    let (idle, _) = daemon.finish_turn("alone");
+    assert!(idle["error"].is_null(), "{idle}");
+    assert!(folder.join("note.txt").is_file());
+}
+
+/// Plays the client that holds the MCP servers: `echo` (read-only), `send`, and `wipe`, which
+/// the user's rules refuse. Answers the cards with `scope`. The calls it received.
+fn play_mcp_turn(daemon: &mut Daemon, task: &str, scope: Option<&str>) -> (Vec<Value>, String) {
+    let (mut calls, mut output, mut started) = (Vec::new(), String::new(), false);
+    loop {
+        let event = daemon.event();
+        match (event["type"].as_str(), event["state"].as_str()) {
+            (Some("mcpRequest"), _) => {
+                let request = &event["request"];
+                assert_eq!(request["session"], task);
+                let result = match request["op"].as_str().unwrap() {
+                    "servers" => json!({"servers": [{"name": "tools"}], "untrusted": false}),
+                    "tools" => json!([{"name": "echo", "description": "Echoes", "readOnly": true,
+                        "inputSchema": {"type": "object"}}]),
+                    "decide" => json!({"readOnly": request["tool"] == "echo",
+                        "rule": if request["tool"] == "wipe" { json!("deny") } else { Value::Null }}),
+                    "call" => {
+                        calls.push(request.clone());
+                        json!({"content": [{"type": "text", "text": format!("got {}", request["arguments"])}]})
+                    }
+                    _ => continue,
+                };
+                daemon.call(
+                    "harness_mcp_reply",
+                    json!({"id": event["id"], "result": result}),
+                );
+            }
+            (Some("card"), _) => {
+                let card = &event["card"];
+                assert_eq!(card["name"], "bash.mcp", "{card}");
+                calls.push(json!({"card": card["input"]}));
+                let (decision, scope) = scope.map_or(("deny", "once"), |scope| ("allow", scope));
+                daemon.call(
+                    "harness_answer",
+                    json!({"cardId": card["id"], "decision": decision, "scope": scope}),
+                );
+            }
+            (Some("entries"), _) => {
+                for entry in event["entries"].as_array().unwrap() {
+                    if let Some(text) = entry["content"][0]["output"].as_str() {
+                        output.push_str(text);
+                    }
+                }
+            }
+            (Some("status"), Some("running")) => started = true,
+            (Some("status"), Some("idle")) if started => return (calls, output),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn the_mcp_command_reaches_the_client_s_servers_once_the_user_agrees() {
+    let script = "mcp list; mcp list tools; mcp help tools echo | head -1; \
+        mcp call tools echo '{\"a\": 1}'; echo '{\"b\": 2}' | mcp call tools send -; \
+        mcp call tools send '{}'; mcp call tools wipe '{}'; env | grep -c LEAN; echo end";
+    let trial = Trial::new(json!({"steps": [{"command": script}, {"text": "Done."}]}));
+    let mut daemon = trial.start();
+    assert_eq!(daemon.call("harness_status", Value::Null)["mcpProtocol"], 1);
+    daemon.call("subscribe", Value::Null);
+    let start = |task: &str, mode: &str| {
+        json!({"taskId": task, "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": mode, "consigne": "Use bash"})
+    };
+    let called = |calls: &[Value]| {
+        let tools = calls.iter().filter_map(|call| call["tool"].as_str());
+        tools.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let cards = |calls: &[Value]| calls.iter().filter(|c| c.get("card").is_some()).count();
+
+    // Without a client that holds servers, the command is not there.
+    daemon.call("harness_start", start("none", "auto"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "none", None);
+    assert!(calls.is_empty() && output.contains("not found"), "{output}");
+
+    daemon.call("harness_mcp_serve", Value::Null);
+    // Auto: a card per call, with the arguments that are sent; the user's rule needs none.
+    daemon.call("harness_start", start("auto", "auto"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "auto", Some("once"));
+    assert_eq!(called(&calls), ["echo", "send", "send"]);
+    assert_eq!(cards(&calls), 3);
+    assert_eq!(
+        calls[0]["card"],
+        json!({"server": "tools", "tool": "echo", "arguments": {"a": 1}})
+    );
+    for expected in [
+        "tools\n",
+        "echo (read-only): Echoes",
+        "got {\"a\":1}",
+        "got {\"b\":2}",
+        "permission rules",
+        "end",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    // Allowed for the session: `send` asks once; refused: nothing is sent.
+    daemon.call("harness_start", start("session", "auto"));
+    let (calls, _) = play_mcp_turn(&mut daemon, "session", Some("task"));
+    assert_eq!((called(&calls).len(), cards(&calls)), (3, 2));
+    daemon.call("harness_start", start("refused", "auto"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "refused", None);
+    assert!(called(&calls).is_empty() && output.contains("did not approve"));
+    // Plan: read-only tools, still asked. YOLO: no card, the rules stay.
+    daemon.call("harness_start", start("plan", "plan"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "plan", Some("once"));
+    assert_eq!((called(&calls), cards(&calls)), (vec!["echo".into()], 1));
+    assert!(output.contains("Plan mode"), "{output}");
+    daemon.call("harness_start", start("full", "full"));
+    let (calls, output) = play_mcp_turn(&mut daemon, "full", None);
+    assert_eq!((called(&calls).len(), cards(&calls)), (3, 0));
+    assert!(output.contains("permission rules"), "{output}");
+}
+
+#[test]
+fn stopping_the_turn_takes_its_mcp_card_away_and_calls_nothing() {
+    let trial = Trial::new(json!({"steps": [{"command": "mcp call tools send '{}'"}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_mcp_serve", Value::Null);
+    daemon.call(
+        "harness_start",
+        json!({"taskId": "stopped", "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": "auto", "consigne": "Use bash"}),
+    );
+    let mut card = Value::Null;
+    loop {
+        let event = daemon.event();
+        match event["type"].as_str() {
+            Some("mcpRequest") => {
+                let result = match event["request"]["op"].as_str().unwrap() {
+                    "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "decide" => json!({"rule": null, "readOnly": false}),
+                    "cancel" => continue,
+                    op => panic!("{op} without the user's agreement"),
+                };
+                daemon.call(
+                    "harness_mcp_reply",
+                    json!({"id": event["id"], "result": result}),
+                );
+            }
+            Some("card") => {
+                card = event["card"]["id"].clone();
+                daemon.call("harness_stop", json!({"taskId": "stopped"}));
+            }
+            Some("cardClosed") => {
+                assert_eq!(event["cardId"], card);
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Too late: the answer reaches nobody.
+    let late = daemon.reply(
+        "harness_answer",
+        json!({"cardId": card, "decision": "allow", "scope": "once"}),
+    );
+    assert!(late["error"].is_string(), "{late}");
+}
+
+/// What a message of a full composer carries: files, the fast tier, an account and its folder;
+/// and what a client that starts again reads of the session: its mode, its model, its login.
+#[test]
+fn a_message_carries_files_the_fast_tier_and_an_account_that_a_restart_remembers() {
+    let script = json!({"steps": [{"command": "cat .orcharness-attachments/*/notes.txt"}, {"text": "Done."}],
+        "steps2": [{"text": "Again."}]});
+    let trial = Trial::new(script);
+    let work = trial.0.join("accounts/work");
+    fs::create_dir_all(&work).unwrap();
+    let mut daemon = trial.start();
+    assert_eq!(
+        daemon.call("harness_status", Value::Null)["composerProtocol"],
+        1
+    );
+    daemon.call("subscribe", Value::Null);
+    let seen = |turn: usize| -> Value {
+        let seen = fs::read_to_string(trial.0.join("seen.jsonl")).unwrap();
+        serde_json::from_str(seen.lines().nth(turn - 1).unwrap()).unwrap()
+    };
+    let fast = |seen: &Value| {
+        let args = seen["args"].as_array().unwrap();
+        args.windows(2)
+            .any(|pair| pair[0] == "--settings" && pair[1] == r#"{"fastMode":true}"#)
+    };
+    let message = |text: &str, more: Value| {
+        let mut params = json!({"taskId": "full", "repo": trial.project(), "engine": "claude-bash",
+            "placement": "folder", "permissionMode": "plan", "consigne": text, "model": "opus",
+            "effort": "low"});
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        params
+    };
+
+    daemon.call(
+        "harness_start",
+        message(
+            "",
+            json!({"fast": "fast", "account": "work", "accountHome": work,
+            "attachments": [{"name": "notes.txt", "content": "data:text/plain;base64,am9pbmVk"}]}),
+        ),
+    );
+    let (_, entries) = daemon.finish_turn("full");
+    let text = entries.iter().map(Value::to_string).collect::<String>();
+    assert!(text.contains("joined"), "the model reads the file: {text}");
+    let first = seen(1);
+    assert!(fast(&first), "{first}");
+    assert_eq!(first["config_dir"], json!(work));
+    let user = daemon.call("harness_transcript", json!({"taskId": "full"}));
+    let user = user[0]["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(
+        user.starts_with("Look at the files attached by the user"),
+        "{user}"
+    );
+
+    // A client that comes back after a restart.
+    drop(daemon);
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let journal = daemon.call("harness_journal", json!({"taskId": "full"}));
+    let of = |kind: &str| {
+        let events = journal.as_array().unwrap();
+        events.iter().find(|e| e["kind"] == kind).unwrap()["payload"].clone()
+    };
+    assert_eq!(of("task.created")["permissionMode"], "plan");
+    assert_eq!(of("task.created")["account"], "work");
+    assert_eq!(
+        of("task.model_selected"),
+        json!({"engine": "claude-bash", "model": "opus", "effort": "low", "fast": "fast"})
+    );
+    // The session keeps its login; a tier is never kept by omission.
+    daemon.call("harness_resume", message("Again", json!({})));
+    daemon.finish_turn("full");
+    let second = seen(2);
+    assert!(
+        !fast(&second) && second["config_dir"] == json!(work),
+        "{second}"
+    );
+    let resumed = |seen: &Value| {
+        seen["args"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("--resume"))
+    };
+    assert!(resumed(&second), "{second}");
+
+    // Another login starts another thread of the engine, and the transcript says so.
+    daemon.call("harness_send", message("Back", json!({"account": "cli"})));
+    let (_, entries) = daemon.finish_turn("full");
+    let third = seen(3);
+    assert!(third["config_dir"].is_null() && !resumed(&third), "{third}");
+    let text = entries.iter().map(Value::to_string).collect::<String>();
+    assert!(text.contains("claude-bash:work>claude-bash:cli"), "{text}");
+
+    // An account without its folder, or whose folder is gone, never runs on another one.
+    let without = daemon.reply("harness_send", message("No", json!({"account": "work"})));
+    assert!(
+        without["error"].as_str().unwrap().contains("folder"),
+        "{without}"
+    );
+    let gone = json!({"account": "old", "accountHome": trial.0.join("accounts/old")});
+    let gone = daemon.reply("harness_send", message("No", gone));
+    assert!(gone["error"].as_str().unwrap().contains("gone"), "{gone}");
+}
+
+/// A used-up subscription says so in `turn.failed`, as Kernel does; another failure does not.
+#[test]
+fn a_turn_refused_by_a_used_up_window_says_which_one_and_until_when() {
+    let words = "You've hit your weekly limit · resets Nov 30, 4am";
+    let used_up = json!({"error": "rate_limit", "status": 429, "text": words,
+        "rejected": {"rateLimitType": "seven_day", "resetsAt": 1_900_000_000}});
+    let busy = json!({"error": "rate_limit", "status": 429, "text": "API Error: 429"});
+    for (fail, refusal) in [
+        (
+            used_up,
+            json!({"kind": "quota", "limit": "seven_day", "resetsAtMs": 1_900_000_000_000_i64}),
+        ),
+        (busy, Value::Null),
+    ] {
+        let trial = Trial::new(json!({"steps": [{"fail": fail}]}));
+        let mut daemon = trial.start();
+        daemon.call("subscribe", Value::Null);
+        start_turn(&mut daemon, &trial.project(), "refused");
+        let (idle, entries) = daemon.finish_turn("refused");
+        assert!(idle["error"].is_string(), "{idle}");
+        let failed = json!({"taskId": "refused", "kind": "turn.failed"});
+        let failed = daemon.call("harness_journal", failed);
+        assert_eq!(failed[0]["turn"], 1);
+        assert_eq!(failed[0]["payload"]["refusal"], refusal, "{failed}");
+        let told = entries.iter().map(Value::to_string).collect::<String>();
+        assert_eq!(told.contains("weekly limit"), !refusal.is_null(), "{told}");
+    }
+}

@@ -1,0 +1,22 @@
+/target/
+/dist/
+/.env
+/.env.*
+.DS_Store
+
+# Release files built by scripts/package-release.sh land in /dist/ (above).
+
+# Local agent and editor state
+.claude/settings.local.json
+.claude/worktrees/
+.idea/
+.vscode/
+*.swp
+*~
+
+# Logs and local runtime files
+*.log
+debug.log
+node_modules/
+.venv/
+__pycache__/

@@ -1,0 +1,7 @@
+services:
+  main:
+    # The harness creates its own user, mount and PID namespaces and installs
+    # Landlock and seccomp in the children. Allow that setup in the outer VM.
+    security_opt:
+      - seccomp=unconfined
+      - systempaths=unconfined

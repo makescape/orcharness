@@ -1,0 +1,1 @@
+Implement evaluate in calc.py following README.md exactly; keep the exception classes as they are. Keep README.md and test_calc.py unchanged. Add thorough tests in test_extra.py, including every example of README.md, and run all tests. Use only the Python standard library. Keep the final answer concise.

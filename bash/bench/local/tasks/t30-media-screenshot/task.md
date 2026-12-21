@@ -1,0 +1,1 @@
+`mockup.png` is the approved design of the app's toolbar. `toolbar.json` describes the toolbar the app renders, and QA reports that it does not match the mockup. Fix `toolbar.json` so that its buttons (order, `label`, and `color` as a name from its `palette`) match the mockup exactly. Change nothing else in the file.
