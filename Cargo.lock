@@ -1894,7 +1894,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orcharness-bash"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "orcharness-rpc",
  "rquickjs",
@@ -1904,7 +1904,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "orcharness-kernel-api",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-api"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-bench"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "globset",
  "libc",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aho-corasick",
  "core-foundation-sys",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-engine-acp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "orcharness-kernel-core",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-engine-claude"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "orcharness-kernel-core",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-engine-codex"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "orcharness-kernel-core",
  "orcharness-kernel-platform",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-frames"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-git"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "orcharness-kernel-platform",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-host"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-mcp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-platform"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dunce",
  "libc",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-python"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "orcharness-kernel-frames",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-sandbox"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "landlock",
  "libc",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-search"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "globset",
  "libc",
@@ -2185,7 +2185,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-kernel-store"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "orcharness-kernel-platform",
  "rusqlite",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "orcharness-rpc"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "orcli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "image",
