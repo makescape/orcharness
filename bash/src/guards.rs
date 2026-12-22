@@ -138,6 +138,38 @@ fn state(path: &Path) -> Option<String> {
     Some(format!("{} {}", bytes.len(), crate::agent::fnv1a64(&bytes)))
 }
 
+/// The repository of a linked worktree: `workdir/.git` is then a file that names a folder of the
+/// repository's `worktrees`, out of the project, without which Git finds no repository.
+///
+/// Another project may have written that file, so its word is not enough to open a folder: the
+/// one it names must name this worktree back, and what is opened is the repository that holds
+/// it, never the one that its `commondir` claims.
+pub fn linked_repository(workdir: &Path) -> Option<PathBuf> {
+    let marker = workdir.join(".git").canonicalize().ok()?;
+    if marker.parent() != Some(workdir) {
+        return None;
+    }
+    let entry = workdir.join(line(&marker)?.strip_prefix("gitdir: ")?);
+    let entry = entry.canonicalize().ok()?;
+    let back = entry.join(line(&entry.join("gitdir"))?);
+    if back.canonicalize().ok()? != marker {
+        return None;
+    }
+    let worktrees = entry.parent().filter(|dir| dir.ends_with("worktrees"))?;
+    let repository = worktrees.parent()?;
+    let whole = repository.join("HEAD").is_file() && repository.join("objects").is_dir();
+    // A bare repository around its worktrees would open the others too.
+    (whole && !workdir.starts_with(repository)).then(|| repository.to_path_buf())
+}
+
+/// The path a small regular file of Git holds.
+fn line(path: &Path) -> Option<String> {
+    let info = path.metadata().ok()?;
+    let small = info.is_file() && info.len() <= 1 << 16;
+    let text = small.then(|| std::fs::read_to_string(path).ok())??;
+    Some(text.trim_end_matches(['\n', '\r']).to_owned())
+}
+
 fn found(root: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = Vec::new();
     project_guards(root, root, &mut out);
@@ -177,6 +209,50 @@ fn project_guards(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn only_a_repository_that_names_the_worktree_back_is_opened() {
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let base = base.join(format!("ob-linked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (work, repository) = (base.join("work"), base.join("project/.git"));
+        let entry = repository.join("worktrees/work");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&entry).unwrap();
+        fs::create_dir_all(repository.join("objects")).unwrap();
+        fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(linked_repository(&work), None);
+        let names = |entry: &Path| {
+            fs::write(work.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
+        };
+        names(&entry);
+        assert_eq!(linked_repository(&work), None, "not named back");
+        fs::write(entry.join("gitdir"), "/elsewhere/.git\n").unwrap();
+        assert_eq!(linked_repository(&work), None, "another worktree's");
+        let back = format!("{}\n", work.join(".git").display());
+        fs::write(entry.join("gitdir"), &back).unwrap();
+        assert_eq!(linked_repository(&work), Some(repository.clone()));
+        // Relative links (`worktree.useRelativePaths`).
+        fs::write(
+            work.join(".git"),
+            "gitdir: ../project/.git/worktrees/work\n",
+        )
+        .unwrap();
+        fs::write(entry.join("gitdir"), "../../../../work/.git\n").unwrap();
+        assert_eq!(linked_repository(&work), Some(repository));
+        // Made in the project, where a task writes: its `commondir` opens nothing.
+        let secret = base.join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        let forged = work.join("fake/worktrees/work");
+        fs::create_dir_all(&forged).unwrap();
+        fs::write(forged.join("gitdir"), &back).unwrap();
+        fs::write(forged.join("commondir"), format!("{}\n", secret.display())).unwrap();
+        names(&forged);
+        assert_eq!(linked_repository(&work), None);
+        names(&secret);
+        assert_eq!(linked_repository(&work), None);
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn what_the_task_made_is_its_own_until_someone_else_changes_it() {

@@ -7,7 +7,8 @@
 //!   per-user temporary folders `/private/var/folders`, `/private/tmp`,
 //!   `/Volumes`, `$HOME` and the account's home wherever they are). Only the
 //!   task paths come back: the workdir read-write (read-only in Plan), the
-//!   skills folder and the kept outputs read-only, this binary readable, and two
+//!   skills folder, the kept outputs and the repository of a linked Git worktree
+//!   read-only, this binary readable, and two
 //!   private folders of the run for `$TMPDIR` and `$HOME`. The parents of these
 //!   paths answer `stat` only. Existing `.env` files are neither readable nor
 //!   writable and Git metadata is read-only, as with Bubblewrap; the folders
@@ -93,6 +94,8 @@ pub struct Grants<'a> {
     /// `(path, true)`: a `.env` (`guards::Guards`) or a host service's socket to mask;
     /// `(path, false)`: a `.git` kept read-only.
     pub guards: &'a [(PathBuf, bool)],
+    /// The Git repository of a linked worktree, read-only.
+    pub repository: Option<&'a Path>,
 }
 
 /// Each denied root, resolved as Seatbelt matches it (`/var` is
@@ -231,6 +234,10 @@ pub fn profile(grants: &Grants) -> Result<String, String> {
     }
     if let Some(outputs) = grants.outputs {
         read.push(canonical(outputs)?);
+    }
+    // Gone since the run started: Git says so, the session still opens.
+    if let Some(repository) = grants.repository.filter(|path| path.exists()) {
+        read.push(canonical(repository)?);
     }
     let mut private = vec![canonical(grants.tmp)?, canonical(grants.home)?];
     if let Some(cache) = grants.cache {

@@ -444,3 +444,46 @@ fn a_background_process_outlives_its_call_and_dies_with_the_task() {
         "background process outlived the task"
     );
 }
+
+#[test]
+fn git_reads_the_repository_of_a_linked_worktree_and_writes_nothing_in_it() {
+    let trial = Trial::new("worktree");
+    let (project, work) = (trial.root.join("project"), trial.root.join("linked"));
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    std::fs::write(project.join("private.txt"), "PROJECT-ONLY").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "first"]);
+    git(&["worktree", "add", "-q", "--detach", work.to_str().unwrap()]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let commands = [
+        "echo two >> a.txt; git status --porcelain; git diff --stat; git log --format=%s"
+            .to_owned(),
+        "git -c user.name=t -c user.email=t@example.invalid commit -qam second; echo status=$?"
+            .to_owned(),
+        format!(
+            "echo x >> {}/.git/config; echo status=$?",
+            project.display()
+        ),
+        format!("cat {}/private.txt; echo status=$?", project.display()),
+    ];
+    let results = trial.play(&work, &commands, &[]);
+    assert!(results[0].starts_with(" M a.txt\n"), "{}", results[0]);
+    assert!(results[0].contains("1 insertion"), "{}", results[0]);
+    assert!(results[0].contains("first"), "{}", results[0]);
+    assert!(!results[1].contains("status=0"), "{}", results[1]);
+    assert!(refused(&results[2]), "{}", results[2]);
+    assert!(refused(&results[3]), "{}", results[3]);
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+}

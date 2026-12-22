@@ -476,6 +476,8 @@ pub struct Sandbox {
     /// The `.env` files and Git metadata of the project kept from the run, found once: what
     /// the run makes stays its own when a session restarts.
     pub guards: Guards,
+    /// The Git repository of a linked worktree (`guards::linked_repository`), read-only.
+    repository: Option<PathBuf>,
     socket: PathBuf,
     credential: String,
     names: Vec<String>,
@@ -943,6 +945,10 @@ impl Sandbox {
                 true => Guards::open(workdir, created),
                 false => Guards::default(),
             },
+            repository: backend
+                .isolated()
+                .then(|| crate::guards::linked_repository(workdir))
+                .flatten(),
             backend,
             workdir: workdir.to_path_buf(),
             skills_dir: skills_dir.to_path_buf(),
@@ -1163,6 +1169,9 @@ impl Sandbox {
         if !s.starts_with(w) {
             cmd.arg("--ro-bind-try").args([s, s]);
         }
+        if let Some(repository) = &self.repository {
+            cmd.arg("--ro-bind-try").args([repository, repository]);
+        }
         if let Some(cache) = &self.cache {
             cmd.arg("--bind").args([cache, cache]);
         }
@@ -1258,6 +1267,7 @@ impl Sandbox {
             port: relay,
             loopback: taken.as_deref(),
             guards: &guards,
+            repository: self.repository.as_deref(),
         })
         .map_err(std::io::Error::other)?;
         let mut cmd = crate::seatbelt::command(&profile, &exe);

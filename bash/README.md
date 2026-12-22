@@ -179,7 +179,7 @@ What the macOS sandbox guarantees, as bwrap does: the project folder is the only
 session's package cache (`<data>/<id>/cache`, `--cache`) (read-only in Plan, which has no cache); everything else of the user is unreadable, contents and metadata (`/Users`, so
 `$HOME` with `~/.claude`, `~/.codex`, `~/.grok`, `~/.ssh`; the per-user temporary folders; `/private/tmp`;
 `/Volumes`; `$HOME` and the account's home wherever they lie), except the project, the skills folder and the
-kept outputs (read-only) and two private folders of the run given as `$TMPDIR` and `$HOME`; existing `.env`
+kept outputs and, for a linked Git worktree, the `.git` of its repository (read-only) and two private folders of the run given as `$TMPDIR` and `$HOME`; existing `.env`
 files are neither readable nor writable, Git metadata is read-only, and the folders between the project and
 them cannot be renamed (no way to carry a `.env` out of its rule); the network is the egress proxy's
 relay on `127.0.0.1` and, except in Plan, the session's own servers (see below): no other TCP, no UDP,
@@ -286,6 +286,8 @@ orcli --harness bash doctor
 Orcli uses a dedicated Bash data directory. It receives command starts and bounded output previews
 when they are journaled and can read them again through the transcript after reconnecting. `--placement
 worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
+Its commands read the repository that the worktree belongs to, so `git status`, `diff` and `log` work there. That
+repository stays read-only, as `.git` is in folder mode, and is opened only if it names the worktree back.
 In folder mode a directory outside Git has an empty diff. A missing folder and a repository
 with unreadable or damaged Git metadata still report their respective errors.
 Bubblewrap masks existing `.env` files and mounts existing Git metadata read-only. Where the Linux user
