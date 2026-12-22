@@ -7,7 +7,10 @@
 //! stdin stops the running turns, then the daemon. Each turn runs in a child
 //! `run` process in the platform's sandbox (`sandbox::Backend::native`).
 
+mod delete;
 mod title;
+
+pub(crate) use delete::remove_dir;
 
 use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
 use crate::proxy::{self, APPROVAL_TIMEOUT, Decision};
@@ -20,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -174,6 +177,18 @@ struct McpGrant {
 }
 
 impl Session {
+    /// The message to title the session by: its first one, whatever the turn, so that a session
+    /// from before titles gets one too. None once it has a title, or once a request failed: it is
+    /// asked for once.
+    fn untitled(&self) -> Option<String> {
+        let failed = |event: &Value| event["kind"] == "task.title_generation_failed";
+        if self.engine != ENGINE || self.title.is_some() || self.turn_events.iter().any(failed) {
+            return None;
+        }
+        let first = self.entries.iter().find(|entry| entry["role"] == "user")?;
+        Some(first["content"][0]["text"].as_str()?.to_owned())
+    }
+
     fn view(&self, id: &str) -> Value {
         let mut view = json!({
             "taskId": id, "repo": self.origin, "engine": self.engine,
@@ -791,6 +806,8 @@ impl Daemon {
                 // A card's whole input on demand, and a refusal's note for the model.
                 status["cardPayloadProtocol"] = json!(1);
                 status["denialNoteProtocol"] = json!(1);
+                // `harness_delete` removes a session and what it left.
+                status["deleteProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -866,26 +883,8 @@ impl Daemon {
             "harness_start" | "harness_send" | "harness_resume" => self.start(params, method),
             "harness_stop" | "harness_interrupt" => {
                 let state = self.state.lock().unwrap();
-                let session = session(&state, params)?;
-                if session.state == "running" {
-                    session.stop().map_err(|error| error.to_string())?;
-                    let task = task_id(params)?;
-                    let turn = session.turns;
-                    if let Some(title) = state.titles.get(task) {
-                        title.cancel();
-                    }
-                    let (_state, wait) = self
-                        .settled
-                        .wait_timeout_while(state, Duration::from_secs(35), |state| {
-                            state.sessions.get(task).is_some_and(|session| {
-                                session.turns == turn && session.state == "running"
-                            })
-                        })
-                        .unwrap();
-                    if wait.timed_out() {
-                        return Err("Bash did not finish stopping the turn".into());
-                    }
-                }
+                session(&state, params)?;
+                let _state = self.stopped(state, task_id(params)?)?;
                 Ok(json!(true))
             }
             "harness_close" => {
@@ -906,6 +905,7 @@ impl Daemon {
                 let _ = state.mcp.ask(json!({"op": "close", "session": task}));
                 Ok(Value::Null)
             }
+            "harness_delete" => self.delete(params),
             "harness_transcript" => {
                 let state = self.state.lock().unwrap();
                 Ok(json!(session(&state, params)?.entries))
@@ -928,6 +928,38 @@ impl Daemon {
             }
             _ => Err(format!("unknown method: {method}")),
         }
+    }
+
+    /// Stops the running turn of `task`, if any, and waits for its end.
+    fn stopped<'a>(
+        &'a self,
+        state: MutexGuard<'a, State>,
+        task: &str,
+    ) -> Result<MutexGuard<'a, State>, String> {
+        let Some(session) = state.sessions.get(task) else {
+            return Ok(state);
+        };
+        if session.state != "running" {
+            return Ok(state);
+        }
+        session.stop().map_err(|error| error.to_string())?;
+        let turn = session.turns;
+        if let Some(title) = state.titles.get(task) {
+            title.cancel();
+        }
+        let (state, wait) = self
+            .settled
+            .wait_timeout_while(state, Duration::from_secs(35), |state| {
+                state
+                    .sessions
+                    .get(task)
+                    .is_some_and(|session| session.turns == turn && session.state == "running")
+            })
+            .unwrap();
+        if wait.timed_out() {
+            return Err("Bash did not finish stopping the turn".into());
+        }
+        Ok(state)
     }
 
     fn start(self: &Arc<Self>, params: &Value, method: &str) -> Answer {
@@ -1194,13 +1226,12 @@ impl Daemon {
             );
         }
         emit(&state, status(&id, "running", None));
-        if turn == 1
-            && params["attended"] == true
+        if params["attended"] == true
             && params["unattended"] != true
-            && state.sessions[&id].engine == ENGINE
-            && state.sessions[&id].title.is_none()
+            && let Some(asked) = state.sessions[&id].untitled()
+            && !state.titles.contains_key(&id)
         {
-            self.start_title(&mut state, &id, text);
+            self.start_title(&mut state, &id, if turn == 1 { text } else { &asked });
         }
         drop(state);
         let response = json!({"taskId": id});

@@ -742,7 +742,9 @@ fn only_a_turn_a_person_attends_lets_claude_code_s_classifier_allow_docker() {
         .unwrap();
     without_card(&mut daemon, SEND, ("attended", true));
     without_card(&mut daemon, SEND, ("attended", true));
-    let lifetimes = trial.log().into_iter().filter(|row| row["argv"].is_array());
+    // The title asked for once a person attends is another request, with no conversation to cache.
+    let lifetimes = (trial.log().into_iter())
+        .filter(|row| row["argv"].is_array() && row["title_prompt"].is_null());
     let lifetimes = lifetimes.map(|row| row["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"].clone());
     assert_eq!(
         lifetimes.collect::<Vec<_>>(),

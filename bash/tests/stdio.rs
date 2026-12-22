@@ -1353,3 +1353,180 @@ fn a_turn_refused_by_a_used_up_window_says_which_one_and_until_when() {
         assert_eq!(told.contains("weekly limit"), !refusal.is_null(), "{told}");
     }
 }
+
+/// A deleted session leaves nothing: its record, its own folder or worktree, and what Claude
+/// Code kept of it. The project and the other sessions stay, and nothing comes back.
+#[test]
+fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
+    let scenario = json!({"steps": [{"command": "echo made > made.txt; \
+        test ! -e slow.txt || sleep 60"}, {"text": "Finished."}]});
+    let trial = Trial::new(scenario);
+    let project = trial.project();
+    let mut rpc = trial.start();
+    rpc.call("subscribe", Value::Null);
+    let status = rpc.call("harness_status", Value::Null);
+    assert_eq!(status["deleteProtocol"], 1);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    fs::write(project.join("kept.txt"), "mine\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "Initial"]);
+    let data = trial.data();
+    let sessions = || {
+        let mut names: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().join("session.json").is_file())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let play = |rpc: &mut Daemon, task: &str, place: Value| {
+        let before = sessions();
+        let mut call = json!({"taskId": task, "consigne": "Go", "permissionMode": "auto"});
+        call.as_object_mut()
+            .unwrap()
+            .extend(place.as_object().unwrap().clone());
+        rpc.call("harness_start", call);
+        let (idle, _) = rpc.finish_turn(task);
+        assert!(idle["error"].is_null(), "{idle}");
+        let id = sessions().into_iter().find(|id| !before.contains(id));
+        id.expect("a new session")
+    };
+    let kept = play(
+        &mut rpc,
+        "kept",
+        json!({"repo": project, "placement": "folder"}),
+    );
+    let in_place = play(
+        &mut rpc,
+        "in-place",
+        json!({"repo": project, "placement": "folder"}),
+    );
+    let apart = play(
+        &mut rpc,
+        "apart",
+        json!({"repo": project, "placement": "worktree"}),
+    );
+    let alone = play(&mut rpc, "alone", json!({}));
+
+    let history = trial.0.join("home/.claude/projects/-project");
+    fs::create_dir_all(&history).unwrap();
+    for id in [&kept, &in_place, &apart, &alone] {
+        fs::write(history.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        fs::create_dir(history.join(id)).unwrap();
+    }
+    let worktrees = trial.0.join("project.worktrees");
+    let scratch = data.join("scratch").join(&alone);
+    assert!(worktrees.join(format!("bash-{apart}/made.txt")).is_file());
+    assert!(scratch.join("made.txt").is_file());
+
+    for task in ["in-place", "apart", "alone"] {
+        assert!(
+            rpc.call("harness_delete", json!({"taskId": task}))
+                .is_null()
+        );
+        // Asked twice, it changes nothing.
+        assert!(
+            rpc.call("harness_delete", json!({"taskId": task}))
+                .is_null()
+        );
+        let gone = rpc.reply("harness_transcript", json!({"taskId": task}));
+        assert!(gone.get("error").is_some(), "{gone}");
+    }
+    assert_eq!(sessions(), std::slice::from_ref(&kept));
+    assert!(!worktrees.exists() && !scratch.exists());
+    assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+    let mut left: Vec<_> = fs::read_dir(&history)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, [kept.clone(), format!("{kept}.jsonl")]);
+    assert_eq!(
+        fs::read_to_string(project.join("kept.txt")).unwrap(),
+        "mine\n"
+    );
+    assert!(project.join("made.txt").is_file());
+
+    // A running turn is stopped first.
+    fs::write(project.join("slow.txt"), "").unwrap();
+    rpc.call(
+        "harness_start",
+        json!({"taskId": "busy", "repo": project, "placement": "folder",
+            "consigne": "Go", "permissionMode": "auto"}),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    let asked = Instant::now();
+    assert!(
+        rpc.call("harness_delete", json!({"taskId": "busy"}))
+            .is_null()
+    );
+    assert!(asked.elapsed() < Duration::from_secs(14));
+    assert_eq!(sessions(), [kept]);
+
+    // Nothing comes back with the next daemon.
+    drop(rpc.input.take());
+    rpc.child.wait().unwrap();
+    let mut rpc = trial.start();
+    let tasks = rpc.call("subscribe", Value::Null)["tasks"].clone();
+    assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
+    assert_eq!(tasks[0]["taskId"], "kept");
+}
+
+/// A session with no title (it started before titles, or with nobody there) gets one at its next
+/// message, for the first thing asked. A request that failed is not made again.
+#[test]
+fn an_untitled_session_is_titled_by_its_first_message_and_only_once() {
+    for mode in ["ok", "fail"] {
+        let trial = Trial::new(json!({"title": mode, "steps": [{"text": "Done."}]}));
+        let mut rpc = trial.start();
+        rpc.call("subscribe", Value::Null);
+        let task = json!({"taskId": "old", "repo": trial.project(), "placement": "folder",
+            "consigne": "Repair the titles", "permissionMode": "auto"});
+        rpc.call("harness_start", task);
+        assert!(rpc.finish_turn("old").0["error"].is_null());
+        let title =
+            |rpc: &mut Daemon| rpc.call("subscribe", Value::Null)["tasks"][0]["title"].clone();
+        let asked = || {
+            let log = fs::read_to_string(trial.0.join("log.jsonl")).unwrap();
+            log.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter_map(|row| row.get("title_prompt").cloned())
+                .collect::<Vec<_>>()
+        };
+        assert!(title(&mut rpc).is_null() && asked().is_empty());
+        for message in ["Go on", "And again"] {
+            rpc.call(
+                "harness_send",
+                json!({"taskId": "old", "consigne": message, "permissionMode": "auto",
+                    "attended": true}),
+            );
+            assert!(rpc.finish_turn("old").0["error"].is_null());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let kind = if mode == "ok" {
+                "task.title_set"
+            } else {
+                "task.title_generation_failed"
+            };
+            let call = json!({"taskId": "old", "kind": kind});
+            while rpc.call("harness_journal", call.clone()) == json!([]) {
+                assert!(Instant::now() < deadline, "no {kind}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert_eq!(asked(), ["Repair the titles"], "{mode}");
+        assert_eq!(title(&mut rpc).is_string(), mode == "ok");
+    }
+}

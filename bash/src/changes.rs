@@ -2,6 +2,7 @@
 
 use orcharness_rpc::changes::{Changes, ChangesState, DiffLine, FileChange};
 use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -66,6 +67,35 @@ pub fn worktree(folder: &Path, id: &str) -> Result<(PathBuf, String), String> {
         return Err("Git could not create the detached Bash worktree".into());
     }
     Ok((destination, base))
+}
+
+/// Removes the worktree that `worktree` made for the session `id`, and nothing else: a record
+/// that names another folder is refused. The project, its branches and its commits stay. A
+/// project moved or gone since has nothing to clean: only the folder is removed.
+pub fn remove_worktree(project: &Path, folder: &Path, id: &OsStr) -> Result<(), String> {
+    let mut name = OsString::from("bash-");
+    name.push(id);
+    let siblings = folder.parent().filter(|dir| {
+        folder.file_name() == Some(&name)
+            && dir.to_string_lossy().ends_with(".worktrees")
+            && !project.starts_with(folder)
+    });
+    let siblings = siblings.ok_or("this folder is not a Bash worktree")?;
+    let known = project.is_dir();
+    if known {
+        // Refused when Git no longer knows the folder: it is removed below.
+        let _ = git(project)
+            .args(["worktree", "remove", "--force"])
+            .arg(folder)
+            .output();
+    }
+    crate::daemon::remove_dir(folder)?;
+    if known {
+        let _ = git(project).args(["worktree", "prune"]).output();
+    }
+    // Only once empty.
+    let _ = std::fs::remove_dir(siblings);
+    Ok(())
 }
 
 fn empty(folder: &Path) -> Changes {
@@ -258,6 +288,23 @@ fn parse_patch(file: &mut FileChange, patch: &str, remaining: &mut usize, trunca
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn only_a_worktree_made_for_the_session_is_removed() {
+        let base = std::env::temp_dir().join(format!("ob-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let theirs = base.join("project.worktrees/bash-other");
+        let elsewhere = base.join("documents/bash-mine");
+        for dir in [&project, &theirs, &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for folder in [&project, &theirs, &elsewhere] {
+            assert!(remove_worktree(&project, folder, "mine".as_ref()).is_err());
+            assert!(folder.is_dir());
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn a_plain_folder_has_no_diff_but_a_broken_repository_still_fails() {

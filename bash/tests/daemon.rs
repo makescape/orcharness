@@ -776,12 +776,11 @@ fn attended_titles_run_in_parallel_and_keep_the_main_request_context() {
         }));
         assert!(events.finish_turn(task).0["error"].is_null());
         let launches = launches();
-        assert_eq!(launches.len(), usize::from(attended));
-        if attended {
-            assert_eq!(launches[0]["title_prompt"], "Réparer les titres");
-            assert_eq!(launches[0]["account_home"], login.to_str().unwrap());
-            assert_eq!(launches[0]["empty_cwd"], true);
-        }
+        // Asked for once, for the first message, as soon as someone is there to read it.
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0]["title_prompt"], "Réparer les titres");
+        assert_eq!(launches[0]["account_home"], login.to_str().unwrap());
+        assert_eq!(launches[0]["empty_cwd"], true);
         rpc.call("server_shutdown", Value::Null);
         assert!(daemon.0.wait().unwrap().success());
         if mode == "hang" {

@@ -288,6 +288,9 @@ when they are journaled and can read them again through the transcript after rec
 worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
 Its commands read the repository that the worktree belongs to, so `git status`, `diff` and `log` work there. That
 repository stays read-only, as `.git` is in folder mode, and is opened only if it names the worktree back.
+`harness_delete` (`deleteProtocol`) stops a session's turn, then removes its record, the folder or worktree made for
+it and what Claude Code kept of its conversation. The project is never touched. OpenCode keeps its own sessions, which
+stay.
 In folder mode a directory outside Git has an empty diff. A missing folder and a repository
 with unreadable or damaged Git metadata still report their respective errors.
 Bubblewrap masks existing `.env` files and mounts existing Git metadata read-only. Where the Linux user
