@@ -553,13 +553,17 @@ fn a_refused_protected_write_is_an_error_for_the_agent() {
     let Some(fake) = Fake::new(&[("FAKE_TURN", "client"), ("FAKE_WRITE_PATH", ".env")]) else {
         return;
     };
+    // Protected because the project has it.
+    std::fs::create_dir_all(fake.dir.path().join("repo")).unwrap();
+    std::fs::write(fake.dir.path().join("repo/.env"), "A=1").unwrap();
     let repo = repo(fake.dir.path());
     let reason = "non".to_owned();
     let (harness, cards) = fake.harness(Decision::Deny { reason });
     let mut task = harness.create_task(&repo, "acp-3", "HEAD").unwrap();
     let mut engine = fake.engine(&task.worktree.path);
     harness.run_turn(&mut task, "Note", &mut engine).unwrap();
-    assert!(!task.worktree.path.join(".env").exists());
+    let env = std::fs::read_to_string(task.worktree.path.join(".env"));
+    assert_eq!(env.unwrap(), "A=1");
     assert_eq!(cards.seen.lock().unwrap()[0].name, "fs.write");
     let write = &fake.answers("fs/write_text_file")[0];
     assert!(

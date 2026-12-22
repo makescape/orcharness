@@ -373,6 +373,8 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         runtime: None,
         review: None,
         request_review: false,
+        unattended: false,
+        attended: false,
         output_schema: None,
         limits: Default::default(),
         consigne: "test".into(),
@@ -386,6 +388,8 @@ fn concurrent_reset_and_every_rpc_mutation_are_refused_by_the_machine_gate() {
         runtime: None,
         review: None,
         request_review: false,
+        unattended: false,
+        attended: false,
         output_schema: None,
         limits: Default::default(),
         consigne: "test".into(),
@@ -542,6 +546,7 @@ fn reset_denies_pending_cards_before_joining_sessions() {
     let card = std::thread::spawn(move || {
         worker.decide(&Card {
             secret_request: None,
+            project: None,
             id: "reset-card".into(),
             task_id: "card-task".into(),
             turn: 1,

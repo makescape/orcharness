@@ -7,21 +7,24 @@ also masks the values it knows, those in files marked secret in the task folder,
 "Known values" below), but an unknown secret still gets through. A task that may have seen a secret therefore becomes
 **tainted** (DEV-ESC-31, 07/11/2026), and each exit from the machine then gets its own card. Sole owner,
 `orcharness-kernel-core`: the pure rule in `src/taint.rs` (sources, files marked secret, `EXITS`, `guard`), task state in
-`harness/taint.rs`. What orcharness actually sees, and therefore what taints (`TaintSource`): **cell code that names a file
-marked secret** (`.env`, `.env.<suffix>` except `.example`/`.sample`/`.template`/`.dist`/`.defaults`, `.npmrc`, `.pypirc`,
+`harness/taint.rs`. What orcharness actually sees, and therefore what taints (`TaintSource`): **a file marked secret
+that the kernel's Python process opens to read** (`.env`, `.env.<suffix>` except `.example`/`.sample`/`.template`/`.dist`/`.defaults`, `.npmrc`, `.pypirc`,
 `.netrc`, `.git-credentials`, `.pgpass`, `.htpasswd`, `.dockercfg`, `credentials.json`, `*.pem`, `*.p12`, `*.pfx`,
-`*.jks`, `*.keystore`, and in a path only `credentials`, `_netrc`, `id_rsa`, `id_ed25519`…: `named_secret_files`),
+`*.jks`, `*.keystore`, `credentials`, `_netrc`, `id_rsa`, `id_ed25519`…: `is_secret_path`), however the code names it,
+and **a command it spawns whose arguments name one** ("Observed reads" below),
+which may be a file of the user ("The task's own files" below),
 `orcharness.grep` returning lines from such a file, and **redaction that removes something** from a cell's output (as chunks
 arrive, then on the full output and last-line value), HostCall parameters or result, or a sub-agent cell (its report reaches
 the task model), as well as **masking a known value** in the same places (`masked`, with the file and form, never the value),
 and **an image shown to the model from a secret context** (`image`, see "Images" below); in a native session, **a native
 tool's call or result** that names such a file, or that the redaction or the known values would change ("Native
-sessions" below). Reading with `open()` is not
-observable: the sandbox does not report reads and `kernel.files` only sees changes; a name constructed at runtime
-(`'.e' + 'nv'`) therefore evades the first source, leaving only redaction. Each new source is journaled (`task.tainted`,
+sessions" below). Each new source is journaled (`task.tainted`,
 `source` and `toolId`, up to 16; a worker and its coordinator also taint one another, see "Workers"); taint lasts for the
 task's entire life, is read on resume and engine change (`Taint::journaled`), and is returned by `Task::taint`. An exit
-includes `secret.call`, `command.once`, and the [web HostCalls](web-access.md) `web.fetch` and `web.search` (`EXITS`).
+includes `secret.call`, `command.once`, `command.docker`, the [web HostCalls](web-access.md) `web.fetch` and `web.search`, and `net.connect`,
+a connection of a macOS kernel to a host that is no package registry (`EXITS`).
+**A package registry takes no card of contamination** ([connections of the kernel](web-access.md#connections-of-the-kernel-macos)):
+every project names a `.env`, and each install after it would ask. A secret the agent read can therefore reach a registry.
 **An `mcp.call` is no exit since 08/12/2026** (owner decision, issue #137, as OpenCode does): it is decided by the
 user's MCP permission rules and the mode alone ([MCP servers](mcp-servers.md#calling-tools-and-permissions)), so a
 tainted task calls an MCP tool as an untainted one does, and **a secret the agent read can reach an MCP server**. What
@@ -30,17 +33,25 @@ that taint still asks for the other exits.
 The Beta flag `web.access` enables both web HostCalls by default. In Ask, a shared `host:web` grant covers clean calls
 within its scope; Auto runs clean calls without a card. In both, each tainted web call needs its own card: `guard` makes
 it a card no grant covers, which Auto does not lift. Plan refuses both methods.
-The sandboxed kernel has no direct network access, and `orcharness.write_file` only writes under the task folder. When tainted, an exit goes through `guard` before
+The sandboxed kernel has no network but its own local servers and the host's proxy (macOS, Auto), where package
+registries pass without a card even for a tainted task and any other host is an exit (`net.connect`); `orcharness.write_file`
+only writes under the task folder. Docker judged by Claude Code's classifier in an attended session is no exit until the
+task meets a secret file of the user: a taint by redaction alone keeps it without a card. After that it takes its card,
+which may cover the turn until the task meets another secret file (a taint by redaction alone does not end it either;
+[permission modes](permission-modes.md)). What names a secret file
+without reading it does not taint: a text written to a file (an ignore file, a README, an example of `.env`), a
+listing, a path tested for existence. When tainted, an exit goes through `guard` before
 the mode: a non-groupable card (not covered by `t`, `T`, `--grant`, or an authorization for the task), even if policy
 allows it by default; a refusal remains a refusal. The card carries `taint` ("context tainted by `.env`", shown by
 `HarnessCardDock`, the "Approbations" (Approvals) panel and the terminal), as does `permission.decided`, and a refusal tells the model in English
 (`model_note`). **Full access** lifts the card as elsewhere: taint is journaled, the exit is sent without a card, and
 `journal check` reports it as a warning (`taint.exit_full_access`); in other modes, an exit allowed by policy or by a
-grouped authorization after `task.tainted` is an error (`taint.exit_without_card`). What is not covered: a cell's output
+grouped authorization after `task.tainted` is an error (`taint.exit_without_card`), but for Docker, on purpose: covered
+by its turn's card (`by: "grant"`, judged by `check_grant`) or let through by the classifier (`by: "engine"`). What is not covered: a cell's output
 always goes to the model provider, protected by redaction and masking of known values, so a secret that is not the value of
 any file marked secret in the task folder (environment variable, file outside the folder or with an unknown name, beyond
 the limits, link, binary file; since 09/12/2026 a Linux kernel reads the user's home but for `SECRET_STORES`, and a file
-there follows these same rules: named in code it taints, its values are not known ones), a value judged ordinary or a form not handled (encrypted, compressed, split by code, base32,
+there follows these same rules: opened it taints, its values are not known ones), a value judged ordinary or a form not handled (encrypted, compressed, split by code, base32,
 ROT13…) gets through; an image shown to the model (`orcharness.show`, figure, MCP image) is neither redacted nor read: only its
 provenance taints ("Images" below), so an image of a secret produced outside any visible secret context goes to the provider
 without tainting the task; `delegate` is not an exit (a sub-agent from another provider receives the instruction without a
@@ -49,6 +60,109 @@ without going through the host. The bench has a `taintedCard` check (`{"turn": 2
 turn must name the source and no exit may leave without a card. The `secret` case used it on turn 2 with `notes`, an MCP
 server on the loopback hosted by the run (`NotesServer` in `orcharness-kernel-bench`); since 08/12/2026 its note leaves
 without a card of contamination and the case no longer has that check: its runs before that date are not comparable for it.
+
+**The task's own files** (21/12/2026). An API project names `.env` in its `.gitignore`, its README and its scripts, creates
+one, and prints a database URL: a card for every page read after that said nothing about a secret of the user. So:
+
+- What the cell's kernel writes, lists or mentions taints nothing: only what it opens to read, or what a command it
+  starts reads ("Observed reads" below).
+- A file opened counts unless it is the task's own (`SecretView::opened`): the exact file, resolved, links followed.
+  A command's operand is resolved in the command's folder when it starts, and counts the same way only if it exists
+  then: no other file of that name stands in for it.
+- A secret file is the task's own when a cell made it, or had the host write it, and nothing else changed it since
+  (the sha256 of the whole file, up to 8 MiB, compared before each cell and each delegation; a larger one is never the
+  task's). A cell made it when its kernel opened it to write or renamed a file into place (`os.replace`), or a command
+  it spawned names it (`cp .env.example .env`), and nothing of a file the task does not own is in it. Its values are
+  masked like any others and taint nothing. The user puts a real key in it: it is theirs from then on. So is a file
+  written by a background command, by what the user runs in the task's kernel, or by a command whose arguments do not
+  name it (`cp -r template/. .`, a tool that makes it), one that holds a value of the user's own files, and every file
+  of a task opened again (what is the task's own is kept in memory only). A user who edits the file while the cell that
+  writes it runs is not told apart from that cell.
+- A URL password that only fills its place (`postgres://shop:shop@localhost/shop`: the user's name again, a word of
+  `PLACEHOLDER_PASSWORDS`, one character repeated, a slot such as `${DB_PASSWORD}`) is masked and taints nothing
+  (`tells_secret`). Any other password, short or numeric included, taints. A benchmark run keeps none of these
+  exemptions (`HarnessConfig::baseline`).
+
+**Observed reads** (22/12/2026, replacing five rounds of guessing reads from the code's text). A task's kernel
+installs a [PEP 578 audit hook](https://peps.python.org/pep-0578/) (`_install_audit` in
+`kernel/python/kernel/orcharness_kernel_python.py`, `KernelConfig::audit`) that sees, in its own Python process:
+
+- `open` (the built-in `open`, `io`, `pathlib`, `os.open`, with `dir_fd` resolved against its folder): a path whose
+  last name is secret (`AuditNames`, the same lists as `is_secret_path`) is told to the host (`audit.open`, its
+  absolute path, `read` unless opened write-only, `write` unless read-only); `os.rename` and `os.replace` into a secret
+  name are a write.
+- `subprocess.Popen`, `os.system`, `os.exec*`, `os.posix_spawn`, `os.spawn*`: arguments where a word ends with a
+  secret name or is a pattern are told (`audit.spawn`, with the command's folder, and `shell` for `os.system`'s
+  command line). What the command itself reads is not seen: the host reads it from the command's text ("Commands, by
+  their text" below). A command started through the host (`orcharness.run`, `orcharness.host_command`) is judged the
+  same way before it is decided.
+
+**Commands, by their text** (22/12/2026, owner decision). A command is a child process the hook cannot follow, so
+`spawned_operands` (`src/taint.rs`) reads what it reads from its text, which cannot be complete for a shell. Only two
+things are reads (eighth review): **an input redirection `<`**, and **a file a known reader is given**. Every other
+operand only names a file (`git`, `test`, `ls`, `find`, `mv`, `chmod`, `cp`'s destination…). The readers:
+
+- `cat`, `head`, `tail`, `less`, `more`, `nl`, `tac`, `od`, `xxd`, `hexdump`, `strings`, `base64`, `wc`, `sort`,
+  `uniq`, `cut`, `paste`, `diff`, `cmp`, `comm`, `md5`, `md5sum`, `shasum`, `sha*sum`, `cksum`, `b2sum`: every file;
+- `awk` and `sed`: the files after the program or script (all of them when `-f`, or `sed -e`, gives it);
+- `grep`, `egrep`, `fgrep`, `rg`, `ag`: the files after the pattern (all of them when `-e` or `-f` gives it; `-f`'s
+  file is read); `rg --files` and `ag -g` list names and read nothing, and `rg -g` takes a glob, not a file;
+- `cp`, `rsync`, `scp`: the sources, never the destination (`cp -t` and `cp --target-directory` make every operand a source); `tar` creating an
+  archive (`-c`, `-r`, `-u`, `czf …`): its members, never the archive; `zip`: what follows the archive;
+- `source` and `.`: the script;
+- any program's `--env-file X` or `--env-file=X` (`docker compose`, `docker run`, `node`, `bun`, `deno`).
+
+A reader's options that take a value (`head -n 5`, `grep -m 1`, `cut -d =`) are not files. Around them:
+
+- a list of arguments is read as given (never expanded as a pattern), or a shell script: `sh`/`bash`/`zsh`/`dash`/
+  `ksh` with `-c` (`-lc`…), `os.system`'s line, a command line of `orcharness.run`, and shells within shells up to 4
+  deep;
+- in a script: commands split on `;`, `&&`, `||`, `|`, `&`, `;;` and new lines; quotes, backslashes and comments; a
+  redirection's output (`>`, `>>`, `>|`, `&>`) is a write, a here-string text, a here-document's body text but for the
+  command substitutions of an unquoted one; command and process substitutions (`$(…)`, `` `…` ``, `<(…)`) are scripts
+  of their own, run where the shell is; the arguments of `echo` and `printf` are text;
+- a literal `cd`, `pushd`, `popd` and `cd -` move where the following commands' operands are resolved, a subshell's
+  parentheses undo it, and `env -C` does the same for its command; `cd` to a variable leaves the folder as it was;
+- wrappers are looked through, with the options that take a value (`env -u NAME`, `sudo -u user`, `timeout -s SIG 5`,
+  `nice -n`, `xargs -I`…): `env`, `sudo`, `doas`, `nohup`, `time`, `exec`, `command`, `nice`, `stdbuf`, `setsid`,
+  `timeout`, `xargs`; settings (`NAME=value`) and the shell's keywords before a program are skipped;
+- an unquoted `*`, `?` or `[…]` is a pattern, expanded part after part in the command's folder as its shell would
+  (`apps/*/.env`), a hidden name only for a part that starts with a dot, within 4,096 entries looked at.
+
+Each read is resolved there when the command starts: it taints only when it is an existing secret file the task does
+not own (`SecretView::opened`). Every operand, read or not, and a name the arguments mention may become the task's
+own if the command makes it (`cp .env.example .env`). **A read through any other program or form of the shell may be
+missed** (a program not listed, `find -exec`, a function, an alias, `eval`, a loop variable, a script that reads the
+file, a name built at run time such as `cat "$F"`, a file renamed then read under another name): a documented limit,
+as an unobserved child process is. From the seventh review on (owner decision of 22/12/2026), a missed read in a
+command's text counts as low, and only a false taint in very common commands as medium.
+
+The hook matches the name first and only then resolves the path and calls the host; it blocks until the host has
+journaled the taint (`ExecHandler::on_audit`, answered at once), so a web call, a connection through the proxy or a
+Docker command later in the same cell finds the task tainted. Each file is told once per cell, and again after a change
+of folder. What a thread opens while no cell runs, or while the harness saves or restores the kernel's variables (a
+module that loads `.env` on import), is told at the start of the next cell, before its first line (no connection
+leaves between cells). Measured on an M-series Mac, Python 3.15, best of five: a sandboxed cell opening an
+ordinary file 10,000 times takes 88.9 ms with the hook, 85.1 ms without (+0.4 µs an open); opening the user's `.env`
+10,000 times, 87.8 ms against 85.1 ms, with one call to the host. A benchmark run keeps the code's text (`HarnessConfig::baseline`: `named_secret_files` before the cell,
+no hook), as do background commands' kernels, whose arguments were judged when they started. Sub-agents' and
+reviewers' kernels have the hook; what they read taints the task once their cell is over (they have no way out
+meanwhile). Not observed, stated plainly: **native code that opens a file itself** (`ctypes`, a C extension, a
+library's own `fopen`), **a child process that reads a file its arguments do not name** (a script that opens `.env`,
+`make` reading it through a `Makefile`, `npm run dev` loading it, `grep -r KEY .`), a child forked by the kernel
+(`multiprocessing` with `fork`), and a name a command builds at run time (`cat "$F"`). A read through these taints only by what reaches
+the model: redaction and the masking of known values. The hook sees an open before it happens: a refused open of an
+existing secret file taints all the same.
+
+Two failures count against this design, and only these: **the content of a user's secret file leaving the machine
+without a card in ordinary code**, and **a false taint in very common agent code** (writing a README, a `.gitignore` or
+an `.env.example`, listing folders, creating the project's own `.env`). Values of the user's secret files are masked in
+what reaches the model whatever the taint says.
+
+**Docker** (`command.docker`) is an exit whose card names the contamination and may still cover the turn: it gives the
+account's rights, so asking again for each command would protect nothing more. That answer ends when the task meets
+a secret file it had not met then (`HostCommand::grouping`); what the redaction alone caught does not end it. `journal check` accepts
+its use after `task.tainted`.
 
 Native sessions (12/11/2026): written for OpenCode's native driver, removed on 01/12/2026 (OpenCode is a kernel engine
 since). The core rules below (`guard`, `NativeToolFacts`, `native_tool_files`, `nativeExit`) name no engine and apply
@@ -286,9 +400,9 @@ it came from: an image shown to the model from a secret context taints its task 
   it read in `path`, in addition to `label` (the path, unless the code chooses one); both are checked. A name constructed
   at runtime (`'.e' + 'nv.png'`) is seen, since the actual path read arrives.
 - **`from: cell`**: an image sent by `orcharness.show` (figure, bytes, PIL image, open figure) in a cell that encountered a
-  secret, before or after the image: its code names a file marked secret, a cell output or HostCall was redacted or masked,
+  secret, before or after the image: its kernel read a file marked secret (its code names one, in a benchmark run), a cell output or HostCall was redacted or masked,
   `orcharness.grep` returned lines from such a file, or the full output (including last-line value) is masked at the end. The
-  file is the first one the cell named or masked, absent for simple redaction. Once per cell; an already tainting image
+  file is the first one the cell read or masked, absent for simple redaction. Once per cell; an already tainting image
   (`path`) is enough. Applied as soon as it applies (the card for a `web.fetch` later in the cell names the image),
   otherwise at the end of the cell.
 - **`from: mcp_params`**: an image from an `mcp.call` result actually sent to the model, when the call arguments name a
@@ -302,12 +416,12 @@ secret parameter, a secret parameter without an image (false positives excluded 
 A task already tainted by another source changes nothing for an image, except what it adds to the card.
 
 The model reads it at the end of the cell output (``[this task's context is tainted by an image of `.env.png` shown to the
-model: every request that sends data out of the machine needs its own approval]``, `CellImages::note`, in English, with no
+model: each request that sends data out of the machine needs its own approval, package registries and a Docker approval for the turn aside]``, `CellImages::note`, in English, with no
 "orcharness" near "sandbox"); this line is only in what the engine receives, not in `kernel.output` (the thread does not show
 it). The console sees it like any taint: the next exit card, non-groupable, says "context tainted by an image of `.env.png` shown
 to the model" (or "… by a cell tainted by `.env`", "an image from mcp.call whose parameters name `.env`"), as does
 `permission.decided`. Image limits, `strip_images` and the exit rule do not change.
 
-Limits: an image of a secret made without the cell naming, printing or masking anything (constructed name, silent read)
-and then shown as bytes does not taint; a sub-agent does not send images (`image.show` refused). Tests:
+Limits: an image of a secret made from a read nothing observed (a child process whose arguments do not name the file,
+native code: "Observed reads" above), with nothing printed or masked, then shown as bytes does not taint; a sub-agent does not send images (`image.show` refused). Tests:
 `kernel/cli/tests/end_to_end/image_taint.rs` (disabling each of the three rules makes its test fail).

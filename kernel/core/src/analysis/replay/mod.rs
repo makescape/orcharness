@@ -41,6 +41,9 @@ pub(super) struct TaskCheck<'a> {
     mode: String,
     /// The first source of the task's contamination (`task.tainted`).
     tainted: Option<String>,
+    /// Cards of a connection (`net.connect`): a background command raises them whenever it
+    /// runs, and they may be answered in a later turn. Each must be by the end.
+    connection_cards: HashMap<String, Event>,
 }
 
 impl<'a> TaskCheck<'a> {
@@ -61,6 +64,7 @@ impl<'a> TaskCheck<'a> {
             granted: HashMap::new(),
             mode: "ask".into(),
             tainted: None,
+            connection_cards: HashMap::new(),
         }
     }
 
@@ -117,6 +121,19 @@ impl<'a> TaskCheck<'a> {
                 self.unchecked_calls
             );
             self.report(Severity::Error, "engine.tools_unchecked", &first, message);
+        }
+        let mut cards: Vec<_> = std::mem::take(&mut self.connection_cards)
+            .into_iter()
+            .collect();
+        cards.sort_by_key(|(_, event)| event.seq);
+        for (card, event) in cards {
+            let message = format!("connection card {card} without a decision");
+            self.report(
+                Severity::Error,
+                "permission.card_unanswered",
+                &event,
+                message,
+            );
         }
         if !self.codex_tokens.is_empty() {
             self.summary.tokens = Some(self.codex_tokens.values().map(|t| t.0).sum());

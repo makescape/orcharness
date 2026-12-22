@@ -240,7 +240,7 @@ impl Branch {
                 "web.fetch" => tr!("Fetch", "Lecture web"),
                 "fs.write" => tr!("Write file", "Écriture de fichier"),
                 "search.grep" => tr!("Search files", "Recherche de texte"),
-                "command.once" => tr!("Command", "Commande"),
+                "command.once" | "command.docker" => tr!("Command", "Commande"),
                 "skill.load" => tr!("Load skill", "Chargement de compétence"),
                 "mcp.call" => tr!("MCP tool", "Outil MCP"),
                 method => method,

@@ -80,7 +80,7 @@ pub fn without_temporary(path: &OsStr, temporary: &Path) -> OsString {
 /// Capture and child exit share one deadline, including time spent launching.
 /// EOF may depend on a profile's descendants, not just on its main shell.
 #[cfg(unix)]
-fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
+pub(crate) fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
     use std::os::unix::process::CommandExt;
     let deadline = Instant::now().checked_add(timeout)?;
     // Allocate the reaper before launching: thread-allocation failure must not

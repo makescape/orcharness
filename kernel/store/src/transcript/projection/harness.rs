@@ -138,7 +138,10 @@ impl Turn {
             }
             // A refusal before the cell starts answers the tool. Refusals of
             // host calls come while the cell runs and stay inside it.
-            "permission.decided" if p["decision"]["decision"] == "deny" => {
+            // A connection of a background command answers no tool either.
+            "permission.decided"
+                if p["decision"]["decision"] == "deny" && p["connection"].is_null() =>
+            {
                 let waiting = self
                     .pending
                     .iter()

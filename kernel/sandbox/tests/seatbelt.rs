@@ -3,7 +3,9 @@
 //! every refusal is checked against an allowed twin, so that a broken probe
 //! cannot pass for a sandbox.
 #![cfg(target_os = "macos")]
-use orcharness_kernel_sandbox::{command, default_denied_roots, SandboxProfile, Services};
+use orcharness_kernel_sandbox::{
+    command, default_denied_roots, LocalNetwork, SandboxProfile, Services,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
@@ -88,6 +90,7 @@ impl Task {
             denied: default_denied_roots(),
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         }
     }
 
@@ -642,6 +645,7 @@ impl Repo {
             denied: default_denied_roots(),
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         }
     }
 
@@ -877,10 +881,16 @@ fn a_cell_cannot_plant_code_for_git_in_the_worktree() {
         "cd / && mv \"$ROOT\" \"${ROOT%/wt}/moved\"",
         "cd / && mv \"${ROOT%/wt}\" \"$SCRATCH/moved\"",
         "cd / && mv \"${ROOT%/b/wt}\" \"${ROOT%/a/b/wt}/c\"",
-        // The writable root itself, above the worktree.
-        "cd / && mv \"${ROOT%/a/b/wt}\" \"$SCRATCH/moved\"",
     ] {
         refused_by_the_rule(python, &nested, script);
+    }
+    // The writable root itself, above the worktree: held with or without the rule, as any
+    // folder a child writes.
+    for rule in [true, false] {
+        let repo = nested();
+        let profile = repo.profile(python, rule);
+        let moved = "cd / && mv \"${ROOT%/a/b/wt}\" \"$SCRATCH/moved\"";
+        assert!(!repo.sh(python, &profile, moved).status.success());
     }
     // An empty root, which a rename may replace whole: not replaced by a folder
     // holding a `.git` of its choice, nor removed to be made again.
@@ -957,4 +967,378 @@ fn a_cell_cannot_plant_code_for_git_in_the_worktree() {
     assert!(run("echo ok > ok.txt"));
     let free = changing.profile(python, false);
     assert!(changing.sh(python, &free, "rm .git").status.success());
+}
+
+/// Prints `ok` or the errno name of each socket attempt, in order: `argv` holds
+/// `connect|bind|own:<address>:<port>` or `unix-connect|unix-own|unix-bind:<path>`.
+/// `own` listens on the address, then reaches itself through `localhost`.
+const SOCKET_PROBE: &str = r#"
+import errno, socket, sys
+def family(address):
+    return socket.AF_INET6 if ":" in address else socket.AF_INET
+def attempt(what):
+    kind, rest = what.split("=", 1)
+    if kind.startswith("unix"):
+        s = socket.socket(socket.AF_UNIX)
+        if kind == "unix-connect":
+            return s.connect(rest)
+        s.bind(rest)
+        if kind == "unix-own":
+            s.listen()
+            c = socket.socket(socket.AF_UNIX)
+            c.connect(rest)
+        return
+    address, port = rest.rsplit(":", 1)
+    s = socket.socket(family(address))
+    s.settimeout(3)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if kind == "connect":
+        return s.connect((address, int(port)))
+    s.bind((address, int(port)))
+    if kind == "own":
+        s.listen()
+        loop = "::1" if family(address) == socket.AF_INET6 else "127.0.0.1"
+        c = socket.create_connection((loop, s.getsockname()[1]), 3)
+        served, _ = s.accept()
+        served.sendall(b"hi")
+        assert c.recv(2) == b"hi"
+for what in sys.argv[1:]:
+    try:
+        attempt(what)
+        print("ok")
+    except OSError as e:
+        print(errno.errorcode.get(e.errno, repr(e)))
+"#;
+
+impl Task {
+    fn sockets(&self, python: &Path, profile: &SandboxProfile, attempts: &[String]) -> Vec<String> {
+        let mut args = vec!["-I", "-B", "-c", SOCKET_PROBE];
+        args.extend(attempts.iter().map(String::as_str));
+        let output = self.run(python, &args, profile);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// An address of this machine other than the loopback, when it has one: the one it
+/// would leave by (no packet is sent).
+fn lan_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    (!address.is_unspecified() && !address.is_loopback()).then_some(address)
+}
+
+/// A kernel in Auto starts its own server and reaches it; what other programs listened
+/// on when the list was read stays closed, by every address of the machine, whether
+/// reached or taken over by a narrower bind; nothing else of the network opens.
+#[test]
+fn a_kernel_reaches_its_own_servers_and_no_port_another_program_holds() {
+    let Some(python) = ready() else {
+        return;
+    };
+    let task = Task::new();
+    // On every interface, as Docker publishes a port: a narrower bind would shadow it.
+    let before = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let closed = before.local_addr().unwrap().port();
+    let after = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let opened = after.local_addr().unwrap().port();
+    let kernel = SandboxProfile {
+        local: Some(LocalNetwork {
+            proxy: None,
+            closed_ports: Some(vec![closed]),
+        }),
+        ..task.kernel(&python, &[])
+    };
+    let lan = lan_address().map_or("127.0.0.1".into(), |ip| ip.to_string());
+    let attempts = [
+        "own=127.0.0.1:0".to_owned(),
+        "own=0.0.0.0:0".into(),
+        "own=::1:0".into(),
+        "own=:::0".into(),
+        // A server the task itself started later, a container's port for example.
+        format!("connect=127.0.0.1:{opened}"),
+        format!("connect=127.0.0.1:{closed}"),
+        format!("connect=0.0.0.0:{closed}"),
+        format!("connect={lan}:{closed}"),
+        format!("connect=::ffff:127.0.0.1:{closed}"),
+        format!("bind=127.0.0.1:{closed}"),
+        format!("bind=0.0.0.0:{closed}"),
+        format!("bind=:::{closed}"),
+        "connect=1.1.1.1:443".into(),
+        "connect=192.0.2.1:80".into(),
+    ];
+    assert_eq!(
+        task.sockets(&python, &kernel, &attempts),
+        [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok", // its own, and what came after the list
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "EPERM", // reached
+            "EADDRINUSE",
+            "EADDRINUSE",
+            "EADDRINUSE", // taken over
+            "EPERM",
+            "EPERM", // off the machine
+        ]
+    );
+    // Without a list, nothing local opens but the proxy.
+    let unknown = SandboxProfile {
+        local: Some(LocalNetwork {
+            proxy: Some(opened),
+            closed_ports: None,
+        }),
+        ..kernel.clone()
+    };
+    assert_eq!(
+        task.sockets(
+            &python,
+            &unknown,
+            &[
+                format!("connect=127.0.0.1:{opened}"),
+                format!("connect=127.0.0.1:{closed}"),
+                "bind=127.0.0.1:0".into(),
+            ]
+        ),
+        ["ok", "EPERM", "EPERM"]
+    );
+    // Many ports at once, listened on or not: one form of denial held for a port and let
+    // about one in eight through (`local_rules`). The free ones around them stay open.
+    // Never the two ports the system gave above, nor beside them: a sample or its free
+    // neighbour must not be the proxy's or the closed one.
+    let many: Vec<u16> = (0..150)
+        .map(|i| 20_011 + i * 271)
+        .filter(|port| {
+            [closed, opened]
+                .iter()
+                .all(|given| given.abs_diff(*port) > 1)
+        })
+        .collect();
+    let crowded = SandboxProfile {
+        local: Some(LocalNetwork {
+            proxy: Some(opened),
+            closed_ports: Some(many.iter().copied().chain([closed, opened]).collect()),
+        }),
+        ..kernel.clone()
+    };
+    let reach = |port: &u16| {
+        [
+            format!("connect=127.0.0.1:{port}"),
+            format!("connect=::1:{port}"),
+            format!("bind=0.0.0.0:{port}"),
+            format!("bind=::1:{port}"),
+        ]
+    };
+    let attempts: Vec<String> = many.iter().chain([&closed]).flat_map(reach).collect();
+    let refused = ["EPERM", "EPERM", "EADDRINUSE", "EADDRINUSE"];
+    for (attempt, got) in attempts
+        .iter()
+        .zip(task.sockets(&python, &crowded, &attempts))
+        .zip(refused.iter().cycle())
+        .map(|((attempt, got), want)| (attempt, (got == *want).then_some(got).ok_or(want)))
+    {
+        assert!(got.is_ok(), "{attempt}: not refused with {got:?}");
+    }
+    let free: Vec<String> = many
+        .iter()
+        .map(|port| format!("connect=127.0.0.1:{}", port + 1))
+        .chain([format!("connect=127.0.0.1:{opened}"), "own=:::0".into()])
+        .collect();
+    let answers = task.sockets(&python, &crowded, &free);
+    assert!(
+        answers.iter().all(|a| a == "ok" || a == "ECONNREFUSED"),
+        "a port nobody holds is not closed: {answers:?}"
+    );
+    // The proxy's port stays open though it was in the list, and only it.
+    let listed = SandboxProfile {
+        local: Some(LocalNetwork {
+            proxy: Some(opened),
+            closed_ports: Some(vec![closed, opened]),
+        }),
+        ..kernel.clone()
+    };
+    assert_eq!(
+        task.sockets(
+            &python,
+            &listed,
+            &[
+                format!("connect=127.0.0.1:{opened}"),
+                format!("connect=127.0.0.1:{closed}"),
+            ]
+        ),
+        ["ok", "EPERM"]
+    );
+    // And a kernel without `local` (Plan, a sub-agent) has none of it.
+    let plan = SandboxProfile {
+        local: None,
+        ..kernel
+    };
+    assert_eq!(
+        task.sockets(
+            &python,
+            &plan,
+            &[
+                "bind=127.0.0.1:0".into(),
+                format!("connect=127.0.0.1:{opened}"),
+                "unix-bind=p.sock".into(),
+            ]
+        ),
+        ["EPERM", "EPERM", "EPERM"]
+    );
+}
+
+/// The writable folders of a child stay in place: replaced by a link, one would open what
+/// it leads to at the next launch, which resolves it. What is inside them moves freely.
+#[test]
+fn a_child_cannot_put_a_link_in_place_of_a_folder_it_writes() {
+    let Some(python) = ready() else {
+        return;
+    };
+    let task = Task::new();
+    let outside = tempfile::tempdir().unwrap();
+    let kernel = task.kernel(&python, &[]);
+    let code = format!(
+        "import os\n\
+         def attempt(f):\n\
+         \x20   try: f(); return 'done'\n\
+         \x20   except OSError as e: return e.errno\n\
+         root = {root:?}\n\
+         print(attempt(lambda: os.rename(root, 'moved')), attempt(lambda: os.rmdir(root)),\n\
+         \x20     attempt(lambda: os.symlink({outside:?}, root)), attempt(lambda: os.rename('link', root)))\n\
+         os.mkdir(root + '/a'); os.rename(root + '/a', root + '/b'); os.rmdir(root + '/b')",
+        root = task.scratch,
+        outside = outside.path(),
+    );
+    std::os::unix::fs::symlink(outside.path(), task.worktree.join("link")).unwrap();
+    assert_eq!(task.python(&python, &code, &kernel), "1 1 17 1");
+    assert!(!task.scratch.is_symlink());
+}
+
+/// Unix sockets of a kernel: beneath its writable folders, never another program's
+/// (Docker's, an SSH agent's), whatever link leads there, nor over a protected path.
+#[test]
+fn a_kernel_opens_unix_sockets_beneath_its_own_folders_only() {
+    let Some(python) = ready() else {
+        return;
+    };
+    let task = Task::new();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = std::fs::canonicalize(outside.path()).unwrap().join("o");
+    std::fs::create_dir(&outside).unwrap();
+    let agent = outside.join("agent.sock");
+    let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+    std::os::unix::fs::symlink(&agent, task.worktree.join("link.sock")).unwrap();
+    std::os::unix::fs::symlink(&outside, task.worktree.join("folder")).unwrap();
+    // A repository whose settings are absent, and a folder without its `.git` yet.
+    std::fs::create_dir(task.worktree.join(".git")).unwrap();
+    std::fs::create_dir(task.worktree.join("sub")).unwrap();
+    let kernel = SandboxProfile {
+        write_denied: vec![task.worktree.join(".env"), task.worktree.join(".github")],
+        git_protected: vec![task.worktree.clone(), task.worktree.join("sub")],
+        local: Some(LocalNetwork {
+            proxy: None,
+            closed_ports: Some(Vec::new()),
+        }),
+        // Readable beside the interpreter's own folders, wherever it is installed, so that
+        // only the socket rule is left to refuse it.
+        ..task.kernel(&python, std::slice::from_ref(&outside))
+    };
+    let attempts = [
+        "unix-own=own.sock".to_owned(),
+        format!("unix-own={}", task.scratch.join("t.sock").display()),
+        format!("unix-connect={}", agent.display()),
+        "unix-connect=link.sock".into(),
+        "unix-connect=folder/agent.sock".into(),
+        "unix-bind=folder/new.sock".into(),
+        "unix-connect=/var/run/mDNSResponder".into(),
+        "unix-bind=.env".into(),
+        // The second of each list counts as the first: refused, and let through to a socket
+        // whose listener is gone.
+        "unix-bind=.github".into(),
+        format!("unix-connect={}", task.scratch.join("t.sock").display()),
+        // No socket at the names Git reads, absent ones included; elsewhere in `.git`, yes.
+        "unix-bind=.git/config.worktree".into(),
+        "unix-bind=.git/hooks".into(),
+        "unix-bind=sub/.git".into(),
+        "unix-own=.git/own.sock".into(),
+    ];
+    assert_eq!(
+        task.sockets(&python, &kernel, &attempts),
+        [
+            "ok",
+            "ok",
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "ECONNREFUSED",
+            "EPERM",
+            "EPERM",
+            "EPERM",
+            "ok",
+        ]
+    );
+    let hard = "import os, sys; os.link(sys.argv[1], 'hard.sock')";
+    let linked = task.run(
+        &python,
+        &["-I", "-c", hard, agent.to_str().unwrap()],
+        &kernel,
+    );
+    assert!(!linked.status.success(), "a hard link is another way in");
+}
+
+/// `fs.watch` and `node --watch` work in a kernel in Auto, and learn nothing of a
+/// folder the sandbox hides.
+#[test]
+fn a_kernel_watches_its_own_files_and_nothing_hidden() {
+    let Some(python) = ready() else {
+        return;
+    };
+    let Some((node, prefix)) = installed("node") else {
+        orcharness_kernel_sandbox::testing::skip("node missing");
+        return;
+    };
+    let task = Task::new();
+    let hidden = tempfile::tempdir().unwrap();
+    let hidden = std::fs::canonicalize(hidden.path()).unwrap();
+    let kernel = SandboxProfile {
+        local: Some(LocalNetwork::default()),
+        ..task.kernel(&python, &[prefix])
+    };
+    let script = "const fs = require('fs'); const seen = new Set();\
+        const watch = (dir) => { try { fs.watch(dir, { recursive: true }, (_, f) => seen.add(String(f))) } catch (e) { seen.add(e.code) } };\
+        watch('.'); watch(process.argv[1]); watch('/');\
+        setTimeout(() => fs.writeFileSync('mine.txt', 'x'), 300);\
+        setTimeout(() => { console.log([...seen].filter(f => /mine|secret/.test(f)).map(f => f.split('/').pop()).sort().join(' ')); process.exit() }, 1500)";
+    let writer = {
+        let hidden = hidden.clone();
+        std::thread::spawn(move || {
+            for i in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::write(hidden.join(format!("secret-{i}")), "x").unwrap();
+            }
+        })
+    };
+    let output = task.run(&node, &["-e", script, hidden.to_str().unwrap()], &kernel);
+    writer.join().unwrap();
+    let seen = succeeded("fs.watch", &output);
+    assert!(
+        seen.contains("mine.txt") && !seen.contains("secret"),
+        "{seen}"
+    );
 }

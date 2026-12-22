@@ -84,6 +84,7 @@ fn profile(tree: &Tree) -> SandboxProfile {
         denied: default_denied_roots(),
         services: Services::None,
         loopback_ports: Vec::new(),
+        local: None,
     }
 }
 

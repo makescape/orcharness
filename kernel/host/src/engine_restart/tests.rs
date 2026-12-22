@@ -46,6 +46,8 @@ fn turn(consigne: &str) -> Turn {
         runtime: None,
         review: None,
         request_review: false,
+        unattended: false,
+        attended: false,
         output_schema: None,
         limits: Default::default(),
         consigne: consigne.into(),

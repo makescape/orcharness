@@ -3,12 +3,13 @@
 use crate::limits::After;
 use crate::{
     Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
-    KillDiagnostic, LimitsReport, Outcome, CELL_OUTPUT_LIMIT,
+    KillDiagnostic, LimitsReport, Outcome, AUDIT_PREFIX, CELL_OUTPUT_LIMIT,
 };
 use orcharness_kernel_frames::{
     self as protocol, ExecStatus, FrameError, FromKernel, Stream, ToKernel,
 };
 use orcharness_kernel_sandbox as sandbox;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -83,6 +84,11 @@ impl Kernel {
             .or_else(|| self.watch.as_ref()?.stopped().map(|(_, breach)| breach))
     }
 
+    /// What it was given of the network, for `kernel.started`.
+    pub(crate) fn network(&self) -> Option<crate::NetworkReport> {
+        self.network.as_ref().map(crate::network::Access::report)
+    }
+
     /// Shares the current kernel's interrupt controls with another thread.
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle {
@@ -114,10 +120,17 @@ impl Kernel {
                 killed: None,
             });
         }
+        // Ready before the cell's first line: a fast first request finds its way out open.
+        if let Some(network) = &self.network {
+            network.cell(true);
+        }
         if let Err(error) = self.send(&ToKernel::Exec {
             id,
             code: code.to_owned(),
         }) {
+            if let Some(network) = &self.network {
+                network.cell(false);
+            }
             // Stopped for a cap since `ensure_started`: the cell did not run.
             if let Some((_, breach)) = self.watch.as_ref().and_then(|w| w.stopped()) {
                 return Ok(self.over(breach, After::StoppedBefore, started));
@@ -132,6 +145,14 @@ impl Kernel {
             watch.cell_started(id);
         }
         let result = self.wait_result(id, started, config, handler);
+        if let Some(network) = &mut self.network {
+            network.cell(false);
+            // With the output of the cell or command concerned: a program that a proxy
+            // refuses says `403` at best, never why.
+            for notice in network.notices() {
+                handler.on_output(Stream::Stderr, &format!("[orcharness] {notice}\n"));
+            }
+        }
         if let Some(watch) = &self.watch {
             watch.cell_finished();
         }
@@ -167,6 +188,15 @@ impl Kernel {
         handler: &mut dyn ExecHandler,
     ) -> Result<ExecOutcome, KernelError> {
         let mut deadline = started + config.exec_timeout;
+        // A connection that waits for a person's answer pauses the wall clock as a host
+        // call does, though the kernel runs on meanwhile.
+        let waited = |kernel: &Self| {
+            kernel
+                .network
+                .as_ref()
+                .map_or(Duration::ZERO, crate::network::Access::waited)
+        };
+        let mut credited = waited(self);
         let mut interrupted = false;
         let mut user_interrupt = false;
         // The CPU cap the cell went over, once interrupted for it.
@@ -185,6 +215,11 @@ impl Kernel {
                     killed: None,
                 });
             }
+            if !interrupted {
+                let now = waited(self);
+                deadline += now.saturating_sub(credited);
+                credited = now;
+            }
             let wait = deadline.saturating_duration_since(Instant::now());
             let wake = handler.wake_in().filter(|wake| *wake < wait);
             let event = if wait.is_zero() {
@@ -199,6 +234,21 @@ impl Kernel {
                     text,
                 })) if exec_id == id => {
                     forward_output(&mut output_remaining, handler, stream, &text);
+                }
+                // What the audit hook saw: judged at once, the kernel waits for this answer.
+                Ok(Event::Frame(FromKernel::HostCall {
+                    id: call,
+                    exec_id,
+                    method,
+                    params,
+                })) if exec_id == id && method.starts_with(AUDIT_PREFIX) => {
+                    handler.on_audit(&method, &params);
+                    self.send(&ToKernel::HostReply {
+                        id: call,
+                        ok: true,
+                        result: Some(Value::Null),
+                        error: None,
+                    })?;
                 }
                 Ok(Event::Frame(FromKernel::HostCall {
                     id: call,
@@ -348,6 +398,10 @@ impl Kernel {
                 }
                 // Before the cell's deadline: the handler asked to be woken.
                 Err(RecvTimeoutError::Timeout) if wake.is_some() => handler.on_wake(),
+                // A card came up while nothing else did: the time it took is still to credit.
+                Err(RecvTimeoutError::Timeout) if !interrupted && waited(self) > credited => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 Err(RecvTimeoutError::Timeout) if !interrupted => {
                     interrupted = true;
                     self.send(&ToKernel::Interrupt { id })?;

@@ -1716,6 +1716,13 @@ impl HarnessHost {
         ready.approver.answer(card_id, answer)
     }
 
+    /// A card refused by a client with nobody there (`orcli -p`): nobody's refusal.
+    pub fn answer_unattended(&self, card_id: &str, note: Option<&str>) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        ready.approver.answer_unattended(card_id, note)
+    }
+
     /// Submits the answer to a pending question in the task.
     pub fn answer_question(
         &self,
@@ -1969,6 +1976,8 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: "suite".into(),
@@ -2052,6 +2061,8 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: "suite".into(),
@@ -2213,6 +2224,8 @@ mod tests {
                     runtime: None,
                     review: None,
                     request_review: false,
+                    unattended: false,
+                    attended: false,
                     output_schema: None,
                     limits: Default::default(),
                     consigne: "suite".into(),
@@ -2276,6 +2289,8 @@ mod tests {
                             runtime: None,
                             review: None,
                             request_review: false,
+                            unattended: false,
+                            attended: false,
                             output_schema: None,
                             limits: Default::default(),
                             consigne: "suite".into(),

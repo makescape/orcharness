@@ -207,6 +207,11 @@ pub fn command<A: AsRef<OsStr>>(
 ) -> Result<Command, SandboxError> {
     if !unwrapped() {
         crate::check_profile(profile)?;
+        if profile.local.is_some() && backend() != Some("seatbelt") {
+            return Err(SandboxError::Unsupported(
+                "a kernel's own servers and proxy (local) under Seatbelt only",
+            ));
+        }
     }
     match backend() {
         Some("seatbelt") => {}
@@ -298,6 +303,7 @@ mod tests {
             denied: vec![],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         assert!(container_read_only().is_err());
         let refused = container_read_only_command(Path::new("/bin/true"), &[] as &[&str], &profile)
@@ -426,6 +432,7 @@ mod tests {
             denied: vec![],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         assert!(matches!(
             command(Path::new("/bin/true"), &[] as &[&str], &profile),

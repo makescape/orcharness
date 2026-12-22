@@ -40,17 +40,27 @@ impl Queue {
         identity: &RequestIdentity,
         response: &Value,
     ) -> Result<Vec<(Turn, String)>, String> {
+        let attended = first.attended;
         self.accept_keyed(task, &first, identity, Some(response))?;
-        self.recover(task)
+        // Nobody answers what was pending unless the client resuming it says so.
+        let mut recovered = self.recover(task)?;
+        for (turn, _) in &mut recovered {
+            turn.attended &= attended;
+        }
+        Ok(recovered)
     }
 
     /// An unkeyed resume request is not journaled before the turns recovered ahead of it,
     /// so its mode bounds them here: none runs with more rights than the resume chose.
     pub fn reopen(&self, task: &str, first: Turn) -> Result<Vec<(Turn, Option<String>)>, String> {
+        let attended = first.attended;
         let mut pending: Vec<_> = self
             .recover_under(task, first.permission_mode)?
             .into_iter()
-            .map(|(turn, id)| (turn, Some(id)))
+            .map(|(mut turn, id)| {
+                turn.attended &= attended;
+                (turn, Some(id))
+            })
             .collect();
         self.harness
             .expire_turn_redo(task)
@@ -126,6 +136,14 @@ impl Queue {
         }
         if turn.limits != Default::default() {
             request["turnLimits"] = json!(turn.limits);
+        }
+        // Who answers its cards, as its client said: written only when said, so that an
+        // admission without it, older ones included, comes back unattended.
+        if turn.attended {
+            request["attended"] = json!(true);
+        }
+        if turn.unattended {
+            request["unattended"] = json!(true);
         }
         if let Some(response) = response {
             request["idempotentResponse"] = response.clone();
@@ -288,6 +306,8 @@ impl Queue {
         }
         turn.review = decode(&p["review"])?;
         turn.request_review = decode(&p["requestReview"])?;
+        turn.attended = p["attended"] == true;
+        turn.unattended = p["unattended"] == true;
         turn.permission_mode = if p["permissionMode"] == "ask" {
             PermissionMode::recorded("ask")
         } else {

@@ -53,13 +53,17 @@ impl Harness {
         if !taint.add(&source) {
             return Ok(());
         }
-        self.record(
-            task_id,
-            Some(turn),
-            "task.tainted",
-            json!({ "source": source, "toolId": tool_id }),
-        )
-        .map(drop)
+        let recorded = self
+            .record(
+                task_id,
+                Some(turn),
+                "task.tainted",
+                json!({ "source": source, "toolId": tool_id }),
+            )
+            .map(drop);
+        // What was let out before this secret stays shut from now on.
+        self.tunnels_tainted(task_id);
+        recorded
     }
 
     /// The same for a task that has not run a turn yet: a worker started by a

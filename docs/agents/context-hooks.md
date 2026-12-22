@@ -55,7 +55,7 @@ the engine:
 
 `before_tool` configures `PreToolUse` and `after_tool` configures `PostToolUse`. Either spelling is
 accepted for each event. The hook input uses the Claude Code event name. Hooks apply to a model's
-`run_code` and to one-time host commands (`Bash`). Writes, web, MCP and interactive user shell calls
+`run_code` and to host commands (`Bash`). Writes, web, MCP and interactive user shell calls
 keep their existing paths.
 
 ### Before a tool call
@@ -66,8 +66,8 @@ Guards run before the usual permission checks. Their input contains:
   `tool_use_id`;
 - a host command (`orcharness.host_command`, `host.rs`): `tool_name: "Bash"`, `tool_input: { "command": …,
   "description": … }`, its argv joined as one shell line (a word other than letters, digits and `_-./=:@%+,` is
-  single-quoted), so that a Bash guard reads it as it reads Claude Code's. A host command that holds a secret is
-  refused before, and never reaches a guard.
+  single-quoted), so that a Bash guard reads it as it reads Claude Code's, `cwd` the folder it runs in. A host command that holds a secret is
+  refused before, and never reaches a guard; a Docker one reaches it masked.
 
 Both phases accept an empty `matcher` or `*` for every supported tool, or exact names separated by `|`
 or `,`. A regular expression produces a diagnostic. In addition to `tool_name`, the hook receives

@@ -112,12 +112,34 @@ pub struct SandboxProfile {
     /// child reaches at the same port of its own 127.0.0.1 (a model server of the
     /// user). Empty anywhere else; Seatbelt opens every local port anyway.
     pub loopback_ports: Vec<u16>,
+    /// What a task's kernel reaches of the network on top of [`Services::None`]: its own
+    /// servers and the host's proxy ([`LocalNetwork`]). Seatbelt only: every other
+    /// confining backend refuses a profile with any.
+    pub local: Option<LocalNetwork>,
+}
+
+/// The network of a task's kernel under Seatbelt: servers of its own on this machine,
+/// Unix sockets beneath its writable roots, file events, and one way off the machine,
+/// the host's proxy. No name is resolved and no other address is reached.
+///
+/// A server it opens on every interface (`0.0.0.0`) answers on the machine's LAN
+/// address too, as it would from a shell: Seatbelt does not tell them apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNetwork {
+    /// Port of the host's proxy on 127.0.0.1, reached whatever `closed_ports` says.
+    pub proxy: Option<u16>,
+    /// `Some`: the child listens on TCP ports and reaches them, but for these, which
+    /// other programs of the machine were listening on: neither reached, on any address
+    /// of the machine, nor bound (`EADDRINUSE`, which is what they are). `None`: which
+    /// they are is unknown, so no port opens but the proxy's.
+    pub closed_ports: Option<Vec<u16>>,
 }
 
 /// System services the child may reach besides files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Services {
-    /// None: no network at all, no system daemon. The kernel.
+    /// None: no network at all, no system daemon. The kernel, but for what
+    /// [`SandboxProfile::local`] adds.
     None,
     /// What an engine CLI needs to reach its provider with the user's login:
     /// outbound HTTPS to any host, DNS, network configuration, the keychain
@@ -200,6 +222,7 @@ impl EngineSandbox {
                 .collect(),
             services: Services::Engine,
             loopback_ports: Vec::new(),
+            local: None,
         }
     }
 }

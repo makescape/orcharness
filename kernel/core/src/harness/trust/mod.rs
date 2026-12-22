@@ -429,6 +429,7 @@ fn trust_card(
         .collect();
     Card {
         secret_request: None,
+        project: None,
         id,
         task_id: task.id.clone(),
         turn: task.turn + 1,

@@ -254,6 +254,31 @@ output.
   `multiprocessing.cpu_count()`, `/bin/sh`, `git --version` and `git status`, `uname -a`, `sw_vers`, `node -e` and
   `cargo --version` when installed, numpy and pandas when `ORCHARNESS_KERNEL_PYTHON` names orcharness's environment).
 
+- **Local servers** (21/12/2026; `LocalNetwork`, given to the kernel of an Auto task and its background commands, never
+  to Plan, a sub-agent or a reviewer): a cell listens on a TCP port and reaches it, as do the next cells and commands. The ports other
+  programs were listening on stay closed, by every address of the machine: neither reached (`EPERM`) nor bound
+  (`EADDRINUSE`, by `with errno`). `netstat` lists them once per opened task, when its first kernel starts, so with the
+  engine's own ports; `kernel.started` keeps them (`network.closedPorts`). Read once, because a server or a container
+  the task starts itself must stay reachable: so is a program of the user that starts to listen later. After a task is
+  reopened the list is read again, and what the task left running is then another program's.
+  The rules open `tcp4` and `tcp6` and close by `ip`: other pairs of forms let some closed ports through, and Apple
+  documents none of it. The first launch therefore tries each closed port under its own profile
+  (`orcharness-kernel-python/src/network.rs`), and opens no local port when one answers, when the list cannot be read
+  or when the check fails; the model is told why. A server on every interface answers on the LAN address too, as from a
+  shell: Seatbelt does not tell them apart. An IPv4-mapped address (`::ffff:127.0.0.1`) is refused. UDP stays closed.
+  Test: `a_kernel_reaches_its_own_servers_and_no_port_another_program_holds` (150 closed ports).
+- **Unix sockets and file events**, with them: a socket beneath a folder the kernel writes (`tsx`, a database), never
+  another program's, whatever link leads to it (Docker's, an SSH agent's); `com.apple.FSEvents` for `fs.watch` and
+  `node --watch`, which reports nothing of a hidden folder. Tests:
+  `a_kernel_opens_unix_sockets_beneath_its_own_folders_only`, `a_kernel_watches_its_own_files_and_nothing_hidden`.
+- **Writable folders stay in place** (21/12/2026, every profile, engines included): `file-write-unlink` is denied on
+  each. Before, a cell could put a link in place of its own HOME, end its kernel, and have the next one opened on what
+  the link led to, a hidden folder included, since a launch resolves the folders it grants. Tests:
+  `a_child_cannot_put_a_link_in_place_of_a_folder_it_writes`, `a_cell_cannot_turn_its_own_folders_into_a_way_out`.
+- **Tools and git** (21/12/2026): the kernel's PATH has, before the system's folders, those of the user's login PATH it
+  can read (`/opt/homebrew/bin`, `/usr/local/bin`), in every confined mode; a tool under the hidden home (nvm, `~/.cargo`)
+  is not found. The kernel writes the user's `user.name` and `user.email` to its own `~/.gitconfig` when it has none,
+  and nothing else of their settings. Linux and Windows keep the system PATH and no identity.
 - **`multiprocessing`**: the primitives built on POSIX named semaphores (`multiprocessing.Lock`, `Pool`,
   `ProcessPoolExecutor`, joblib) do not work in a confined cell: `Lock()` raises `PermissionError`. They stay closed
   on purpose (decision of 29/11/2026, after review): a named semaphore outlives the kernel that made it and counts
@@ -357,10 +382,12 @@ kernel's folder could not be read safely. On Linux and macOS it is on, with no f
   nothing came back. The reopened recap says the kernel is new except for what that line names. The transcript shows a
   notice from `kernel.started.state`. Names longer than 64 characters are abbreviated in notices.
 - **Secrets**: a task tainted by a secret (`taint.md`) writes no snapshot and removes the one it had (`kernel.snapshot`
-  with `withheld: secrets`; also at a reopening). A secret read without naming its file (`load_dotenv()`) taints
-  nothing: the harness looks for the task's known secret values, in every form the masking knows
+  with `withheld: secrets`; also at a reopening). A secret read where the kernel's audit hook does not see it (a
+  child process whose arguments do not name the file, [taint](taint.md#task-taint)) taints nothing: the harness looks for the task's known secret values, in every form the masking knows
   (`secret_values::find_bytes`), in the snapshot's bytes, and keeps none that holds one, removing the old one too
   (`error: secrets`). A value kept on disk could come back after its file changed, past the masking of known values.
+  What the kernel reads while it saves or restores (a module that loads `.env` on import) is told at the start of the
+  next cell: the harness answers no host call then.
 - **Dropped on purpose**: a change of mode across the sandbox, a restored checkpoint, a rebase and a kernel that died
   (crash, cap) remove the snapshot, as does a successful save of an emptied namespace. Deleting
   the task and a factory reset remove `kernel-state/`.

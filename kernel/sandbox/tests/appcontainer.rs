@@ -22,6 +22,7 @@ fn profile(writable: &[&Path], readable: &[&Path], services: Services) -> Sandbo
         denied: Vec::new(),
         services,
         loopback_ports: Vec::new(),
+        local: None,
     }
 }
 

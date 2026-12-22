@@ -1096,7 +1096,12 @@ scope: "once" | "turn" | "task" | "project",
 /**
  * With `deny` only: what the user tells the model, 1 to 2,000 characters.
  */
-note?: string | null, };
+note?: string | null,
+/**
+ * With `deny` only: nobody is there to answer (`orcli -p`). The refusal is then nobody's,
+ * never « the user refused ». An older harness ignores it.
+ */
+unattended?: boolean, };
 
 /**
  * `harness_project_rules`: the rules kept for one project.

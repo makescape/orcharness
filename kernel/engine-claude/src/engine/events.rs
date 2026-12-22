@@ -179,6 +179,16 @@ impl ClaudeEngine {
                     );
                     return Ok(());
                 }
+                // This session runs another mode than the one applied: until it is sent again,
+                // no call counts as judged by its classifier (`judges_cells`). A frame of
+                // another session, ignored above, changes nothing.
+                let applied = self.applied_permission_mode.map(|mode| mode.wire());
+                if message["permissionMode"]
+                    .as_str()
+                    .is_some_and(|mode| Some(mode) != applied)
+                {
+                    self.applied_permission_mode = None;
+                }
                 if self.session_id.is_none() {
                     self.session_id = reported.map(str::to_owned);
                 }
@@ -240,6 +250,9 @@ impl ClaudeEngine {
                 if message["permissionMode"].is_string()
                     && message["permissionMode"] != self.permission_mode.wire()
                 {
+                    // Not the mode asked for: sent again with the next prompt, and until then
+                    // no call counts as judged by its classifier (`judges_cells`).
+                    self.applied_permission_mode = None;
                     // The requested mode still governs host prompts when Claude falls back.
                     self.steps.push_back(EngineStep::Event {
                         kind: "claude.permission_mode".into(),

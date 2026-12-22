@@ -2268,11 +2268,16 @@ impl App {
     }
 
     fn call(&self, call: Call, method: &'static str, mut params: Value) {
-        // A person answers this window's cards: Bash lets Claude Code's classifier stand in for
-        // Docker's card only then.
-        let turn = matches!(method, "harness_start" | "harness_send" | "harness_resume");
-        if self.bash_harness && turn && params.is_object() {
-            params["attended"] = json!(true);
+        // Someone answers the cards of a message sent from here: Bash and the Kernel may then
+        // let a Docker command the engine's classifier judged run without its card (D3').
+        // `orcli -p` never says so; a harness that does not know the field ignores it.
+        if matches!(
+            method,
+            "harness_start" | "harness_send" | "harness_resume" | "harness_prepare"
+        ) {
+            if let Some(fields) = params.as_object_mut() {
+                fields.insert("attended".into(), Value::Bool(true));
+            }
         }
         #[cfg(test)]
         self.sent.borrow_mut().push((method, params.clone()));
@@ -2281,15 +2286,7 @@ impl App {
         };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            // Both official sign-in helpers allow ten minutes, with account checks
-            // before and after. Keep the same request alive until its final status.
-            let mut result = if matches!(call, Call::Login(_)) {
-                daemon.call_within(method, params, Duration::from_secs(12 * 60))
-            } else if matches!(call, Call::SideQuestion(..)) {
-                daemon.call_within(method, params, Duration::from_secs(90))
-            } else {
-                daemon.call(method, params)
-            };
+            let mut result = daemon.call_within(method, params, call_limit(&call));
             if let (Call::OpenRouterCatalog(_), Ok(Value::Object(preview))) = (&call, &mut result) {
                 if preview
                     .get("models")
@@ -14388,10 +14385,34 @@ fn edit_line(
     }
 }
 
+/// How long orcli waits for the answer to `call`.
+fn call_limit(call: &Call) -> Duration {
+    match call {
+        // Both official sign-in helpers allow ten minutes, with account checks before and
+        // after. Keep the same request alive until its final status.
+        Call::Login(_) => Duration::from_secs(12 * 60),
+        Call::SideQuestion(..) => Duration::from_secs(90),
+        // Its own card and a card of one of its connections may each wait out their
+        // 15 minutes (`CARD_TIMEOUT` in `orcharness-kernel-host`) before it runs.
+        Call::UserShell(_) => Duration::from_secs(35 * 60),
+        _ => crate::client::CALL_LIMIT,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    /// Thirteenth review: a shell command is not given up while its cards may still be
+    /// answered; other calls keep their limits.
+    #[test]
+    fn a_shell_command_waits_as_long_as_its_cards_may() {
+        let card = Duration::from_secs(15 * 60);
+        assert!(call_limit(&Call::UserShell("t".into())) > 2 * card);
+        assert_eq!(call_limit(&Call::Send), crate::client::CALL_LIMIT);
+        assert_eq!(call_limit(&Call::Login(0)), Duration::from_secs(12 * 60));
+    }
 
     /// The own account of the engine at `at` answers the read in progress.
     fn account(app: &mut App, at: usize, answer: Result<Value, String>) {
@@ -14651,7 +14672,8 @@ mod tests {
             start["extraDirectories"],
             json!(["../shared files", "/another"])
         );
-        assert!(start.get("attended").is_none(), "{start}");
+        // A person answers here, for the Kernel as for Bash (D3').
+        assert_eq!(start["attended"], true, "{start}");
         assert_ne!(start["taskId"], prepared);
         app.update(Msg::Reply(
             Call::Worktree(task.clone()),

@@ -180,6 +180,9 @@ pub struct HarnessConfig {
     pub flags: Flags,
     /// Toolchain directories the kernel may read and run (see [`toolchain`]).
     pub toolchains: Vec<PathBuf>,
+    /// The PATH where a host command the user approves finds `docker` and its helpers.
+    /// `None`: the login shell's.
+    pub host_path: Option<std::ffi::OsString>,
     /// MCP servers of every task, reached by the harness for the kernel's `tools`.
     pub mcp_servers: Vec<orcharness_kernel_mcp::ServerSpec>,
     /// Roots of `https://` MCP servers: the system's, unless a test trusts its own.
@@ -243,6 +246,15 @@ pub struct HarnessConfig {
     pub secret_store: Option<std::sync::Arc<dyn super::SecretStore>>,
     /// Optional host-provided URL fetch implementation for the kernel web helper.
     pub web_fetch: Option<super::web::Fetch>,
+    /// A benchmark run (`orcharness-kernel bench`, `usecase`, a run in the bench's container):
+    /// the kernel's network, PATH, protected paths and taint as on 21/12/2026 before the parity
+    /// work (a161c85), so that scores and journals stay comparable. No local network nor proxy,
+    /// the system's PATH, every protected path behind its card, and any secret file named or
+    /// any secret of a known format seen taints, the task's own files and placeholders included.
+    pub baseline: bool,
+    /// Optional host-provided HTTPS proxy, the one way off the machine of a confined kernel
+    /// that has one (macOS, Auto), decided connection by connection by the harness.
+    pub proxy: Option<super::StartProxy>,
     /// Optional web search implementation used when no native engine search is available.
     pub web_search_fallback: Option<super::web::SearchFallback>,
     /// Removes secret-bearing native sessions from an engine's shared store.
@@ -363,6 +375,7 @@ impl HarnessConfig {
             max_tool_calls: 64,
             flags: Flags::default(),
             toolchains: Vec::new(),
+            host_path: None,
             mcp_servers: Vec::new(),
             mcp_tls: orcharness_kernel_mcp::Tls::default(),
             mcp_credentials: None,
@@ -385,6 +398,8 @@ impl HarnessConfig {
             run_options: serde_json::Map::new(),
             secret_store: None,
             web_fetch: None,
+            baseline: false,
+            proxy: None,
             web_search_fallback: None,
             native_session_cleanup: None,
             standby_engines: &[],

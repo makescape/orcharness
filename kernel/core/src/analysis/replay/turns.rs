@@ -89,6 +89,8 @@ impl TaskCheck<'_> {
                     format!("turn {number} interrupted by the app stopping, then resumed"),
                 );
                 self.turn = Turn::default();
+                // The app stopped: no command is left to answer for.
+                self.connection_cards.clear();
             }
             "turn.started" => {
                 self.close_turn(event, true);
@@ -130,7 +132,12 @@ impl TaskCheck<'_> {
             "permission.card" => {
                 self.summary.cards += 1;
                 let id = text(payload, "id").to_owned();
-                self.turn.open_cards.insert(id, event.seq);
+                // Answered whenever it is, in a later turn too: reconciled by the end.
+                if text(payload, "name") == "net.connect" {
+                    self.connection_cards.insert(id, event.clone());
+                } else {
+                    self.turn.open_cards.insert(id, event.seq);
+                }
             }
             "permission.decided" => {
                 let allow = payload
@@ -139,6 +146,7 @@ impl TaskCheck<'_> {
                     == Some("allow");
                 if let Some(card) = payload.get("cardId").and_then(Value::as_str) {
                     self.turn.open_cards.remove(card);
+                    self.connection_cards.remove(card);
                     let scope = text(payload, "scope");
                     if allow && matches!(scope, "turn" | "task") {
                         self.granted
@@ -152,8 +160,13 @@ impl TaskCheck<'_> {
                     self.check_exit(event);
                 }
                 // Host calls are decided during the cell; only a tool waiting
-                // for its decision takes this one.
-                if let Some(tool) = self.turn.pending_tool.take() {
+                // for its decision takes this one. A connection of a background command
+                // is decided whenever it comes, and is never the tool's.
+                let waiting = match payload.get("connection") {
+                    Some(_) => None,
+                    None => self.turn.pending_tool.take(),
+                };
+                if let Some(tool) = waiting {
                     if !self.turn.open_cells.contains(&tool) {
                         if !allow {
                             self.summary.tools_denied += 1;
@@ -246,6 +259,12 @@ impl TaskCheck<'_> {
             return;
         }
         let by = text(&event.payload, "by");
+        // Docker's card covers its turn on purpose, contamination included, until the task
+        // meets another secret file: `check_grant` judges what that grant covers. What the
+        // engine's classifier let through (`engine`) is Docker as T3 Code runs it.
+        if key == "host:command.docker" && matches!(by, "grant" | "engine") {
+            return;
+        }
         if self.mode == "full" {
             let message =
                 format!("{key} without a card after taint by {source}, in Full access ({by})");

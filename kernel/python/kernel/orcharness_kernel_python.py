@@ -169,7 +169,9 @@ class HostError(Exception):
 
 
 _state_lock = threading.Lock()
-_state = {"exec_id": None, "interrupt": None, "output_bytes": 0, "truncated": False}
+# `operation`: a snapshot or a restore runs, whose host calls the harness refuses.
+_state = {"exec_id": None, "interrupt": None, "output_bytes": 0, "truncated": False,
+          "operation": False}
 
 
 def _read_exact(n):
@@ -414,6 +416,8 @@ class Host:
         self._job_statuses = {}
 
     def call(self, method, **params):
+        if method.startswith("audit."):
+            raise HostError(f"{method} is the harness's own")
         if method == "rlm.job_wait" and threading.current_thread() is not threading.main_thread():
             raise HostError("wait for background commands on the main thread of the cell")
         if method in ("rlm.job_status", "rlm.job_wait") and type(params.get("id")) is str:
@@ -690,9 +694,33 @@ class WebSearchResults(list):
     __str__ = __repr__
 
 
-def _host_command(self, argv, reason):
-    """Ask the operator to run exactly this argument vector once on the host."""
-    return self.call("command.once", argv=argv, reason=reason)
+class HostResult(dict):
+    """What a host command left: `exitCode`, `output`, `timedOut`, `truncated`. Prints as a
+    terminal shows it, the end of a long output: `r["output"]` holds what was kept."""
+
+    # Within what a cell's last value shows (`REPR_LIMIT`), its header and status included:
+    # the end of a build, its error and `[exit 1]`, are what the model must read.
+    SHOWN = REPR_LIMIT - 200
+
+    def __repr__(self):
+        text = (self.get("output") or "").rstrip("\n")
+        cut = len(text) - self.SHOWN
+        if cut > 0:
+            text = f"[{cut} characters before this in r['output']]\n" + text[cut:]
+        ended = ("timed out" if self.get("timedOut") else f"signal {self['signal']}"
+                 if self.get("signal") else f"exit {self.get('exitCode')}")
+        return f"{text}\n[{ended}]".lstrip("\n")
+
+    __str__ = __repr__
+
+
+def _host_command(self, argv, reason, cwd=None, timeout=None):
+    """Ask the operator to run exactly this argument vector on the host, in `cwd` (this
+    kernel's current folder by default), for `timeout` seconds at most."""
+    params = {"argv": argv, "reason": reason, "cwd": os.fspath(cwd or os.getcwd())}
+    if timeout is not None:
+        params["timeout"] = timeout
+    return HostResult(self.call("command.once", **params))
 
 
 def _fetch(self, url, max_chars=20000):
@@ -1481,6 +1509,51 @@ def _seed_font_cache():
             pass
 
 
+def _seed_git_identity():
+    """The name and email of the user's commits, in this kernel's own git settings unless
+    it has some: the user's file is hidden from it, with the helpers and signing it names.
+    Written here and not by the host, for the reason of `_seed_font_cache`."""
+    name = os.environ.pop("ORCHARNESS_KERNEL_GIT_NAME", None)
+    email = os.environ.pop("ORCHARNESS_KERNEL_GIT_EMAIL", None)
+    if not name or not email:
+        return
+    path = os.environ.get("GIT_CONFIG_GLOBAL") or os.path.expanduser("~/.gitconfig")
+
+    def quoted(text):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+
+    try:
+        with open(path, "x", encoding="utf-8") as settings:
+            settings.write(f"[user]\n\tname = {quoted(name)}\n\temail = {quoted(email)}\n")
+    except OSError:
+        pass
+
+
+def _prepare_pip():
+    """pip 24.2 and later check certificates through the system, which the sandbox keeps
+    closed: the system service would fetch the addresses a certificate names. Its own list
+    of authorities instead; an earlier pip has only that one, and refuses the option. Only
+    behind the harness's own proxy (`http://<credential>:orcharness@127.0.0.1:<port>`, a
+    sandboxed kernel on macOS): a proxy the environment already had keeps pip as it was."""
+    import urllib.parse
+
+    try:
+        proxy = urllib.parse.urlsplit(os.environ.get("HTTPS_PROXY", ""))
+        own = proxy.hostname == "127.0.0.1" and proxy.password == "orcharness"
+    except ValueError:
+        own = False
+    if not own:
+        return
+    try:
+        import ensurepip
+
+        version = tuple(int(part) for part in ensurepip.version().split(".")[:2])
+    except Exception:
+        return
+    if version >= (24, 2):
+        os.environ.setdefault("PIP_USE_DEPRECATED", "legacy-certs")
+
+
 def _prepare_images(host):
     """orcharness.show for the figures a cell leaves open; no screen for matplotlib."""
     _images["host"] = host
@@ -1650,6 +1723,241 @@ class Goal:
         return "orcharness.goal"
 
 
+# The audit hook (`KernelConfig::audit`): what this Python process opens or spawns that
+# names a file marked secret is told to the harness before it goes on, so that what it
+# taints counts for any exit after it (a web call, a connection through the proxy, Docker).
+# Native code opening a file itself (ctypes, a C extension) and what a child process reads
+# without its arguments naming it are not seen.
+_AUDIT_SPAWNS = frozenset(("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+                           "os.spawn"))
+# Reports seen while no cell runs (a thread of an earlier cell), told at the next cell's start.
+_AUDIT_PENDING = 256
+_audit_flush = None
+
+
+def _install_audit(host, names):
+    templates = frozenset(names.get("env_templates") or ())
+    whole = frozenset(names.get("names") or ())
+    extensions = frozenset(names.get("extensions") or ())
+    windows = os.name == "nt"
+    accmode = getattr(os, "O_ACCMODE", 3)
+    pid = os.getpid()
+    local = threading.local()
+    pending = {}
+    # What this cell told already: by key, and by the open's own arguments (`fast`), which
+    # mean the same file until the working folder changes.
+    told = {"cell": None, "keys": set(), "fast": set()}
+    words = re.compile(r"[^\w.\-/\\~*?\[\]]+")
+
+    def secret(path):
+        if windows:
+            name = path.replace("/", "\\").rpartition("\\")[2].lower()
+        else:
+            name = path.rpartition("/")[2].lower()
+        if name == ".env":
+            return True
+        if name.startswith(".env."):
+            return name[5:] != "" and name[5:] not in templates
+        if name in whole:
+            return True
+        stem, dot, extension = name.rpartition(".")
+        return dot != "" and stem != "" and extension in extensions
+
+    def text(value):
+        if isinstance(value, (str, bytes, os.PathLike)):
+            return os.fsdecode(value)
+        return None
+
+    def call(exec_id, key, method, params):
+        with host._lock:
+            host._next += 1
+            call_id = host._next
+            slot = {"event": threading.Event(), "reply": None}
+            host._pending[call_id] = slot
+        try:
+            send({"type": "host_call", "id": call_id, "exec_id": exec_id, "method": method,
+                  "params": params})
+            while not slot["event"].wait(0.05):
+                # The cell ended first: its frames are no longer read. Told to the next one.
+                if _state["exec_id"] != exec_id:
+                    if len(pending) < _AUDIT_PENDING:
+                        pending[key] = (method, params)
+                    return
+        finally:
+            with host._lock:
+                host._pending.pop(call_id, None)
+
+    def tell(key, method, params):
+        exec_id = _state["exec_id"]
+        # No cell runs, or a snapshot or a restore does (a module that loads `.env` when its
+        # variables come back): told at the next cell's start.
+        if exec_id is None or _state["operation"]:
+            if len(pending) < _AUDIT_PENDING:
+                pending[key] = (method, params)
+            return
+        if told["cell"] != exec_id:
+            told.update(cell=exec_id, keys=set(), fast=set())
+        if key in told["keys"]:
+            return
+        told["keys"].add(key)
+        call(exec_id, key, method, params)
+
+    def report(key, method, params):
+        # Never for what telling the harness does itself, nor in a forked child, whose
+        # frames nobody reads.
+        if getattr(local, "busy", False) or os.getpid() != pid:
+            return
+        local.busy = True
+        try:
+            tell(key, method, params)
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            pass
+        finally:
+            local.busy = False
+
+    def opened(args):
+        path = args[0]
+        if type(path) is not str:
+            if path is None or type(path) is int:
+                return
+            path = text(path)
+            if path is None:
+                return
+        if not secret(path):
+            return
+        mode, flags = args[1], args[2]
+        # `os.open(name, …, dir_fd=fd)`: relative to that folder, not the working one. The
+        # folder, not its descriptor, keys what was told: a closed descriptor's number comes
+        # back for another folder.
+        folder = getattr(local, "dir_fd", None)
+        if folder is not None and not os.path.isabs(path):
+            try:
+                folder = fd_folder(folder)
+            except Exception:
+                return
+        else:
+            folder = None
+        fast = (path, mode, flags, folder)
+        if told["cell"] is not None and told["cell"] == _state["exec_id"] and fast in told["fast"]:
+            return
+        if isinstance(mode, str):
+            read = "r" in mode or "+" in mode
+            write = any(c in mode for c in "wax+")
+        elif type(flags) is int:
+            read = flags & accmode != os.O_WRONLY
+            write = flags & accmode != os.O_RDONLY
+        else:
+            read, write = True, False
+        try:
+            path = absolute(path, folder)
+        except Exception:
+            return
+        cell = _state["exec_id"]
+        report(("open", path, read, write), "audit.open",
+               {"path": path, "read": read, "write": write})
+        if cell is not None and told["cell"] == cell == _state["exec_id"]:
+            told["fast"].add(fast)
+
+    def spawned(event, args):
+        if event == "subprocess.Popen":
+            argv, cwd = args[1], args[2]
+        elif event == "os.system":
+            argv, cwd = args[0], None
+        elif event == "os.spawn":
+            argv, cwd = args[2], None
+        else:
+            argv, cwd = args[1], None
+        items = argv if isinstance(argv, (list, tuple)) else [argv]
+        # An empty argument keeps its place (`grep "" .env`).
+        texts = [t for t in map(text, items) if t is not None]
+        # A secret name, also as an option's attached value (`grep -f.env`), a pattern
+        # the shell expands (`.env*`), or a name it unescapes (`cat \.env`): the host
+        # resolves it.
+        if not any(secret(w) or (w[:1] == "-" and w[1:2] != "-" and secret(w[2:]))
+                   or "*" in w or "?" in w or "[" in w or (not windows and "\\" in w)
+                   for t in texts for w in words.split(t) if w):
+            return
+        try:
+            cwd = absolute(text(cwd) or os.getcwd(), None)
+        except Exception:
+            return
+        # `os.system` runs one command line in the shell.
+        shell = event == "os.system"
+        report(("spawn", tuple(texts), cwd, shell), "audit.spawn",
+               {"args": texts, "cwd": cwd, "shell": shell})
+
+    def absolute(path, folder):
+        """`path` from `folder` (the working one by default), its `..` left to the host,
+        which follows links before them as the system does."""
+        if os.path.isabs(path):
+            return path
+        return os.path.join(folder if folder is not None else os.getcwd(), path)
+
+    def fd_folder(fd):
+        """The folder an open descriptor stands for."""
+        if sys.platform == "darwin":
+            import fcntl
+
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+        return os.readlink(f"/proc/self/fd/{fd}")
+
+    # The audit event of `os.open` does not carry `dir_fd`: it is kept for the hook while
+    # the call runs. Still a member of `os.supports_dir_fd`, as the function it wraps.
+    real_open = os.open
+
+    def os_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        local.dir_fd = dir_fd
+        try:
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+        finally:
+            local.dir_fd = None
+
+    os_open.__doc__ = real_open.__doc__
+    if real_open in os.supports_dir_fd:
+        os.supports_dir_fd.add(os_open)
+    os.open = os_open
+
+    def renamed(args):
+        path = text(args[1])
+        if path is None or not secret(path):
+            return
+        try:
+            # Relative to `dst_dir_fd` when given (`os.replace(…, dst_dir_fd=fd)`); a
+            # negative one is the working folder (`AT_FDCWD`).
+            fd = args[3] if len(args) > 3 else None
+            folder = fd if type(fd) is int and fd >= 0 else None
+            path = absolute(path, None if folder is None else fd_folder(folder))
+        except Exception:
+            return
+        report(("open", path, False, True), "audit.open",
+               {"path": path, "read": False, "write": True})
+
+    def hook(event, args):
+        if event == "open":
+            opened(args)
+        elif event == "os.chdir":
+            told["fast"] = set()
+        elif event == "os.rename":
+            # A file written elsewhere then put in place (`os.replace`, `shutil.move`).
+            renamed(args)
+        elif event in _AUDIT_SPAWNS:
+            spawned(event, args)
+
+    def flush(exec_id):
+        while pending:
+            key, (method, params) = pending.popitem()
+            told["keys"].discard(key)
+            report(key, method, params)
+
+    global _audit_flush
+    _audit_flush = flush
+    sys.addaudithook(hook)
+
+
 def _send_result(result):
     """The cell's result frame."""
     data = json.dumps(result, ensure_ascii=False).encode("utf-8")
@@ -1733,6 +2041,9 @@ def _run(message, namespace):
         with _state_lock:
             _state.update(exec_id=exec_id, interrupt=None, output_bytes=0, truncated=False)
         try:
+            # What a thread opened between two cells counts before this one runs.
+            if _audit_flush is not None:
+                _audit_flush(exec_id)
             value = _execute_cell(message.get("code", ""), namespace)
         finally:
             with _state_lock:
@@ -2050,7 +2361,8 @@ def _state_operation(message, namespace):
     try:
         with _state_lock:
             # `truncated`: what a `__reduce__` prints goes nowhere.
-            _state.update(exec_id=message["id"], interrupt=None, output_bytes=0, truncated=True)
+            _state.update(exec_id=message["id"], interrupt=None, output_bytes=0, truncated=True,
+                          operation=True)
         try:
             if snapshot:
                 _report_removed(message, namespace)
@@ -2062,7 +2374,7 @@ def _state_operation(message, namespace):
         reply.update({"failed": True} if snapshot else {"refused": True})
     finally:
         with _state_lock:
-            _state.update(exec_id=None, interrupt=None, truncated=False)
+            _state.update(exec_id=None, interrupt=None, truncated=False, operation=False)
     send(reply)
 
 
@@ -2153,6 +2465,8 @@ def main():
         signal.pthread_sigmask(signal.SIG_SETMASK, set())
     signal.signal(signal.SIGINT, _on_sigint)
     _seed_font_cache()
+    _seed_git_identity()
+    _prepare_pip()
     os.chdir(init["worktree"])
     # Like `python3` started in the worktree (or a notebook there): its modules
     # import. Added after the kernel's own imports, so a module of the
@@ -2224,6 +2538,9 @@ def main():
     threading.Thread(target=_writer, name="orcharness-writer", daemon=True).start()
     threading.Thread(target=_interrupter, name="orcharness-interrupter", daemon=True).start()
     threading.Thread(target=reader, name="orcharness-reader", daemon=True).start()
+    # Last, before any cell: the kernel's own start is not observed.
+    if init.get("audit"):
+        _install_audit(host, init["audit"])
     send({"type": "ready", "protocol": PROTOCOL, "python": sys.version.split()[0],
           "pid": os.getpid()})
     while True:

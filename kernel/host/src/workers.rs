@@ -92,6 +92,8 @@ impl WorkerSource for HostWorkers {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: start.prompt.clone(),

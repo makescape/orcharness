@@ -111,7 +111,9 @@ impl HarnessHost {
         let ready = self.ready_ref()?;
         let env = std::env::var(FLAGS_ENV).ok();
         // What a restart would apply; a file that no longer reads changes nothing.
-        let next = Flags::load(&ready.data_dir, env.as_deref(), &[]).ok();
+        let next = Flags::load(&ready.data_dir, env.as_deref(), &[])
+            .ok()
+            .map(|flags| flags.attended());
         Ok(FLAGS
             .iter()
             .map(|spec| {
@@ -459,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_can_turn_on_the_claude_auto_classifier_on_restart() {
+    fn the_window_can_turn_off_the_claude_auto_classifier_on_restart() {
         let dir = tempfile::tempdir().unwrap();
         let host = HarnessHost::open(dir.path().to_path_buf());
         let classifier = |host: &HarnessHost| {
@@ -469,17 +471,19 @@ mod tests {
                 .find(|view| view.name == "claude.auto_classifier")
                 .unwrap()
         };
+        // On by default for an app (D3'), and an off the window writes holds.
         let before = classifier(&host);
-        assert!(before.settable && !before.on && !before.next);
+        assert!(before.settable && before.on && before.next);
+        assert_eq!(before.source, "default");
         host.set_flag(FlagSet {
             name: before.name,
-            on: Some(true),
+            on: Some(false),
         })
         .unwrap();
         let pending = classifier(&host);
-        assert!(!pending.on && pending.next);
+        assert!(pending.on && !pending.next);
         let reopened = classifier(&HarnessHost::open(dir.path().to_path_buf()));
-        assert!(reopened.on && reopened.next);
+        assert!(!reopened.on && !reopened.next);
         assert_eq!(reopened.source, "file");
     }
 }

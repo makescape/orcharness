@@ -184,6 +184,11 @@ struct Run<'a> {
     values: &'a SecretValues,
     /// What the sub-agents' cells held: their reports reach the task's model.
     taint: Mutex<Vec<TaintSource>>,
+    /// The task's secret files, and its folder: what a sub-agent's kernel reads of them
+    /// ([`ExecHandler::on_audit`]) taints the task, judged already (`observed`).
+    view: super::secrets::SecretView,
+    worktree: &'a Path,
+    observed: Mutex<Vec<TaintSource>>,
     /// The last report of each sub-agent's engine, counted in the task's budget.
     usage: Mutex<Vec<AgentUsage>>,
 }
@@ -193,6 +198,25 @@ impl Harness {
     /// fails is part of the result; only the journal failing stops the turn.
     /// Also returns what taints the task through their reports, and what each used.
     pub(super) fn delegate(
+        &self,
+        task: &mut Task,
+        turn: u32,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<(Value, Vec<TaintSource>, Option<HarnessError>), HarnessError> {
+        // What the task owns, settled as before a cell of its own: its sub-agents' reads of a
+        // file the user changed since are the user's. The restart this may cost is said in
+        // this very result, as a cell's would be.
+        let restarted = self.prepare_secrets(task)?;
+        let (mut result, sources, stopped) = self.delegate_settled(task, turn, tool_id, input)?;
+        if let (Some(note), Some(fields)) = (restarted, result.as_object_mut()) {
+            fields.insert("kernelRestarted".into(), json!(note));
+        }
+        Ok((result, sources, stopped))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn delegate_settled(
         &self,
         task: &mut Task,
         turn: u32,
@@ -274,6 +298,9 @@ impl Harness {
             control: task.turn_control.clone(),
             values: &values,
             taint: Mutex::default(),
+            view: task.secret_view(),
+            worktree: &task.worktree.path,
+            observed: Mutex::default(),
             usage: Mutex::default(),
         };
         let reports: Vec<Result<Report, HarnessError>> = std::thread::scope(|scope| {
@@ -317,8 +344,9 @@ impl Harness {
             "stdout": text.trim_end(),
             "durationMs": started.elapsed().as_millis() as u64,
         });
+        let redacted = crate::taint::value_tells(&output, run.harness.config.baseline);
         let cleaned = values.sanitize_value(&mut output);
-        if cleaned.redacted {
+        if redacted {
             run.tainted(TaintSource::redacted("agent", None));
         }
         for hit in cleaned.hits {
@@ -330,7 +358,13 @@ impl Harness {
             "tool.result",
             json!({ "toolId": tool_id, "status": status, "output": output["stdout"] }),
         )?;
-        let sources = run.taint.into_inner().unwrap_or_else(|p| p.into_inner());
+        let mut sources = run.taint.into_inner().unwrap_or_else(|p| p.into_inner());
+        sources.retain(|source| task.contaminated_by(source));
+        for source in run.observed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
         let usage = run.usage.into_inner().unwrap_or_else(|p| p.into_inner());
         let stopped = self.count_agents(&task.id, &mut task.spend, turn, tool_id, &usage)?;
         Ok((output, sources, stopped))
@@ -751,7 +785,7 @@ impl Run<'_> {
             "agent.cell",
             json!({ "toolId": self.tool_id, "agentId": id, "code": code }),
         )?;
-        for path in crate::taint::named_secret_files(code) {
+        for path in self.harness.cell_names(code) {
             self.tainted(TaintSource::File { path });
         }
         let mut handler = AgentHandler {
@@ -759,11 +793,29 @@ impl Run<'_> {
             skills,
             output: String::new(),
             stopped: &|| self.stopped(personal).is_some(),
+            view: &self.view,
+            worktree: self.worktree,
+            read: Vec::new(),
         };
         let outcome = kernel
             .exec(code, &mut handler)
             .map_err(|e| Failure::Engine(e.to_string()))?;
-        let (output, held) = engine_output(&outcome, &handler.output, state_lost, self.values);
+        if !handler.read.is_empty() {
+            let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
+            for path in std::mem::take(&mut handler.read) {
+                let source = TaintSource::File { path };
+                if !observed.contains(&source) {
+                    observed.push(source);
+                }
+            }
+        }
+        let (output, held) = engine_output(
+            &outcome,
+            &handler.output,
+            state_lost,
+            self.values,
+            self.harness.config.baseline,
+        );
         for source in held.sources("agent") {
             self.tainted(source);
         }
@@ -837,6 +889,11 @@ struct AgentHandler<'a> {
     output: String,
     /// The parent stopped or interrupted ([`Run::stopped`]): the cell is killed.
     stopped: &'a dyn Fn() -> bool,
+    /// What the kernel read of the task's secret files ([`Run::observed`]): its report,
+    /// the only way out of a sub-agent, comes after the cell.
+    view: &'a super::secrets::SecretView,
+    worktree: &'a Path,
+    read: Vec<String>,
 }
 
 impl ExecHandler for AgentHandler<'_> {
@@ -876,6 +933,14 @@ impl ExecHandler for AgentHandler<'_> {
                 "a sub-agent reports no problem itself: say it in your report, the task that delegated can report it".into(),
             ),
             _ => Err(format!("{method} is refused: a sub-agent is read-only")),
+        }
+    }
+
+    fn on_audit(&mut self, method: &str, params: &Value) {
+        for path in self.view.audited(method, params, self.worktree) {
+            if !self.read.contains(&path) {
+                self.read.push(path);
+            }
         }
     }
 }
@@ -960,6 +1025,11 @@ mod tests {
             limits: Default::default(),
             helpers: Vec::new(),
             retained_outputs: None,
+            network: None,
+            package_cache: None,
+            login_path: true,
+            git_identity: None,
+            audit: None,
         };
         let config = sub_agent_kernel(&kernel, Path::new("/scratch"), "a1");
         assert!(config.sandboxed && config.read_only && config.confined_in_container);

@@ -20,18 +20,29 @@ The sandbox confines the kernel and everything it starts. Per permission mode ([
 modes](docs/agents/permission-modes.md)):
 
 - **Plan**: read-only kernel. `fs.write` and web HostCalls are refused.
-- **Ask** (default for the harness and CLI) and **Auto**: sandboxed kernel with direct network connections blocked, the user's home and chosen
+- **Auto** (the default; the former Ask mode is retired): sandboxed kernel with direct network connections blocked (on macOS,
+  but for its own local servers and the host's proxy, below), the user's home and chosen
   temporary roots denied except the task paths (see the platform list below), the worktree writable. Policy-protected
   paths (`.env`, `.github`, `Cargo.lock`, `bun.lock`) are read-only in the kernel profile, with the platform
   differences below; `orcharness.write_file` writes them through the host, after its card. Auto waives the
   routine `run_code` card, the card of a clean web HostCall, and the lockfiles' protection: `Cargo.lock` and
-  `bun.lock` are writable by its kernel and by `orcharness.write_file` without a card. `.env`, `.github`
-  and a tainted web HostCall keep theirs; an `mcp.call` follows the user's MCP rules, with no card by default
-  in Plan, Auto and Full access, a card by default in Ask.
-- **One-time host commands on Linux**: in an interactive Ask or Auto task, the operator can explicitly approve
-  an executable and argument vector to run outside the kernel sandbox in the task directory. The process has the
-  host account's rights, including access to its files and network. Approving a Python cell or a previous command
-  does not approve this invocation. See [permission modes](docs/agents/permission-modes.md).
+  `bun.lock` are writable by its kernel and by `orcharness.write_file` without a card. `.env` and `.github`
+  keep their card when the project had them as the task opened; ones the task creates are its own. A secret file
+  among them (`.env`) is protected again once something else than a cell naming it changes it, the task's
+  background commands stopped; a `.github` the task made stays writable by it. A tainted web HostCall keeps its
+  card; an `mcp.call` follows the user's MCP rules, with no card by default in Plan, Auto and Full access.
+- **Host commands** (`orcharness.host_command`, macOS and Linux): in an interactive Auto task, the operator
+  approves an executable and argument vector to run outside the kernel sandbox, in a folder of the task. The process
+  has the host account's rights, including access to its files and network. Any program but Docker takes a card per
+  invocation, which approving a Python cell or a previous command does not cover. Docker (`command.docker`, the
+  `docker` resolved on the login PATH outside the task's folders) takes one card that may cover the turn, and in an
+  attended Auto session where Claude Code's own classifier judged the cell (`claude.auto_classifier`, on by default in
+  the app), none: **the agent can then use Docker, hence the account's rights, without being asked**, unless the task
+  read a secret file of the user, an `Ask` rule asks for it, or a refusal of the turn holds. See
+  [permission modes](docs/agents/permission-modes.md).
+- **Kernel network on macOS** (Auto): its own local servers and Unix sockets beneath its folders; package
+  registries through the host's proxy without a card, even for a tainted task; any other public HTTPS host after
+  its card (once or for the turn, never the task). Linux and Windows kernels have no network.
 - **Full access**: the kernel runs outside the sandbox (see below).
 
 A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). A mode
@@ -72,8 +83,20 @@ Per platform, for the kernel:
 - **macOS** (Seatbelt): file reads are allowed in general and chosen roots are denied: `/Users`,
   `/private/var/folders`, `/private/tmp`, `/Volumes` and `$HOME`, except the task paths and the profile's own
   exceptions. Data elsewhere that the user can read (for example under `/opt/homebrew` or `/usr/local`) stays
-  readable. No network (`kernel/sandbox/src/seatbelt.rs`, `default_denied_roots` in
-  `kernel/sandbox/src/lib.rs`). Through libproc and the process sysctls, processes outside the kernel's
+  readable (`kernel/sandbox/src/seatbelt.rs`, `default_denied_roots` in `kernel/sandbox/src/lib.rs`). A folder a child
+  writes cannot be moved nor replaced by a link. Plan, sub-agents and reviewers have no network. In Auto the kernel
+  and its commands have two things:
+  - *local servers*: TCP ports of this machine but those other programs were listening on when the task's first kernel
+    started, and Unix sockets beneath the folders they write ([kernel
+    Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)). Not covered: a program that
+    starts to listen later is reachable; what the agent serves on every interface, the local network reaches too.
+  - *the host's HTTPS proxy*, the one way off the machine, to public addresses only: package registries without a card,
+    a tainted task's included, any other host behind one that names it ([connections of the
+    kernel](docs/agents/web-access.md#connections-of-the-kernel-macos)). Not covered: a registry is an exit (names and
+    paths asked of it can carry project data, and code with a token of its own could publish), and nothing looks at
+    what a tunnel carries.
+
+  Through libproc and the process sysctls, processes outside the kernel's
   sandbox can be neither listed nor inspected (command line, process record, path); the sysctls are a deny-list, which
   covers only what it names, `getpgid` and `getsid` still tell that a pid exists and its group and session ids, and
   the engine profile does not have this rule. `multiprocessing` primitives built on POSIX named semaphores (`Lock`, `Pool`,
@@ -107,8 +130,10 @@ Per platform, for the kernel:
   to every AppContainer included), not the user's profile under `C:\Users`; no network capability; protected paths are
   denied by ACL ([Windows](docs/agents/windows.md)).
 
-Known platform differences: on Linux and Windows a protected path absent when the kernel starts (a `.env` to be
-created) can still be created (on Linux without user namespaces, only beneath a folder writable whole), and on Linux moving a parent folder of a nested protected path frees its name. On Linux, a protected path beneath a writable root that cannot be resolved (`EACCES` on a folder of its way) refuses the kernel's launch, with or without user namespaces, and says to make the folder traversable or to remove the path from the protected ones. On Linux the
+A protected path is one the project had: in Auto, a cell creates and rewrites a `.env` or a `.github` absent when the
+task opened, on every platform, until something else changes that `.env` ([permission
+modes](docs/agents/permission-modes.md)). Known platform differences: on Linux and Windows a protected path absent when
+the kernel starts can be created in an extra folder too (on Linux without user namespaces, only beneath a folder writable whole), and on Linux moving a parent folder of a nested protected path frees its name. On Linux, a protected path beneath a writable root that cannot be resolved (`EACCES` on a folder of its way) refuses the kernel's launch, with or without user namespaces, and says to make the folder traversable or to remove the path from the protected ones. On Linux the
 experimental flag `sandbox.linux_absent_guard`, off by default, holds such a path with an empty placeholder file in
 the worktree, at known costs that keep it off ([Linux](docs/agents/linux.md)).
 
@@ -187,7 +212,9 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
   ports in use when the session opened, not a service started later, and a server they start is reachable by
   the Mac's programs and, on every address, by the local network. Host Unix sockets, Docker's included, stay closed.
 - **What the sandbox does not cover**: the model provider receives every cell output (protected only by redaction and
-  masking); images are sent as is; reads through `open()` are not observed ([taint](docs/agents/taint.md)).
+  masking); images are sent as is; a kernel's own reads of secret files are observed by its Python audit hook, not
+  those of native code opening files itself nor of a child process whose arguments do not name the file
+  ([taint](docs/agents/taint.md#task-taint)).
 
 - **Docker in the Bash harness**: an Auto session of `orcharness-bash` can run the machine's `docker` outside its
   sandbox. Docker gives the account's rights: a container can mount the home, and nothing limits what a container
@@ -236,8 +263,10 @@ untouched. Engine-owned delegation stays outside this RPC.
 
 ## Secrets
 
-- **Environment**: a sandboxed kernel starts from an emptied environment with a system PATH and its own HOME and
-  TMPDIR (`kernel/python/src/spawn.rs`). In Full access it inherits the user's environment minus engine
+- **Environment**: a sandboxed kernel starts from an emptied environment with its own HOME and TMPDIR
+  (`kernel/python/src/spawn.rs`) and a system PATH, on macOS with the folders of the user's login PATH that it can read
+  before. There it also gets the name and email of the user's commits, which the model can read, and the URL of its
+  proxy, whose credential serves that kernel alone. In Full access it inherits the user's environment minus engine
   variables (`ANTHROPIC*`, `CLAUDE*`, `CODEX*`, `OPENAI*`…, `is_engine_variable`). Where the container or the host is
   the sandbox (`host` on an SSH machine, the bench container), the kernel inherits the daemon's environment minus the
   same variables, in every mode (until 29/11/2026, Ask and Auto kept them there). Engines get a filtered environment
@@ -258,8 +287,10 @@ untouched. Engine-owned delegation stays outside this RPC.
   agent's own tools (`agy`) go to the model as the engine sends them, unmasked; only the journal's copy is masked, and the task is
   tainted instead ([taint](docs/agents/taint.md), `kernel/core/src/harness/turn/native.rs`).
 - **Taint**: a task that may have seen a secret, as far as the harness observes it, is tainted for its whole life. In
-  Auto, each recognized exit (`secret.call`, web HostCalls, `command.once`, native exits) then needs its own
-  non-groupable card. Exceptions: Full access lifts these cards; an `mcp.call` is no exit since 08/12/2026 (as
+  Auto, each recognized exit (`secret.call`, web HostCalls, a macOS kernel's connection to a host that is no package
+  registry, `command.once`, native exits) then needs its own non-groupable card. Exceptions: a package registry takes
+  none; `command.docker`, whose approval already gives the account's rights: its card names the contamination and may
+  still cover the turn, until the task meets another secret file; Full access lifts these cards; an `mcp.call` is no exit since 08/12/2026 (as
   OpenCode does), so a secret the agent read can reach an MCP server with no card of contamination; `delegate` is not an exit, so a sub-agent from
   another provider receives its instruction without a taint card; a native command already granted in the task can
   read and send a secret in one call before its event taints the task ([taint](docs/agents/taint.md)).

@@ -6,6 +6,7 @@
 mod exec;
 mod home;
 mod limits;
+mod network;
 mod python;
 pub mod python_env;
 mod spawn;
@@ -14,6 +15,7 @@ mod supervisor;
 
 pub use home::{DirectoryGrant, HomeAccess};
 pub use limits::{default_memory, Breach, Cap, KernelLimits, LimitsReport};
+pub use network::{KernelNetwork, NetworkReport, Pass, Proxy};
 pub use python::{find_python, locate_python, python_prefix, Located};
 pub use spawn::is_engine_variable;
 pub use state::{
@@ -22,8 +24,8 @@ pub use state::{
 pub use supervisor::{Interrupter, KernelStart, KernelSupervisor};
 
 use crate::supervisor::MAX_RESTARTS;
+pub use orcharness_kernel_frames::{AuditNames, SkipReason, StateSkip};
 use orcharness_kernel_frames::{FrameError, FromKernel, Stream};
-pub use orcharness_kernel_frames::{SkipReason, StateSkip};
 use orcharness_kernel_sandbox::{SandboxError, SandboxProfile};
 use serde::Serialize;
 use serde_json::Value;
@@ -143,7 +145,28 @@ pub struct KernelConfig {
     pub helpers: Vec<String>,
     /// The host-owned directory for retained output, read-only to a confined task kernel.
     pub retained_outputs: Option<PathBuf>,
+    /// Its own local servers and the host's proxy, for a confined kernel that writes, on
+    /// macOS; means nothing for any other.
+    pub network: Option<KernelNetwork>,
+    /// Where package managers keep what they download, writable, shared by the kernel and
+    /// the background commands of its task: each has its own HOME, and pnpm refuses a
+    /// `node_modules` made from another store. Used with `network` only.
+    pub package_cache: Option<PathBuf>,
+    /// The readable folders of the user's login shell before the system's (macOS,
+    /// `user_path`); off, the system's PATH alone (a benchmark run).
+    pub login_path: bool,
+    /// The name and email of the user's commits, given to git in a confined kernel on
+    /// macOS, which does not read the user's own settings.
+    pub git_identity: Option<(String, String)>,
+    /// What the kernel's audit hook reports: each file marked secret its Python process
+    /// opens, and each command it spawns that names one ([`ExecHandler::on_audit`]).
+    /// `None`: nothing is observed (a benchmark run, a background command's kernel).
+    pub audit: Option<AuditNames>,
 }
+
+/// The host methods of the kernel's audit hook (`audit.open`, `audit.spawn`), handled by
+/// [`ExecHandler::on_audit`] and never by the cell's own calls.
+pub const AUDIT_PREFIX: &str = "audit.";
 
 /// `orcharness.service(...)`, the secret broker's helper (flag `secrets.broker`).
 pub const HELPER_SERVICE: &str = "service";
@@ -214,6 +237,12 @@ pub trait ExecHandler {
     /// Handles a kernel request to invoke a host helper and returns its reply.
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String>;
 
+    /// What the kernel's audit hook saw ([`KernelConfig::audit`]): `audit.open`, a file
+    /// marked secret opened (`path`, absolute; `read`, `write`), or `audit.spawn`, a command
+    /// whose arguments may name one (`args`, `cwd`). Answered before the kernel goes on,
+    /// so what it taints counts for any exit after it; never a host call of the cell's.
+    fn on_audit(&mut self, _method: &str, _params: &Value) {}
+
     /// A long-lived host call returns no reply if the kernel is interrupted or gone.
     fn on_interruptible_host_call(
         &mut self,
@@ -279,6 +308,8 @@ pub struct Kernel {
     stopped_for: Option<Breach>,
     /// Python version reported at startup.
     pub python_version: String,
+    /// Its network ([`KernelConfig::network`]), given back when it ends.
+    network: Option<network::Access>,
     /// The interpreter started: `KernelConfig::python`, or the task's own
     /// environment over it in full access.
     pub executable: PathBuf,

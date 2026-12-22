@@ -210,6 +210,9 @@ fn a_fork_starts_from_a_checkpoint_with_a_recap_and_leaves_its_source_alone() {
     }
     let dir = tempdir();
     let repo = repo(dir.path());
+    std::fs::write(repo.join(".env"), "A=1\n").unwrap();
+    git(&repo, &["add", ".env"]);
+    git(&repo, &["commit", "-q", "-m", "env"]);
     let before = user_state(&repo);
     let harness = open(dir.path());
     // Who it runs as goes to the fork: its account and its provider instance.
@@ -222,8 +225,8 @@ fn a_fork_starts_from_a_checkpoint_with_a_recap_and_leaves_its_source_alone() {
     let mut source = harness
         .create_task_as(&repo, "src-1", "HEAD", mode, identity)
         .unwrap();
-    // Names a secret file: the source is tainted from turn 1 on.
-    let cell = "import os\nos.path.exists('.env')\nopen('a.txt', 'w').write('a')";
+    // Reads a secret file: the source is tainted from turn 1 on.
+    let cell = "len(open('.env').read())\nopen('a.txt', 'w').write('a')";
     turn(&harness, &mut source, "Écris a", cell);
     turn(
         &harness,

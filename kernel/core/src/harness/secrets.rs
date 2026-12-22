@@ -11,11 +11,17 @@
 //! a secret file written during the cell is read before its output is
 //! published. Values change only when a file's sha256 does. `secrets.read`
 //! journals the files and how many values each gave, never a value.
+//!
+//! A secret file the task made itself ([`SecretFiles::own`]) is masked like any other and
+//! taints nothing: a cell that named it created it, and its content is what that cell, or
+//! a later one that named it, left. Changed by anything else (the user puts a real key in
+//! it), it is the user's from then on. Kept in memory only: a task opened again takes
+//! every file it finds for the user's.
 use super::fs::{list_beneath, read_beneath, EntryKind};
 use super::secret_watch::{stamp, CellSecrets, Stamp, Watch};
 use super::{Harness, HarnessError, Task};
 use crate::secret_values::{parse, SecretValues};
-use crate::taint::is_secret_path;
+use crate::taint::{is_secret_path, may_name};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -62,6 +68,10 @@ const GIT_CONFIG: &str = ".git/config";
 pub(super) struct SecretFiles {
     /// Each file read, relative to the task's folder, with the sha256 of what was read.
     files: Vec<(String, [u8; 32])>,
+    /// Those of `files` the task made itself, with the sha256 it left.
+    own: Vec<(String, [u8; 32])>,
+    /// Those a cell of the task changed last, whatever it knew of it, with that sha256.
+    left: Vec<(String, [u8; 32])>,
     /// The last walk stopped at its bounds.
     cut: bool,
     /// The values of each file as read.
@@ -91,15 +101,251 @@ impl std::fmt::Debug for SecretFiles {
     }
 }
 
+/// The secret files of a task as a cell found them: what its kernel opens or spawns is
+/// judged against them while it runs ([`SecretFiles::view`]), its own changes during the
+/// cell aside ([`CellSecrets::is_own`]).
+#[derive(Debug, Clone)]
+pub(super) struct SecretView {
+    /// The task's folder, resolved.
+    root: PathBuf,
+    /// The task's own files, resolved.
+    own: Vec<PathBuf>,
+}
+
+/// The arguments and the folder of an `audit.spawn` report (`worktree` when it has none).
+pub(super) fn audit_spawn(params: &Value, worktree: &Path) -> (Vec<String>, PathBuf, bool) {
+    let args = params["args"]
+        .as_array()
+        .map(|args| {
+            args.iter()
+                .filter_map(|arg| arg.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cwd = params["cwd"]
+        .as_str()
+        .map_or_else(|| worktree.to_owned(), PathBuf::from);
+    (args, cwd, params["shell"] == true)
+}
+
+/// Where a command run in `cwd` finds `name`: from the home for `~` and `~/…`.
+pub(super) fn resolve(cwd: &Path, name: &str) -> PathBuf {
+    let home = orcharness_kernel_platform::home_dir;
+    match (name == "~", name.strip_prefix("~/")) {
+        (true, _) => home().unwrap_or_else(|| cwd.to_owned()),
+        (false, Some(rest)) => home().map_or_else(|| cwd.join(name), |home| home.join(rest)),
+        (false, None) => cwd.join(name),
+    }
+}
+
+impl SecretView {
+    /// The source a read of `path` (absolute, as the kernel opened it) taints the task with:
+    /// a file marked secret that exists and is not the task's own, named relative to the
+    /// task's folder, from the home (`~/…`) or in full.
+    pub fn opened(&self, path: &Path) -> Option<String> {
+        if !is_secret_path(&path.to_string_lossy()) || std::fs::symlink_metadata(path).is_err() {
+            return None;
+        }
+        let real = orcharness_kernel_platform::canonicalize(path).ok()?;
+        (!self.own.contains(&real)).then(|| self.shown(&real))
+    }
+
+    /// The sources what the kernel's audit hook reported taints the task with: a file it
+    /// opened to read, or one a command it started reads, resolved in that command's folder
+    /// when it starts ([`orcharness_kernel_python::ExecHandler::on_audit`]). A command
+    /// cannot read a file that does not exist yet: no other file of that name counts.
+    pub fn audited(&self, method: &str, params: &Value, worktree: &Path) -> Vec<String> {
+        match method {
+            "audit.open" if params["read"] == true => params["path"]
+                .as_str()
+                .and_then(|path| self.opened(Path::new(path)))
+                .into_iter()
+                .collect(),
+            "audit.spawn" => {
+                let (args, cwd, shell) = audit_spawn(params, worktree);
+                let mut found: Vec<String> = Vec::new();
+                for operand in crate::taint::spawned_operands(&args, shell) {
+                    if !operand.read {
+                        continue;
+                    }
+                    let dir = resolve(&cwd, &operand.dir);
+                    let paths = match operand.pattern {
+                        true => crate::taint::expand(&dir, &operand.name),
+                        false => vec![resolve(&dir, &operand.name)],
+                    };
+                    for source in paths.iter().filter_map(|path| self.opened(path)) {
+                        if !found.contains(&source) {
+                            found.push(source);
+                        }
+                    }
+                }
+                found
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `path` relative to the task's folder, when it lies there, whether it exists or not.
+    pub fn relative(&self, path: &Path) -> Option<String> {
+        let real = orcharness_kernel_platform::canonicalize(path)
+            .ok()
+            .or_else(|| {
+                let parent = orcharness_kernel_platform::canonicalize(path.parent()?).ok()?;
+                Some(parent.join(path.file_name()?))
+            })?;
+        let inside = real.strip_prefix(&self.root).ok()?;
+        let parts: Vec<_> = inside.iter().map(|part| part.to_string_lossy()).collect();
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
+    /// How a source names `real`: relative to the task's folder, beside it (`../x/.env`),
+    /// in the home (`~/.aws/credentials`), else in full.
+    fn shown(&self, real: &Path) -> String {
+        if let Some(inside) = self.relative(real) {
+            return inside;
+        }
+        let home = orcharness_kernel_platform::home_dir()
+            .and_then(|home| orcharness_kernel_platform::canonicalize(home).ok());
+        let joined = |rest: &Path| {
+            let parts: Vec<_> = rest.iter().map(|part| part.to_string_lossy()).collect();
+            parts.join("/")
+        };
+        // Beside the folder, never from the home itself nor from `/`.
+        let parent = self
+            .root
+            .parent()
+            .filter(|parent| parent.parent().is_some() && Some(*parent) != home.as_deref());
+        if let Some(beside) = parent.and_then(|parent| real.strip_prefix(parent).ok()) {
+            return format!("../{}", joined(beside));
+        }
+        match home
+            .as_deref()
+            .and_then(|home| real.strip_prefix(home).ok())
+        {
+            Some(rest) => format!("~/{}", joined(rest)),
+            None => real.to_string_lossy().into_owned(),
+        }
+    }
+}
+
 impl SecretFiles {
     pub fn values(&self) -> Arc<SecretValues> {
         Arc::clone(&self.values)
     }
 
-    /// What a cell running in `root` watches and reads of these files.
-    pub fn cell(&mut self, root: PathBuf) -> CellSecrets<'_> {
+    /// What a cell running in `root` watches and reads of these files. `named`: the files
+    /// marked secret its code names, the only ones it can make its own.
+    pub fn cell(&mut self, root: PathBuf, named: Vec<String>) -> CellSecrets<'_> {
         let values = self.values();
-        CellSecrets::new(root, &mut self.watch, &self.known, values)
+        let own = self.own.iter().map(|(path, _)| path.clone()).collect();
+        let whole = !self.cut && self.files.len() < MAX_FILES;
+        CellSecrets::new(root, &mut self.watch, &self.known, values).naming(own, named, whole)
+    }
+
+    /// The files that changed since the task left them are the user's again. Before each
+    /// cell, once they are read.
+    pub fn settle_own(&mut self) {
+        let (files, before) = (&self.files, self.own.len());
+        self.own.retain(|own| files.contains(own));
+        if self.own.len() != before {
+            self.rebuild();
+        }
+    }
+
+    /// After a cell and the reading of what it changed: `own`, among `touched`, are the
+    /// task's, as they are now; `by_cell`, those the cell changed itself, as it left them.
+    /// A change the cell cannot be said to have made (the user editing `.env` meanwhile) is
+    /// nobody's: the file is protected again. `by_user`: it ran a command of the user.
+    pub fn keep_own(
+        &mut self,
+        touched: &[String],
+        own: &[String],
+        by_cell: &[String],
+        by_user: bool,
+    ) {
+        if touched.is_empty() {
+            return;
+        }
+        for (kept, made) in [(&mut self.own, own), (&mut self.left, by_cell)] {
+            kept.retain(|(path, _)| !touched.contains(path));
+            let made = self.files.iter().filter(|(path, _)| made.contains(path));
+            kept.extend(made.filter(|_| !by_user).cloned());
+        }
+        self.rebuild();
+    }
+
+    /// Whether the task made the secret file `path` and nothing else changed it.
+    pub fn is_own(&self, path: &str) -> bool {
+        self.own.iter().any(|(own, _)| own == path)
+    }
+
+    /// Whether a cell of the task was the last to change the secret file `path`.
+    pub fn left_by_task(&self, path: &str) -> bool {
+        self.left
+            .iter()
+            .any(|left| left.0 == path && self.files.contains(left))
+    }
+
+    /// Whether `name`, a file marked secret that a cell's code names, may be one the task
+    /// did not make: it is there as written, or another folder of `root` holds one of that
+    /// name. `wide`: the kernel also reads outside `root`, or not every file is known, and
+    /// a name that is not one of the task's own files counts, wherever it may be.
+    pub fn foreign(&self, root: &Path, name: &str, wide: bool) -> bool {
+        let written = match (
+            name.strip_prefix("~/"),
+            orcharness_kernel_platform::home_dir(),
+        ) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => root.join(name),
+        };
+        match std::fs::symlink_metadata(&written) {
+            Ok(_) => {
+                let real = orcharness_kernel_platform::canonicalize(&written);
+                let own = |path: &String| {
+                    let own = orcharness_kernel_platform::canonicalize(root.join(path));
+                    matches!((&real, own), (Ok(real), Ok(own)) if *real == own)
+                };
+                if !self.own.iter().any(|(path, _)| own(path)) {
+                    return true;
+                }
+                // The task's where it is written; a cell that changed folder reads another of
+                // that name all the same (`shop/.env` of the user): looked for below.
+            }
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return true
+            }
+            Err(_) => {}
+        }
+        let named = |(path, _): &&(String, [u8; 32])| may_name(name, path, true);
+        let (own, others): (Vec<_>, Vec<_>) = self
+            .files
+            .iter()
+            .filter(named)
+            .partition(|(path, _)| self.is_own(path));
+        // Not every file known (the walk stopped at its limit): another of that name may be
+        // the one read, the task's own beside it or not.
+        !others.is_empty() || self.cut || (own.is_empty() && wide)
+    }
+
+    /// What a cell's kernel needs of these files while it runs, to judge what its audit hook
+    /// reports ([`SecretView`]).
+    pub fn view(&self, root: &Path) -> SecretView {
+        let canonical = |path: &Path| {
+            orcharness_kernel_platform::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+        };
+        SecretView {
+            root: canonical(root),
+            own: self
+                .own
+                .iter()
+                .map(|(path, _)| canonical(&root.join(path)))
+                .collect(),
+        }
     }
 
     /// These values and `seen`, read while a cell ran: a value a cell wrote,
@@ -111,9 +357,17 @@ impl SecretFiles {
         Arc::new(with_seen(&self.known, seen))
     }
 
-    /// Builds `known` and `values` again from `found` and `provided`.
+    /// Builds `known` and `values` again from `found` and `provided`. The task's own files
+    /// come last: a value the user's file holds too is named after the user's.
     fn rebuild(&mut self) {
-        self.known = self.found.iter().chain(&self.provided).cloned().collect();
+        let (own, theirs): (Vec<_>, Vec<_>) =
+            self.found.iter().partition(|(path, _)| self.is_own(path));
+        self.known = theirs
+            .into_iter()
+            .chain(&self.provided)
+            .chain(own)
+            .cloned()
+            .collect();
         self.values = Arc::new(SecretValues::new(&self.known));
     }
 }
@@ -382,11 +636,27 @@ fn walk_with(root: &Path, strict: bool) -> Result<Walked, String> {
     Ok(walked)
 }
 
+/// Read whole for its digest only: a secret file larger is never the task's own.
+const MAX_DIGEST_BYTES: u64 = 8 * 1024 * 1024;
+
 /// The sha256 of `path` and its values; `None` when it is gone, a link or unreadable.
 /// A file that is not text (`.p12`, `.jks`) has no value to read.
 pub(super) fn read(root: &Path, path: &str) -> Option<(String, [u8; 32], Vec<String>)> {
-    let (bytes, _cut) = read_beneath(root, path, MAX_FILE_BYTES).ok()?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let (bytes, cut) = read_beneath(root, path, MAX_FILE_BYTES).ok()?;
+    let digest: [u8; 32] = match cut {
+        false => Sha256::digest(&bytes).into(),
+        // The digest says whether the task left the file as it was (`own`, `left`): of the
+        // whole file. Past `MAX_DIGEST_BYTES`, a digest no other read gives: never the
+        // task's, always protected again.
+        true => match read_beneath(root, path, MAX_DIGEST_BYTES).ok()? {
+            (whole, false) => Sha256::digest(&whole).into(),
+            (_, true) => {
+                static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let read = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Sha256::digest(format!("{path} too large to own, read {read}")).into()
+            }
+        },
+    };
     let values = match std::str::from_utf8(&bytes) {
         Ok(text) if path == GIT_CONFIG => {
             orcharness_kernel_store::redact::url_password_ranges(text)

@@ -86,6 +86,11 @@ fn authority_end(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+/// The password of a kernel's proxy URL (`http://<credential>:orcharness@127.0.0.1:<port>`),
+/// a word that hides nothing: its credential opens the proxy to that kernel alone. Read as a
+/// secret, it would taint every cell that prints its environment.
+pub const PROXY_PASSWORD: &str = "orcharness";
+
 /// Password byte ranges in explicit URLs. Git's scp-style paths have no scheme
 /// separator, and an authority without a password contributes no range.
 pub fn url_password_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -95,7 +100,8 @@ pub fn url_password_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '
         let (userinfo, host) = rest[..authority_end(rest)].rsplit_once('@')?;
         let (user, password) = userinfo.split_once(':')?;
         let end = start + userinfo.len();
-        (!password.is_empty() && !host.is_empty()).then_some(start + user.len() + 1..end)
+        let proxy = password == PROXY_PASSWORD && host.starts_with("127.0.0.1:");
+        (!password.is_empty() && !host.is_empty() && !proxy).then_some(start + user.len() + 1..end)
     })
 }
 
@@ -302,6 +308,20 @@ fn url_redaction_keeps_usernames_and_scp_paths() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cell that prints its environment shows the proxy of its kernel: no secret in it, and
+    /// nothing to taint its task. The same word anywhere else is a password.
+    #[test]
+    fn the_url_of_a_kernels_proxy_is_no_secret() {
+        let url = format!("HTTPS_PROXY=http://0123abcd:{PROXY_PASSWORD}@127.0.0.1:50123\n");
+        assert!(ranges(&url).is_empty());
+        for secret in [
+            url.replace("127.0.0.1:", "example.test:"),
+            url.replace(PROXY_PASSWORD, "hunter2hunter2"),
+        ] {
+            assert_eq!(ranges(&secret).len(), 1, "{secret}");
+        }
+    }
 
     #[test]
     fn the_base64_of_an_image_is_left_out_wherever_it_is() {

@@ -18,6 +18,9 @@ mod kernel;
 mod kernel_limits;
 mod live_deltas;
 mod modes_agents;
+#[cfg(target_os = "macos")]
+mod network;
+mod own_files;
 mod permissions;
 #[cfg(feature = "orchestration")]
 mod plans;

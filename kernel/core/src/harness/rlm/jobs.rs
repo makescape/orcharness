@@ -232,6 +232,9 @@ impl Jobs {
         config.task_id = format!("{task}-job-{id}");
         config.scratch_dir = scratch.join("jobs").join(&id);
         config.helpers.clear();
+        // A background command's files are the user's, and its arguments were judged when
+        // it was started (`rlm.job_start`): its kernel reports nothing.
+        config.audit = None;
         config.startup_timeout = config.startup_timeout.min(Duration::from_secs(timeout));
         config.interrupt_grace = JOB_INTERRUPT_GRACE;
         // The runner is part of the kernel image. Only the validated argv is data.
@@ -408,8 +411,13 @@ impl Jobs {
                     .completion
                     .as_ref()
                     .is_some_and(|end| end.exit_code.is_some());
-                let (redacted, hits, redacted_found) =
-                    tail_text(values, &output.text, complete, output.truncated);
+                let (redacted, hits, redacted_found) = tail_text(
+                    values,
+                    &output.text,
+                    complete,
+                    output.truncated,
+                    harness.config.baseline,
+                );
                 let mut sources: Vec<_> = hits
                     .iter()
                     .map(|hit| TaintSource::masked("job", None, hit))
@@ -750,6 +758,7 @@ fn tail_text(
     log: &str,
     complete: bool,
     truncated: bool,
+    baseline: bool,
 ) -> (String, Vec<Hit>, bool) {
     let ready = match complete {
         true => log,
@@ -764,7 +773,7 @@ fn tail_text(
     if !complete {
         text.truncate(text.rfind('\n').map_or(0, |at| at + 1));
     }
-    (text, sanitized.hits, sanitized.redacted)
+    (text, sanitized.hits, crate::taint::tells(ready, baseline))
 }
 
 #[cfg(test)]
@@ -780,12 +789,12 @@ mod capture_tests {
         captured.push("value\npartial");
         assert!(captured.truncated);
         assert!(captured.text.len() <= OUTPUT_LIMIT);
-        let (live, hits, _) = tail_text(&values, &captured.text, false, captured.truncated);
+        let (live, hits, _) = tail_text(&values, &captured.text, false, captured.truncated, false);
         assert!(!hits.is_empty());
         assert!(!live.contains("local-fixture"));
         assert!(!live.contains("partial"));
         assert!(live.contains("final "));
-        let (finished, _, _) = tail_text(&values, &captured.text, true, captured.truncated);
+        let (finished, _, _) = tail_text(&values, &captured.text, true, captured.truncated, false);
         assert!(finished.ends_with("partial"));
         let mut private = Captured::default();
         private.push("-----BEGIN PRIVATE KEY-----\n");
@@ -793,7 +802,7 @@ mod capture_tests {
             private.push(&"fixture-data\n".repeat(800));
         }
         private.push("-----END PRIVATE KEY-----\nlast error\n");
-        let (log, _, redacted) = tail_text(&values, &private.text, true, private.truncated);
+        let (log, _, redacted) = tail_text(&values, &private.text, true, private.truncated, false);
         assert!(redacted);
         assert!(log.ends_with("last error\n"));
         assert!(!log.contains("fixture-data"));

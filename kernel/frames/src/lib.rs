@@ -22,6 +22,19 @@ pub const MAX_IMAGE_EDGE: u32 = 1568;
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const _: () = assert!(MAX_IMAGE_BYTES.div_ceil(3) * 4 + 1024 < MAX_FRAME_BYTES);
 
+/// What makes a file name secret, for the kernel's audit hook (`taint::secret_name` in
+/// `orcharness-kernel-core`): `.env` and `.env.<suffix>` but for the `env_templates`, a name
+/// of `names`, or a name with a stem and an extension of `extensions`. Lower case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditNames {
+    /// Suffixes of `.env.<suffix>` that are templates, never secret.
+    pub env_templates: Vec<String>,
+    /// Whole names that are secret.
+    pub names: Vec<String>,
+    /// Extensions that make a name secret.
+    pub extensions: Vec<String>,
+}
+
 /// A frame the harness sends to the kernel (fd 3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -38,6 +51,10 @@ pub enum ToKernel {
         /// Left out when empty, so a kernel without one gets the frame it always got.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         helpers: Vec<String>,
+        /// The names of files marked secret whose opening and spawning the kernel reports
+        /// (`audit.open`, `audit.spawn`). Left out when absent: nothing is observed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditNames>,
     },
     /// Runs one cell of Python.
     Exec {
@@ -321,6 +338,7 @@ mod tests {
             task_id: "t".into(),
             worktree: "/w".into(),
             helpers,
+            audit: None,
         };
         assert_eq!(
             serde_json::to_string(&init(Vec::new())).unwrap(),

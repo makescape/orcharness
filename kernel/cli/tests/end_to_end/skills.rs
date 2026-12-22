@@ -221,8 +221,16 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     // task's own kernel is told of them everywhere else.
     assert_eq!(jobs.is_some(), cfg!(not(windows)), "{context}");
     let shown = context.replacen(
-        PermissionMode::Auto.kernel_note(Confinement::Sandbox, task.kernel_config().home.is_some()),
-        PermissionMode::Plan.kernel_note(Confinement::Sandbox, task.kernel_config().home.is_some()),
+        PermissionMode::Auto.kernel_note(
+            Confinement::Sandbox,
+            task.kernel_config().home.is_some(),
+            task.reach(),
+        ),
+        PermissionMode::Plan.kernel_note(
+            Confinement::Sandbox,
+            task.kernel_config().home.is_some(),
+            task.reach(),
+        ),
         1,
     );
     let shown = shown.replacen(

@@ -19,6 +19,11 @@ struct Reader<'a> {
     output: String,
     /// The reviewer's own catalog, for `orcharness.skill`.
     skills: &'a crate::harness::Skills,
+    /// The task's secret files, and the folder: what its kernel reads of them taints the
+    /// task (`read`) once the cell is over, this kernel having no way out meanwhile.
+    view: &'a crate::harness::secrets::SecretView,
+    worktree: &'a std::path::Path,
+    read: Vec<String>,
 }
 impl ExecHandler for Reader<'_> {
     fn on_output(&mut self, _: Stream, text: &str) {
@@ -35,6 +40,13 @@ impl ExecHandler for Reader<'_> {
                 crate::harness::host::load_skill(self.skills, params).map(|reply| reply.value)
             }
             _ => Err("This read-only verification kernel has no host actions; use Python to inspect files.".into()),
+        }
+    }
+    fn on_audit(&mut self, method: &str, params: &Value) {
+        for path in self.view.audited(method, params, self.worktree) {
+            if !self.read.contains(&path) {
+                self.read.push(path);
+            }
         }
     }
 }
@@ -324,7 +336,10 @@ impl Harness {
                             .as_str()
                             .filter(|_| name == "run_code")
                             .ok_or_else(|| EngineError("unknown auxiliary tool".into()))?;
-                        for path in crate::taint::named_secret_files(code) {
+                        for path in self.cell_names(code) {
+                            if !task.contaminated_by(&TaintSource::File { path: path.clone() }) {
+                                continue;
+                            }
                             self.taint(
                                 &task.id,
                                 task.turn,
@@ -340,14 +355,30 @@ impl Harness {
                             json!({"role":role,"toolId":id,"code":code}),
                         )?;
                         kernel.ensure_started()?;
+                        let view = task.secret_view();
                         let mut reader = Reader {
                             output: String::new(),
                             skills: &skills,
+                            view: &view,
+                            worktree: &task.worktree.path,
+                            read: Vec::new(),
                         };
                         let result = kernel.exec(code, &mut reader)?;
-                        let (output, held) =
-                            engine_output(&result, &reader.output, false, &task.secrets.values());
+                        for path in std::mem::take(&mut reader.read) {
+                            let source = TaintSource::File { path };
+                            self.taint(&task.id, task.turn, &mut task.taint, source, &id)?;
+                        }
+                        let (output, held) = engine_output(
+                            &result,
+                            &reader.output,
+                            false,
+                            &task.secrets.values(),
+                            self.config.baseline,
+                        );
                         for source in held.sources("verification") {
+                            if !task.contaminated_by(&source) {
+                                continue;
+                            }
                             self.taint(&task.id, task.turn, &mut task.taint, source, &id)?;
                         }
                         self.record(

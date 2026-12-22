@@ -49,6 +49,7 @@ fn profile(writable: &[&Path], services: Services) -> SandboxProfile {
         denied: default_denied_roots(),
         services,
         loopback_ports: Vec::new(),
+        local: None,
     }
 }
 

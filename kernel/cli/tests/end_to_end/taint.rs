@@ -181,7 +181,8 @@ fn a_secret_printed_by_a_cell_taints_the_task_before_its_next_host_call() {
     );
     let harness = Harness::open(config, approver.clone(), Arc::new(Collect::default())).unwrap();
     let mut task = harness.create_task(&repo, "taint-2", "HEAD").unwrap();
-    // The name is built: the code names no secret file, the output holds the key.
+    // The name is built: the code names no secret file, but its kernel reads it, and the
+    // output holds the key.
     let cell = "print(open('.e' + 'nv').read())\norcharness.fetch('https://example.test')";
     let mut engine = ScriptedEngine::from_cells(&[cell]);
     harness.run_turn(&mut task, "Lis", &mut engine).unwrap();
@@ -191,7 +192,7 @@ fn a_secret_printed_by_a_cell_taints_the_task_before_its_next_host_call() {
     assert_eq!(
         cards[0].taint.as_deref(),
         Some(
-            "context tainted by a secret redacted from a cell's output \
+            "context tainted by `.env`, a secret redacted from a cell's output \
              and a value of `.env` (as is) masked in a cell's output"
         )
     );
@@ -201,8 +202,10 @@ fn a_secret_printed_by_a_cell_taints_the_task_before_its_next_host_call() {
         .find(|e| e.kind == "task.tainted")
         .unwrap()
         .payload["source"];
-    assert_eq!(source["kind"], "redacted");
-    assert_eq!(source["at"], "cell");
+    assert_eq!(
+        source,
+        &serde_json::json!({ "kind": "file", "path": ".env" })
+    );
     assert!(findings(&events).is_empty(), "{:?}", findings(&events));
     harness.close_task(task).unwrap();
 }

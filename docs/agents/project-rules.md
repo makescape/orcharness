@@ -6,7 +6,7 @@ Rules are written once and apply to every engine (DEV-ESC-61, 07/11/2026): orcha
 
 On reopening a kernel session, orcharness compares its current capabilities with those recorded
 when the engine last accepted a prompt (#200). A change adds an operator note before the next request.
-The note names the affected capabilities, such as a public web helper or a one-time host command that
+The note names the affected capabilities, such as a public web helper or a host command that
 still requires individual approval. The journal stores capability states and fingerprints of built-in instructions.
 Project rules, earlier answers and server metadata are excluded from this comparison. With unchanged capabilities
 the next request receives no notice. A legacy journal can establish web availability from its recorded creation

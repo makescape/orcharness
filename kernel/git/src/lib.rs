@@ -26,8 +26,8 @@ pub use apply::{
     validate_apply_images, worker_diff_preview, ApplyError, ApplyImages,
 };
 pub use checkpoint::{read_history, read_history_prefix, Checkpoint, FileChange};
-pub use command::forget_separate;
 pub(crate) use command::resolved;
+pub use command::{forget_separate, user_identity};
 pub use fork::export_tree;
 pub use rebase::{
     check_merge_tree, dirty_files, files_with_markers, merge_trees, project_head, LaidOut, Merged,
@@ -38,7 +38,7 @@ pub use reset::reset_repository;
 pub use restore::Restored;
 pub use worktree::{
     common_dir, config_includes, current_branch, has_commit, is_repository, repository_root,
-    validate_task_id, Includes, Worktree,
+    validate_task_id, Includes, Worktree, GENERATED_FOLDERS,
 };
 
 use crate::command::{command, failed, git, git_raw};

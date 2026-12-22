@@ -97,6 +97,10 @@ pub struct Card {
     /// the human for it ([`SecretRequest`]). Absent on every other card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_request: Option<SecretRequest>,
+    /// The folder of the task that asks (its repository, or the folder it works in): a
+    /// window that shows the cards of every session says whose this one is. Never journaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A service call under an identity whose value the machine's vault does not hold. The
@@ -148,8 +152,9 @@ impl Scope {
 /// ([`PermissionMode::kernel_note`], DEV-ESC-101).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confinement {
-    /// Seatbelt, AppContainer or Landlock: in Plan and Auto the kernel has no
-    /// network and does not read the home directory; Full access takes it out.
+    /// Seatbelt, AppContainer or Landlock: in Plan and Auto the kernel does not read the
+    /// home directory (but Linux's) and has no network (but macOS's in Auto,
+    /// [`KernelReach`]); Full access takes it out.
     Sandbox,
     /// `host` (`orcharness-kernel-server` without Landlock): every kernel runs with the rights of
     /// the account, whatever the mode.
@@ -166,6 +171,20 @@ impl Confinement {
             _ => Some(Self::Sandbox),
         }
     }
+}
+
+/// What a confined kernel in Auto reaches of the network, as its engine must be told
+/// ([`PermissionMode::kernel_note`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KernelReach {
+    /// Nothing: Linux and Windows.
+    #[default]
+    Nothing,
+    /// Servers of its own on this machine: macOS, when the host has no proxy or web access
+    /// is off.
+    Local,
+    /// Its own servers and, through the host's proxy, public HTTPS hosts: macOS.
+    Proxied,
 }
 
 /// Operator-selected permission boundary for this task.
@@ -245,14 +264,22 @@ impl PermissionMode {
 
     /// What the engine is told of its kernel (DEV-ESC-101), from what really holds it: the
     /// mode, the machine's [`Confinement`], and whether the task's kernel reads the home
-    /// (`home`: Linux only, issue #179, and not when a hidden file has another name). It
-    /// promises nothing the kernel does not have.
-    pub fn kernel_note(self, confinement: Confinement, home: bool) -> &'static str {
+    /// (`home`: Linux only, issue #179, and not when a hidden file has another name), and
+    /// what it reaches of the network in Auto (`reach`). It promises nothing the kernel does
+    /// not have, and says what is closed rather than what works.
+    pub fn kernel_note(
+        self,
+        confinement: Confinement,
+        home: bool,
+        reach: KernelReach,
+    ) -> &'static str {
         let linux = cfg!(target_os = "linux") && home;
         match (self, confinement) {
             (Self::Plan, Confinement::Sandbox) if linux => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to `$TMPDIR`, never to the working directory.",
             (Self::Plan, Confinement::Sandbox) => "The kernel is isolated and read-only. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket, hides the user's home directory, and prevents writes to the working directory.",
             (Self::Auto, Confinement::Sandbox) if linux => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. The kernel can read the user's home directory (`~`), except secret stores such as `~/.ssh` and credential files, and can write only to the working directory and `$TMPDIR`.",
+            (Self::Auto, Confinement::Sandbox) if reach == KernelReach::Proxied => "The kernel is isolated and cannot read the user's home directory. It reaches package registries, and any other public HTTPS host once the user approves its card. SSH, the Docker socket and the local ports other programs already use are closed to it.",
+            (Self::Auto, Confinement::Sandbox) if reach == KernelReach::Local => "The kernel is isolated and cannot read the user's home directory. No connection leaves this machine. SSH, the Docker socket and the local ports other programs already use are closed to it.",
             (Self::Auto, Confinement::Sandbox) => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket, and hides the user's home directory.",
             (Self::Full, Confinement::Sandbox) => "The kernel runs outside the sandbox with the user's account. The harness imposes no direct network restriction on `run_code`. Command availability, reachability and authentication depend on this machine and account.",
             (Self::Plan, Confinement::Host) => "The kernel uses the `host` backend and runs with the user's account. The harness imposes no direct network restriction on `run_code` and cannot enforce a read-only working directory. Change no file.",
@@ -263,12 +290,17 @@ impl PermissionMode {
     /// What the engine is told when the mode changes between two turns: the mode, then its
     /// kernel, which replaces what it read of the kernel before. `None`: a container made
     /// for the run, whose instructions say all of the kernel.
-    pub fn change_note(self, confinement: Option<Confinement>, home: bool) -> String {
+    pub fn change_note(
+        self,
+        confinement: Option<Confinement>,
+        home: bool,
+        reach: KernelReach,
+    ) -> String {
         match confinement {
             Some(confinement) => format!(
                 "{} {} This replaces what you were told of the kernel before.",
                 self.engine_note(),
-                self.kernel_note(confinement, home)
+                self.kernel_note(confinement, home, reach)
             ),
             None => self.engine_note().to_owned(),
         }
@@ -277,8 +309,11 @@ impl PermissionMode {
     /// What the mode makes of the policy's answer: it lifts a card, never a
     /// refusal. Plan alone adds one, as it writes nothing.
     pub fn apply(self, request: &PermissionRequest, evaluation: Evaluation) -> Evaluation {
-        if request.key() == "host:command.once" && self != Self::Auto {
-            return Evaluation::deny("one-time host commands require Auto mode".into());
+        if is_host_command(&request.name)
+            && request.kind == RequestKind::HostCall
+            && self != Self::Auto
+        {
+            return Evaluation::deny("host commands require Auto mode".into());
         }
         if self == Self::Plan && request.key() == "host:fs.write" {
             return Evaluation::deny("plan mode is read-only: nothing is written".into());
@@ -286,7 +321,8 @@ impl PermissionMode {
         if self == Self::Plan
             && evaluation.rule != Rule::Deny
             && request.kind == RequestKind::HostCall
-            && crate::harness::is_web_method(&request.name)
+            && (crate::harness::is_web_method(&request.name)
+                || request.name == crate::harness::CONNECTION)
         {
             return Evaluation::deny("web access is refused in plan mode".into());
         }
@@ -372,6 +408,33 @@ pub struct Answer {
     pub decision: Decision,
     /// Requested reuse scope for an eligible decision.
     pub scope: Scope,
+}
+
+/// Why a card got no answer of a person: the harness refuses it all the same, but neither
+/// journals nor remembers that as someone's refusal (`by: "timeout"`, `by: "client"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unanswered {
+    /// Nobody answered in time: what the model reads.
+    Expired(String),
+    /// The client says nobody is there to answer (`orcli -p`): what the model reads.
+    Unattended(String),
+}
+
+impl Unanswered {
+    /// What the model reads of it.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Expired(reason) | Self::Unattended(reason) => reason,
+        }
+    }
+
+    /// Who the journal says decided (`permission.decided.by`).
+    pub fn by(&self) -> &'static str {
+        match self {
+            Self::Expired(_) => "timeout",
+            Self::Unattended(_) => "client",
+        }
+    }
 }
 
 impl From<Decision> for Answer {
@@ -460,6 +523,28 @@ pub trait Approver: Send + Sync {
         self.decide(card)
     }
 
+    /// As [`Self::decide_with_payload`], for a request whose asker may end first: once
+    /// `gone` says so the card is withdrawn, and the answer, a refusal, serves no one. An
+    /// approver that cannot withdraw a card answers it as any other.
+    fn decide_while(&self, card: &Card, payload: CardPayload, _gone: &dyn Fn() -> bool) -> Answer {
+        self.decide_with_payload(card, payload)
+    }
+
+    /// What the harness asks: [`Self::decide_while`] when the asker may end first (`gone`),
+    /// else [`Self::decide_with_payload`], telling a card nobody answered from a person's
+    /// answer. An approver without timeouts nor unattended clients answers as before.
+    fn decide_answered(
+        &self,
+        card: &Card,
+        payload: CardPayload,
+        gone: Option<&dyn Fn() -> bool>,
+    ) -> Result<Answer, Unanswered> {
+        Ok(match gone {
+            Some(gone) => self.decide_while(card, payload, gone),
+            None => self.decide_with_payload(card, payload),
+        })
+    }
+
     /// Without an interactive client, dismiss the engine's question.
     fn ask(
         &self,
@@ -545,6 +630,7 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
 /// Allowlist: any other method is refused before reaching the policy.
 /// `mcp.call` and `mcp.read` act on a server outside the kernel: decided by
 /// [`PermissionMode::apply_mcp`].
+/// `net.connect` is a connection of the kernel through the host's proxy, never a call.
 /// `secret.call` (the secret broker) sends a credential out: a card of its own, always.
 pub const HOST_METHODS: &[&str] = &[
     "env.info",
@@ -556,7 +642,9 @@ pub const HOST_METHODS: &[&str] = &[
     "mcp.read",
     "web.fetch",
     "web.search",
+    "net.connect",
     "command.once",
+    DOCKER_COMMAND,
     "skill.load",
     "image.show",
     "chat.say",
@@ -572,9 +660,23 @@ pub const HOST_METHODS: &[&str] = &[
     "problem.report",
 ];
 
-/// Requests asked card by card in every mode, whatever a rule or grant says, unless
-/// a rule refuses them: what goes out with a credential the model never saw.
-pub const ALWAYS_ASKED: &[&str] = &["host:secret.call", "host:command.once"];
+/// A command of the user's own `docker`, on the host: `command.once` for this one
+/// program, whose card alone can cover the turn ([`Policy::evaluate`]).
+pub const DOCKER_COMMAND: &str = "command.docker";
+
+/// Whether the host method `name` runs a command outside the sandbox after its card.
+pub fn is_host_command(name: &str) -> bool {
+    name == "command.once" || name == DOCKER_COMMAND
+}
+
+/// Requests a rule cannot allow, only refuse, in every mode: what goes out with a
+/// credential the model never saw, and what runs with the account's rights. Asked card
+/// by card, but for [`DOCKER_COMMAND`], whose answer may cover its turn, never more.
+pub const ALWAYS_ASKED: &[&str] = &[
+    "host:secret.call",
+    "host:command.once",
+    "host:command.docker",
+];
 
 /// Protected paths Auto writes without a card, from the host and from its kernel: the
 /// lockfiles a package manager rewrites as routine.
@@ -609,6 +711,12 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// The rule the user set for `key`, if any: an explicit `Ask` is theirs to keep, even
+    /// where the default asks too (Docker judged by the engine, `Harness::authorize_command`).
+    pub fn explicit(&self, key: &str) -> Option<Rule> {
+        self.rules.get(key).copied()
+    }
+
     /// Evaluates category-specific safeguards before applying the configured operation rule.
     pub fn evaluate(&self, request: &PermissionRequest) -> Evaluation {
         if request.kind == RequestKind::HostCall {
@@ -625,7 +733,7 @@ impl Policy {
                 return Evaluation {
                     rule: Rule::Ask,
                     reason: None,
-                    groupable: false,
+                    groupable: request.name == DOCKER_COMMAND,
                 };
             }
             if request.name == "fs.write" {
@@ -686,6 +794,32 @@ impl Policy {
             .map(String::as_str)
     }
 
+    /// The protected paths absent from `folder`, as absolute paths: what a task opened there
+    /// may create itself. A name in another case or Unicode spelling, or a folder that
+    /// cannot be listed, counts as present.
+    pub fn absent(&self, folder: &Path) -> Vec<PathBuf> {
+        self.protected_paths
+            .iter()
+            .filter(|path| validate_relative_path(path).is_ok() && !present(folder, path))
+            .map(|path| folder.join(path))
+            .collect()
+    }
+
+    /// This policy for a write to `path` in `folder`, whose protected paths among `created`
+    /// ([`Self::absent`] when the task opened) are the task's own to write.
+    pub fn for_write(&self, folder: &Path, path: &str, created: &[PathBuf]) -> Self {
+        let mut policy = self.clone();
+        let own = policy
+            .protected_paths
+            .iter()
+            .filter(|prefix| starts_with_any(path, std::slice::from_ref(prefix)))
+            .all(|prefix| created.contains(&folder.join(prefix)));
+        if own {
+            policy.protected_paths.clear();
+        }
+        policy
+    }
+
     /// The protected paths inside `worktree`, for the profile of its sandboxed
     /// kernel: without it, `open()` or a subprocess would write them with no card.
     /// A path that is not `a/b` style matches no request in [`Policy::evaluate`]
@@ -707,6 +841,30 @@ impl Policy {
     pub fn protects_git(&self) -> bool {
         starts_with_any(orcharness_kernel_sandbox::GIT_ENTRY, &self.denied_paths)
     }
+}
+
+/// Whether an entry of `folder` answers to `path` (`a/b` style), compared as a protected path.
+fn present(folder: &Path, path: &str) -> bool {
+    let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        }
+    };
+    entries.into_iter().any(|entry| match entry {
+        Err(_) => true,
+        Ok(entry) => {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|found| protected_component_eq(found, name))
+                && (rest.is_empty() || present(&entry.path(), rest))
+        }
+    })
 }
 
 pub(crate) fn starts_with_any(path: &str, prefixes: &[String]) -> bool {
@@ -951,6 +1109,44 @@ mod tests {
                 .rule,
             Rule::Ask
         );
+    }
+
+    /// Protected is what the folder had: an alias of a name counts, and what cannot be listed.
+    #[test]
+    fn a_task_may_write_the_protected_paths_its_folder_did_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy {
+            protected_paths: [".env", ".github", "deploy/prod.yml", "../x"]
+                .map(str::to_owned)
+                .into(),
+            ..Policy::default()
+        };
+        let root = dir.path();
+        let all: Vec<_> = [".env", ".github", "deploy/prod.yml"]
+            .map(|path| root.join(path))
+            .into();
+        assert_eq!(policy.absent(root), all);
+        std::fs::create_dir_all(root.join("deploy")).unwrap();
+        std::fs::create_dir(root.join(".GITHUB")).unwrap();
+        let created = policy.absent(root);
+        assert_eq!(created, [root.join(".env"), root.join("deploy/prod.yml")]);
+
+        let rule = |path: &str, created: &[PathBuf]| {
+            let request = host("fs.write", json!({ "path": path }));
+            let policy = policy.for_write(root, path, created);
+            PermissionMode::Auto
+                .apply(&request, policy.evaluate(&request))
+                .rule
+        };
+        assert_eq!(rule(".env", &created), Rule::Allow);
+        assert_eq!(rule(".ENV", &created), Rule::Allow);
+        assert_eq!(rule(".github/ci.yml", &created), Rule::Ask);
+        assert_eq!(rule(".env", &[]), Rule::Ask);
+        // What was never the task's: `.git`, and the skill folders.
+        assert_eq!(rule(".git/config", &created), Rule::Deny);
+        assert_eq!(rule(".claude/skills/x/SKILL.md", &created), Rule::Ask);
+        std::fs::write(root.join("deploy/prod.yml"), "").unwrap();
+        assert_eq!(policy.absent(root), [root.join(".env")]);
     }
 
     #[test]

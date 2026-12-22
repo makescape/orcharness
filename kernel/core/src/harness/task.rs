@@ -11,7 +11,7 @@ use super::systems::BoundSystem;
 use super::workers::WorkerSource;
 use super::{Harness, HarnessError};
 use crate::flags::Flag;
-use crate::permissions::{Confinement, PermissionMode};
+use crate::permissions::{Confinement, KernelReach, PermissionMode};
 use orcharness_kernel_git::{self as git, Worktree};
 use orcharness_kernel_python::python_env::TaskEnv;
 use orcharness_kernel_python::{
@@ -136,6 +136,19 @@ pub(super) fn kernel_confined(mode: PermissionMode) -> bool {
     mode.sandboxed() && Confinement::current() == Some(Confinement::Sandbox)
 }
 
+/// The policy's protected paths in `root` that a sandboxed kernel may only read: in Auto,
+/// all but those `created`, absent when the task opened.
+fn write_protected(
+    policy: &crate::permissions::Policy,
+    root: &Path,
+    mode: PermissionMode,
+    created: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut paths = policy.write_protected(root, mode);
+    paths.retain(|path| mode != PermissionMode::Auto || !created.contains(path));
+    paths
+}
+
 /// What a task could write, as far as orcharness knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written {
@@ -178,6 +191,9 @@ pub(super) static FOLDER_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new((
 /// worked in place, `task.created`): two creations at once could each pass its
 /// check before the other leaves its trace. Taken before [`FOLDER_HISTORY`].
 pub(super) static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Under a task's scratch folder: the caches of its package managers.
+const PACKAGES: &str = "packages";
 
 /// Under the data directory: one folder per task kernel whose variables are kept (gap 14).
 const KERNEL_STATE_DIR: &str = orcharness_kernel_python::STATE_DIR;
@@ -447,6 +463,13 @@ pub(super) enum ModelSelection {
 /// A live task with its checkout, permission mode, runtime and kernel state.
 pub struct Task {
     pub(super) runtime: super::RuntimeOptions,
+    /// Someone can answer this turn's cards: a client said so with its message
+    /// ([`Task::set_attended`]). Never assumed: a client that says nothing (`orcli -p`, an
+    /// older one) leaves it false, and Docker then keeps its card whatever the engine's
+    /// classifier judged.
+    pub(super) attended: bool,
+    /// A benchmark run (`HarnessConfig::baseline`): every secret file named taints.
+    pub(super) baseline: bool,
     /// Task identifier used by the journal and host.
     pub id: String,
     /// Task checkout and its checkpoint baseline.
@@ -460,6 +483,9 @@ pub struct Task {
     pub(super) rlm: super::rlm::Runtime,
     pub(super) turn: u32,
     pub(super) mode: PermissionMode,
+    /// The policy's protected paths absent when the task opened, which it may write in Auto:
+    /// what it makes itself is not protected from it ([`Task::reclaim_created`]).
+    pub(super) created: Vec<PathBuf>,
     /// For the engine, with its next consigne: what changed since the last turn.
     pub(super) note: Option<String>,
     /// The harness-owned capabilities from the last prompt the engine accepted.
@@ -478,6 +504,8 @@ pub struct Task {
     pub(super) agents_stop: Arc<AtomicBool>,
     /// What the host asked of the running turn from another thread ([`TurnControl`]).
     pub(super) turn_control: TurnControl,
+    /// Decides of the connections of its kernels (macOS, Auto), when the host has a proxy.
+    pub(super) proxy: Option<Arc<super::network::TaskProxy>>,
     /// The confirmed model and effort of the session's own engine, which its workers
     /// inherit. Empty while the engine runs on its defaults.
     pub(super) model: crate::engine::ModelChoice,
@@ -553,7 +581,7 @@ pub(super) const JOBS_NOTE: &str = "Run builds, test suites, servers and any pro
 with `orcharness.run(command, timeout=600)`: a shell command line or a list of arguments, run in the worktree with the \
 rights of this kernel. It returns a handle at once. Wait with `handle.wait()`, never with `sleep`: it returns as soon \
 as the command ends, and the cell time limit pauses while waiting (`handle.wait(seconds)` to wait for less). \
-`handle.status()[\"status\"]` reads the current status. `handle.tail(lines=50)`, `handle.output()` and `handle.cancel()` work at any time, and \
+`handle.status()[\"status\"]` reads the current status. `handle.output()` (text), `handle.tail(lines=50)[\"text\"]` and `handle.cancel()` work at any time, and \
 `orcharness.job(id)` finds a handle again. A command you do not wait for goes on: you are told when it ends, with the \
 next tool result or at the next turn, which starts by itself when the session is idle. Up to 8 commands run at once, \
 each up to `timeout` seconds (`None`: 24 h) with CPU time in proportion to that timeout, as a cell's is to the cell time limit, \
@@ -719,7 +747,8 @@ impl Task {
     /// `engine` is the sub-agent's.
     pub(super) fn agent_context(&self, skills: &Skills, engine: &str) -> Option<String> {
         let home = self.kernel_home_visible();
-        let kernel = Confinement::current().map(|c| PermissionMode::Plan.kernel_note(c, home));
+        let kernel = Confinement::current()
+            .map(|c| PermissionMode::Plan.kernel_note(c, home, KernelReach::Nothing));
         let python = self.python_note.as_deref();
         let rules = self.rules.block(rules::RulesFor::of(engine));
         // A read-only agent can also misinterpret an invisible checkout as a
@@ -758,8 +787,17 @@ impl Task {
     pub(super) fn kernel_note(&self) -> Option<&'static str> {
         Confinement::current().map(|confinement| {
             self.mode
-                .kernel_note(confinement, self.kernel_home_visible())
+                .kernel_note(confinement, self.kernel_home_visible(), self.reach())
         })
+    }
+
+    /// What its kernel reaches of the network in Auto, wherever its mode is now.
+    pub fn reach(&self) -> KernelReach {
+        match (&self.kernel.config.network, &self.proxy) {
+            (None, _) => KernelReach::Nothing,
+            (Some(_), None) => KernelReach::Local,
+            (Some(_), Some(_)) => KernelReach::Proxied,
+        }
     }
 
     /// Whether the task can ask the operator to authorize one host command in this mode.
@@ -773,6 +811,75 @@ impl Task {
                 .helpers
                 .iter()
                 .any(|h| h == "host_command")
+    }
+
+    /// Whether `source`, met by a cell, is a contamination: not a secret file the task made
+    /// itself, nor a name no such file answers to ([`super::secrets::SecretFiles::foreign`]).
+    pub(super) fn contaminated_by(&self, source: &crate::taint::TaintSource) -> bool {
+        if self.baseline {
+            return true;
+        }
+        let crate::taint::TaintSource::File { path: name } = source else {
+            return !source.file().is_some_and(|file| self.secrets.is_own(file));
+        };
+        self.secrets
+            .foreign(&self.worktree.path, name, self.reads_wide())
+    }
+
+    /// The kernel also reads outside the task's folder: the Linux home, extra folders,
+    /// Full access.
+    fn reads_wide(&self) -> bool {
+        let config = &self.kernel.config;
+        !kernel_confined(self.mode) || config.home.is_some() || !config.extra_directories.is_empty()
+    }
+
+    /// The task's secret files as its next cell finds them ([`super::secrets::SecretView`]).
+    pub(super) fn secret_view(&self) -> super::secrets::SecretView {
+        self.secrets.view(&self.worktree.path)
+    }
+
+    /// Protects again each secret file of [`Self::created`] that something else than the
+    /// task's cells made or changed: the user may have put real keys in it. A sandboxed
+    /// kernel holds its profile for life, so a live one is stopped: what the model is told.
+    /// Whether a file was protected again (its background commands, started with the right
+    /// to write it, are then stopped by the caller), and what the model reads of it.
+    pub(super) fn reclaim_created(&mut self) -> (bool, Option<String>) {
+        let root = &self.worktree.path;
+        let (back, created): (Vec<_>, Vec<_>) = std::mem::take(&mut self.created)
+            .into_iter()
+            .partition(|path| {
+                let name = path.strip_prefix(root).ok().and_then(Path::to_str);
+                name.is_some_and(|name| {
+                    crate::taint::is_secret_path(name)
+                        && path.symlink_metadata().is_ok()
+                        && !self.secrets.left_by_task(name)
+                })
+            });
+        self.created = created;
+        if back.is_empty() || self.mode != PermissionMode::Auto {
+            return (false, None);
+        }
+        let names: Vec<_> = back
+            .iter()
+            .filter_map(|path| Some(format!("`{}`", path.strip_prefix(root).ok()?.display())))
+            .collect();
+        self.kernel.config.write_denied.extend(back);
+        if !kernel_confined(self.mode) || !self.kernel.is_running() {
+            return (true, None);
+        }
+        self.kernel.shutdown();
+        // Gone for good: a reopening must not bring back what the notice says is lost.
+        self.kernel.discard_state();
+        (
+            true,
+            Some(format!(
+                "The kernel restarted because {} was written outside your cells and is now \
+                 protected: variables and imports of earlier cells are gone, background commands \
+                 were stopped, and only `orcharness.write_file` can write it, once the user \
+                 approves.",
+                names.join(", ")
+            )),
+        )
     }
 
     fn kernel_home_visible(&self) -> bool {
@@ -824,6 +931,11 @@ impl Task {
     /// Set from another thread (UI button): sub-agents stop at their next step.
     pub fn agents_stop(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.agents_stop)
+    }
+
+    /// Whether someone can answer the cards of the turns from now on ([`Task::attended`]).
+    pub fn set_attended(&mut self, attended: bool) {
+        self.attended = attended;
     }
 
     /// For the host, to act on the running turn from another thread.
@@ -1541,7 +1653,7 @@ impl Harness {
                         .iter()
                         .map(kernel::DirectoryGrant::path),
                 )
-                .flat_map(|root| policy.write_protected(root, mode))
+                .flat_map(|root| write_protected(policy, root, mode, &task.created))
                 .collect::<Vec<_>>()
         };
         let was = protected(task.mode);
@@ -1549,7 +1661,11 @@ impl Harness {
         let restarted = mode.sandboxed() != task.mode.sandboxed()
             || mode.read_only() != task.mode.read_only()
             || was != will;
-        let mut note = mode.change_note(Confinement::current(), task.kernel_home_visible());
+        let mut note = mode.change_note(
+            Confinement::current(),
+            task.kernel_home_visible(),
+            task.reach(),
+        );
         if task.host_command_available(mode) {
             note.push(' ');
             note.push_str(super::host_command::INSTRUCTIONS);
@@ -1697,7 +1813,13 @@ impl Harness {
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let readable_roots = vec![common_dir.clone()];
-        let mut write_denied = self.config.policy.write_protected(&worktree.path, mode);
+        // Asked for by its flag, the hold on absent paths takes these too.
+        let created =
+            match self.config.baseline || self.config.flags.on(Flag::SandboxLinuxAbsentGuard) {
+                true => Vec::new(),
+                false => self.config.policy.absent(&worktree.path),
+            };
+        let mut write_denied = write_protected(&self.config.policy, &worktree.path, mode, &created);
         let extra_directories = held.extra;
         for grant in &extra_directories {
             write_denied.extend(self.config.policy.write_protected(grant.path(), mode));
@@ -1723,7 +1845,7 @@ impl Harness {
             own: scratch.join("python-env"),
         });
         let mut helpers = self.kernel_helpers();
-        if cfg!(target_os = "linux")
+        if cfg!(unix)
             && self.approver.interactive_commands()
             && Confinement::current() == Some(Confinement::Sandbox)
         {
@@ -1754,6 +1876,8 @@ impl Harness {
                     .join("scratch")
                     .join(".sandbox-placeholders")
             });
+        let turn_control = TurnControl::default();
+        let (network, proxy) = self.kernel_network(task_id, turn, &turn_control);
         let mut kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
@@ -1780,6 +1904,12 @@ impl Harness {
             limits: self.kernel_limits(),
             helpers,
             retained_outputs: None,
+            git_identity: network.as_ref().and_then(|_| git::user_identity()),
+            // What the kernel reads is observed, but in a benchmark run, which counts names.
+            audit: (!self.config.baseline).then(crate::taint::audit_names),
+            network,
+            package_cache: Some(scratch.join(PACKAGES)),
+            login_path: !self.config.baseline,
         });
         let ephemeral = self.journal.is_ephemeral(task_id);
         if !ephemeral {
@@ -1805,8 +1935,12 @@ impl Harness {
             let folder = Some(worktree.path.clone());
             self.hub(servers, folder, Some(task_id))
         });
+        self.projects()
+            .insert(task_id.to_owned(), worktree.repo.display().to_string());
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
+            attended: false,
+            baseline: self.config.baseline,
             id: task_id.into(),
             worktree,
             held: held_relative,
@@ -1816,6 +1950,7 @@ impl Harness {
             rlm: Default::default(),
             turn,
             mode,
+            created,
             note: None,
             advertised_capabilities: None,
             refresh_capabilities: false,
@@ -1824,7 +1959,8 @@ impl Harness {
             mcp,
             agents: None,
             agents_stop: Arc::default(),
-            turn_control: TurnControl::default(),
+            turn_control,
+            proxy,
             model: Default::default(),
             model_selection: ModelSelection::default(),
             #[cfg(feature = "orchestration")]
@@ -1907,8 +2043,9 @@ impl Harness {
             }
             return;
         }
-        // A secret read without naming its file (`load_dotenv()`) taints nothing: its
-        // known values are looked for in the snapshot itself, in every form.
+        // A secret read where the audit hook does not see it (a child process whose
+        // arguments do not name the file) taints nothing: its known values are looked for
+        // in the snapshot itself, in every form.
         let values = task.secrets.values();
         let holds_secret = |bytes: &[u8]| !values.find_bytes(bytes).is_empty();
         let Some(saved) = task.kernel.save_state(task.turn, &holds_secret) else {
@@ -1934,6 +2071,7 @@ impl Harness {
         let jobs = self.stop_rlm_jobs(&mut task);
         self.save_kernel_state(&mut task);
         task.kernel.shutdown();
+        drop_package_cache(&task.scratch);
         self.grants().forget(&task.id);
         let closed = self.record(
             &task.id,
@@ -1944,9 +2082,26 @@ impl Harness {
         // Its engine is gone: a transcript holding a secret must not outlive the session.
         let forgotten = self.forget_barred_sessions(&task.id);
         self.forget_secrets(&task.id);
+        self.projects().remove(&task.id);
+        self.proxies().remove(&task.id);
         #[cfg(feature = "orchestration")]
         paused?;
         jobs.and(closed.map(drop)).and(forgotten)
+    }
+}
+
+/// What package managers downloaded for a task, hundreds of megabytes for an ordinary
+/// project: it goes when the session closes, and comes back with the next install. Moved out
+/// of the way first (no kernel writes the scratch folder itself), then removed on a thread of
+/// its own: a session closes at once. What a stopped harness leaves goes with the next close,
+/// or with the task.
+fn drop_package_cache(scratch: &Path) {
+    let old = scratch.join("packages.old");
+    let moved = std::fs::rename(scratch.join(PACKAGES), &old).is_ok();
+    if moved || old.exists() {
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(old);
+        });
     }
 }
 
@@ -2313,8 +2468,9 @@ else:
         assert_eq!(written(elsewhere.path()), None, "not what holds it");
     }
 
-    /// Between Plan and Auto the kernel restarts with the lockfiles on the other side of
-    /// its profile; the skill folders and the other protected paths stay denied.
+    /// Between Plan and Auto the kernel restarts with the lockfiles, and what the project did
+    /// not have, on the other side of its profile; the skill folders and the protected
+    /// paths it had stay denied.
     #[test]
     fn switching_between_plan_and_auto_moves_lockfile_protection() {
         use crate::harness::{HarnessConfig, NullSink};
@@ -2327,8 +2483,10 @@ else:
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".env"), "A=1\n").unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
+            &["add", "."],
             &[
                 "-c",
                 "user.name=t",
@@ -2336,7 +2494,6 @@ else:
                 "user.email=t@t",
                 "commit",
                 "-q",
-                "--allow-empty",
                 "-m",
                 "i",
             ],
@@ -2368,7 +2525,12 @@ else:
         let auto = &task.kernel.config.write_denied;
         assert!(!auto.contains(&lock) && !auto.contains(&bun));
         assert!(auto.contains(&env));
-        assert_eq!(auto.len(), plan.len() - 2, "nothing else moved: {auto:?}");
+        assert!(plan.contains(&worktree.join(".github")));
+        assert!(
+            !auto.contains(&worktree.join(".github")),
+            "absent: the task's to make"
+        );
+        assert_eq!(auto.len(), plan.len() - 3, "nothing else moved: {auto:?}");
 
         harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
         let mut back = task.kernel.config.write_denied.clone();

@@ -1906,7 +1906,7 @@ mod tests {
 
     /// A snapshot changed on disk is refused before the kernel sees it: what it would
     /// run when unpickled never runs, the kernel starts clean, the model is told, and
-    /// the file is gone. Code that names a secret file keeps the task from saving any.
+    /// the file is gone. A cell that reads a secret file keeps the task from saving any.
     #[test]
     fn a_tampered_snapshot_is_refused_without_running_and_secrets_are_never_saved() {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
@@ -1959,11 +1959,14 @@ mod tests {
             "damaged"
         );
 
-        // Saved again at the end of a turn; then a cell names `.env`: removed, never again.
+        // Saved again at the end of a turn; then a cell reads the user's `.env`: removed,
+        // never again. The user writes it first: protected again, it restarts the kernel and
+        // discards what was saved (C4, fourth review), before this turn saves anew.
+        std::fs::write(task.worktree.path.join(".env"), "A=1\n").unwrap();
         let mut engine = ScriptedEngine::from_cells(&["y = 1"]);
         harness.run_turn(&mut task, "Again", &mut engine).unwrap();
         assert!(snapshot.is_file());
-        let mut engine = ScriptedEngine::from_cells(&["name = '.env'"]);
+        let mut engine = ScriptedEngine::from_cells(&["len(open('.env').read())"]);
         harness.run_turn(&mut task, "Secret", &mut engine).unwrap();
         assert!(!snapshot.exists());
         let events = harness.journal().task_events("tamper-1").unwrap();
@@ -2148,9 +2151,10 @@ mod tests {
         harness.close_task(task).unwrap();
     }
 
-    /// A secret the harness knows, read without naming its file (as `load_dotenv()`
-    /// does: nothing taints the task), is never written to disk: the snapshot holding
-    /// it is not kept and the one before is removed.
+    /// A secret the harness knows, read where the kernel's audit hook does not see it (a
+    /// child process whose arguments do not name the file: nothing taints the task), is
+    /// never written to disk: the snapshot holding it is not kept and the one before is
+    /// removed.
     #[test]
     fn a_snapshot_holding_a_known_secret_value_is_not_kept() {
         if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
@@ -2170,19 +2174,69 @@ mod tests {
         turn(&harness, &mut task, "x = 41");
         let snapshot = snapshot_of(dir.path(), "dotenv-1");
         assert!(snapshot.is_file());
-        // `load_dotenv()` without python-dotenv: the file named by pieces.
         turn(
             &harness,
             &mut task,
-            "import os\nfor line in open('.e' + 'nv'):\n    name, _, value = line.strip().partition('=')\n    \
+            "import os, subprocess\n\
+             out = subprocess.run(['sh', '-c', 'cat \"$F\"'], env={'F': '.e' + 'nv'}, \
+             capture_output=True, text=True).stdout\n\
+             name, _, value = out.strip().partition('=')\n\
              os.environ[name] = value\nkey = os.environ['API_KEY']",
         );
-        assert!(task.taint.sources().is_empty(), "nothing named the file");
+        assert!(task.taint.sources().is_empty(), "nothing seen of the file");
         assert!(!snapshot.exists());
         let events = harness.journal().task_events("dotenv-1").unwrap();
         assert_eq!(last(&events, "kernel.snapshot")["error"], "secrets");
         harness.close_task(task).unwrap();
         assert!(!snapshot.exists());
+    }
+
+    /// A1, C3 (sixth review): a module that loads `.env` on import reads it again when its
+    /// variables come back at a reopening. The harness refuses host calls while it restores:
+    /// the read is told at the start of the first cell, which finds the task tainted.
+    #[test]
+    fn a_module_restored_at_a_reopening_that_reads_env_taints_the_task() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let harness = open_harness(dir.path());
+        let mut task = harness.create_task(&repo, "settings-1", "HEAD").unwrap();
+        let worktree = task.worktree.path.clone();
+        std::fs::write(
+            worktree.join("settings.py"),
+            "import os\nSECRET = open('.env').read() if os.path.exists('.env') else None\n",
+        )
+        .unwrap();
+        turn(
+            &harness,
+            &mut task,
+            "import settings\nloaded = settings.SECRET is None",
+        );
+        assert!(
+            task.taint.sources().is_empty(),
+            "{:?}",
+            task.taint.sources()
+        );
+        assert!(snapshot_of(dir.path(), "settings-1").is_file());
+        harness.close_task(task).unwrap();
+        // The user supplies it before the task opens again.
+        std::fs::write(worktree.join(".env"), "API_KEY=s3cr3t-Value-0a1b2c3d4e5f\n").unwrap();
+        let mut task = harness.reopen_task("settings-1").unwrap().task;
+        let (output, _) = harness
+            .run_code(&mut task, "t-1", "settings.SECRET is not None", None, None)
+            .unwrap();
+        assert_eq!(output["value"], "True", "{output}");
+        assert_eq!(
+            task.taint.sources(),
+            [crate::taint::TaintSource::File {
+                path: ".env".into()
+            }]
+        );
+        harness.close_task(task).unwrap();
     }
 
     /// A snapshot that takes longer than a cell may is abandoned: the live kernel and

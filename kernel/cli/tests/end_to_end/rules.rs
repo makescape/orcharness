@@ -142,8 +142,11 @@ fn every_engine_gets_the_same_rules_and_hears_of_a_change_at_the_next_message() 
     // After their read-only kernel (DEV-ESC-101) and what its Python is (DEV-ESC-83), as
     // the task's engine reads them.
     let python = harness.kernel_python().unwrap().note().unwrap();
-    let kernel =
-        PermissionMode::Plan.kernel_note(Confinement::Sandbox, task.kernel_config().home.is_some());
+    let kernel = PermissionMode::Plan.kernel_note(
+        Confinement::Sandbox,
+        task.kernel_config().home.is_some(),
+        task.reach(),
+    );
     let visibility = if cfg!(target_os = "linux") {
         let parent = task
             .project_context(orcharness_kernel::harness::RulesFor::Codex)

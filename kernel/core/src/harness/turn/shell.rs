@@ -76,6 +76,12 @@ impl Harness {
                 exit_code: None,
             }
         } else {
+            // Its connections answer to the upcoming turn's answers, as its permission does:
+            // not those of the last turn (`orcharness-kerneld-daemon.md`).
+            if let Some(proxy) = &task.proxy {
+                proxy.turn(turn);
+            }
+            self.shells().insert(task.id.clone());
             let run = self.run_code_for_turn(
                 task,
                 Some(turn),
@@ -84,7 +90,22 @@ impl Harness {
                 None,
                 None,
             );
+            // Its turn ends with it, failed or not: what goes on in the background afterwards
+            // is between two turns again. The upcoming number stays its own.
+            if let Some(proxy) = &task.proxy {
+                proxy.end_turn();
+            }
+            self.shells().remove(&task.id);
             self.save_kernel_state(task);
+            // The kernel restarted before the command (a file the task made, changed by the
+            // user): the next turn learns why its variables are gone.
+            if let Some(note) = run
+                .as_ref()
+                .ok()
+                .and_then(|(output, _)| output["kernelRestarted"].as_str())
+            {
+                task.add_note(note.to_owned());
+            }
             match run {
                 Ok((output, _)) => UserShellResult {
                     status: output["status"].as_str().unwrap_or("error").into(),
@@ -115,6 +136,13 @@ impl Harness {
             }),
         )?;
         Ok(result)
+    }
+
+    /// The tasks a command of the user's runs in now ([`super::super::HarnessState`]).
+    pub(in crate::harness) fn shells(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.0.shells.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(super) fn user_shell_context(&self, task_id: &str) -> Result<Option<String>, HarnessError> {

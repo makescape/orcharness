@@ -115,7 +115,42 @@ pub(super) struct Prices {
 /// price: Codex names any service tier `@fast`, and OpenAI's Ultrafast tier
 /// (https://developers.openai.com/api/docs/pricing, read 2026-12-01) costs more than its
 /// Fast one, so one price could bill too little.
+///
+/// Read 2026-12-21 on the same page: Claude Opus 5.6 and Claude Sonnet 5.6, the models the
+/// installed Claude Code 2.1.354 lists (Opus 5.6 its default), at the rates of Opus 5.5 and
+/// Sonnet 5.5 (cache reads at 0.05× their input), and the fast mode of Opus 5.6 ($8 and $40,
+/// the caching multipliers on top, as for Opus 5.5).
 const STANDARD: &[(&str, Rates)] = &[
+    (
+        "claude-opus-5-6",
+        Rates {
+            input: 4.0,
+            cache_read: 0.20,
+            cache_write: Some(5.0),
+            cache_write_long: Some(8.0),
+            output: 20.0,
+        },
+    ),
+    (
+        "claude-opus-5-6@fast",
+        Rates {
+            input: 8.0,
+            cache_read: 0.40,
+            cache_write: Some(10.0),
+            cache_write_long: Some(16.0),
+            output: 40.0,
+        },
+    ),
+    (
+        "claude-sonnet-5-6",
+        Rates {
+            input: 2.0,
+            cache_read: 0.10,
+            cache_write: Some(2.5),
+            cache_write_long: Some(4.0),
+            output: 10.0,
+        },
+    ),
     (
         "claude-opus-5-5",
         Rates {
@@ -500,6 +535,15 @@ mod tests {
         // 2 + 0.10 + 4 + 10: Sonnet 5.5 reads its cache at half the price of Opus 5.5.
         let sonnet = cost(&usage(Some("claude-sonnet-5-5"))).unwrap();
         assert!((sonnet - 16.1).abs() < 1e-9, "{sonnet}");
+        // Opus 5.6, Claude Code's default since 2.1.354, and Sonnet 5.6: the prices of 5.5
+        // (the live run of 21/12/2026 showed $0 without them).
+        let current = cost(&usage(Some("claude-opus-5-6"))).unwrap();
+        assert!((current - opus).abs() < 1e-9, "{current}");
+        let sonnet_next = cost(&usage(Some("claude-sonnet-5-6"))).unwrap();
+        assert!((sonnet_next - sonnet).abs() < 1e-9, "{sonnet_next}");
+        let fast = cost(&usage(Some("claude-opus-5-6@fast"))).unwrap();
+        let fast_before = cost(&usage(Some("claude-opus-5-5@fast"))).unwrap();
+        assert!((fast - fast_before).abs() < 1e-9, "{fast}");
     }
 
     #[test]

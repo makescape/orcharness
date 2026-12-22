@@ -4,6 +4,15 @@ use orcharness_kernel::permissions::{Decision, PermissionMode, Scope, StaticAppr
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// A file the project has when the task opens.
+fn commit(repo: &std::path::Path, path: &str, text: &str) {
+    let file = repo.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", path]);
+}
+
 #[cfg(unix)]
 #[test]
 fn user_shell_returns_the_shell_exit_code_in_auto() {
@@ -40,6 +49,7 @@ fn a_grant_covers_its_turn_or_its_task_but_never_a_protected_path() {
     }
     let dir = tempdir();
     let repo = repo(dir.path());
+    commit(&repo, ".env", "A=0");
     let approver = Scripted::new(vec![
         allow(Scope::Turn),
         allow(Scope::Task),
@@ -167,6 +177,7 @@ fn protected_and_forbidden_paths_are_enforced_by_the_harness() {
     }
     let dir = tempdir();
     let repo = repo(dir.path());
+    commit(&repo, ".env", "A=0");
     // Refuse the protected write in Auto.
     let approver = Scripted::new(vec![Decision::Deny {
         reason: "pas de secrets".into(),
@@ -215,9 +226,8 @@ fn broker_protects_case_aliases_for_existing_missing_and_linked_paths() {
     }
     let dir = tempdir();
     let repo = repo(dir.path());
-    std::fs::write(repo.join(".env"), "original").unwrap();
-    git(&repo, &["add", ".env"]);
-    git(&repo, &["commit", "-qm", "protected file"]);
+    commit(&repo, ".env", "original");
+    commit(&repo, ".github/workflows/ci.yml", "ci");
     let approver = Scripted::new(vec![
         Decision::Deny {
             reason: "protected".into(),
@@ -314,26 +324,16 @@ fn the_kernel_cannot_write_a_protected_path_itself_but_orcharness_kernel_can_aft
     }
     let dir = tempdir();
     let repo = repo(dir.path());
-    std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
-    std::fs::write(repo.join(".github/workflows/ci.yml"), "ci").unwrap();
-    std::fs::write(repo.join("Cargo.lock"), "lock").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-q", "-m", "protected"]);
-    // An AppContainer refuses through an ACL, which a file that does not exist yet
-    // has not, and Linux through a read-only mount over the file: on Windows and
-    // Linux, `.env`, absent when the kernel starts, stays creatable.
-    let absent = if cfg!(any(windows, target_os = "linux")) {
-        "written"
-    } else {
-        "refused"
-    };
+    commit(&repo, ".github/workflows/ci.yml", "ci");
+    commit(&repo, "Cargo.lock", "lock");
+    commit(&repo, ".env", "A=0");
     let mut sandboxed = json!({
-        "open .env": absent, "child .env": absent,
+        "open .env": "refused", "child .env": "refused",
         "open Cargo.lock": "refused", "child Cargo.lock": "refused",
         "open .github": "refused", "open ok.txt": "written", "host .env": "A=2",
     });
     if cfg!(unix) {
-        sandboxed["sh .env"] = json!(absent);
+        sandboxed["sh .env"] = json!("refused");
     }
     let mut auto = sandboxed.clone();
     auto["open Cargo.lock"] = json!("written");

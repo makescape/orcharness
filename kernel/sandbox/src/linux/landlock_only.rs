@@ -821,6 +821,7 @@ mod tests {
             denied: Vec::new(),
             services: Services::EngineLoopback,
             loopback_ports: Vec::new(),
+            local: None,
         };
         let refused = command(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap_err();
         assert!(refused.to_string().contains("loopback"), "{refused}");

@@ -152,11 +152,11 @@ fn turn(
         "attachments": [],
         "permissionMode": request.mode,
     });
-    if bash {
-        // Nobody answers a card here: Bash then refuses Docker even when Claude Code's auto
-        // mode would allow the command (its D3').
-        params["unattended"] = json!(true);
-    }
+    // Nobody answers this turn's cards: Bash then refuses Docker even when Claude Code's
+    // auto mode would allow the command (its D3'), and the Kernel opens its session with
+    // the machine's settings, not an app's (Claude Code's classifier, `Flags::unattended`).
+    // An older harness ignores the field.
+    params["unattended"] = json!(true);
     if !request.images.is_empty() {
         params["images"] = json!(request.images);
     }
@@ -447,7 +447,7 @@ fn turn(
                     "Docker in Bash needs an interactive orcli in Auto mode",
                     "Docker en Bash demande un orcli interactif en mode Auto"
                 )
-            } else if name == "command.once" {
+            } else if matches!(name.as_str(), "command.once" | "command.docker") {
                 tr!(
                     "a host command needs an interactive orcli",
                     "une commande sur la machine demande un orcli interactif"
@@ -462,7 +462,10 @@ fn turn(
                     "autorisation refusée : {name} (personne pour répondre ; {hint})"
                 )
             );
-            let mut answer = json!({ "cardId": card["id"], "decision": "deny", "scope": "once" });
+            // Nobody's refusal, which the harness never words as the user's.
+            let mut answer = json!({
+                "cardId": card["id"], "decision": "deny", "scope": "once", "unattended": true,
+            });
             if *notes.get_or_insert_with(|| takes_notes(daemon)) {
                 answer["note"] = json!(if request.review_scope.is_some() {
                     "This is a read-only review and no one can approve a permission request. \
@@ -831,7 +834,7 @@ fn takes_notes(daemon: &Daemon) -> bool {
 /// says "the user refused this request", and the model offers to ask again. English, as
 /// every text the model reads.
 fn refusal_note(card: &str) -> &'static str {
-    if card == "command.once" {
+    if matches!(card, "command.once" | "command.docker") {
         "No one can answer: orcli runs this turn in print mode (-p), which refuses every \
          card. A host command needs an interactive orcli. Do not ask again in this turn; \
          tell the user what to run there."
@@ -1583,7 +1586,7 @@ done
             assert_eq!(start["params"]["systemDigest"], digest);
             assert_eq!(start["params"]["repo"], json!(nested));
             assert_eq!(start["params"]["permissionMode"], "auto");
-            assert!(start["params"].get("unattended").is_none(), "{start}");
+            assert_eq!(start["params"]["unattended"], true);
         }
 
         fs::remove_file(capability).unwrap();
@@ -1598,6 +1601,7 @@ done
         let resume = calls.last().unwrap();
         assert_eq!(resume["method"], "harness_resume");
         assert_eq!(resume["params"]["taskId"], "saved");
+        assert_eq!(resume["params"]["unattended"], true);
         assert!(resume["params"].get("system").is_none());
         assert!(resume["params"].get("systemDigest").is_none());
     }

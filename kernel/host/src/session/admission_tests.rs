@@ -341,6 +341,52 @@ fn pending_turn_limits_survive_reopening_without_limiting_a_later_message() {
     assert_eq!(recovered[1].0.limits, Default::default());
 }
 
+/// B1: a keyed resume or send keeps who answers its cards through its admission; an
+/// admission that never said so, an older one included, comes back unattended.
+#[test]
+fn attendance_survives_a_keyed_admission_and_a_missing_one_stays_unattended() {
+    let fixture = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&fixture.harness),
+        dir: fixture._dir.path().join("data"),
+    };
+    let mut pending = Turn::goal("Sent from the app".into());
+    pending.attended = true;
+    accept(&queue, "c", &pending);
+    let mut headless = Turn::goal("Sent by orcli -p".into());
+    headless.unattended = true;
+    accept(&queue, "c", &headless);
+    accept(&queue, "c", &Turn::goal("Sent by an older client".into()));
+    let mut resume = Turn::goal("Resumed from the app".into());
+    resume.attended = true;
+    let recovered = reopen(&queue, "c", resume);
+    let seen: Vec<_> = recovered
+        .iter()
+        .map(|(turn, _)| (turn.consigne.as_str(), turn.attended, turn.unattended))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Sent from the app", true, false),
+            ("Sent by orcli -p", false, true),
+            ("Sent by an older client", false, false),
+            ("Resumed from the app", true, false),
+        ]
+    );
+    // Resumed by a client nobody answers (`orcli -p`): nothing pending is attended either.
+    let mut headless = Turn::goal("Resumed by orcli -p".into());
+    headless.unattended = true;
+    let recovered = reopen(&queue, "c", headless);
+    assert!(
+        recovered.iter().all(|(turn, _)| !turn.attended),
+        "{:?}",
+        recovered
+            .iter()
+            .map(|(t, _)| (&t.consigne, t.attended))
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn pending_output_schema_is_recovered_exactly_or_the_admission_fails() {
     let fixture = Fixture::new();

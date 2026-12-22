@@ -149,6 +149,9 @@ mod tests {
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        // The protected write of the scripted agent takes a card: the project has the folder.
+        std::fs::create_dir(repo.join(".github")).unwrap();
+        std::fs::write(repo.join(".github/ci.yml"), "ci\n").unwrap();
         for args in [
             &["init", "-q", "-b", "main"][..],
             &["add", "."],
@@ -530,6 +533,8 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: "Continue".into(),
@@ -629,6 +634,8 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: "suite".into(),

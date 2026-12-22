@@ -1,7 +1,13 @@
 //! Permission cards answered in the window. The turn thread waits for the
 //! answer; no answer in time, a closed task or an interrupt is a refusal.
 use super::hub::{Hub, Update};
-use orcharness_kernel_core::permissions::{Answer, Approver, Card, CardPayload, Decision, Scope};
+use orcharness_kernel_core::permissions::{
+    Answer, Approver, Card, CardPayload, Decision, Scope, Unanswered,
+};
+
+/// What the model reads of a card refused by a client with nobody there (`orcli -p`).
+const UNATTENDED: &str =
+    "nobody can answer permission requests in this run, so this one was refused";
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +19,7 @@ struct Pending {
     card: Card,
     payload: CardPayload,
     deadline: Instant,
-    reply: Sender<Answer>,
+    reply: Sender<Result<Answer, Unanswered>>,
 }
 
 struct PendingQuestion {
@@ -85,7 +91,31 @@ impl UiApprover {
             .remove(card_id)
             .expect("pending card checked under lock");
         card.reply
-            .send(answer)
+            .send(Ok(answer))
+            .map_err(|_| "card already handled or unknown".into())
+    }
+
+    /// A client with nobody there refused the card (`orcli -p`): nobody's refusal, with the
+    /// note it gives the model.
+    pub fn answer_unattended(&self, card_id: &str, note: Option<&str>) -> Result<(), String> {
+        let note = note.map(str::trim).filter(|note| !note.is_empty());
+        if note.is_some_and(|note| note.chars().take(2001).count() > 2000) {
+            return Err("the note must hold 1 to 2,000 characters".into());
+        }
+        let mut pending = self.pending();
+        pending
+            .get(card_id)
+            .filter(|card| card.deadline > Instant::now())
+            .ok_or("card already handled or unknown")?;
+        let card = pending
+            .remove(card_id)
+            .expect("pending card checked under lock");
+        let reason = match note {
+            Some(note) => format!("{UNATTENDED}\n{note}"),
+            None => UNATTENDED.to_owned(),
+        };
+        card.reply
+            .send(Err(Unanswered::Unattended(reason)))
             .map_err(|_| "card already handled or unknown".into())
     }
 
@@ -180,6 +210,21 @@ impl Approver for UiApprover {
     }
 
     fn decide_with_payload(&self, card: &Card, payload: CardPayload) -> Answer {
+        self.decide_while(card, payload, &|| false)
+    }
+
+    fn decide_while(&self, card: &Card, payload: CardPayload, gone: &dyn Fn() -> bool) -> Answer {
+        self.decide_answered(card, payload, Some(gone))
+            .unwrap_or_else(|unanswered| deny(unanswered.reason()))
+    }
+
+    fn decide_answered(
+        &self,
+        card: &Card,
+        payload: CardPayload,
+        gone: Option<&dyn Fn() -> bool>,
+    ) -> Result<Answer, Unanswered> {
+        let gone = gone.unwrap_or(&|| false);
         let deadline = Instant::now() + self.timeout;
         let (reply, answer) = mpsc::channel();
         self.pending().insert(
@@ -193,14 +238,21 @@ impl Approver for UiApprover {
         );
         self.hub.send(Update::Card { card: card.clone() });
         // The reason goes back to the model: it stays in English.
-        let answer = answer
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| {
-                deny(&format!(
-                    "the user did not answer within {} minutes",
-                    self.timeout.as_secs() / 60
-                ))
-            });
+        let answer = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match answer.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(answer) => break answer,
+                // Nobody's refusal: the model may ask again, the turn holds nothing of it.
+                Err(_) if remaining.is_zero() => {
+                    break Err(Unanswered::Expired(format!(
+                        "nobody answered within {} minutes",
+                        self.timeout.as_secs() / 60
+                    )))
+                }
+                Err(_) if gone() => break Ok(deny("what asked for it ended first")),
+                Err(_) => {}
+            }
+        };
         self.pending().remove(&card.id);
         self.hub.send(Update::CardClosed {
             task_id: card.task_id.clone(),
@@ -266,6 +318,7 @@ mod tests {
     fn card(id: &str, task: &str) -> Card {
         Card {
             secret_request: None,
+            project: None,
             id: id.into(),
             task_id: task.into(),
             turn: 1,
@@ -336,12 +389,74 @@ mod tests {
         assert!(capped.payload.len() <= 65536);
     }
 
+    /// Refused all the same, but nobody's refusal (B6): the harness neither journals nor
+    /// remembers it as the user's.
     #[test]
-    fn no_answer_in_time_is_a_refusal() {
+    fn no_answer_in_time_is_a_refusal_of_nobody() {
         let approver = UiApprover::new(Arc::default(), Duration::from_millis(20));
         let answer = approver.decide(&card("c1", "t1"));
         assert!(matches!(answer.decision, Decision::Deny { .. }));
         assert!(approver.waiting().is_empty());
+        let payload = CardPayload::from_redacted(&json!({}));
+        let expired = approver.decide_answered(&card("c2", "t1"), payload, None);
+        assert!(
+            matches!(&expired, Err(Unanswered::Expired(reason)) if reason.starts_with("nobody answered")),
+            "{expired:?}"
+        );
+    }
+
+    /// A client with nobody there (`orcli -p`) refuses for no one: the model never reads
+    /// « the user refused », and the note it gives comes after.
+    #[test]
+    fn an_unattended_refusal_is_nobodys() {
+        let approver = Arc::new(UiApprover::new(Arc::default(), Duration::from_secs(5)));
+        let turn = {
+            let approver = Arc::clone(&approver);
+            thread::spawn(move || {
+                let payload = CardPayload::from_redacted(&json!({}));
+                approver.decide_answered(&card("c1", "t1"), payload, None)
+            })
+        };
+        wait_for_card(&approver);
+        approver
+            .answer_unattended("c1", Some("Run it again in an interactive session."))
+            .unwrap();
+        let Err(Unanswered::Unattended(reason)) = turn.join().unwrap() else {
+            panic!("an unattended refusal");
+        };
+        assert!(!reason.contains("user"), "{reason}");
+        assert!(reason.starts_with("nobody can answer"), "{reason}");
+        assert!(reason.ends_with("interactive session."), "{reason}");
+        assert!(approver.answer_unattended("c1", None).is_err());
+    }
+
+    #[test]
+    fn a_card_goes_with_what_raised_it_and_is_no_refusal_of_the_user() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe(move |update| send.send(serde_json::to_value(update).unwrap()).is_ok());
+        let approver = Arc::new(UiApprover::new(hub, Duration::from_secs(30)));
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asking = {
+            let (approver, ended) = (Arc::clone(&approver), Arc::clone(&ended));
+            thread::spawn(move || {
+                let payload = CardPayload::from_redacted(&json!({}));
+                approver.decide_while(&card("c1", "t1"), payload, &|| {
+                    ended.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            })
+        };
+        wait_for_card(&approver);
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        let answer = asking.join().unwrap();
+        assert!(matches!(
+            answer.decision,
+            Decision::Deny { reason } if !reason.contains("user")
+        ));
+        assert!(approver.waiting().is_empty());
+        assert!(approver.answer("c1", Decision::Allow.into()).is_err());
+        let kinds: Vec<_> = receive.try_iter().map(|u| u["type"].clone()).collect();
+        assert_eq!(kinds, ["card", "cardClosed"]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Starting the kernel process: script, sandbox command, environment, fd 3/4 channel.
 
 use crate::limits::Setup;
+use crate::network::Access;
 use crate::python::{kernel_path, python_prefix, system_path};
 use crate::{python_env, Event, Kernel, KernelConfig, KernelError, KERNEL_SOURCE};
 use orcharness_kernel_frames::{self as protocol, FromKernel, ToKernel};
@@ -107,6 +108,7 @@ struct Launched {
     child: Child,
     executable: PathBuf,
     profile: SandboxProfile,
+    network: Option<Access>,
     to_kernel: PipeWriter,
     from_kernel: PipeReader,
 }
@@ -137,6 +139,7 @@ impl Kernel {
             mut child,
             executable,
             profile,
+            network,
             to_kernel: to_kernel_w,
             from_kernel: from_kernel_r,
         } = launched;
@@ -206,6 +209,7 @@ impl Kernel {
             limits: Default::default(),
             stopped_for: None,
             python_version: String::new(),
+            network,
             executable,
             pid,
         };
@@ -214,6 +218,7 @@ impl Kernel {
             task_id: config.task_id.clone(),
             worktree: config.worktree.to_string_lossy().into_owned(),
             helpers: config.helpers.clone(),
+            audit: config.audit.clone(),
         };
         // Encoded here, written by a thread: a kernel that does not read its init cannot
         // block the start past its deadline. Killed then, the kernel closes the pipe and the
@@ -295,7 +300,12 @@ impl Kernel {
         if !config.read_only {
             writable.extend(extra.clone());
         }
-        let profile = SandboxProfile {
+        let network = config.network_granted();
+        if let Some(cache) = config.package_cache.as_ref().filter(|_| network.is_some()) {
+            std::fs::create_dir_all(cache).map_err(KernelError::Spawn)?;
+            writable.push(cache.clone());
+        }
+        let mut profile = SandboxProfile {
             writable,
             writable_siblings: Vec::new(),
             write_denied: config.write_denied.clone(),
@@ -321,7 +331,9 @@ impl Kernel {
             denied: config.denied_roots.clone(),
             services: sandbox::Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
+        let network = network.map(|network| network.open(&config.task_id, &python, &mut profile));
         let script_arg = script.to_str().ok_or_else(|| {
             KernelError::Sandbox(SandboxError::InvalidPath(script.display().to_string()))
         })?;
@@ -363,6 +375,7 @@ impl Kernel {
             // backend, whose launcher may be slow or stuck.
             config.sandboxed && sandbox::unwrapped(),
             confined_in_container,
+            network.as_ref(),
             &std::env::vars_os().collect::<Vec<_>>(),
         );
         // Bytecode of the worktree's modules, from the kernel and the tests it
@@ -438,6 +451,7 @@ impl Kernel {
             child,
             executable: python,
             profile,
+            network,
             to_kernel: to_kernel_w,
             from_kernel: from_kernel_r,
         })
@@ -525,6 +539,110 @@ fn lookup<'a>(
         .map(|(_, value)| value.as_os_str())
 }
 
+/// The certificate authorities macOS ships for the programs of its own `/usr/bin`.
+const AUTHORITIES: &str = "/etc/ssl/cert.pem";
+
+/// From this version `fetch` follows the proxy variables when asked, without a word (node 26
+/// here; 24 as the Bash harness measured); node 22 prints a warning at each run.
+const NODE_WITH_PROXY: u32 = 24;
+
+/// The installation of the `node` of `path` and its major version, read from the headers
+/// that come with it; `None` when it has none.
+fn installed_node(path: &str) -> Option<(PathBuf, u32)> {
+    let program = std::env::split_paths(path)
+        .map(|dir| dir.join("node"))
+        .find(|program| program.is_file())?;
+    let program = orcharness_kernel_platform::canonicalize(program).ok()?;
+    let prefix = program.parent()?.parent()?.to_path_buf();
+    let version = std::fs::read_to_string(prefix.join("include/node/node_version.h")).ok()?;
+    let major = version
+        .lines()
+        .find_map(|line| line.strip_prefix("#define NODE_MAJOR_VERSION "))?;
+    Some((prefix, major.trim().parse().ok()?))
+}
+
+/// What programs read to go through the proxy, and where package managers keep what they
+/// download: one place for the task's kernel and its background commands.
+fn network_environment(command: &mut Command, config: &KernelConfig, network: &Access, path: &str) {
+    if let Some(pass) = &network.pass {
+        let url = pass.url();
+        for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            command.env(name, &url);
+        }
+    }
+    // The task's own servers are reached directly: the proxy leads off the machine only.
+    let direct = "localhost,.localhost,127.0.0.1,::1,[::1],0.0.0.0";
+    command.env("NO_PROXY", direct).env("no_proxy", direct);
+    // pnpm keeps its locks there, else in the machine's `/tmp`, which is closed.
+    command.env("XDG_RUNTIME_DIR", &config.scratch_dir);
+    // A notice of a new version at each install costs the model tokens and says nothing of
+    // the task.
+    command
+        .env("npm_config_update_notifier", "false")
+        .env("pnpm_config_update_notifier", "false")
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1");
+    // Homebrew's and Xcode's settings name the keychain as git's credential helper, which
+    // is closed: git would complain of it at each connection.
+    command.env("GIT_CONFIG_NOSYSTEM", "1");
+    // The system's authorities as a file: go checks certificates through the system service
+    // otherwise, which is closed (`orcharness-kernel-sandbox`, `seatbelt.rs`).
+    if Path::new(AUTHORITIES).is_file() {
+        command.env("SSL_CERT_FILE", AUTHORITIES);
+    }
+    if let Some((prefix, major)) = installed_node(path) {
+        // A native package compiles against these headers instead of downloading its own
+        // from nodejs.org, which would raise a card in the middle of an install.
+        command.env("npm_package_config_node_gyp_nodedir", prefix);
+        if major >= NODE_WITH_PROXY {
+            command.env("NODE_USE_ENV_PROXY", "1");
+        }
+    }
+    if let Some(cache) = &config.package_cache {
+        command
+            .env("npm_config_cache", cache.join("npm"))
+            .env("BUN_INSTALL_CACHE_DIR", cache.join("bun"))
+            .env("PIP_CACHE_DIR", cache.join("pip"))
+            // pnpm's store.
+            .env("XDG_DATA_HOME", cache.join("data"))
+            .env("GOMODCACHE", cache.join("go"))
+            // Read-only otherwise, folders included: the task could not be deleted.
+            .env("GOFLAGS", "-modcacherw");
+    }
+}
+
+/// [`system_path`] with, before the system's folders, those of the user's login shell that
+/// this kernel can read: Homebrew's `node` or `docker`, never a tool under a hidden home.
+/// macOS only: elsewhere the kernel's PATH stays the system's.
+fn user_path(config: &KernelConfig, python: &Path) -> Vec<String> {
+    let mut path = system_path(python);
+    if !cfg!(target_os = "macos") || !config.login_path {
+        return path;
+    }
+    let resolved = |dir: &Path| orcharness_kernel_platform::canonicalize(dir).ok();
+    let denied: Vec<PathBuf> = config
+        .denied_roots
+        .iter()
+        .map(|root| resolved(root).unwrap_or_else(|| root.clone()))
+        .collect();
+    let login = orcharness_kernel_platform::shell_path::login_path();
+    let readable: Vec<String> = std::env::split_paths(&login)
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| {
+            resolved(dir).is_some_and(|real| {
+                real.is_dir() && !denied.iter().any(|root| real.starts_with(root))
+            })
+        })
+        .filter_map(|dir| dir.to_str().map(str::to_owned))
+        .filter(|dir| !path.contains(dir))
+        .collect();
+    let system = path
+        .iter()
+        .position(|dir| dir == "/usr/bin")
+        .unwrap_or(path.len());
+    path.splice(system..system, readable);
+    path
+}
+
 /// The kernel's environment, by where it runs: outside the sandbox (full access),
 /// unwrapped where the container or the host is the sandbox (`unwrapped`), or in
 /// the sandbox from an emptied environment. `inherited`: this process's environment,
@@ -535,6 +653,7 @@ fn set_environment(
     python: &Path,
     unwrapped: bool,
     confined_in_container: bool,
+    network: Option<&Access>,
     inherited: &[(OsString, OsString)],
 ) {
     let path = || {
@@ -586,12 +705,10 @@ fn set_environment(
                 .env("TMPDIR", &config.scratch_dir);
         }
     } else {
+        let path = kernel_path(python, &config.tool_dirs, &user_path(config, python));
         command
             .env_clear()
-            .env(
-                "PATH",
-                kernel_path(python, &config.tool_dirs, &system_path(python)),
-            )
+            .env("PATH", &path)
             .env(
                 "HOME",
                 config
@@ -610,6 +727,14 @@ fn set_environment(
                 .env("MPLCONFIGDIR", config.scratch_dir.join(".matplotlib"))
                 .env("GIT_CONFIG_GLOBAL", config.scratch_dir.join(".gitconfig"))
                 .env("ORCHARNESS_KERNEL_SCRATCH", &config.scratch_dir);
+        }
+        if let Some((name, email)) = &config.git_identity {
+            command
+                .env("ORCHARNESS_KERNEL_GIT_NAME", name)
+                .env("ORCHARNESS_KERNEL_GIT_EMAIL", email);
+        }
+        if let Some(network) = network {
+            network_environment(command, config, network, &path);
         }
         // What a Windows process cannot start without.
         #[cfg(windows)]
@@ -700,6 +825,11 @@ mod tests {
             limits: Default::default(),
             helpers: Vec::new(),
             retained_outputs: None,
+            network: None,
+            package_cache: None,
+            login_path: true,
+            git_identity: None,
+            audit: None,
         };
         let removed = |config: &KernelConfig, unwrapped: bool, confined: bool| {
             let mut command = Command::new("/bin/true");
@@ -709,6 +839,7 @@ mod tests {
                 &config.python,
                 unwrapped,
                 confined,
+                None,
                 &inherited,
             );
             let envs: Vec<_> = command.get_envs().collect();

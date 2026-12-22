@@ -83,6 +83,11 @@ pub(crate) fn sandbox(python: PathBuf, timeout: Duration) -> Sandbox {
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
         retained_outputs: None,
+        network: None,
+        package_cache: None,
+        login_path: true,
+        git_identity: None,
+        audit: None,
     };
     Sandbox {
         _dir: dir,

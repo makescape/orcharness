@@ -61,7 +61,7 @@ tempfile.workspace = true
 url.workspace = true
 zeroize = "1"
 getrandom = "0.3"
-tokio = { version = "1", features = ["rt", "time", "macros", "net"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "net", "io-util", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -35,7 +35,11 @@ fn only_full_access_takes_the_kernel_out_of_the_sandbox_and_neither_mode_asks() 
             "mode-auto",
             PermissionMode::Auto,
             "[('fichier', 'refus'), ('reseau', 'refus')]",
-            "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket",
+            // Without the host's proxy here; on macOS a kernel still has its own servers.
+            match cfg!(target_os = "macos") {
+                true => "The kernel is isolated and cannot read the user's home directory. No connection leaves this machine.",
+                false => "The kernel is isolated. The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket",
+            },
         ),
         (
             "mode-full",
@@ -188,6 +192,276 @@ except OSError:\n    print('read-only', open('data.csv').readline())";
 
     fn home_engine(&self) -> &str {
         "codex"
+    }
+}
+
+/// A sub-agent whose only cell writes `.env` into a `.gitignore`.
+struct Ignoring;
+
+impl orcharness_kernel::harness::AgentSource for Ignoring {
+    fn connect(
+        &self,
+        _engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+    ) -> Result<Box<dyn orcharness_kernel::engine::Engine>, String> {
+        let cell = "try:\n    open('.gitignore', 'w').write('.env')\nexcept OSError:\n    print('read-only')";
+        Ok(Box::new(AgentEngine {
+            cells: vec![cell.into()],
+            said: None,
+            dead: false,
+        }))
+    }
+
+    fn home_engine(&self) -> &str {
+        "codex"
+    }
+}
+
+/// A sub-agent whose only cell reads `.env`.
+struct Reading;
+
+impl orcharness_kernel::harness::AgentSource for Reading {
+    fn connect(
+        &self,
+        _engine: &str,
+        _worktree: &Path,
+        _notes: &str,
+        _rules: Option<&str>,
+    ) -> Result<Box<dyn orcharness_kernel::engine::Engine>, String> {
+        let cell = "print(len(open('.env').read()))";
+        Ok(Box::new(AgentEngine {
+            cells: vec![cell.into()],
+            said: None,
+            dead: false,
+        }))
+    }
+
+    fn home_engine(&self) -> &str {
+        "codex"
+    }
+}
+
+/// C2 (second review): a `.env` the task made and the user changed since is the user's for
+/// a delegation that comes first in its turn, as for a cell.
+#[test]
+fn a_delegation_reads_the_users_file_as_the_users() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let harness = Harness::open(
+        orcharness_kernel::HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "settled", PermissionMode::Auto, None)
+        .unwrap();
+    task.set_agents(Arc::new(Reading));
+    cell(
+        &harness,
+        &mut task,
+        "open('.env', 'w').write('A=Zx9made-by-the-task-07\\n')",
+    );
+    std::fs::write(folder.join(".env"), "A=Zx9the-key-of-the-user-07\n").unwrap();
+    let agents = json!({ "agents": [{ "engine": "codex", "title": "Lis", "prompt": "Lis" }] });
+    let mut engine = Seeing {
+        steps: ScriptedEngine::new(vec![EngineStep::UseTool {
+            id: "d1".into(),
+            name: "delegate".into(),
+            input: agents,
+        }]),
+        seen: Vec::new(),
+    };
+    harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
+    let events = harness.journal().task_events("settled").unwrap();
+    assert!(events.iter().any(|e| e.kind == "task.tainted"));
+    // The kernel restarted for it: said in this result as the model reads it, not a turn
+    // later (C3, third and fourth reviews).
+    assert!(
+        engine
+            .seen
+            .iter()
+            .any(|result| result.contains("WARNING: The kernel restarted because `.env`")),
+        "{:?}",
+        engine.seen
+    );
+    harness.close_task(task).unwrap();
+}
+
+/// C4 (fourth review): the restart a delegation causes discards the saved variables too, so
+/// the task opened again does not bring back what the restart said was gone. Windows keeps
+/// no variables (C6, fifth review).
+#[cfg(not(windows))]
+#[test]
+fn a_restart_before_a_delegation_leaves_no_variables_to_restore() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let harness = Harness::open(
+        orcharness_kernel::HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "discarded", PermissionMode::Auto, None)
+        .unwrap();
+    task.set_agents(Arc::new(Ignoring));
+    // Clean on every platform: no secret file met (C6, fifth review).
+    cell(&harness, &mut task, "kept = 1");
+    let snapshot = dir.path().join("data/kernel-state/discarded/snapshot");
+    assert!(snapshot.is_file(), "a clean task keeps its variables");
+    // The user makes the `.env` the task could write: protected again, the kernel restarts.
+    std::fs::write(folder.join(".env"), "A=Zx9the-key-of-the-user-08\n").unwrap();
+    let agents = json!({ "agents": [{ "engine": "codex", "title": "Range", "prompt": "Range" }] });
+    let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+        id: "d1".into(),
+        name: "delegate".into(),
+        input: agents,
+    }]);
+    harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
+    assert!(!snapshot.exists());
+    harness.close_task(task).unwrap();
+    let mut task = harness.reopen_task("discarded").unwrap().task;
+    assert_eq!(
+        cell(&harness, &mut task, "'kept' in globals()")["value"],
+        "False"
+    );
+    harness.close_task(task).unwrap();
+}
+
+/// C5 (fifth review): a command of the user's that found the kernel restarted for a file the
+/// task made and the user changed since leaves why for the next turn, which reads it with
+/// its message.
+#[test]
+fn a_user_command_after_a_restart_tells_the_next_turn_why() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let harness = Harness::open(
+        orcharness_kernel::HarnessConfig::new(dir.path().join("data")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "shell-restart", PermissionMode::Auto, None)
+        .unwrap();
+    cell(
+        &harness,
+        &mut task,
+        "open('.env', 'w').write('A=Zx9made-by-the-task-09\\n')",
+    );
+    std::fs::write(folder.join(".env"), "A=Zx9the-key-of-the-user-09\n").unwrap();
+    let shell = harness.user_shell(&mut task, "true").unwrap();
+    assert_eq!(shell.status, "ok", "{:?}", shell.error);
+    let mut engine = Prompted {
+        steps: ScriptedEngine::from_cells(&["1"]),
+        prompts: Vec::new(),
+    };
+    harness.run_turn(&mut task, "Suite", &mut engine).unwrap();
+    assert!(
+        engine.prompts[0].contains("The kernel restarted because `.env`"),
+        "{:?}",
+        engine.prompts
+    );
+    harness.close_task(task).unwrap();
+}
+
+/// A scripted engine that keeps the message of each turn.
+struct Prompted {
+    steps: ScriptedEngine,
+    prompts: Vec<String>,
+}
+
+impl orcharness_kernel::engine::Engine for Prompted {
+    fn name(&self) -> &str {
+        "prompted"
+    }
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
+        self.prompts.push(consigne.to_owned());
+        self.steps.start_turn(consigne)
+    }
+    fn next(
+        &mut self,
+        last: Option<ToolResult>,
+    ) -> Result<EngineStep, orcharness_kernel::engine::EngineError> {
+        self.steps.next(last)
+    }
+}
+
+/// A scripted engine that keeps what each tool result said.
+struct Seeing {
+    steps: ScriptedEngine,
+    seen: Vec<String>,
+}
+
+impl orcharness_kernel::engine::Engine for Seeing {
+    fn name(&self) -> &str {
+        "seeing"
+    }
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
+        self.steps.start_turn(consigne)
+    }
+    fn next(
+        &mut self,
+        last: Option<ToolResult>,
+    ) -> Result<EngineStep, orcharness_kernel::engine::EngineError> {
+        if let Some(result) = &last {
+            self.seen
+                .push(orcharness_kernel::engine::render_result(result).1);
+        }
+        self.steps.next(last)
+    }
+}
+
+/// C6 (second review): a benchmark run counts every name a sub-agent's cell writes, as its
+/// own cells do; elsewhere a name written to an ignore file taints nothing.
+#[test]
+fn a_benchmark_counts_the_names_of_its_sub_agents_as_of_its_cells() {
+    if python().is_none() || orcharness_kernel::sandbox::backend().is_none() {
+        return;
+    }
+    for baseline in [true, false] {
+        let dir = tempdir();
+        let repo = repo(dir.path());
+        std::fs::write(repo.join(".env"), "KEY=Zx9the-key-of-the-user\n").unwrap();
+        let mut config = orcharness_kernel::HarnessConfig::new(dir.path().join("data"));
+        config.baseline = baseline;
+        let harness = Harness::open(
+            config,
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(Collect::default()),
+        )
+        .unwrap();
+        let mut task = harness
+            .create_task_with(&repo, "sub", "HEAD", PermissionMode::Auto, None)
+            .unwrap();
+        task.set_agents(Arc::new(Ignoring));
+        let agents =
+            json!({ "agents": [{ "engine": "codex", "title": "Ignore", "prompt": "Ignore" }] });
+        let mut engine = ScriptedEngine::new(vec![EngineStep::UseTool {
+            id: "d1".into(),
+            name: "delegate".into(),
+            input: agents,
+        }]);
+        harness.run_turn(&mut task, "Délègue", &mut engine).unwrap();
+        let events = harness.journal().task_events("sub").unwrap();
+        let tainted = events.iter().any(|e| e.kind == "task.tainted");
+        assert_eq!(tainted, baseline, "baseline {baseline}");
+        harness.close_task(task).unwrap();
     }
 }
 

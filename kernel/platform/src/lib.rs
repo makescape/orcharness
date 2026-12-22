@@ -2,8 +2,9 @@
 //! directories (modes 0600/0700, or a protected DACL), resolved paths, the home
 //! directory, the local time, the machine's memory and, on Windows, opening beneath a directory
 //! without following a link ([`beneath`]), the PATH of the user's login
-//! shell, which an app started from the desktop lacks ([`shell_path`]), and a
-//! terminal window for a script that needs a TTY ([`terminal`]).
+//! shell, which an app started from the desktop lacks ([`shell_path`]), a
+//! terminal window for a script that needs a TTY ([`terminal`]) and, on macOS, the TCP
+//! ports in use ([`ports`]).
 #![deny(missing_docs)]
 
 use std::fs::OpenOptions;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 pub mod beneath;
+pub mod ports;
 pub mod shell_path;
 pub mod stdio;
 pub mod terminal;

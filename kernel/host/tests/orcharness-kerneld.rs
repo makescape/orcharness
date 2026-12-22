@@ -8,6 +8,7 @@ mod executable_fixture;
 
 use orcharness_kernel_host::daemon::local::{self, Build, Connection};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -381,19 +382,37 @@ fn killing_orcharness_kerneld_ends_its_kernels_and_engines_and_it_listens_on_no_
     assert!(alive(&kernel), "kernel {kernel} is not running");
     assert!(alive(&engine), "engine {engine} is not running");
 
-    // A socket in the data directory, private, and no TCP port, even during a turn.
+    // A socket in the data directory, private, and no TCP port, even during a turn, but
+    // the proxy of a kernel on macOS: on 127.0.0.1, and it serves nobody without the
+    // credential of a kernel of its task.
     let socket = std::fs::metadata(local::socket(&data)).unwrap();
     assert_eq!(socket.permissions().mode() & 0o777, 0o600);
     match Command::new("lsof")
-        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p"])
+        .args(["-nP", "-Fn", "-a", "-iTCP", "-sTCP:LISTEN", "-p"])
         .arg(daemon.0.id().to_string())
         .output()
     {
-        Ok(listening) => assert!(
-            listening.stdout.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&listening.stdout)
-        ),
+        Ok(listening) => {
+            let listening = String::from_utf8_lossy(&listening.stdout);
+            let ports: Vec<&str> = listening
+                .lines()
+                .filter_map(|line| line.strip_prefix("n127.0.0.1:"))
+                .collect();
+            let names = listening.lines().filter(|l| l.starts_with('n')).count();
+            assert!(
+                ports.len() == names && (cfg!(target_os = "macos") || ports.is_empty()),
+                "{listening}"
+            );
+            for port in ports {
+                let mut proxy = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+                proxy
+                    .write_all(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\n\r\n")
+                    .unwrap();
+                let mut answer = String::new();
+                let _ = proxy.read_to_string(&mut answer);
+                assert!(answer.starts_with("HTTP/1.1 407"), "{port}: {answer}");
+            }
+        }
         Err(error) => orcharness_kernel_sandbox::testing::skip(format_args!(
             "lsof not found ({error}): listening ports not checked"
         )),
@@ -462,12 +481,13 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
     let data = offline_data(dir.path());
     let agent = agent(dir.path(), &python, "protected", &[]);
     let folder = folder(dir.path());
+    std::fs::write(folder.join(".env"), "MODE_TEST=0").unwrap();
     let mut daemon = spawn(&data, &agent);
     let task = "desk-esc46-card";
 
     let (first, updates) = window(&data);
     first.call("subscribe", Value::Null).unwrap();
-    // Auto asks before the protected write, and the turn waits on it.
+    // Auto asks before it writes the `.env` the folder had, and the turn waits on it.
     start_in(&first, task, &folder, "auto");
     until("the card did not come", || {
         updates.try_iter().any(|u| {
@@ -496,7 +516,10 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
         let snapshot = second.call("subscribe", Value::Null).unwrap();
         state_of(&snapshot, task).as_deref() == Some("idle")
     });
-    assert!(folder.join(".env").exists());
+    assert_eq!(
+        std::fs::read_to_string(folder.join(".env")).unwrap(),
+        "MODE_TEST=1"
+    );
     // Right after `idle`: the host's wake check of that turn may still run, and the
     // shutdown waits for it (`reserve_update`), never refused for it.
     second.call("server_shutdown", Value::Null).unwrap();

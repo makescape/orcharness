@@ -27,6 +27,7 @@
 //! - [`workers`]: `spawn_task`, `wait`, `result`: workers that write, each a task of its own
 //! - [`plan`]: `plan_tasks`: a graph of workers, journaled, started as their dependencies end
 //! - [`host`]: host calls made by a running cell (`orcharness.*` in Python)
+//! - `network`: the way off the machine of a kernel, and who decides of each connection
 //! - [`images`]: images a cell shows the model, kept by their sha256 and bounded
 //! - [`search`]: `orcharness.grep`, the worktree search (flags `search.*`)
 //! - [`fs`]: reads, writes and listings beneath the worktree that never follow a link
@@ -61,6 +62,9 @@ mod images;
 pub mod mail;
 mod mcp_servers;
 mod messages;
+mod network;
+pub(crate) use network::CONNECTION;
+pub use network::{Allowed, Lease, ProxyGate, RunningProxy, StartProxy};
 #[cfg(feature = "orchestration")]
 mod mission;
 #[cfg(feature = "orchestration")]
@@ -192,8 +196,21 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Owns task configuration and shared state for journals, permissions and runtimes.
-pub struct Harness {
+/// Owns task configuration and shared state for journals, permissions and runtimes. The
+/// state is counted: a thread that decides for a task outside its turn (the proxy of its
+/// kernel, `network`) reaches it as long as the harness is open, and never keeps it open.
+pub struct Harness(Arc<HarnessState>);
+
+impl std::ops::Deref for Harness {
+    type Target = HarnessState;
+
+    fn deref(&self) -> &HarnessState {
+        &self.0
+    }
+}
+
+/// What a [`Harness`] is made of; nothing of it is reached from outside.
+pub struct HarnessState {
     config: HarnessConfig,
     /// Shared with a rebuild of the Python environment on its own thread.
     journal: Arc<Journal>,
@@ -206,6 +223,13 @@ pub struct Harness {
     places: places::Places,
     /// The secret values of each open task that has some ([`secrets`]).
     secrets: Mutex<HashMap<String, Arc<crate::secret_values::SecretValues>>>,
+    /// The folder of each open task, which its cards name (`Card::project`).
+    projects: Mutex<HashMap<String, String>>,
+    /// The proxy of each task that has one: a new secret closes its tunnels ([`network`]).
+    proxies: Mutex<HashMap<String, std::sync::Weak<network::TaskProxy>>>,
+    /// The tasks a command of the user's runs in now, in the upcoming turn: their cards say
+    /// « for the turn » reaches the end of the next agent turn (`turn/shell.rs`).
+    shells: Mutex<std::collections::HashSet<String>>,
     /// Set once an altered Python environment is being made again: once per
     /// process, never in a loop ([`python`]).
     python_env_rebuild: AtomicBool,
@@ -240,7 +264,7 @@ impl Harness {
         let next_card = AtomicU64::new(journal.last_seq()?.unwrap_or(0) as u64);
         config.budget.check().map_err(HarnessError::InvalidBudget)?;
         let places = places::Places::new(config.max_agents.clone());
-        Ok(Self {
+        Ok(Self(Arc::new(HarnessState {
             config,
             journal,
             transcripts,
@@ -251,12 +275,15 @@ impl Harness {
             project_grants: Mutex::default(),
             places,
             secrets: Mutex::default(),
+            projects: Mutex::default(),
+            proxies: Mutex::default(),
+            shells: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
             mail: Mutex::default(),
             session_metadata: Mutex::default(),
             cache_watch: Mutex::default(),
             mcp: mcp_servers::McpRuntime::default(),
-        })
+        })))
     }
 
     /// Access to the journal used for this harness's tasks.

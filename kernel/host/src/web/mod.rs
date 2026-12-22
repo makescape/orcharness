@@ -1,10 +1,12 @@
-//! Public HTTP GET with validated, pinned DNS answers for each hop.
+//! Public HTTP GET with validated, pinned DNS answers for each hop, and the HTTPS proxy of
+//! a kernel ([`proxy`]), which checks its addresses the same way ([`Resolver`]).
 mod html;
+pub mod proxy;
 
 use orcharness_kernel_core::harness::WebPage;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION};
 use reqwest::{Client, StatusCode, Url};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -12,11 +14,68 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const CUT: &str = "\n[Web content cut to max_chars.]";
 
+/// Resolves a host for the machine to connect to: public addresses only, all of them or
+/// none, so that a name that also leads into the machine or its network is refused.
+#[derive(Clone, Default)]
+struct Resolver {
+    /// Where a test's names lead, and whether that address passes for a public one.
+    #[cfg(test)]
+    hosts: std::sync::Arc<std::collections::HashMap<String, (SocketAddr, bool)>>,
+}
+
+impl Resolver {
+    #[cfg(test)]
+    fn with_hosts<const N: usize>(hosts: [(&str, SocketAddr, bool); N]) -> Self {
+        let hosts = hosts.map(|(host, address, public)| (host.to_owned(), (address, public)));
+        Self {
+            hosts: std::sync::Arc::new(hosts.into()),
+        }
+    }
+
+    /// The addresses of `host`, checked: whoever connects uses these very answers, since a
+    /// second lookup could rebind the name to a forbidden one.
+    async fn public_addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        #[cfg(test)]
+        if let Some((address, public)) = self.hosts.get(host) {
+            return match public {
+                true => Ok(vec![*address]),
+                false => check_address(*address).map(|()| vec![*address]),
+            };
+        }
+        // A name that never resolves (RFC 6761) answers so here, whatever the machine's DNS.
+        #[cfg(test)]
+        if host.ends_with(".invalid") {
+            return Err("web host could not be resolved".into());
+        }
+        let addresses: Vec<_> = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(ip) => vec![(ip, port).into()],
+            Err(_) => tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|_| "web host could not be resolved")?
+                .collect(),
+        };
+        if addresses.is_empty() {
+            return Err("web host has no address".into());
+        }
+        for &address in &addresses {
+            check_address(address)?;
+        }
+        Ok(addresses)
+    }
+}
+
+fn check_address(address: SocketAddr) -> Result<(), String> {
+    match public_address(address.ip()) {
+        true => Ok(()),
+        false => Err("web URL resolves to a refused address".into()),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FetchConfig {
     timeout: Duration,
     #[cfg(test)]
-    loopback: Option<std::net::SocketAddr>,
+    loopback: Option<SocketAddr>,
 }
 
 pub fn fetch(
@@ -150,38 +209,21 @@ impl FetchConfig {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false);
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            self.check_address((ip, port).into())?;
-        } else {
-            let addresses: Vec<_> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| "web host could not be resolved")?
-                .collect();
-            if addresses.is_empty() {
-                return Err("web host has no address".into());
-            }
-            for &address in &addresses {
-                self.check_address(address)?;
-            }
-            // The connector uses these exact answers. A second DNS lookup
-            // could otherwise rebind the name to a forbidden address.
+        #[cfg(test)]
+        if self.loopback.is_some_and(|allowed| {
+            allowed.ip().is_loopback() && host == allowed.ip().to_string() && port == allowed.port()
+        }) {
+            return builder
+                .build()
+                .map_err(|error| format!("web client could not start: {error}"));
+        }
+        let addresses = Resolver::default().public_addresses(host, port).await?;
+        if host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() {
             builder = builder.resolve_to_addrs(host, &addresses);
         }
         builder
             .build()
             .map_err(|error| format!("web client could not start: {error}"))
-    }
-
-    fn check_address(self, address: std::net::SocketAddr) -> Result<(), String> {
-        #[cfg(test)]
-        if self.loopback == Some(address) && address.ip().is_loopback() {
-            return Ok(());
-        }
-        if public_address(address.ip()) {
-            Ok(())
-        } else {
-            Err("web URL resolves to a refused address".into())
-        }
     }
 }
 

@@ -45,7 +45,7 @@ fn text(result: &ToolResult) -> String {
     render_result(result).1
 }
 
-const NOTE_END: &str = "every request that sends data out of the machine needs its own approval]";
+const NOTE_END: &str = "each request that sends data out of the machine needs its own approval, package registries and a Docker approval for the turn aside]";
 
 /// Turn 1 calls the MCP tool `db_query` from an untainted task. Turn 2 shows
 /// `.env.png` under a name built at run time (the code names no secret file): the image
@@ -81,7 +81,11 @@ fn orcharness_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_tak
         from: ImageFrom::Path,
         file: Some(".env.png".into()),
     };
-    assert_eq!(task.taint(), [source]);
+    // Its kernel read a file of a secret name to show it: that taints too.
+    let read = TaintSource::File {
+        path: ".env.png".into(),
+    };
+    assert_eq!(task.taint(), [read, source]);
     assert_eq!(
         image_sources(&harness, "img-taint-1"),
         [(
@@ -99,7 +103,7 @@ fn orcharness_kernel_show_of_a_secret_file_taints_the_task_and_the_next_exit_tak
         [(
             "web.fetch",
             false,
-            Some("context tainted by an image of `.env.png` shown to the model")
+            Some("context tainted by `.env.png` and an image of `.env.png` shown to the model")
         ),],
         "the web exit after the image takes its own approval"
     );
@@ -237,15 +241,20 @@ fn an_image_source_survives_the_reopening_of_its_task() {
     let mut task = harness.create_task(&repo, "img-taint-5", "HEAD").unwrap();
     let (mut engine, _) = Recording::new(&["orcharness.show('.' + 'env.png')".to_owned()]);
     harness.run_turn(&mut task, "Montre", &mut engine).unwrap();
-    assert_eq!(task.taint().len(), 1);
+    assert_eq!(task.taint().len(), 2);
     harness.close_task(task).unwrap();
     let reopened = harness.reopen_task("img-taint-5").unwrap().task;
     assert_eq!(
         reopened.taint(),
-        [TaintSource::Image {
-            from: ImageFrom::Path,
-            file: Some(".env.png".into())
-        }]
+        [
+            TaintSource::File {
+                path: ".env.png".into()
+            },
+            TaintSource::Image {
+                from: ImageFrom::Path,
+                file: Some(".env.png".into())
+            }
+        ]
     );
     harness.close_task(reopened).unwrap();
 }

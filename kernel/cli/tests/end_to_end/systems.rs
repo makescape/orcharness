@@ -76,6 +76,11 @@ fn a_trusted_example_drives_a_worker_and_keeps_its_binding_and_ceiling() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/systems/example");
     let package = at.harness.import_system(&root).unwrap();
     let system = at.harness.bind_system("example").unwrap();
+    // Protected because the project has it: the worker's write takes a card.
+    std::fs::create_dir(at.repo.join(".github")).unwrap();
+    std::fs::write(at.repo.join(".github/ci.yml"), "ci").unwrap();
+    crate::support::git(&at.repo, &["add", "."]);
+    crate::support::git(&at.repo, &["commit", "-q", "-m", "ci"]);
     let mut task = at
         .harness
         .create_task_with_system(

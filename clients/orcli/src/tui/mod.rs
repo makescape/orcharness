@@ -5371,6 +5371,42 @@ mod tests {
         assert_eq!(app.cards.len(), 1);
     }
 
+    /// B3 (fifth review): the daemon sends every session's cards to every window; one of
+    /// another session says its project and task before the choices, one of this session
+    /// does not.
+    #[test]
+    fn a_card_of_another_session_says_whose_it_is() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.task = Some("desk-1".into());
+        let connect = |id: &str, task: &str| {
+            json!({
+                "type": "card", "card": {
+                    "id": id, "taskId": task, "name": "net.connect", "kind": "host_call",
+                    "summary": "Connect to example.test:443. The code of this session can send project data there.",
+                    "input": { "host": "example.test", "port": 443 },
+                    "project": "/work/proj-a",
+                }
+            })
+        };
+        app.update(Msg::Daemon(Incoming::Event(connect("c1", "desk-7"))));
+        let rows = screen(&mut app, 100, 30);
+        let origin = rows
+            .iter()
+            .position(|row| row.contains("/work/proj-a") && row.contains("desk-7"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let choice = rows
+            .iter()
+            .position(|row| row.contains("(o)") || row.contains("(y)"))
+            .unwrap();
+        assert!(origin < choice, "{rows:#?}");
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(connect("c2", "desk-1"))));
+        let rows = screen(&mut app, 100, 30);
+        assert!(!has(&rows, "/work/proj-a"), "{rows:#?}");
+    }
+
     #[test]
     fn a_shell_card_asks_its_summary_and_shows_its_command_highlighted() {
         let (tx, _rx) = channel();
@@ -5466,6 +5502,8 @@ mod tests {
             "input": {"command": command, "folder": "/fixture/api", "warning": warning,
                 "allowForTurn": true},
         });
+        // A card of this window's own session: it says no other's.
+        let own = app.task.replace("t".into());
         // As the daemon says: both protocols, so the footer has the most keys to fit.
         app.update(Msg::Reply(
             Call::Status,
@@ -5540,6 +5578,88 @@ mod tests {
         for (label, key, _, _) in dialog::card_answers(&card) {
             assert!(has(&queued, &format!("{label} ({key})")), "{joined}");
         }
+        app.queued.clear();
+        app.busy = false;
+        app.task = own;
+
+        // A Docker card's warning is read whole, before the choices, at an ordinary width,
+        // however long its summary.
+        let warning = "Docker acts with your account's rights on this machine: a container or a \
+                       build can read and change any of your files, not only this folder. Allowed \
+                       for the turn, every Docker command runs without asking until the turn ends.";
+        let docker = json!({
+            "argv": ["docker", "compose", "up", "-d", "--build"], "cwd": "/fixture/shop",
+            "reason": "Start the database and the API for the integration tests",
+            "warning": warning, "allowForTurn": true,
+        });
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": {
+                "id": "c3", "name": "command.docker", "kind": "host_call", "input": docker,
+                "summary": format!("Run Docker on the host in \"/fixture/shop\": {}. {warning}", "x".repeat(80)),
+                "groupable": true,
+            }
+        }))));
+        let rows = screen(&mut app, 80, 40);
+        let text = rows.join("\n");
+        let shown: String = rows
+            .iter()
+            .filter(|row| row.contains("Docker acts") || !row.trim().is_empty())
+            .map(|row| row.trim_matches(|c: char| c == ' ' || c == '│'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for part in [
+            "Docker acts with your account's rights",
+            "until the turn ends.",
+        ] {
+            assert!(shown.contains(part), "{part}:\n{text}");
+        }
+        let warned = rows
+            .iter()
+            .position(|row| row.contains("until the turn ends"))
+            .unwrap();
+        let choice = rows
+            .iter()
+            .position(|row| row.contains("(o)") || row.contains("(y)"))
+            .unwrap();
+        assert!(warned < choice, "{text}");
+
+        // At 80×24, with a reason as long as a client may send: the warning and the choices
+        // still show, the details give way.
+        let mut long = docker.clone();
+        long["reason"] = json!("Rebuild the API image with the new migration step. ".repeat(35));
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "cardPayloadProtocol": 1 })),
+        ));
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": {
+                "id": "c4", "name": "command.docker", "kind": "host_call", "input": long,
+                "summary": "Run Docker on the host", "groupable": true,
+            }
+        }))));
+        let small = screen(&mut app, 80, 24);
+        let joined = small.join("\n");
+        assert!(
+            small.iter().any(|row| row.contains("until the turn ends")),
+            "{joined}"
+        );
+        assert!(
+            small
+                .iter()
+                .any(|row| row.contains("(o)") || row.contains("(y)")),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("ligne(s) de plus") || joined.contains("more line(s)"),
+            "{joined}"
+        );
+        // The full details are one key away, and said so (B5, third review).
+        assert!(
+            joined.contains("détails complets") || joined.contains("full details"),
+            "{joined}"
+        );
     }
 
     #[test]
@@ -8201,6 +8321,8 @@ mod tests {
                 .iter()
                 .find(|(method, _)| *method == "harness_start")
                 .unwrap();
+            // Someone answers the cards of a message sent from here (D3').
+            assert_eq!(start["attended"], true);
             assert_eq!(
                 start["images"],
                 json!([{

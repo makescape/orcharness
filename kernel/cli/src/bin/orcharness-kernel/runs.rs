@@ -16,6 +16,7 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
     config.native_session_cleanup = Some(orcharness_kernel::acp::opencode::cleanup_sessions);
     config.standby_engines = orcharness_kernel_host::engines::STANDBY;
     config.flags = options.flags()?;
+    config.baseline = options.benchmark();
     config.toolchains = options.toolchains.clone();
     config.mcp_servers = options.mcp.clone();
     // Servers come from `--mcp` alone, but the user's MCP permission rules hold: those of

@@ -236,13 +236,9 @@ fn a_dotenv_written_then_printed_in_the_same_cell_never_reaches_the_journal() {
         result.payload.to_string().contains(REDACTED),
         "the last line's value is masked in the journal too"
     );
-    // Tainted by the masking, never by a name in the code.
-    assert_eq!(
-        masked(&task, ".env"),
-        ["base64", "raw"],
-        "{:?}",
-        task.taint()
-    );
+    // Made by the cell, its kernel seen opening it: the task's own, masked all the same,
+    // tainting nothing.
+    assert_eq!(task.taint(), [], "{:?}", task.taint());
     assert!(!task
         .taint()
         .iter()
@@ -346,11 +342,9 @@ fn a_secret_file_written_any_other_way_is_masked_before_its_value_is_journaled()
             read.contains(&format!("{name} {REDACTED}")),
             "{name}: {read}"
         );
-        assert!(
-            !masked(&task, file).is_empty(),
-            "{name}: {:?}",
-            task.taint()
-        );
+        // The task's own file taints nothing, masked all the same: its kernel opened it to
+        // write or put it in place, a command it ran names it, or it had the host write it.
+        assert!(masked(&task, file).is_empty(), "{name}: {:?}", task.taint());
     }
     let events = harness.journal().task_events("written-2").unwrap();
     let call = events

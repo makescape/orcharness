@@ -1163,6 +1163,11 @@ mod tests {
             limits: Default::default(),
             helpers: Vec::new(),
             retained_outputs: None,
+            network: None,
+            package_cache: None,
+            login_path: true,
+            git_identity: None,
+            audit: None,
         };
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();

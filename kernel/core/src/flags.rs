@@ -142,9 +142,13 @@ pub const FLAGS: &[FlagSpec] = &[
         default: false,
         stage: Stage::Experimental,
         block: "Engines and accounts",
-        summary: "By default, in Auto mode with the SDK bridge and an isolated kernel, the harness and the \
-                  sandbox alone check run_code calls. Turn this flag on to bring back the check by \
-                  Claude Code. Without kernel isolation, Claude Code always checks these calls.",
+        // On by default in a session served to an app (`Flags::attended`, owner decision of
+        // 21/12/2026: Docker in Auto as in T3 Code); off in the CLI, the bench and `orcli -p`.
+        summary: "In Auto mode with the SDK bridge and an isolated kernel, Claude Code's classifier \
+                  checks each run_code call: it may ask you or refuse a cell, and a Docker command \
+                  it lets through runs without a card, with your account's rights. On by default \
+                  in the app; off, the harness and the sandbox alone check these calls. Without \
+                  kernel isolation, Claude Code always checks them.",
     },
     // Off by default so that a run is answered by the model under test and a refusal stays
     // visible. On, Claude Code retries a refused answer on another model and keeps it for the
@@ -493,6 +497,31 @@ impl Flags {
         flags
     }
 
+    /// The settings of an interactive session served to an app (D3', owner decision of
+    /// 21/12/2026): Claude Code's classifier judges its cells (`claude.auto_classifier`), and
+    /// Docker goes without a card when it allows it, as in T3 Code. A value a layer chose
+    /// (file, variable, command line, session) holds, an explicit off included.
+    pub fn attended(&self) -> Self {
+        let mut flags = self.clone();
+        if flags.source(Flag::ClaudeAutoClassifier) == Source::Default {
+            flags
+                .0
+                .insert(Flag::ClaudeAutoClassifier, (true, Source::Default));
+        }
+        flags
+    }
+
+    /// The settings of a session nobody answers (`orcli -p`): the registry's defaults where
+    /// no layer chose, whatever [`Self::attended`] made of them.
+    pub fn unattended(&self) -> Self {
+        let mut flags = self.clone();
+        let flag = Flag::ClaudeAutoClassifier;
+        if flags.source(flag) == Source::Default {
+            flags.0.insert(flag, (flag.spec().default, Source::Default));
+        }
+        flags
+    }
+
     /// Applies the session's runtime overrides to a copy of the machine settings.
     pub fn with_runtime(&self, options: &crate::harness::RuntimeOptions) -> Self {
         let mut flags = self.clone();
@@ -760,6 +789,43 @@ mod tests {
         let flags = Flags::load(dir.path(), Some("claude.auto_classifier=off"), &[]).unwrap();
         assert!(!flags.on(flag));
         assert_eq!(flags.source(flag), Source::Env);
+    }
+
+    /// D3': on in a session served to an app; off in the CLI and the bench (the registry's
+    /// default, `Flags::load` alone), in an unattended session, and wherever a layer says off.
+    #[test]
+    fn the_claude_auto_classifier_is_on_only_for_a_session_served_to_an_app() {
+        let flag = Flag::ClaudeAutoClassifier;
+        let dir = tempfile::tempdir().unwrap();
+        let machine = Flags::load(dir.path(), None, &[]).unwrap();
+        // The CLI and the bench resolve the flags with `load` alone.
+        assert!(!machine.on(flag), "bench and CLI");
+        let app = machine.attended();
+        assert!(app.on(flag), "an interactive session served to an app");
+        assert_eq!(app.source(flag), Source::Default);
+        assert!(
+            !app.unattended().on(flag),
+            "an unattended session (orcli -p)"
+        );
+        for explicit in [
+            Flags::load(dir.path(), Some("claude.auto_classifier=off"), &[]).unwrap(),
+            Flags::load(dir.path(), None, &["claude.auto_classifier=off".into()]).unwrap(),
+        ] {
+            assert!(!explicit.attended().on(flag), "an explicit off stays off");
+        }
+        write_file(dir.path(), flag, Some(false)).unwrap();
+        let file = Flags::load(dir.path(), None, &[]).unwrap();
+        assert!(!file.attended().on(flag), "the window's off stays off");
+        // And an explicit on holds in an unattended session.
+        let on = Flags::load(dir.path(), Some("claude.auto_classifier=on"), &[]).unwrap();
+        assert!(on.unattended().on(flag));
+        // Nothing else changes.
+        let others = |flags: &Flags| {
+            let mut snapshot = flags.0.clone();
+            snapshot.remove(&flag);
+            snapshot
+        };
+        assert_eq!(others(&machine), others(&app));
     }
 
     /// Written without a Windows machine: off, experimental, and absent from what a task

@@ -1620,6 +1620,15 @@ impl Engine for ClaudeEngine {
         self.ensure_process().map(drop)
     }
 
+    /// Claude Code's `auto` mode judges each call before it reaches the harness: allowed, it
+    /// arrives; asked, it comes as a card (`EngineStep::ToolPermission`); refused, it never
+    /// does (`ToolRefused`). Only once Claude Code applied that mode and said nothing else since.
+    fn judges_cells(&self) -> bool {
+        self.config.mode == Mode::Orcharness
+            && self.permission_mode == ClaudePermissionMode::Auto
+            && self.applied_permission_mode == Some(ClaudePermissionMode::Auto)
+    }
+
     fn set_mode(&mut self, mode: PermissionMode) -> Result<(), EngineError> {
         self.permission_mode = match mode {
             PermissionMode::Plan if self.config.mode == Mode::Orcharness => {

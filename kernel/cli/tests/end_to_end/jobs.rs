@@ -926,6 +926,10 @@ fn the_job_measurement_matches_a_real_fixture_journal() {
     )
     .unwrap();
     let root = repo(directory.path());
+    std::fs::create_dir(root.join(".github")).unwrap();
+    std::fs::write(root.join(".github/ci.yml"), "ci").unwrap();
+    crate::support::git(&root, &["add", "."]);
+    crate::support::git(&root, &["commit", "-q", "-m", "ci"]);
     let mut task = h.create_task(&root, "jobs-report-fixture", "HEAD").unwrap();
     let mut engine = ScriptedEngine::from_cells(&[
         "import time

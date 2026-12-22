@@ -433,6 +433,16 @@ fn cap(text: &str, name: &str) -> Result<Cap<u64>, String> {
 }
 
 impl Options {
+    /// A benchmark run: `bench` and `usecase`, or any run in the bench's container
+    /// (`ORCHARNESS_KERNEL_SANDBOX=container`). Its kernel keeps the conditions the scores
+    /// were measured in (`HarnessConfig::baseline`).
+    pub fn benchmark(&self) -> bool {
+        matches!(
+            self.positional.first().map(String::as_str),
+            Some("bench" | "usecase")
+        ) || orcharness_kernel::sandbox::backend() == Some(orcharness_kernel::sandbox::CONTAINER)
+    }
+
     /// Absolute: a relative path handed to a child (CODEX_HOME, a catalog) would be read
     /// from the child's own folder. Given absolute, it keeps its spelling; given relative,
     /// it is resolved as far as it exists, since a `..` it keeps may cross a folder the
@@ -825,6 +835,21 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A1, C9: `bench` and `usecase` keep the kernel of their scores; an ordinary run does
+    /// not (outside the bench's container).
+    #[test]
+    fn a_benchmark_command_runs_on_the_baseline() {
+        let options = |words: &[&str]| Options {
+            positional: words.iter().map(|w| (*w).to_owned()).collect(),
+            ..Options::default()
+        };
+        assert!(options(&["bench", "all"]).benchmark());
+        assert!(options(&["usecase", "api"]).benchmark());
+        if orcharness_kernel::sandbox::backend() != Some(orcharness_kernel::sandbox::CONTAINER) {
+            assert!(!options(&["run", ".", "go"]).benchmark());
+        }
+    }
 
     /// The CLI reads the app's word offline from `--data` alone: a local result counts when
     /// its digest is this build's adapter of the same engine, and the compatibility cache

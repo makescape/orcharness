@@ -83,6 +83,11 @@ fn fixture(python: PathBuf) -> Fixture {
         limits: kernel::KernelLimits::NONE,
         helpers: Vec::new(),
         retained_outputs: None,
+        network: None,
+        package_cache: None,
+        login_path: true,
+        git_identity: None,
+        audit: None,
     };
     Fixture {
         _data: data,
@@ -300,8 +305,9 @@ fn write_file_reaches_a_subfolder_and_a_protected_one_asks_a_human() {
     let repo_dir = tempfile::tempdir().unwrap();
     let repo = repo_dir.path();
     git(repo, &["init", "-q"]);
-    std::fs::write(repo.join("README"), "x\n").unwrap();
-    git(repo, &["add", "README"]);
+    std::fs::create_dir(repo.join(".github")).unwrap();
+    std::fs::write(repo.join(".github/cd.yml"), "x\n").unwrap();
+    git(repo, &["add", "."]);
     git(repo, &["commit", "-q", "-m", "init"]);
 
     let data = tempfile::Builder::new()
@@ -350,7 +356,8 @@ out
     );
     let worktree = data.path().join("data/worktrees/chemins");
     assert!(worktree.join("rapport/mois/total.txt").is_file());
-    assert!(!worktree.join(".github").exists());
+    let written = std::fs::read_dir(worktree.join(".github")).unwrap().count();
+    assert_eq!(written, 1, "only what the project had");
     let cards = approver.1.lock().unwrap();
     let summaries: Vec<&str> = cards.iter().skip(1).map(|c| c.summary.as_str()).collect();
     assert_eq!(

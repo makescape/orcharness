@@ -45,7 +45,10 @@ Ordinary `tail()` and `output()` keep their existing behavior.
 writable as it is to a cell, read-only in Plan mode, protected paths denied, unconfined in Full access like the
 kernel. The harness evaluates each `rlm.job_start` separately from the cell that computed it. Auto allows confined jobs
 unless the policy refuses them. The former Ask mode required its own card for each uncovered job. Its `HOME` is its
-own scratch directory, also in `ORCHARNESS_KERNEL_JOB_SCRATCH`. Before
+own scratch directory, also in `ORCHARNESS_KERNEL_JOB_SCRATCH`. On macOS it has the kernel's network as well, with a
+credential of its own that ends with it, and shares the task's package caches
+([connections of the kernel](web-access.md#connections-of-the-kernel-macos)): an answer « once » to a card it raised is for
+that command, and the card goes when it ends. Before
 21/11/2026 a job was always read-only: a build or a test run that writes could not run as one.
 
 **Limits.** Eight commands at once; a timeout from 1 s to 24 h (`timeout=None`); positive fractions are rounded up

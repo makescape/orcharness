@@ -3,7 +3,7 @@
 use crate::state::{KernelState, Restored, Saved, SnapshotExclusions};
 use crate::{
     Breach, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
-    LimitsReport,
+    LimitsReport, NetworkReport,
 };
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -55,6 +55,9 @@ pub struct KernelStart {
     /// kernel that had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<Restored>,
+    /// The proxy and the closed ports of a kernel that has a network ([`KernelConfig::network`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkReport>,
 }
 
 impl KernelSupervisor {
@@ -130,9 +133,14 @@ impl KernelSupervisor {
         Interrupter(Arc::clone(&self.interrupt))
     }
 
+    /// Whether a kernel is live, with the variables of its cells.
+    pub fn is_running(&self) -> bool {
+        self.kernel.as_ref().is_some_and(Kernel::is_alive)
+    }
+
     /// Returns `Some` when a kernel had to be (re)started for this call.
     pub fn ensure_started(&mut self) -> Result<Option<KernelStart>, KernelError> {
-        if self.kernel.as_ref().is_some_and(Kernel::is_alive) {
+        if self.is_running() {
             return Ok(None);
         }
         let now = Instant::now();
@@ -177,6 +185,7 @@ impl KernelSupervisor {
             stopped_for,
             notice,
             state: restored,
+            network: kernel.network(),
         };
         if let Ok(mut slot) = self.interrupt.lock() {
             *slot = Some(kernel.interrupt_handle());

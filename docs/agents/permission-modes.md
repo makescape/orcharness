@@ -26,51 +26,120 @@ repeating the plan or its questions. Native Claude Code keeps its own Plan mode.
 uses the generic Plan instructions.
 Interactive engine questions can be asked in any permission mode, including Full access, and use the separate
 [question RPC](orcharness-kerneld-daemon.md#interactive-questions) without affecting authorization.
-In interactive Linux sessions with a confined kernel, Auto supports
-`orcharness.host_command(argv, reason)` for a foreground command that needs the host, including SSH and Docker.
-Pass an absolute executable and individual arguments. The card identifies the work directory, arguments and
-reason. Each invocation requires its own human decision, even if an earlier cell or command was approved.
-Explicit arguments identifying a path under the worktree or scratch are refused because the task can change
-those files. The check covers absolute paths, explicit relative paths, existing relative paths and option
-values such as `--file=path`. It runs before showing the card and again immediately before starting the
-command. The executable can still discover files on its own, including configuration in the working directory.
-The command runs with the host account's rights in the task directory. It can read or change anything that
-account can. The kernel stays confined. A refusal returns an error to the cell. Approval returns
-`exitCode` and combined `output`, with `timedOut` and `truncated`: a command still running after 45 seconds, or
-printing more than 64 KiB, is stopped (its process group killed) and returns what it printed until then, to its last whole line (a value cut in
-two would escape masking), with a null `exitCode`. When a line of a cell's output, error or value looks like the
+In interactive macOS and Linux sessions with a confined kernel, Auto supports
+`orcharness.host_command(argv, reason, cwd=None, timeout=None)` for a foreground command that needs the host, including
+SSH and Docker (`harness/host_command.rs`). `cwd` is a folder of the task (its folder, scratch or an extra folder), by
+default the kernel's current one, resolved, shown on the card and checked again before the command starts. The host
+tells two kinds apart, never the cell:
+
+- **Any program** (`command.once`): an absolute executable and individual arguments. The card identifies the work
+  directory, arguments and reason. Each invocation requires its own human decision, even if an earlier cell or command
+  was approved. Explicit arguments identifying a path under the worktree, scratch or an extra folder are refused because
+  the task can change those files while the card is open: what the user approved would not be what runs. The check covers
+  absolute paths, explicit relative paths, existing relative paths and option values such as `--file=path`. It runs
+  before showing the card and again immediately before starting the command. The executable can still discover files on
+  its own, including configuration in the working directory. It gets `PATH=/usr/bin:/bin`, HOME, LANG and
+  SSH_AUTH_SOCK only, and 45 seconds by default. For SSH use noninteractive options such as `-o BatchMode=yes`.
+- **Docker** (`command.docker`, 21/12/2026): `["docker", …]` as in a terminal, or the absolute path of that same program.
+  Approving it is not approving these arguments: whoever speaks to the Docker daemon can read and change every file of
+  the account (`-v /:/host`), so the card says so (`input.warning`), and arguments that name the task's files (a build
+  context, a compose file) are accepted, as are lines of SQL and passwords (masked on the card and in the journal: the
+  known values of the task, the redaction's formats, and the value of a sensitive setting, `-e`, `--env` or
+  `--build-arg` of a name holding `PASSWORD`, `SECRET`, `TOKEN` or `API_KEY` or ending with `_KEY`, even one the cell
+  made; the command runs with them as given). Its
+  card can be answered once or for the turn: `groupable`, with `input.allowForTurn: true`, which says the turn is the
+  widest answer; an answer for the task counts for the turn. A turn's answer covers one program: found on the PATH of the
+  user's login shell (Docker Desktop, OrbStack, Colima and Homebrew put it in different places), entries relative or in a folder the task
+  writes left out, and the same file (path, device, inode, size, change time) at each command. Replaced while the card is
+  open, it does not run; replaced later, it is asked again. It never covers a shell that calls `docker`,
+  `docker-compose` or another program. It also ends when the task meets a secret file it had not met at the approval
+  ([taint](taint.md)). A refusal holds for the turn: no card asks again, and the model gets the same reason
+  (`Grants::refused`, shared with the [connections of the kernel](web-access.md#connections-of-the-kernel-macos)). The
+  card goes with the cell that asked when it is stopped (`Approver::decide_while`), as nobody's refusal. A rule can
+  refuse `host:command.docker`, never allow it.
+- **Docker judged by the engine** (D3', owner decision of 21/12/2026): when the engine's own classifier judged the cell
+  (`Engine::judges_cells`: Claude Code in its `auto` permission mode, once it confirmed it, by its answer and by its
+  `system/init`: `claude.auto_classifier` on, the default in the app, `claude -p`, or the `host` backend) **and the
+  session is attended** (its client said someone answers the cards: `attended` with the message, sent by the app and
+  orcli's interface, never by `orcli -p` nor by an older client), a Docker command of that cell runs without a card of
+  the harness, as T3 Code runs it, whatever the text of the cell (a helper defined in an earlier cell included): the
+  classifier judged the `run_code` call in its context and let it through, or asked the user (a `run_code` card), and
+  the program run is the resolved Docker, never another. For the user this means that **in Auto, the agent can use
+  Docker, hence the account's rights on this machine, without being asked, whenever Claude Code's classifier allows
+  it**. The card comes back once the task met a secret file of the user (a real taint), under an explicit `Ask` rule for
+  `host:command.docker`, and after a refusal of the turn; any other program keeps its own card. Journaled
+  `by: "engine"`. With the flag off (the CLI, `orcli -p`, or set off), in an unattended session, and with Codex, Grok or
+  OpenCode, nothing judges the cells and Docker keeps its card, once per turn. An expired card is nobody's refusal
+  (`by: "timeout"`), and so is one refused by a client with nobody there (`by: "client"`, never « the user refused »):
+  neither holds for the turn. Tests: `a_cell_the_engines_classifier_judged_runs_docker_without_a_card`,
+  `an_unattended_turn_and_an_ask_rule_keep_the_docker_card_whatever_was_judged`,
+  `a_refusal_of_the_turn_holds_against_an_earlier_grant`, `an_expired_docker_card_is_not_a_refusal_of_the_user`
+  (`own_files.rs`), `the_cells_count_as_judged_only_while_claude_code_runs_its_auto_mode` (`engine-claude`). It gets the same PATH, for its credential
+  helpers, and the user's `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH` and `DOCKER_TLS_VERIFY`;
+  600 seconds by default, for a first build or pull.
+
+The command runs with the host account's rights. It can read or change anything that account can. The kernel stays
+confined. A refusal returns an error to the cell. `timeout` goes up to 3,600 seconds; the cell's own time does not run
+while it waits for the host. Approval returns `exitCode` and combined `output`, its last 64 KiB from the first whole
+line (`truncated` when the beginning is missing; a value cut in two would escape masking), with `timedOut` and a null
+`exitCode` for a command stopped at its limit. At its limit or on a local interruption, the command's process group gets
+SIGTERM, which `docker run` passes to its container, then SIGKILL 3 seconds later. Remote processes and containers
+have their own lifecycle. When a line of a cell's output, error or value looks like the
 sandbox refusing a socket (`permission denied` or `operation not permitted` with a socket), the result the engine
-receives carries a `hostCommand` hint naming this route. For SSH use noninteractive options
-such as `-o BatchMode=yes`. Local interruption signals the command's process group. Remote processes
-have their own lifecycle. The command receives PATH, HOME, LANG and SSH_AUTH_SOCK only.
+receives carries a `hostCommand` hint naming this route.
 The daemon exposes this operation to the primary task in orcharness mode. Plan, static approvals,
 orchestration-bound tasks and workers cannot use it. Engine-native execution requests remain disabled.
 
 **Auto** (`auto`, the default): the harness waives its routine `tool:run_code` card and keeps the kernel sandboxed. As in Claude Code's
 auto mode, a clean `web.fetch` or `web.search` and a write to `Cargo.lock` or `bun.lock` (`AUTO_WRITTEN`) run without a
 card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), and an explicit `Deny` rule still
-refuses. `.env`, `.github`, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
+refuses. The `.env` and `.github` the project had when the task opened, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
 follows the MCP rules below ([MCP tools](#mcp-tools)).
+On macOS the kernel of an Auto task also has a network of its own: servers it starts on this machine, package registries
+without a card, any other public HTTPS host behind one ([connections of the
+kernel](web-access.md#connections-of-the-kernel-macos), [local servers](kernel-python.md#what-the-macos-profile-allows-besides-files)).
 The former Ask mode and its separate rule for clean web searches are retired (DEV-TOAUTH-32).
 In Auto a clean search from a cell needs neither a cell card nor a web card. Web requests affected by
-taint still require an individual approval, and one-time host commands always require their own card.
-For `claude@orcharness` with the SDK bridge, `claude.auto_classifier` is experimental and off by default. With a kernel
-confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default` permission mode and allows
-registered kernel tools locally. The harness policy and sandbox are the only filters for `run_code`. The harness still
-applies its policy to each HostCall made from the cell.
-Enable the flag in the app or with `orcharness-kernel flags set claude.auto_classifier on` to use Claude Code's `auto`
-permission mode, which classifies `run_code` and can ask for a human decision. The app applies the setting at the next
-harness start. A refusal before the harness receives the call is recorded as `tool.denied` with `source: "engine"`, the
+taint still require an individual approval. Host commands require a card, which only Docker's can cover for the turn, and which Docker does without in an attended session whose cell Claude Code's classifier judged (above).
+For `claude@orcharness` with the SDK bridge, `claude.auto_classifier` is experimental. **In the app it is on by
+default** (owner decision of 21/12/2026, « Comme T3 Code »; `Flags::attended`, applied where `orcharness-kerneld` and
+`orcharness-kernel-server` load the flags): the bridge uses Claude Code's `auto` permission mode, whose classifier judges
+each `run_code` cell before the harness receives it. What changes for an app user in Auto: a cell that ran freely before
+may now bring a question from Claude Code (a `run_code` card) or be refused by it, the model reading why; and a Docker
+command that the classifier let through runs without a harness card, with the account's rights on this machine (see
+« Docker judged by the engine » above). The harness policy and sandbox still apply to each HostCall made from the cell.
+The flag stays off where nobody answers or the app does not decide: the `orcharness-kernel` CLI and the benchmark
+(`Flags::load` alone), and a session opened by `orcli -p`, whose turn says `unattended` (`Flags::unattended`). A value
+set in the flag file (the app's switch), `ORCHARNESS_KERNEL_FLAGS` or `--flag` holds everywhere, an explicit off
+included. Off, with a kernel confined by Seatbelt, AppContainer or Landlock, the bridge uses Claude Code's `default`
+permission mode and allows registered kernel tools locally: the harness policy and sandbox are the only filters for
+`run_code`. The app applies a change of the setting at the next harness start. Tests:
+`the_claude_auto_classifier_is_on_only_for_a_session_served_to_an_app` (`flags.rs`),
+`an_unattended_first_turn_opens_its_session_with_the_machines_settings` (`session.rs`),
+`the_window_can_turn_off_the_claude_auto_classifier_on_restart` (`modules.rs`). A refusal before the harness receives the call is recorded as `tool.denied` with `source: "engine"`, the
 tool ID, name and redacted reason. Before closing the turn, the harness sends one recovery note per refused cell in the
 same Claude session. The bridge always uses Claude Code's `auto` permission mode on the `host` backend and in benchmark
 containers. With `claude.sdk` off, the direct `claude -p` path uses Claude Code's `auto` permission mode.
+**Benchmark runs** (`HarnessConfig::baseline`, set by `orcharness-kernel bench` and `usecase` and for any run in the
+bench's container) keep the kernel their scores were measured with, a161c85's: no local network nor proxy nor package
+cache, the system's PATH, every protected path behind its card (none made writable for being absent), and any secret
+file named or any secret of a known format seen taints, the task's own files, ignore files and placeholder URL
+passwords included. Pinned by `a_benchmark_run_keeps_the_kernel_of_its_scores` (`own_files.rs`), whose expected
+answers are those a161c85 gave to the same cells.
 **Full access** (`full`): no cards (a `secret.call` keeps its card when the secrets broker is on) and kernel outside the sandbox (`unconfined_command`, same launcher and same job on
 Windows), with the user's PATH and HOME, without engine variables (`is_engine_variable`). A mode lifts a card, never a
 refusal: `.git` remains forbidden everywhere. Policy protected paths (`protected_paths`: `.env`, `.github`, `Cargo.lock`,
-`bun.lock`) are read-only in the kernel profile whether or not they exist (DEV-ESC-30, 07/11/2026):
+`bun.lock`) are read-only in the kernel profile (DEV-ESC-30, 07/11/2026):
 `Policy::write_protected` gives them to `SandboxProfile.write_denied`, without copying the list. In Auto, `open()` or a subprocess fails on protected paths (`PermissionError`). An approved
 `orcharness.write_file` can write them through the host. Auto leaves `Cargo.lock` and `bun.lock` out of the profile, so `cargo` or `bun` in a cell updates them; the
-other protected paths stay read-only there. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
+other protected paths stay read-only there when the task's folder had them. **What the task makes is its own**
+(21/12/2026): in Auto, a protected path absent when the task opened (`Policy::absent`, no entry under another case or
+Unicode spelling either) is left out of the profile, and `orcharness.write_file` writes it without a card, so an agent
+creates `.env` or `.github/workflows/ci.yml` as any other file. A secret file among them (`.env`) is protected again as
+soon as something else than a cell of the task made or changed it (`Task::reclaim_created`, before each cell): the user may
+have put real keys in it. A live kernel then restarts, and the model is told why. A background command counts as
+something else. A task opened again takes what it finds for the project's. Extra folders keep every protected path
+read-only, absent ones included. Tests: `kernel/cli/tests/end_to_end/own_files.rs`. Seatbelt also refuses to rename a folder that leads to a nested protected path. The refusal is not journaled
 (no `tool.denied`): the sandbox only reports it to the cell, and `kernel.files` sees no change. Plan was already
 read-only; Full access, outside the sandbox, changes nothing here. With `.git` in `denied_paths` (the default,
 `Policy::protects_git`), the kernel's profile also guards the worktree's `.git` by fixed names (`git_protected`,
@@ -115,7 +184,7 @@ The linked worktree's context tells the model about that restricted view.
 08/11/2026. `INSTRUCTIONS` promised everyone "The network is off and the home directory is unreadable" and "an isolated
 Python kernel", false in Full access and on an SSH machine falling back to `host` (`remote-hosts.md`). **Decision**: as
 with the Python sentence (DEV-ESC-83), the kernel sentence is based on what actually holds it, the mode and backend, and
-promises nothing else. Sole owner: `PermissionMode::kernel_note(Confinement)` (`orcharness-kernel-core/src/permissions.rs`);
+promises nothing else. Sole owner: `PermissionMode::kernel_note(Confinement, home, KernelReach)` (`orcharness-kernel-core/src/permissions.rs`);
 `Confinement::current()` reads the process backend: `Sandbox` (Seatbelt, AppContainer, Landlock), `Host`, or `None` in
 the bench container, whose prompt (`container_instructions`) says everything and does not change. `INSTRUCTIONS` no
 longer says anything about the network or HOME ("runs your code in a Python kernel"). The sentence goes at the start of
@@ -125,8 +194,8 @@ operator permission-mode note describes the current kernel:
 
 | Mode | Sandbox | `host` |
 | --- | --- | --- |
-| Auto | The sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on macOS and Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
-| Plan | The same connection and home rules apply. The sandbox also prevents writes to the working directory: the kernel writes only to `$TMPDIR`. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
+| Auto | On macOS (`KernelReach::Proxied`) the kernel reaches package registries, and any other public HTTPS host once the user approves its card; SSH, the Docker socket and the local ports other programs already use are closed to it, and the home directory is hidden. With `web.access` off (`KernelReach::Local`), the same without any connection off the machine. On Linux and Windows the sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
+| Plan | No connection on any platform, and the same home rules. The sandbox also prevents writes to the working directory: the kernel writes only to `$TMPDIR`. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
 | Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Auto under `host`. |
 
 When direct connections are unrestricted by the harness, command availability, destination reachability and
@@ -292,8 +361,10 @@ its `deny` or `ask` applies, else the mode's default ([MCP servers](mcp-servers.
 unauthenticated HTTPS server (`harness/project_grants.rs`); OpenCode's « always » saves an allow for any MCP tool of the
 project, which the harness does not. A card no one can answer is refused, never left waiting: the CLI without `--yes`
 and without a terminal refuses it at once ("card refused: no terminal to answer it (run again in a terminal,
-or with --yes)", `kernel/cli/src/bin/orcharness-kernel/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt;
-the app's card is refused when no one answers within its timeout (`kernel/host/src/approver.rs`). Tests:
+or with --yes)", `kernel/cli/src/bin/orcharness-kernel/term/prompt.rs`), as OpenCode rejects an `ask` in a run without a prompt,
+and so does a terminal whose input closes or fails before an answer; neither is a person's refusal (`by: "client"`,
+remembered for nothing). The app's card is refused when no one answers within its timeout (`kernel/host/src/approver.rs`,
+`by: "timeout"`). Tests:
 `an_mcp_tool_is_decided_by_its_rule_then_by_the_modes_default` (`permissions.rs`),
 `with_no_rule_the_mode_decides_an_mcp_tool` and `a_rule_file_decides_in_every_mode_and_the_last_match_wins`
 (`harness/mcp_servers/tests.rs`, need the kernel sandbox).

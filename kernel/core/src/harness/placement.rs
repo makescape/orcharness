@@ -171,23 +171,30 @@ pub fn placement_and_reason(
 
 /// Refuses a folder too big to snapshot, before anything of it is copied. Only
 /// what a snapshot takes counts: the `.gitignore` files of the folder and the
-/// user's global ones, as `git add -A` reads them from orcharness's private history.
-/// Not `git ls-files`: it lists a whole home folder before its first line,
-/// and this walk stops at the limit.
+/// user's global ones, as `git add -A` reads them from orcharness's private history,
+/// and never the dependency and build folders ([`GENERATED_FOLDERS`]), which that
+/// history leaves out. Not `git ls-files`: it lists a whole home folder before its
+/// first line, and this walk stops at the limit.
+///
+/// [`GENERATED_FOLDERS`]: orcharness_kernel_git::GENERATED_FOLDERS
 pub fn check_size(folder: &Path) -> Result<(), String> {
-    let too_big = || {
-        format!(
-            "{} is too big for a task without git: initialize git or choose a subfolder",
-            folder.display()
-        )
-    };
     let (mut files, mut bytes) = (0, 0);
+    // Where the files are, by entry of the folder: the refusal names the biggest.
+    let mut by_entry: std::collections::HashMap<std::ffi::OsString, usize> = Default::default();
     let walk = WalkBuilder::new(folder)
         .standard_filters(false)
         .git_ignore(true)
         .git_global(true)
         .require_git(false)
-        .filter_entry(|entry| entry.file_name() != OsStr::new(".git"))
+        .filter_entry(|entry| {
+            let name = entry.file_name();
+            name != OsStr::new(".git")
+                && !(entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && entry.depth() > 0
+                    && orcharness_kernel_git::GENERATED_FOLDERS
+                        .iter()
+                        .any(|generated| name == OsStr::new(generated)))
+        })
         .build();
     // What orcharness cannot list, git will not snapshot either.
     for entry in walk.flatten() {
@@ -197,11 +204,57 @@ pub fn check_size(folder: &Path) -> Result<(), String> {
         }
         files += 1;
         bytes += entry.metadata().map_or(0, |found| found.len());
+        if let Some(first) = entry
+            .path()
+            .strip_prefix(folder)
+            .ok()
+            .and_then(|rest| rest.components().next())
+        {
+            *by_entry.entry(first.as_os_str().to_owned()).or_default() += 1;
+        }
         if files > MAX_FOLDER_FILES || bytes > MAX_FOLDER_BYTES {
-            return Err(too_big());
+            return Err(too_big(folder, files > MAX_FOLDER_FILES, &by_entry));
         }
     }
     Ok(())
+}
+
+/// The real reason, and what the user can do about it.
+fn too_big(
+    folder: &Path,
+    files: bool,
+    by_entry: &std::collections::HashMap<std::ffi::OsString, usize>,
+) -> String {
+    let limit = match files {
+        true => format!("more than {} files", grouped(MAX_FOLDER_FILES)),
+        false => format!("more than {} GiB", MAX_FOLDER_BYTES >> 30),
+    };
+    let most = by_entry
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .filter(|(_, count)| **count > MAX_FOLDER_FILES / 4)
+        .map(|(name, _)| format!(", most of them in {}", Path::new(name).display()))
+        .unwrap_or_default();
+    format!(
+        "{} holds {limit}{most}, without counting dependency and build folders (node_modules, \
+         .venv, target, dist, build…): too many for a session without Git, whose private history \
+         copies them at each snapshot. Initialize Git there (git init, then a commit) with a \
+         .gitignore for what it generates, or choose a subfolder.",
+        folder.display()
+    )
+}
+
+/// 20000 as « 20,000 ».
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -441,25 +494,63 @@ mod tests {
         assert_eq!(placement(data.path(), &path), Ok(Placement::Folder));
     }
 
+    /// Over the limit, the user reads why and what to do: the limit passed, where most of
+    /// the files are, and the ways out.
     #[test]
-    fn a_small_folder_passes_and_a_crowded_one_does_not() {
+    fn a_small_folder_passes_and_a_crowded_one_says_why_and_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "a").unwrap();
         assert!(check_size(dir.path()).is_ok());
-        let sub = dir.path().join("sub");
+        let sub = dir.path().join("photos");
         fs::create_dir(&sub).unwrap();
         for index in 0..=MAX_FOLDER_FILES {
             fs::File::create(sub.join(index.to_string())).unwrap();
         }
-        assert!(check_size(dir.path()).is_err());
+        let refused = check_size(dir.path()).unwrap_err();
+        for part in [
+            "more than 20,000 files",
+            "most of them in photos",
+            "without counting dependency and build folders",
+            "git init",
+            "choose a subfolder",
+        ] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
+        assert_eq!(grouped(2_000_000), "2,000,000");
+        assert_eq!(grouped(999), "999");
     }
 
-    /// What the folder ignores stays out of its snapshots: `node_modules`, say.
+    /// Dependency and build folders do not count, at any depth, with no `.gitignore`
+    /// naming them; a file of the same name does, and so does the folder itself when the
+    /// user opens it (`~/project/build` chosen as the session's folder).
+    #[test]
+    fn dependency_and_build_folders_do_not_count_without_a_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("api/web/node_modules/pkg");
+        fs::create_dir_all(&deep).unwrap();
+        for index in 0..=MAX_FOLDER_FILES {
+            fs::File::create(deep.join(index.to_string())).unwrap();
+        }
+        for name in orcharness_kernel_git::GENERATED_FOLDERS {
+            fs::create_dir_all(dir.path().join("api").join(name)).unwrap();
+            fs::write(dir.path().join("api").join(name).join("x"), "x").unwrap();
+        }
+        assert!(check_size(dir.path()).is_ok());
+        assert!(check_size(&dir.path().join("api/web/node_modules")).is_err());
+        let file = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_FOLDER_FILES {
+            fs::File::create(file.path().join(format!("build-{index}"))).unwrap();
+        }
+        fs::write(file.path().join("build"), "a file, not a folder").unwrap();
+        assert!(check_size(file.path()).is_err());
+    }
+
+    /// What the folder ignores stays out of its snapshots: `exports`, say.
     #[test]
     fn what_the_folder_ignores_does_not_count() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(".gitignore"), "node_modules\n").unwrap();
-        let ignored = dir.path().join("node_modules");
+        fs::write(dir.path().join(".gitignore"), "exports\n").unwrap();
+        let ignored = dir.path().join("exports");
         fs::create_dir(&ignored).unwrap();
         for index in 0..=MAX_FOLDER_FILES {
             fs::File::create(ignored.join(index.to_string())).unwrap();

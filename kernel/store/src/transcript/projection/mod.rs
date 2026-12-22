@@ -320,6 +320,12 @@ mod tests {
             "tool.requested",
             json!({ "toolId": "c2", "name": "run_code", "input": { "code": "x" } }),
         );
+        // A background command's connection, refused meanwhile: not the tool's answer.
+        add(
+            Some(1),
+            "permission.decided",
+            json!({ "by": "human", "connection": "docs.example", "decision": { "decision": "deny", "reason": "not this host" } }),
+        );
         add(
             Some(1),
             "permission.decided",

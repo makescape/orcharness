@@ -127,7 +127,7 @@ mod tests {
         let mut captured = Captured::default();
         captured.push(&" ".repeat(OUTPUT_LIMIT));
         captured.push("error: fragment\na.c:1:2: error: local-fixture-value\nerror: partial");
-        let (text, hits, _) = tail_text(&values, &captured.text, false, captured.truncated);
+        let (text, hits, _) = tail_text(&values, &captured.text, false, captured.truncated, false);
         assert!(!hits.is_empty());
         let result = select(&text, 20, captured.truncated, json!({"status":"running"}));
         assert_eq!(result["status"], "running");

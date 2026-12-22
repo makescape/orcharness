@@ -7,7 +7,7 @@ use super::project_grants::Candidate;
 use super::{Harness, HarnessError};
 use crate::permissions::{
     apply_mcp, Card, CardPayload, Decision, Evaluation, PermissionMode, PermissionRequest,
-    RequestKind, Rule, Scope,
+    RequestKind, Rule, Scope, DOCKER_COMMAND,
 };
 use crate::taint::TaintSource;
 use orcharness_kernel_store::journal::Event;
@@ -17,6 +17,17 @@ use std::sync::atomic::Ordering;
 const JOURNAL_TEXT_PREVIEW: usize = 2000;
 
 impl Harness {
+    /// The folder of an open task, which its cards name ([`Card::project`]).
+    pub(super) fn projects(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, String>> {
+        self.projects.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn project_of(&self, task_id: &str) -> Option<String> {
+        self.projects().get(task_id).cloned()
+    }
+
     /// `taint`: the sources of the task's contamination; an exit of a tainted
     /// task is asked card by card, and the card and a refusal name them.
     pub(super) fn authorize(
@@ -32,7 +43,8 @@ impl Harness {
         // A method behind a flag that is off is no exit: it does not exist.
         let exit = crate::taint::is_exit(&request) && !self.unknown_host_method(&request);
         self.decide(
-            task_id, turn, mode, taint, request, grouping, exit, false, None, None, None, requested,
+            task_id, turn, mode, taint, request, grouping, exit, false, None, None, None,
+            requested, None,
         )
     }
 
@@ -64,6 +76,7 @@ impl Harness {
             None,
             project_rule,
             None,
+            None,
         )
     }
 
@@ -75,7 +88,7 @@ impl Harness {
         mode: PermissionMode,
         taint: &[TaintSource],
         request: PermissionRequest,
-        worktree: &std::path::Path,
+        site: WriteSite<'_>,
     ) -> Result<Decision, HarnessError> {
         let grouping = Some(request.key());
         self.decide(
@@ -88,7 +101,8 @@ impl Harness {
             false,
             false,
             None,
-            Some(worktree),
+            Some(site),
+            None,
             None,
             None,
         )
@@ -125,7 +139,107 @@ impl Harness {
             None,
             None,
             None,
+            None,
         )
+    }
+
+    /// [`Self::authorize`] for a host command (`command.once`, `command.docker`): `grouping`,
+    /// what a turn's answer covers (Docker only); `judged`, the engine's own classifier let
+    /// the cell through, which then runs Docker without a card, as T3 Code does, unless a
+    /// rule or a refusal of this turn says otherwise; `gone`, the cell that asked is
+    /// stopped, and its card goes with it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_command(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        grouping: Option<String>,
+        judged: bool,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Decision, HarnessError> {
+        let key = request.key();
+        let asked = mode
+            .apply(&request, self.config.policy.evaluate(&request))
+            .rule
+            == Rule::Ask;
+        // A rule the user set to ask keeps its card, as a refusal of this turn does.
+        if judged
+            && asked
+            && request.name == DOCKER_COMMAND
+            && self.config.policy.explicit(&key) != Some(Rule::Ask)
+            && self.grants().refused(task_id, turn, &key).is_none()
+        {
+            let label = (!taint.is_empty()).then(|| crate::taint::card_label(taint));
+            let receipt = json!({ "key": key, "by": "engine", "decision": Decision::Allow });
+            self.record(
+                task_id,
+                Some(turn),
+                "permission.decided",
+                marked(receipt, &label, false, &None),
+            )?;
+            return Ok(Decision::Allow);
+        }
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(gone),
+        )
+    }
+
+    /// [`Self::authorize`] for a connection of a kernel through the host's proxy, and whether
+    /// the answer covers the turn (else its cell or command only)
+    /// ([`super::network`]), an exit whose grant covers its host only. `turn_open`: the
+    /// connection's turn runs, else no answer for it applies, a card offers the command
+    /// alone and a refusal is that card's; asked again when the answer comes. `gone`:
+    /// whoever would use the answer ended, and the card with it. Returns, with the
+    /// decision, how far it reaches and who answered its card, if one was raised (`by` of
+    /// its `permission.decided`: `human`, `timeout`, `client`, `harness`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_connection(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        turn_open: &dyn Fn() -> bool,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<(Decision, Scope, Option<&'static str>), HarnessError> {
+        // Between two turns no answer for one applies, and its card offers the command alone.
+        let grouping = turn_open().then(|| format!("{}:{}", request.key(), request.input["host"]));
+        let used = std::cell::Cell::new((Scope::Once, None));
+        let decision = self.decide_scoped(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(gone),
+            Some(turn_open),
+            &used,
+        )?;
+        let (scope, by) = used.get();
+        Ok((decision, scope, by))
     }
 
     /// [`Self::authorize_grouped`]; `mcp`: what decides an `mcp.call`.
@@ -141,12 +255,68 @@ impl Harness {
         exit: bool,
         engine_prompt: bool,
         mcp: Option<McpVerdict>,
-        write_root: Option<&std::path::Path>,
+        write: Option<WriteSite<'_>>,
         project_rule: Option<Candidate>,
         requested: Option<&Event>,
+        gone: Option<&dyn Fn() -> bool>,
     ) -> Result<Decision, HarnessError> {
+        let used = std::cell::Cell::new((Scope::Once, None));
+        self.decide_scoped(
+            task_id,
+            turn,
+            mode,
+            taint,
+            request,
+            grouping,
+            exit,
+            engine_prompt,
+            mcp,
+            write,
+            project_rule,
+            requested,
+            gone,
+            None,
+            &used,
+        )
+    }
+
+    /// [`Self::decide`], telling in `used` how far the answer reaches (the scope of the grant
+    /// that covered it or of the answer given, `Once` for anything else) and who answered
+    /// its card, if one was raised. `turn_open`: whether what holds for the turn applies
+    /// now (always without it).
+    #[allow(clippy::too_many_arguments)]
+    fn decide_scoped(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: PermissionRequest,
+        grouping: Option<String>,
+        exit: bool,
+        engine_prompt: bool,
+        mcp: Option<McpVerdict>,
+        write: Option<WriteSite<'_>>,
+        project_rule: Option<Candidate>,
+        requested: Option<&Event>,
+        gone: Option<&dyn Fn() -> bool>,
+        turn_open: Option<&dyn Fn() -> bool>,
+        used: &std::cell::Cell<(Scope, Option<&'static str>)>,
+    ) -> Result<Decision, HarnessError> {
+        let in_turn = || turn_open.is_none_or(|open| open());
+        let connection = super::network::connection_of(&request);
         let key = request.key();
         let tainted = !taint.is_empty() && exit;
+        // Docker already acts with the account's rights: its card names the contamination,
+        // and its answer may still cover the turn (`host_command::grouping` ends that at a
+        // secret file met since).
+        let docker = request.kind == RequestKind::HostCall && request.name == DOCKER_COMMAND;
+        let policy = match (write, request.input["path"].as_str()) {
+            (Some(site), Some(path)) if mode == PermissionMode::Auto => {
+                std::borrow::Cow::Owned(self.config.policy.for_write(site.root, path, site.created))
+            }
+            _ => std::borrow::Cow::Borrowed(&self.config.policy),
+        };
         let mut evaluation = if self.unknown_host_method(&request) {
             // Refused as the policy refuses a method it does not know, word for word.
             Evaluation {
@@ -155,21 +325,29 @@ impl Harness {
                 groupable: false,
             }
         } else if let Some(verdict) = &mcp {
-            let policy = self.config.policy.evaluate(&request);
-            apply_mcp(policy, verdict.rule.as_ref())
+            apply_mcp(policy.evaluate(&request), verdict.rule.as_ref())
         } else {
-            let guarded = crate::taint::guard(exit, self.config.policy.evaluate(&request), taint);
+            let guarded = crate::taint::guard(exit && !docker, policy.evaluate(&request), taint);
             mode.apply(&request, guarded)
         };
         // Who decides when no human does: for an MCP call, the user's rule or the mode's
         // default; otherwise the policy.
-        let by = mcp_decider(&mcp, &self.config.policy.evaluate(&request), mode);
+        let by = mcp_decider(&mcp, &policy.evaluate(&request), mode);
         if evaluation.rule != Rule::Deny && engine_prompt {
             evaluation.rule = Rule::Ask;
             evaluation.groupable = false;
         }
         evaluation.groupable &= grouping.is_some();
         let grouping = grouping.unwrap_or_else(|| key.clone());
+        // What may come back many times in a turn: a refusal holds for the turn. A host the
+        // kernel connects to, by its name; Docker, whatever the command.
+        let held = match (request.kind, request.name.as_str()) {
+            (RequestKind::HostCall, DOCKER_COMMAND) => Some(key.clone()),
+            (RequestKind::HostCall, super::network::CONNECTION) => {
+                Some(format!("{key}:{}", request.input["host"]))
+            }
+            _ => None,
+        };
         // Journaled with every decision of an exit of a tainted task.
         let label = tainted.then(|| crate::taint::card_label(taint));
         // A native exit has no key of `EXITS`: its decisions carry the mark
@@ -202,11 +380,31 @@ impl Harness {
                         return Ok(Decision::Allow);
                     }
                 }
+                // A refusal of this turn first: a grant given before it (another Docker
+                // executable, say) does not undo it. Once the turn ended, none holds.
+                let refused = held.as_deref().filter(|_| in_turn()).and_then(|held| {
+                    self.grants()
+                        .refused(task_id, turn, held)
+                        .map(str::to_owned)
+                });
+                if let Some(reason) = refused {
+                    // Said as it was: the model learns nothing new from a second card.
+                    let decision = Decision::Deny { reason };
+                    let receipt = json!({ "key": key, "by": "refusal", "decision": decision });
+                    self.record(
+                        task_id,
+                        Some(turn),
+                        "permission.decided",
+                        marked(receipt, &label, native_exit, &connection),
+                    )?;
+                    return Ok(decision);
+                }
                 let covering = evaluation
                     .groupable
                     .then(|| self.grants().covering(task_id, turn, &grouping).cloned())
                     .flatten();
                 if let Some(grant) = covering {
+                    used.set((grant.scope, None));
                     let mut receipt = json!({
                         "key": key, "by": "grant", "decision": Decision::Allow,
                         "grant": { "cardId": grant.card_id, "scope": grant.scope, "turn": grant.turn },
@@ -218,11 +416,25 @@ impl Harness {
                         task_id,
                         Some(turn),
                         "permission.decided",
-                        marked(receipt, &None, native_exit),
+                        marked(receipt, &label, native_exit, &connection),
                     )?;
                     return Ok(Decision::Allow);
                 }
                 let mut full_input = input.clone();
+                // A host the kernel connects to: once or for the turn, never the task (D1),
+                // as the client is told.
+                if connection.is_some() && evaluation.groupable {
+                    if let Some(fields) = full_input.as_object_mut() {
+                        fields.insert("allowForTurn".into(), json!(true));
+                    }
+                }
+                // A command of the user's takes the upcoming turn's permissions: « for the
+                // turn » reaches the end of the next agent turn, as the card says.
+                if self.shells().contains(task_id) {
+                    if let Some(fields) = full_input.as_object_mut() {
+                        fields.insert("nextTurn".into(), json!(true));
+                    }
+                }
                 redact_card_input(&mut full_input, &sanitize);
                 let summary = evaluation.reason.map_or_else(
                     || summarize(kind, name, &full_input),
@@ -230,7 +442,7 @@ impl Harness {
                 );
                 let mut payload = CardPayload::from_redacted(&full_input);
                 payload.write_diff =
-                    write_root.map(|root| super::write_diff::preview(root, input, &sanitize));
+                    write.map(|site| super::write_diff::preview(site.root, input, &sanitize));
                 payload.project_rule = project_rule
                     .as_ref()
                     .map(|candidate| candidate.rule.clone());
@@ -245,9 +457,13 @@ impl Harness {
                     groupable: evaluation.groupable,
                     taint: label.clone(),
                     secret_request: self.secret_request(&request),
+                    project: self.project_of(task_id),
                 };
                 // The card is on disk before anyone can answer it.
                 let mut journaled = serde_json::to_value(&card).unwrap_or(Value::Null);
+                if let Some(fields) = journaled.as_object_mut() {
+                    fields.remove("project");
+                }
                 if let Some(requested) = requested.filter(|event| {
                     card.name == "run_code"
                         && event
@@ -262,13 +478,44 @@ impl Harness {
                     journaled["requestSeq"] = json!(requested.seq);
                 }
                 self.record(task_id, Some(turn), "permission.card", journaled)?;
-                let answer = self.approver.decide_with_payload(&card, payload);
-                // A refusal, or a card that cannot be grouped, covers this card only.
-                let scope = if card.groupable
+                let answered = self.approver.decide_answered(&card, payload, gone);
+                // Withdrawn with the command that asked, expired, or refused by a client with
+                // nobody there: nobody refused it.
+                let (answer, by) = match answered {
+                    // Whatever it said, it serves no one: refused here, for this card only,
+                    // before any scope or grant is drawn from it.
+                    Ok(_) if gone.is_some_and(|gone| gone()) => (
+                        Decision::Deny {
+                            reason: "what asked for it ended first".into(),
+                        }
+                        .into(),
+                        "harness",
+                    ),
+                    Ok(answer) => (answer, "human"),
+                    Err(unanswered) => (
+                        Decision::Deny {
+                            reason: unanswered.reason().to_owned(),
+                        }
+                        .into(),
+                        unanswered.by(),
+                    ),
+                };
+                // Whether the turn still runs as the answer comes: the receipt, the grant and
+                // what the caller does with it say the same.
+                let open = in_turn();
+                // A refusal, a card that cannot be grouped, or an answer given once its turn
+                // ended covers this card only.
+                let scope = if open
+                    && card.groupable
                     && answer.decision == Decision::Allow
                     && (answer.scope != Scope::Project || project_rule.is_some())
                 {
-                    answer.scope
+                    match answer.scope {
+                        // A client that offers the whole task gets the turn, never more: for
+                        // Docker as for a host the kernel connects to.
+                        Scope::Task if docker || connection.is_some() => Scope::Turn,
+                        scope => scope,
+                    }
                 } else {
                     Scope::Once
                 };
@@ -286,7 +533,8 @@ impl Harness {
                     }
                     decision => decision,
                 };
-                let mut receipt = json!({ "cardId": card.id, "by": "human", "decision": decision, "scope": scope });
+                let mut receipt =
+                    json!({ "cardId": card.id, "by": by, "decision": decision, "scope": scope });
                 if let Some(reason) = ambiguous {
                     receipt["ambiguous"] = json!(reason);
                 }
@@ -299,11 +547,19 @@ impl Harness {
                     task_id,
                     Some(turn),
                     "permission.decided",
-                    marked(receipt, &label, native_exit),
+                    marked(receipt, &label, native_exit, &connection),
                 )?;
+                // Kept once journaled, as a grant: withdrawn with its asker, it was no answer.
+                if let (Some(held), Decision::Deny { reason }) = (&held, &decision) {
+                    if by == "human" && open {
+                        self.grants().refuse(task_id, turn, held, reason);
+                    }
+                }
                 if let Some(candidate) = project_rule.filter(|_| scope == Scope::Project) {
                     self.create_project_grant(task_id, &card.id, candidate)?;
                 }
+                // A refusal reaches this card only (`scope` is `Once`).
+                used.set((scope, Some(by)));
                 // Kept only once journaled: a grant never covers anything unrecorded.
                 self.grants().add(
                     task_id,
@@ -325,10 +581,18 @@ impl Harness {
             task_id,
             Some(turn),
             "permission.decided",
-            marked(receipt, &label, native_exit),
+            marked(receipt, &label, native_exit, &connection),
         )?;
         Ok(decision)
     }
+}
+
+/// Where an `fs.write` goes: the task's folder, and the protected paths the task may
+/// create there ([`crate::permissions::Policy::absent`]).
+#[derive(Clone, Copy)]
+pub(super) struct WriteSite<'a> {
+    pub root: &'a std::path::Path,
+    pub created: &'a [std::path::PathBuf],
 }
 
 /// What decides an `mcp.call` besides its card: its permission action
@@ -387,8 +651,17 @@ impl Harness {
 }
 
 /// `taint` in a decision about an exit of a tainted task, `nativeExit` in one
-/// about a native action that may leave the machine; absent otherwise.
-fn marked(mut payload: Value, label: &Option<String>, native_exit: bool) -> Value {
+/// about a native action that may leave the machine, `connection` in one about a
+/// connection of a kernel (its host); absent otherwise.
+fn marked(
+    mut payload: Value,
+    label: &Option<String>,
+    native_exit: bool,
+    connection: &Option<Value>,
+) -> Value {
+    if let Some(host) = connection {
+        payload["connection"] = host.clone();
+    }
     if let Some(label) = label {
         payload["taint"] = json!(label);
     }
@@ -438,6 +711,13 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
             "Run once on the host in {}: {}. Reason: {}",
             input["cwd"], input["argv"], input["reason"]
         ),
+        (RequestKind::HostCall, DOCKER_COMMAND) => format!(
+            "Run Docker on the host in {}: {}. Reason: {}. {}",
+            input["cwd"],
+            input["argv"],
+            input["reason"],
+            input["warning"].as_str().unwrap_or_default()
+        ),
         (RequestKind::HostCall, "rlm.job_start") => {
             let command = super::rlm::shown_command(input);
             let short: String = command.chars().take(120).collect();
@@ -475,6 +755,11 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
         (RequestKind::HostCall, "web.fetch") => format!(
             "Fetch {}",
             orcharness_kernel_mcp::redact::printable(input["url"].as_str().unwrap_or("?")),
+        ),
+        (RequestKind::HostCall, super::network::CONNECTION) => format!(
+            "Connect to {}:{}. The code of this session can send project data there.",
+            input["host"].as_str().unwrap_or("?"),
+            input["port"]
         ),
         (RequestKind::HostCall, "web.search") => format!(
             "Search the web for \"{}\"",
@@ -602,7 +887,8 @@ mod tests {
                     None,
                     None,
                     None,
-                    Some(&requested)
+                    Some(&requested),
+                    None,
                 )
                 .unwrap(),
             Decision::Allow

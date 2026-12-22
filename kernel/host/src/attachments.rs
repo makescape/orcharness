@@ -67,6 +67,15 @@ pub struct Turn {
     pub model: Option<ModelChoice>,
     /// Applied before the turn; a new task takes its own at creation.
     pub permission_mode: Option<PermissionMode>,
+    /// Nobody answers its cards (`orcli -p`): a session it opens gets the registry's
+    /// defaults, not an app's ([`Flags::unattended`]).
+    ///
+    /// [`Flags::unattended`]: orcharness_kernel_core::flags::Flags::unattended
+    pub unattended: bool,
+    /// The client says someone answers this turn's cards (the app, orcli's interface).
+    /// Absent, as from `orcli -p` and older clients, nobody is assumed to: a Docker command
+    /// then keeps its card whatever the engine's classifier judged (`Task::set_attended`).
+    pub attended: bool,
 }
 
 impl Turn {
@@ -278,6 +287,8 @@ impl Turn {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: String::new(),
@@ -490,6 +501,8 @@ pub(crate) mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             model: None,

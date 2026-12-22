@@ -1037,15 +1037,26 @@ pub fn value_kind(id: &str) -> Option<PickerKind> {
 }
 
 /// The answers a card offers, as `(label, key, decision, scope)`: the turn and the task
-/// only for a card that may be grouped; the turn also for one that says it takes it (Bash's
-/// HTTPS host and Docker cards, `input.allowForTurn`).
+/// only for a card that may be grouped; the turn alone when its input says it is the widest
+/// (`allowForTurn`: Bash's HTTPS host and Docker cards, the Kernel's Docker and connection
+/// cards). A command of the user's takes the upcoming turn's permissions (`nextTurn`): its
+/// turn is the next agent's.
 pub fn card_answers(card: &Value) -> Vec<(&'static str, char, &'static str, &'static str)> {
     let mut answers = vec![(tr!("Allow", "Autoriser"), tr!('y', 'o'), "allow", "once")];
-    if card["groupable"].as_bool().unwrap_or(false) {
-        answers.push((tr!("Whole turn", "Tout le tour"), 't', "allow", "turn"));
+    let turn_at_most = card["input"]["allowForTurn"] == true;
+    let groupable = card["groupable"].as_bool().unwrap_or(false);
+    if groupable || turn_at_most {
+        let label = match card["input"]["nextTurn"] == true {
+            true => tr!(
+                "Until the end of the next agent turn",
+                "Jusqu'à la fin du prochain tour de l'agent"
+            ),
+            false => tr!("Whole turn", "Tout le tour"),
+        };
+        answers.push((label, 't', "allow", "turn"));
+    }
+    if groupable && !turn_at_most {
         answers.push((tr!("Whole task", "Toute la tâche"), 'T', "allow", "task"));
-    } else if card["input"]["allowForTurn"] == true {
-        answers.push((tr!("Whole turn", "Tout le tour"), 't', "allow", "turn"));
     }
     answers.push((tr!("Deny", "Refuser"), 'n', "deny", "once"));
     answers
@@ -1097,6 +1108,20 @@ mod tests {
         assert_eq!(scopes(json!({})), ["once", "once"]);
         let turn = json!({ "name": "bash.docker", "input": { "allowForTurn": true } });
         assert_eq!(scopes(turn), ["once", "turn", "once"]);
+        for groupable in [true, false] {
+            let docker = json!({ "groupable": groupable, "input": { "allowForTurn": true } });
+            assert_eq!(scopes(docker), ["once", "turn", "once"]);
+        }
+        // A command of the user's: its turn is the next agent turn, as it says.
+        let shell =
+            json!({ "groupable": true, "input": { "allowForTurn": true, "nextTurn": true } });
+        let answers = card_answers(&shell);
+        assert_eq!(answers[1].3, "turn");
+        assert!(
+            answers[1].0 == "Until the end of the next agent turn"
+                || answers[1].0 == "Jusqu'à la fin du prochain tour de l'agent",
+            "{answers:?}"
+        );
     }
 
     #[test]

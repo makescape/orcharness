@@ -153,6 +153,15 @@ pub struct Spec {
     pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
 }
 
+/// The flags of a session opened by `first`: an app's, unless nobody answers that turn's
+/// cards (`orcli -p`, [`Turn::unattended`]).
+fn session_flags(flags: Flags, first: Option<&Turn>) -> Flags {
+    match first.is_some_and(|turn| turn.unattended) {
+        true => flags.unattended(),
+        false => flags,
+    }
+}
+
 impl Spec {
     /// The provider instance the task runs on.
     pub fn instance(&self) -> &InstanceId {
@@ -423,6 +432,7 @@ impl Session {
         if let Some(options) = runtime {
             spec.flags = spec.flags.with_runtime(options);
         }
+        spec.flags = session_flags(spec.flags, first.as_ref());
         let view = TaskView {
             task_id: spec.task_id.clone(),
             repo: spec.repo.display().to_string(),
@@ -1598,6 +1608,11 @@ fn run(
         // The user's stop (`harness_stop`) holds from here to the turn's end, its
         // preparation included, and for this turn alone.
         let admitted = task.turn_control().admit();
+        // Who answers this turn's cards, as its client says; a turn the harness starts by
+        // itself (mail, goal) keeps the last message's.
+        if source == TurnSource::User {
+            task.set_attended(turn.attended);
+        }
         let mode = turn.permission_mode.unwrap_or_else(|| task.mode());
         let moved = turn
             .check_output_schema(shared.view().engine, mode, harness.goal_enabled())
@@ -2321,11 +2336,33 @@ mod prepared_tests {
         (session, inbox)
     }
 
+    /// D3': a session opened for an app runs Claude Code's classifier; one opened by an
+    /// unattended turn (`orcli -p`) does not, and an explicit choice holds in both.
+    #[test]
+    fn an_unattended_first_turn_opens_its_session_with_the_machines_settings() {
+        use orcharness_kernel_core::flags::Flag;
+        let flag = Flag::ClaudeAutoClassifier;
+        let app = Flags::default().attended();
+        let mut first = turn("go");
+        assert!(session_flags(app.clone(), Some(&first)).on(flag));
+        assert!(
+            session_flags(app.clone(), None).on(flag),
+            "prepared for an app"
+        );
+        first.unattended = true;
+        assert!(!session_flags(app, Some(&first)).on(flag));
+        let dir = tempfile::tempdir().unwrap();
+        let on = Flags::load(dir.path(), Some("claude.auto_classifier=on"), &[]).unwrap();
+        assert!(session_flags(on.attended(), Some(&first)).on(flag));
+    }
+
     fn turn(consigne: &str) -> Turn {
         Turn {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: consigne.into(),

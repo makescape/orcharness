@@ -66,6 +66,11 @@ pub struct AnswerCard {
     /// With `deny` only: what the user tells the model, 1 to 2,000 characters.
     #[cfg_attr(test, ts(optional = nullable))]
     pub note: Option<String>,
+    /// With `deny` only: nobody is there to answer (`orcli -p`). The refusal is then nobody's,
+    /// never « the user refused ». An older harness ignores it.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub unattended: bool,
 }
 
 /// The versions of the card features this host speaks, announced in `harness_status`.

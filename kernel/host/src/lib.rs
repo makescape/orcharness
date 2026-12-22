@@ -39,6 +39,7 @@ mod web;
 /// Install the machine-side web services. The core still enforces the task flag.
 pub fn configure_web(config: &mut HarnessConfig) {
     config.web_fetch = Some(web::fetch);
+    config.proxy = Some(web::proxy::start);
     config.web_search_fallback = Some(engines::web_search_fallback);
 }
 
@@ -223,7 +224,11 @@ impl HarnessHost {
             false => api_data_dir.clone(),
         };
         let env = std::env::var(FLAGS_ENV).ok();
-        let flags = Flags::load(&data_dir, env.as_deref(), &[]).map_err(|e| e.to_string())?;
+        // Served to an app: its sessions are attended (`Flags::attended`), `orcli -p`'s
+        // excepted, which says so with its turn (`Turn::unattended`).
+        let flags = Flags::load(&data_dir, env.as_deref(), &[])
+            .map_err(|e| e.to_string())?
+            .attended();
         let hub = Arc::new(Hub::default());
         let approver = Arc::new(UiApprover::new(Arc::clone(&hub), CARD_TIMEOUT));
         let mut config = HarnessConfig::new(&data_dir);

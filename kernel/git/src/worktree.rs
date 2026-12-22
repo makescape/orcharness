@@ -22,6 +22,46 @@ pub fn validate_task_id(id: &str) -> Result<(), GitError> {
 /// Tasks of one folder share its repository: one baseline commit at a time.
 static IN_PLACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Folders a dependency manager or a build fills, at any depth: a folder task neither counts
+/// them (`check_size`) nor keeps them in its private history, even when no `.gitignore`
+/// names them. Its history no longer records what changes inside them.
+pub const GENERATED_FOLDERS: &[&str] = &[
+    "node_modules",
+    ".pnpm-store",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    "__pycache__",
+    ".cache",
+];
+
+/// Leaves [`GENERATED_FOLDERS`] out of the private history of the folder at `path`: its own
+/// exclude file (orcharness's, never the folder's), and the index of a history that kept
+/// them before, so that `git add -A` stops updating them. Run before each base snapshot.
+fn exclude_generated(path: &Path, git_dir: &Path) -> Result<(), GitError> {
+    let info = git_dir.join("info");
+    std::fs::create_dir_all(&info).map_err(GitError::Spawn)?;
+    let mut exclude = String::from("# orcharness: dependency and build folders\n");
+    for name in GENERATED_FOLDERS {
+        exclude.push_str(name);
+        exclude.push_str("/\n");
+    }
+    std::fs::write(info.join("exclude"), exclude).map_err(GitError::Spawn)?;
+    let mut args: Vec<String> = ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"]
+        .map(String::from)
+        .into();
+    args.extend(
+        GENERATED_FOLDERS
+            .iter()
+            .map(|name| format!(":(glob)**/{name}/**")),
+    );
+    git(path, &args, &[]).map(drop)
+}
+
 /// The git dir of the linked worktree `path`, read from `repo` alone: the entry
 /// of `worktrees/` whose `gitdir` file names `path`. Nothing inside `path` is read.
 fn linked_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
@@ -332,8 +372,9 @@ impl Worktree {
         std::fs::create_dir_all(git_dir).map_err(GitError::Spawn)?;
         let git_dir = orcharness_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
         let _baseline = IN_PLACE.lock().unwrap_or_else(|p| p.into_inner());
-        register_separate(&path, git_dir, true)?;
+        register_separate(&path, git_dir.clone(), true)?;
         git(&path, ["init", "-q"], &[])?;
+        exclude_generated(&path, &git_dir)?;
         add_all(&path, &[])?;
         git(
             &path,
@@ -378,7 +419,12 @@ impl Worktree {
         validate_task_id(task_id)?;
         let path = orcharness_kernel_platform::canonicalize(dir).map_err(GitError::Spawn)?;
         let git_dir = orcharness_kernel_platform::canonicalize(git_dir).map_err(GitError::Spawn)?;
-        register_separate(&path, git_dir, true)?;
+        register_separate(&path, git_dir.clone(), true)?;
+        // A history made before the list: its checkpoints leave them out from now on.
+        {
+            let _baseline = IN_PLACE.lock().unwrap_or_else(|p| p.into_inner());
+            exclude_generated(&path, &git_dir)?;
+        }
         let base = git(
             &path,
             [
@@ -577,6 +623,63 @@ mod tests {
         assert!(
             Worktree::reopen_in_place(&task_dir, &dir.path().join("gone"), "t-4", "HEAD").is_err()
         );
+    }
+
+    /// Dependency and build folders stay out of a folder's private history at any depth,
+    /// without a `.gitignore`, and leave a history that had kept them; a file of the same
+    /// name stays in, and the folder's own files are untouched.
+    #[test]
+    fn a_folder_history_leaves_dependency_and_build_folders_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let task_dir = dir.path().join("task");
+        let git_dir = dir.path().join("data/repos/t-5");
+        for name in GENERATED_FOLDERS {
+            std::fs::create_dir_all(task_dir.join("api").join(name)).unwrap();
+            std::fs::write(task_dir.join("api").join(name).join("x.js"), "x").unwrap();
+        }
+        std::fs::create_dir_all(task_dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(task_dir.join("node_modules/pkg/index.js"), "x").unwrap();
+        std::fs::write(task_dir.join("build.rs"), "fn main() {}").unwrap();
+        std::fs::write(task_dir.join("api/dist.txt"), "kept").unwrap();
+        // A history made before the list kept a dependency folder in its index.
+        register_separate(
+            &orcharness_kernel_platform::canonicalize(&task_dir).unwrap(),
+            {
+                std::fs::create_dir_all(&git_dir).unwrap();
+                orcharness_kernel_platform::canonicalize(&git_dir).unwrap()
+            },
+            true,
+        )
+        .unwrap();
+        git(&task_dir, ["init", "-q"], &[]).unwrap();
+        git(&task_dir, ["add", "-A"], &[]).unwrap();
+        let tracked = |task: &Worktree| {
+            git(
+                &task.path,
+                ["ls-tree", "-r", "--name-only", &task.base],
+                &[],
+            )
+            .unwrap()
+        };
+        let first = Worktree::in_place(&task_dir, &git_dir, "t-5").unwrap();
+        assert_eq!(
+            tracked(&first),
+            "api/dist.txt\nbuild.rs",
+            "{}",
+            tracked(&first)
+        );
+        assert!(!task_dir.join(".git").exists());
+        assert!(!task_dir.join(".gitignore").exists());
+        // A change inside one is not a change of the session.
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(task_dir.join("node_modules/pkg/index.js"), "changed").unwrap();
+        std::fs::write(task_dir.join("api/dist.txt"), "changed").unwrap();
+        let changed = first.checkpoint("turn", &scratch).unwrap();
+        let paths: Vec<_> = changed.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["api/dist.txt"]);
+        let again = Worktree::reopen_in_place(&task_dir, &git_dir, "t-5", &first.base).unwrap();
+        assert_eq!(again.base, first.base);
     }
 
     #[cfg(unix)]

@@ -29,7 +29,7 @@
 use super::fs::{list_beneath, EntryKind};
 use super::secrets::{read, with_seen, MAX_DEPTH, MAX_ENTRIES, MAX_FILES, SKIPPED};
 use crate::secret_values::{parse, SecretValues};
-use crate::taint::is_secret_path;
+use crate::taint::{is_secret_path, may_name};
 use orcharness_kernel_frames::Stream;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -262,6 +262,12 @@ pub(in crate::harness) struct CellSecrets<'a> {
     values: Arc<SecretValues>,
     /// `seen` grew since `values` was built.
     stale: bool,
+    /// The secret files the task made itself before this cell, and those this cell may
+    /// make: `named` by its code or written by the host for it, and `whole`, every file
+    /// there before is in `known`.
+    own: Vec<String>,
+    named: Vec<String>,
+    whole: bool,
 }
 
 /// How long output may wait for the next look, as a multiple of what a look
@@ -291,7 +297,39 @@ impl<'a> CellSecrets<'a> {
             cost: Duration::ZERO,
             values,
             stale: false,
+            own: Vec::new(),
+            named: Vec::new(),
+            whole: false,
         }
+    }
+
+    /// Which files are the task's own ([`super::secrets::SecretFiles::cell`]).
+    pub fn naming(mut self, own: Vec<String>, named: Vec<String>, whole: bool) -> Self {
+        (self.own, self.named, self.whole) = (own, named, whole);
+        self
+    }
+
+    /// Whether the secret file `path` is the task's own now: made before this cell and left
+    /// alone, or created or rewritten by this cell, which names it, with no value of a file
+    /// that is not (a copy, a folder renamed around it).
+    pub fn is_own(&self, path: &str) -> bool {
+        let own = self.own.iter().any(|own| own == path);
+        if !self.touched.iter().any(|touched| touched == path) {
+            return own;
+        }
+        let created = self.whole && !self.known.iter().any(|(known, _)| known == path);
+        let copied = || {
+            let theirs = |(file, values): &(String, Vec<String>), value: &String| {
+                file != path && !self.own.contains(file) && values.contains(value)
+            };
+            let mut seen = self.seen.iter().filter(|(file, _)| file == path);
+            seen.any(|(_, values)| {
+                values
+                    .iter()
+                    .any(|value| self.known.iter().any(|known| theirs(known, value)))
+            })
+        };
+        (own || created) && self.named.iter().any(|name| may_name(name, path, false)) && !copied()
     }
 
     /// What to mask with: the task's values and those read during the cell.
@@ -348,10 +386,19 @@ impl<'a> CellSecrets<'a> {
         }
     }
 
+    /// A secret file the cell's kernel opened to write, or a command it started names: one
+    /// it may make its own.
+    pub fn name(&mut self, path: String) {
+        if !self.named.contains(&path) {
+            self.named.push(path);
+        }
+    }
+
     /// `orcharness.write_file` of a secret file: its values are known before the
     /// call is journaled. True when the values changed.
     pub fn written(&mut self, path: &str, text: &str) -> bool {
         self.touch(path);
+        self.named.push(path.to_owned());
         self.add(path, parse::values_of(path, text));
         self.rebuild()
     }
@@ -385,9 +432,30 @@ impl<'a> CellSecrets<'a> {
         std::mem::take(&mut self.provided)
     }
 
-    /// The secret files the cell changed and the values read during it.
-    pub fn into_parts(self) -> (Vec<String>, Vec<(String, Vec<String>)>) {
-        (self.touched, self.seen)
+    /// The secret files the cell changed, those of them that are the task's own, those it
+    /// can be said to have changed itself, and the values read during it.
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+        Vec<(String, Vec<String>)>,
+    ) {
+        let own = self.touched.iter().filter(|path| self.is_own(path));
+        let own = own.cloned().collect();
+        let by_cell = self.touched.iter().filter(|path| self.by_cell(path));
+        let by_cell = by_cell.cloned().collect();
+        (self.touched, own, by_cell, self.seen)
+    }
+
+    /// Whether the cell can be said to have changed `path`: its code names it. A file it
+    /// never named, made or changed while it ran, may be the user's hand (their editor
+    /// creating `.env` meanwhile): theirs, protected again. A tool that writes it without the
+    /// cell naming it (`prisma init`) loses it the same way, which costs a card.
+    fn by_cell(&self, path: &str) -> bool {
+        self.named.iter().any(|name| may_name(name, path, false))
     }
 
     fn touch(&mut self, path: &str) {
@@ -533,10 +601,47 @@ mod tests {
         for value in ["Q9wFirst-value-123", "Q9wSecond-value-456"] {
             assert!(cell.values().mask(value).is_some());
         }
-        let (touched, seen) = cell.into_parts();
+        let (touched, own, _, seen) = cell.into_parts();
         assert_eq!(touched, [".env"]);
+        assert!(own.is_empty(), "the cell's code names no file");
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1.len(), 2);
+    }
+
+    /// A cell owns the file it names and makes; not a copy of the user's, nor what it writes
+    /// without naming it.
+    #[test]
+    fn a_cell_owns_the_secret_file_it_names_unless_it_holds_a_value_of_the_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("apps")).unwrap();
+        let theirs = "TOKEN=Zx9the-key-of-the-user\n";
+        std::fs::write(root.join(".env.local"), theirs).unwrap();
+        let known = vec![(
+            ".env.local".to_owned(),
+            vec!["Zx9the-key-of-the-user".to_owned()],
+        )];
+        for (named, text, own) in [
+            (vec!["/.env"], "TOKEN=Zx9made-by-the-cell-1\n", true),
+            (vec!["/.env"], theirs, false),
+            (vec![], "TOKEN=Zx9made-by-the-cell-2\n", false),
+        ] {
+            let _ = std::fs::remove_file(root.join("apps/.env"));
+            let mut watch = Watch::new(
+                [("", 0), ("apps", 1)]
+                    .map(|(folder, depth)| (folder.to_owned(), depth, stamp(root, folder)))
+                    .into(),
+                &[".env.local".to_owned()],
+            );
+            watch.check(root);
+            let named = named.into_iter().map(str::to_owned).collect();
+            let mut cell = CellSecrets::new(root.into(), &mut watch, &known, Default::default())
+                .naming(vec![], named, true);
+            std::fs::write(root.join("apps/.env"), text).unwrap();
+            cell.finish();
+            assert_eq!(cell.is_own("apps/.env"), own, "{text}");
+            assert!(!cell.is_own(".env.local"));
+        }
     }
 
     /// What one look costs per chunk of output, for a repository's usual tree

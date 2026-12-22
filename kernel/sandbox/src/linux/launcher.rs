@@ -390,6 +390,7 @@ mod tests {
             denied: vec![],
             services: Services::EngineLoopback,
             loopback_ports: vec![11434],
+            local: None,
         };
         let plan = resolve(Path::new("/bin/true"), &[] as &[&str], &profile).unwrap();
         assert_eq!(plan.loopback_ports, [11434]);
@@ -458,6 +459,7 @@ mod tests {
             denied: vec![],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         let guarded = |folder: &Path, name: &str| SandboxProfile {
             linux_absent_guard: Some(root.join("registry")),
@@ -550,6 +552,7 @@ mod tests {
             denied: vec![dir.path().join("absent")],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         let plan = resolve(Path::new("/bin/true"), &["x"], &profile).unwrap();
         let real = orcharness_kernel_platform::canonicalize(&worktree).unwrap();

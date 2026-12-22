@@ -464,6 +464,19 @@ where
     Ok(output.stdout)
 }
 
+/// The name and email git gives the user's commits, from their own settings and what those
+/// include; `None` unless both are set.
+pub fn user_identity() -> Option<(String, String)> {
+    let home = orcharness_kernel_platform::home_dir()?;
+    let read = |key: &str| {
+        let arguments = ["config", "--global", "--includes", "--get", key];
+        let value = run(bare(&home, None), arguments, &[]).ok()?;
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    Some((read("user.name")?, read("user.email")?))
+}
+
 pub(crate) fn git<I, S>(dir: &Path, args: I, envs: &[(&str, &OsStr)]) -> Result<String, GitError>
 where
     I: IntoIterator<Item = S>,

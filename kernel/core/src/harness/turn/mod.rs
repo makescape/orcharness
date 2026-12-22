@@ -291,11 +291,14 @@ impl Harness {
                 .ok_or_else(|| HarnessError::Plan("turn counter exhausted".into()))?;
             if let Some(turn_lock) = self.begin_mission_coordinator(&task.id, turn, engine)? {
                 let result = self.run_turn_inner(task, consigne, engine, editor_prompt, origin);
+                end_turn(task);
                 let closed = self.finish_mission_coordinator(&task.id, turn, turn_lock);
                 return result.and_then(|summary| closed.map(|()| summary));
             }
         }
-        self.run_turn_inner(task, consigne, engine, editor_prompt, origin)
+        let result = self.run_turn_inner(task, consigne, engine, editor_prompt, origin);
+        end_turn(task);
+        result
     }
 
     fn run_turn_inner(
@@ -344,6 +347,9 @@ impl Harness {
         self.collect_rlm_jobs(task)?;
         task.turn += 1;
         let turn = task.turn;
+        if let Some(proxy) = &task.proxy {
+            proxy.turn(turn);
+        }
         // An interruption of an earlier turn does not count for this one.
         task.turn_control.reset();
         task.agents_stop
@@ -453,6 +459,8 @@ impl Harness {
                         "completion": summary.completion,
                     }),
                 )?;
+                // Over as journaled: a title asked for after it carries nothing of it.
+                end_turn(task);
                 if let Err(error) = self.maybe_title(task, engine) {
                     let _ = self.record(
                         &task.id,
@@ -1270,6 +1278,13 @@ fn wait_unless_stopped(task: &Task, wait: std::time::Duration) -> Result<(), Har
             return Ok(());
         }
         std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+    }
+}
+
+/// The turn is over: what its connections were allowed for it closes.
+fn end_turn(task: &Task) {
+    if let Some(proxy) = &task.proxy {
+        proxy.end_turn();
     }
 }
 

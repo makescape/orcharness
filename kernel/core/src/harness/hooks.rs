@@ -427,7 +427,7 @@ fn guarded_call(request: &PermissionRequest) -> Option<(&'static str, Value)> {
         (RequestKind::Tool, "run_code") => {
             Some(("run_code", json!({ "code": request.input["code"] })))
         }
-        (RequestKind::HostCall, "command.once") => {
+        (RequestKind::HostCall, name) if crate::permissions::is_host_command(name) => {
             let word = |word: &str| match !word.is_empty()
                 && word
                     .chars()
@@ -992,7 +992,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn tool_observers_report_execution_without_deciding_or_receiving_results() {
         use crate::permissions::{Answer, Approver, Card};

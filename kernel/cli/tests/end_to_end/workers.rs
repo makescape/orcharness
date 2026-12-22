@@ -486,8 +486,11 @@ fn a_coordinator_starts_two_workers_waits_for_them_and_reads_their_diffs() {
 #[test]
 fn a_worker_card_goes_to_the_human_and_the_coordinator_cannot_answer_it() {
     let Some(at) = setup() else { return };
+    std::fs::write(at.repo.join(".env"), "K=0\n").unwrap();
+    git(&at.repo, &["add", ".env"]);
+    git(&at.repo, &["commit", "-q", "-m", "env"]);
     let mut task = coordinator(&at, "coord-2");
-    // `.env` is protected: a card even in Auto, and naming it taints the worker.
+    // The project's `.env` is protected: a card even in Auto, and naming it taints the worker.
     let cells = format!("{}|{}", write("notes.txt", "x\n"), write(".env", "K=1\n"));
     let mut engine = ScriptedEngine::new(vec![
         tool(

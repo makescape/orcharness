@@ -860,3 +860,45 @@ fn only_a_refusal_the_asked_fallback_model_also_refused_asks_for_a_new_session()
     engine.start_turn("Next prompt").unwrap();
     assert!(!engine.refused_by_every_model(), "reset for each turn");
 }
+
+/// D3': only a confirmed `auto` mode judges the cells; a fallback Claude Code reports ends it.
+#[test]
+fn the_cells_count_as_judged_only_while_claude_code_runs_its_auto_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "text") else {
+        return;
+    };
+    assert!(!engine.judges_cells(), "the default mode judges nothing");
+    engine.permission_mode = ClaudePermissionMode::Auto;
+    assert!(!engine.judges_cells(), "asked, not applied yet");
+    engine.applied_permission_mode = Some(ClaudePermissionMode::Auto);
+    assert!(engine.judges_cells());
+    let status = json!({ "type": "system", "subtype": "status", "permissionMode": "default" });
+    engine.handle(status, false).unwrap();
+    assert!(
+        !engine.judges_cells(),
+        "Claude Code fell back to another mode"
+    );
+    // Its `system/init` saying another mode does the same, and its own mode does not; the
+    // init of another session changes nothing.
+    engine.session_id = Some("s-1".into());
+    for (session, reported, judged) in [
+        ("s-1", "auto", true),
+        ("s-2", "default", true),
+        ("s-1", "default", false),
+    ] {
+        engine.applied_permission_mode = Some(ClaudePermissionMode::Auto);
+        let init = json!({
+            "type": "system", "subtype": "init", "session_id": session,
+            "permissionMode": reported, "model": "claude-opus-5-5", "tools": [TOOL_ID],
+        });
+        engine.handle(init, false).unwrap();
+        assert_eq!(engine.judges_cells(), judged, "{session} {reported}");
+    }
+    engine.applied_permission_mode = Some(ClaudePermissionMode::Auto);
+    engine.config.mode = Mode::Native;
+    assert!(
+        !engine.judges_cells(),
+        "a native session's own tools are not cells"
+    );
+}

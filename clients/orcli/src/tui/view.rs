@@ -1263,8 +1263,29 @@ fn card_lines(
             }
         }
     }
-    // What is never cut: the taint, the warning (Docker: the account's rights) and the choices.
+    // What is never cut: whose card it is, the taint, the warning (Docker: the account's
+    // rights) and the choices.
     let mut taint = Vec::new();
+    // The daemon shows every session's cards to every window: one of another session says
+    // whose it is, so nobody answers it for their own.
+    if let Some(task) = card["taskId"]
+        .as_str()
+        .filter(|task| app.task.as_deref() != Some(*task))
+    {
+        let origin = match card["project"].as_str() {
+            Some(project) => trf!(
+                "Asked by another session: {project} (task {task})",
+                "Demandé par une autre session : {project} (tâche {task})"
+            ),
+            None => trf!(
+                "Asked by another session: task {task}",
+                "Demandé par une autre session : tâche {task}"
+            ),
+        };
+        for row in wrap(&origin, room.saturating_sub(2).max(1)) {
+            taint.push(Line::styled(row, theme::on_surface(YELLOW)));
+        }
+    }
     if let Some(text) = card["taint"].as_str() {
         taint.push(Line::styled(text.to_owned(), theme::on_surface(RED)));
     }

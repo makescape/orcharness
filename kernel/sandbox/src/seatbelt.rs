@@ -1,6 +1,6 @@
 //! The Seatbelt policy of macOS, and the files of the home an engine reads for its login.
 
-use crate::{SandboxError, SandboxProfile, Services, GIT_ENTRY, GIT_SETTINGS};
+use crate::{LocalNetwork, SandboxError, SandboxProfile, Services, GIT_ENTRY, GIT_SETTINGS};
 use std::path::{Path, PathBuf};
 
 /// Mach services of `Services::Engine`, found by running codex app-server and
@@ -103,6 +103,87 @@ fn regex_escape(path: &str) -> String {
         escaped.push(c);
     }
     escaped
+}
+
+/// `EADDRINUSE` of macOS: this policy is macOS's whatever system builds it.
+const ADDRESS_IN_USE: i32 = 48;
+
+/// The rules of [`LocalNetwork`], resolved paths as the policy names them.
+///
+/// Measured on macOS 26 (`tests/seatbelt.rs`), nothing of it documented by Apple:
+/// - ports are opened by `tcp4` and `tcp6` and taken back by `ip`. That pair refused
+///   every closed port over thousands of attempts; a denial by `tcp4` or `tcp` left some
+///   open, and none holds against `remote ip "localhost:*"`. A system update could change
+///   it: the kernel's launch tries each closed port once under its own profile, and opens
+///   no local port when one answers (`orcharness-kernel-python`);
+/// - `localhost` covers every address of this machine, its LAN address included, for
+///   the denial as for the grant; an IPv4-mapped address (`::ffff:127.0.0.1`) stays refused;
+/// - a Unix socket is judged where it really is: a link beneath a writable root to a
+///   socket elsewhere (Docker's, an SSH agent's) is refused, and so is a hard link.
+///
+/// `com.apple.trustd` is left out on purpose: evaluating a certificate, it fetches the
+/// URLs the certificate names, outside this sandbox, so a cell would reach any host,
+/// and any closed port, without the proxy.
+fn local_rules(
+    local: &LocalNetwork,
+    writable: &[String],
+    write_denied: &[String],
+    git: &[(String, &str)],
+) -> String {
+    let named = |kind: &str, paths: &[String]| {
+        paths
+            .iter()
+            .map(|p| format!("({kind} \"{p}\")"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // File events: the system only reports what the sandbox may read.
+    let mut rules = String::from("(allow mach-lookup (global-name \"com.apple.FSEvents\"))\n");
+    // One rule a path: the Bash harness measured a rule on Unix sockets that heeded the first
+    // of several paths only.
+    for root in writable {
+        rules += &format!(
+            "(allow network-bind network-inbound network-outbound {})\n",
+            named("subpath", std::slice::from_ref(root))
+        );
+    }
+    // A socket is made by its bind, which `file-write*` does not see: none where a file
+    // could not be written, the Git entry and its settings included, present or not.
+    for path in write_denied {
+        rules += &format!(
+            "(deny network-bind {})\n",
+            named("subpath", std::slice::from_ref(path))
+        );
+    }
+    for (path, kind) in git {
+        rules += &format!(
+            "(deny network-bind {})\n",
+            named(kind, std::slice::from_ref(path))
+        );
+    }
+    if let Some(closed) = &local.closed_ports {
+        rules += "(allow network-bind network-inbound (local tcp4 \"localhost:*\") (local tcp6 \"localhost:*\"))\n\
+                  (allow network-outbound (remote tcp4 \"localhost:*\") (remote tcp6 \"localhost:*\"))\n";
+        let each = |side: &str| {
+            closed
+                .iter()
+                .filter(|port| Some(**port) != local.proxy)
+                .map(|port| format!("({side} ip \"localhost:{port}\")"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if closed.iter().any(|port| Some(*port) != local.proxy) {
+            rules += &format!(
+                "(deny network-outbound {})\n(deny network-bind {} (with errno {ADDRESS_IN_USE}))\n",
+                each("remote"),
+                each("local"),
+            );
+        }
+    }
+    if let Some(port) = local.proxy {
+        rules += &format!("(allow network-outbound (remote tcp4 \"localhost:{port}\"))\n");
+    }
+    rules
 }
 
 /// Seatbelt evaluates rules in order and the last match wins: system reads are
@@ -247,6 +328,17 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
         let writable = filter("subpath", &writable);
         policy += &format!("(allow file-read* {writable})\n(allow file-write* {writable})\n");
     }
+    // A writable folder stays where it is: `subpath` covers the folder itself, so a child
+    // could put a link in its place, and the next launch, which resolves it, would open
+    // what the link leads to. A file is left out: programs save it by a rename over it.
+    let folders: Vec<String> = writable
+        .iter()
+        .filter(|path| Path::new(path).is_dir())
+        .cloned()
+        .collect();
+    if !folders.is_empty() {
+        policy += &format!("(deny file-write-unlink {})\n", filter("literal", &folders));
+    }
     if !siblings.is_empty() {
         let names = siblings
             .iter()
@@ -284,6 +376,18 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
         }
     }
     let git_roots = resolve_all(&profile.git_protected)?;
+    // What `local_rules` keeps from a socket too: each entry, and its settings whole.
+    let git_names: Vec<(String, &str)> = git_roots
+        .iter()
+        .flat_map(|root| {
+            let git = format!("{root}/{GIT_ENTRY}");
+            let settings = GIT_SETTINGS
+                .iter()
+                .map(|name| (format!("{git}/{name}"), "subpath"))
+                .collect::<Vec<_>>();
+            std::iter::once((git, "literal")).chain(settings)
+        })
+        .collect();
     if !git_roots.is_empty() {
         // The entry itself (`literal`): not created, replaced, renamed nor removed,
         // whether a file, a link or a directory, while what lies beneath a `.git`
@@ -350,6 +454,9 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
         policy += "(allow network-bind network-inbound (local ip \"localhost:*\"))\n\
                    (allow network-outbound (remote ip \"localhost:*\"))\n";
     }
+    if let Some(local) = &profile.local {
+        policy += &local_rules(local, &writable, &write_denied, &git_names);
+    }
     if profile.services == Services::Network {
         policy += "(allow network-outbound (remote tcp \"*:*\") \
                    (literal \"/private/var/run/mDNSResponder\"))\n";
@@ -392,6 +499,7 @@ mod tests {
             denied: vec![home.clone()],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         })
         .unwrap();
         assert!(policy.starts_with("(version 1)\n(deny default)"));
@@ -554,6 +662,7 @@ mod tests {
             denied: vec![],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         assert!(matches!(
             seatbelt_policy(&profile(odd)),
@@ -588,6 +697,7 @@ mod tests {
             denied: vec![denied],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         // Two folders missing, through a link: as `~/.local/share/termorcli/data`.
         let policy = seatbelt_policy(&profile(link.join("former/data"))).unwrap();
@@ -623,6 +733,7 @@ mod tests {
             denied: vec![home.clone()],
             services: Services::Engine,
             loopback_ports: Vec::new(),
+            local: None,
         };
         let policy = seatbelt_policy(&profile(".claude.json")).unwrap();
         let home = orcharness_kernel_platform::canonicalize(&home).unwrap();
@@ -678,6 +789,7 @@ mod tests {
             denied: vec![],
             services: Services::None,
             loopback_ports: Vec::new(),
+            local: None,
         };
         let policy = seatbelt_policy(&profile).unwrap();
         let allow = policy.find("(allow file-write* (subpath").unwrap();

@@ -59,6 +59,35 @@ impl Log {
     }
 }
 
+/// A background command connects while a tool call waits for its own decision: the answer
+/// to its card, refused or not, is not the tool's.
+#[test]
+fn a_connection_decided_while_a_tool_waits_is_not_the_tools_decision() {
+    let decided = |decision: &str| json!({ "cardId": "card-9", "by": "human", "connection": "docs.example", "decision": { "decision": decision } });
+    let turn = |decision: &str, tool: &str| {
+        let mut log = Log::new();
+        let t = Some(1);
+        log.push("t", t, "turn.started", json!({ "engine": "x" }))
+            .push("t", t, "tool.requested", json!({ "toolId": "c1" }))
+            .push("t", t, "permission.card", json!({ "id": "card-9" }))
+            .push("t", t, "permission.decided", decided(decision))
+            .push(
+                "t",
+                t,
+                "permission.decided",
+                json!({ "key": "tool:run_code", "by": "policy", "decision": { "decision": tool } }),
+            )
+            .push("t", t, "kernel.exec", json!({ "toolId": "c1" }))
+            .push("t", t, "kernel.result", json!({ "toolId": "c1" }))
+            .push("t", t, "checkpoint.created", json!({}))
+            .push("t", t, "turn.finished", json!({}));
+        log.codes()
+    };
+    assert!(turn("deny", "allow").is_empty());
+    // Nor does an allowed connection let through a tool that was refused.
+    assert_eq!(turn("allow", "deny"), ["kernel.exec_without_decision"]);
+}
+
 #[test]
 fn a_clean_task_has_no_finding_and_a_summary() {
     let mut log = Log::new();
@@ -133,6 +162,40 @@ fn broken_invariants_are_errors() {
     );
 }
 
+/// B4: a background command's connection card may be answered after its turn ended: no
+/// finding then; one never answered is, by the end.
+#[test]
+fn a_connection_card_is_reconciled_across_turns() {
+    for answered in [true, false] {
+        let mut log = Log::new();
+        log.push("t", Some(1), "turn.started", json!({}))
+            .push(
+                "t",
+                Some(1),
+                "permission.card",
+                json!({ "id": "card-1", "name": "net.connect" }),
+            )
+            .push("t", Some(1), "checkpoint.created", json!({}))
+            .push("t", Some(1), "turn.finished", json!({}));
+        if answered {
+            log.push(
+                "t",
+                Some(1),
+                "permission.decided",
+                json!({ "cardId": "card-1", "connection": "docs.example",
+                        "decision": { "decision": "allow" }, "scope": "once" }),
+            );
+        }
+        log.push("t", None, "task.closed", json!({}));
+        let codes = log.codes();
+        assert_eq!(
+            codes.contains(&"permission.card_unanswered"),
+            !answered,
+            "{answered}: {codes:?}"
+        );
+    }
+}
+
 #[test]
 fn a_turn_cut_off_then_reopened_is_a_warning_not_an_error() {
     let mut log = Log::new();
@@ -140,6 +203,12 @@ fn a_turn_cut_off_then_reopened_is_a_warning_not_an_error() {
     log.push("t", t, "turn.started", json!({}))
         .push("t", t, "tool.requested", json!({ "toolId": "a" }))
         .push("t", t, "permission.card", json!({ "id": "card-1" }))
+        .push(
+            "t",
+            t,
+            "permission.card",
+            json!({ "id": "card-2", "name": "net.connect" }),
+        )
         .push(
             "t",
             t,

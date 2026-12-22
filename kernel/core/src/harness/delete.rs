@@ -61,6 +61,8 @@ impl Harness {
         self.delete_runtime(task_id)?;
         self.delete_native_sessions(task_id, &events)?;
         self.forget_secrets(task_id);
+        self.projects().remove(task_id);
+        self.proxies().remove(task_id);
         let data = &self.config.data_dir;
         let worktree = data.join("worktrees").join(task_id);
         let created = events.iter().find(|e| e.kind == "task.created");

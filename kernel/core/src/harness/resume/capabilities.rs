@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 const EVENT: &str = "task.capabilities";
 const WEB: &str =
     "public web helpers (`orcharness.fetch`, `orcharness.web_search`, subject to policy)";
-const HOST: &str =
-    "one-time host commands (`orcharness.host_command`, with individual human approval)";
+const HOST: &str = "host commands (`orcharness.host_command`, Docker among them, once approved: \
+     by a person, or by your own permission classifier in an attended session)";
 const AVAILABLE: &str = "available";
 
 /// Each key and every model-facing label comes from the harness. Journal data only
@@ -165,7 +165,8 @@ mod tests {
         let current = json!({"host": "digest", "web": null, "untrusted-key": "unsafe-key-payload"});
         let note = changed_note(&old, &current).unwrap();
         assert!(note.contains("orcharness.host_command"));
-        assert!(note.contains("individual human approval"));
+        // Docker judged by the engine's classifier needs no person (C8, fifth review).
+        assert!(note.contains("once approved: by a person, or by your own permission classifier"));
         assert!(note.contains("No longer available: public web helpers"));
         for text in [
             "fixture-persisted-text",

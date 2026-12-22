@@ -190,11 +190,14 @@ fn an_update_waits_for_the_turns_of_its_engine_and_the_turns_for_it() {
     let seen = dir.path().join("seen");
     let program = keg(dir.path(), scripted.id(), &seen);
     let repo = dir.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
+    // The project has the folder: writing in it takes that card.
+    std::fs::create_dir_all(repo.join(".github")).unwrap();
     let turn = || Turn {
         runtime: None,
         review: None,
         request_review: false,
+        unattended: false,
+        attended: false,
         output_schema: None,
         limits: Default::default(),
         consigne: "Compute".into(),

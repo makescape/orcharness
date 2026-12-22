@@ -10,7 +10,9 @@ use super::secret_watch::CellSecrets;
 use super::taint::Taint;
 use super::{Harness, HarnessError, Skills};
 use crate::image::ToolImage;
-use crate::permissions::{Decision, PermissionMode, PermissionRequest, RequestKind};
+use crate::permissions::{
+    is_host_command, Decision, PermissionMode, PermissionRequest, RequestKind, DOCKER_COMMAND,
+};
 use crate::secret_values::{SecretValues, StreamMasker};
 use crate::taint::TaintSource;
 use orcharness_kernel_frames::Stream;
@@ -18,7 +20,7 @@ use orcharness_kernel_python::{ExecHandler, CELL_OUTPUT_LIMIT, HOST_OUTPUT_TRUNC
 use orcharness_kernel_sandbox as sandbox;
 use orcharness_kernel_search::WorktreeSearch;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,7 +67,16 @@ fn code_mode_checks_direct_tail_requests_even_without_the_python_helper() {
 }
 
 pub(super) struct TurnHandler<'a> {
+    /// The task's secret files as the cell found them: what its kernel opens or spawns is
+    /// judged against them ([`ExecHandler::on_audit`]).
+    pub view: super::secrets::SecretView,
+    /// What the cell's kernel writes or a command it spawns names may become the task's own
+    /// ([`CellSecrets::name`]); never for a command of the user's.
+    pub naming: bool,
     pub host_command: bool,
+    /// The engine's own classifier judged this cell, in a session someone answers
+    /// ([`crate::engine::Engine::judges_cells`], [`super::Task::set_attended`]).
+    pub judged: bool,
     pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
     pub harness: &'a Harness,
     pub task_id: String,
@@ -76,6 +87,8 @@ pub(super) struct TurnHandler<'a> {
     pub placement: &'a orcharness_kernel_git::Worktree,
     /// The git places of worktree tasks the folder holds (`Task::held`): never written.
     pub held: &'a [String],
+    /// The protected paths the task may write (`Task::created`).
+    pub created: &'a [PathBuf],
     /// stdout + stderr of the cell, masked, capped, returned to the engine.
     pub output: String,
     pub journal_output_bytes: usize,
@@ -228,8 +241,14 @@ impl TurnHandler<'_> {
     }
 
     /// A journal failure is kept for the turn, like any other ([`Harness::taint`]).
-    /// An image this cell showed is tied to what it meets ([`CellImages`]).
+    /// An image this cell showed is tied to what it meets ([`CellImages`]). A secret file
+    /// the task made itself is no contamination.
     pub(super) fn taint(&mut self, source: TaintSource) {
+        if !self.harness.config.baseline
+            && source.file().is_some_and(|file| self.secrets.is_own(file))
+        {
+            return;
+        }
         self.cell_images.met(&source);
         let (harness, task_id, turn) = (self.harness, self.task_id.as_str(), self.turn);
         if let Err(error) = harness.taint(task_id, turn, self.taint, source, &self.tool_id) {
@@ -715,7 +734,12 @@ fn lenient_base64(text: &str) -> Option<Vec<u8>> {
 /// What a host call handed to the kernel that taints its task: lines of a file
 /// marked secret from `orcharness.grep`, a value the redaction would remove, or a
 /// value of the task's secret files.
-fn result_taint(method: &str, value: &Value, values: &SecretValues) -> Vec<TaintSource> {
+fn result_taint(
+    method: &str,
+    value: &Value,
+    values: &SecretValues,
+    baseline: bool,
+) -> Vec<TaintSource> {
     let mut sources: Vec<TaintSource> = Vec::new();
     if method == "search.grep" {
         let paths = value["matches"].as_array().into_iter().flatten();
@@ -731,7 +755,7 @@ fn result_taint(method: &str, value: &Value, values: &SecretValues) -> Vec<Taint
     } else {
         value.clone()
     };
-    if crate::taint::value_holds_secret(&text) {
+    if crate::taint::value_tells(&text, baseline) {
         sources.push(TaintSource::redacted("host.result", Some(method)));
     }
     for hit in values.find_in_value(&text) {
@@ -761,11 +785,10 @@ impl ExecHandler for TurnHandler<'_> {
     fn on_output(&mut self, stream: Stream, text: &str) {
         // At once, for a host call later in this cell. A secret cut between two
         // chunks is found in the whole output, once the cell returns.
-        let redacted = crate::taint::holds_secret(text);
-        if redacted {
+        if crate::taint::tells(text, self.harness.config.baseline) {
             self.taint(TaintSource::redacted("cell", None));
         }
-        self.withheld |= redacted;
+        self.withheld |= crate::taint::holds_secret(text);
         if let Some(captured) = self.captured.as_mut() {
             captured.push(stream, text);
         }
@@ -805,6 +828,27 @@ impl ExecHandler for TurnHandler<'_> {
         self.process_host_call(method, params, &|| false)
     }
 
+    fn on_audit(&mut self, method: &str, params: &Value) {
+        // What the cell wrote so far is known first: a file it made itself is its own.
+        self.look();
+        match method {
+            "audit.open" if params["write"] == true && self.naming => {
+                let path = params["path"].as_str().map(Path::new);
+                if let Some(name) = path.and_then(|path| self.view.relative(path)) {
+                    self.secrets.name(name);
+                }
+            }
+            "audit.spawn" if self.naming => {
+                let (args, cwd, shell) = super::secrets::audit_spawn(params, &self.worktree);
+                self.name_spawned(&args, &cwd, shell);
+            }
+            _ => {}
+        }
+        for path in self.view.audited(method, params, &self.worktree) {
+            self.taint(TaintSource::File { path });
+        }
+    }
+
     fn on_interruptible_host_call(
         &mut self,
         method: &str,
@@ -822,29 +866,76 @@ impl ExecHandler for TurnHandler<'_> {
 }
 
 impl TurnHandler<'_> {
+    /// The secret files a command the cell starts names may become the task's own, if the
+    /// command makes them: its operands, read or written (`cp .env.example .env`, `> .env`),
+    /// and any name in its arguments (`python -c "open('.env', 'w')…"`). Never a taint.
+    fn name_spawned(&mut self, args: &[String], cwd: &Path, shell: bool) {
+        let operands = crate::taint::spawned_operands(args, shell)
+            .into_iter()
+            .filter(|operand| !operand.pattern)
+            .map(|operand| (super::secrets::resolve(cwd, &operand.dir), operand.name));
+        let mentioned = args
+            .iter()
+            .flat_map(|arg| crate::taint::named_secret_files(arg))
+            .map(|name| (cwd.to_owned(), name));
+        for (dir, name) in operands.chain(mentioned) {
+            if !crate::taint::is_secret_path(&name) {
+                continue;
+            }
+            let path = super::secrets::resolve(&dir, &name);
+            let named = self.view.relative(&path);
+            self.secrets.name(named.unwrap_or(name));
+        }
+    }
+
+    /// A command the cell starts through the host (`orcharness.run`, a host command), as
+    /// one its kernel spawns (`audit.spawn`): each secret file it reads that exists and is
+    /// not the task's own taints the task. One a background command makes stays the
+    /// user's ([`super::secrets::SecretFiles::keep_own`]).
+    fn spawned(&mut self, args: &[String], cwd: &Path, shell: bool) {
+        let params = json!({ "args": args, "cwd": cwd, "shell": shell });
+        for path in self.view.audited("audit.spawn", &params, &self.worktree) {
+            self.taint(TaintSource::File { path });
+        }
+    }
+
     fn process_host_call(
         &mut self,
         method: &str,
         params: &Value,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
+        // Asked by the proxy for a connection of the kernel, never by its code.
+        if method == super::CONNECTION {
+            return Err(format!("unknown host method: {method}"));
+        }
         // Whatever stops the cell stops its wait on an MCP server too, as for the web.
         let control = self.turn_control;
         let stopped = || interrupted() || control.interrupted() || control.stopped().is_some();
-        // What the journal, the scan and the policy see of an image: never its bytes.
-        let seen = match method {
-            "command.once" => {
-                if !self.host_command {
-                    return Err("one-time host commands are unavailable in this session".into());
-                }
-                super::host_command::request(
-                    params,
-                    &self.worktree,
-                    self.scratch,
-                    &self.extra_directories,
-                )?
+        let host_command = match is_host_command(method) {
+            true if !self.host_command => {
+                return Err("host commands are unavailable in this session".into())
             }
-            "image.show" => show_params_summary(params),
+            true => Some(super::host_command::HostCommand::request(
+                params,
+                &self.worktree,
+                self.scratch,
+                &self.extra_directories,
+                &|| {
+                    let path = self.harness.config.host_path.clone();
+                    path.unwrap_or_else(orcharness_kernel_platform::shell_path::login_path)
+                },
+            )?),
+            false => None,
+        };
+        // Docker is a method of its own, whatever name the cell called.
+        let method = host_command
+            .as_ref()
+            .map_or(method, |command| command.method());
+        // What the journal, the scan and the policy see of an image: never its bytes.
+        let seen = match (&host_command, method) {
+            (Some(command), _) => command.shown(),
+            (None, "image.show") => show_params_summary(params),
             _ => params.clone(),
         };
         // A tool's or a resource's server and name or URI reach its card, its rule and the
@@ -909,11 +1000,34 @@ impl TurnHandler<'_> {
         ) {
             return Err("journal unavailable: call refused".into());
         }
-        // A secret in what is about to leave taints the task before the decision.
-        if crate::taint::value_holds_secret(&seen) {
+        // What a command started through the host names counts before it is decided, as
+        // one the kernel spawns itself (`audit.spawn`); a benchmark run counted the cell's text.
+        if let (Some(command), false) = (&host_command, self.harness.config.baseline) {
+            let (args, cwd) = (command.argv().to_vec(), command.cwd.clone());
+            self.spawned(&args, &cwd, false);
+        } else if method == "rlm.job_start" && !self.harness.config.baseline {
+            // A command line runs in `/bin/sh`; a list of arguments as it is.
+            let (args, shell) = match (params["argv"].as_array(), params["command"].as_str()) {
+                (Some(argv), _) => (
+                    argv.iter()
+                        .filter_map(|arg| arg.as_str().map(str::to_owned))
+                        .collect(),
+                    false,
+                ),
+                (None, Some(command)) => (vec![command.to_owned()], true),
+                (None, None) => (Vec::new(), false),
+            };
+            let cwd = self.worktree.clone();
+            self.spawned(&args, &cwd, shell);
+        }
+        // A secret in what is about to leave taints the task before the decision: in what it
+        // carries as given, which a Docker setting masked for display must not hide.
+        let scanned = host_command.as_ref().map(|command| command.scanned());
+        let scanned = scanned.as_ref().unwrap_or(&seen);
+        if crate::taint::value_tells(scanned, self.harness.config.baseline) {
             self.taint(TaintSource::redacted("host.call", Some(method)));
         }
-        for hit in self.secrets.values().find_in_value(&seen) {
+        for hit in self.secrets.values().find_in_value(scanned) {
             self.taint(TaintSource::masked("host.call", Some(method), &hit));
         }
         // A service call that cannot go is refused before its card. With the flag off
@@ -949,11 +1063,16 @@ impl TurnHandler<'_> {
             );
             return Err(error.into());
         }
-        let request = PermissionRequest {
+        let mut request = PermissionRequest {
             kind: RequestKind::HostCall,
             name: method.into(),
             input: seen,
         };
+        // A Docker command carries passwords (`-e POSTGRES_PASSWORD=…`). Its card gives the
+        // account's rights, not these exact arguments: masked, they are asked all the same.
+        if method == DOCKER_COMMAND {
+            self.secrets.values().sanitize_value(&mut request.input);
+        }
         let unshowable = method == "command.once"
             && (crate::taint::value_holds_secret(&request.input)
                 || !self
@@ -963,12 +1082,13 @@ impl TurnHandler<'_> {
                     .is_empty());
         // The user's `PreToolUse` guards see a host command as Claude Code's `Bash`; one with
         // a secret never reaches them, it is refused before.
-        let guarded = match method == "command.once" && !unshowable {
+        let place = host_command.as_ref().map_or(&self.worktree, |c| &c.cwd);
+        let guarded = match host_command.is_some() && !unshowable {
             true => match self.harness.guard_tool(
                 super::hooks::ToolSite {
                     task_id: &self.task_id,
                     turn: self.turn,
-                    cwd: &self.worktree,
+                    cwd: place,
                     protected: [&self.worktree, &self.placement.repo, self.scratch],
                     control: Some(self.turn_control),
                     tool_use_id: Some(&self.tool_id),
@@ -989,6 +1109,19 @@ impl TurnHandler<'_> {
             })
         } else if let Some(refusal) = guarded {
             Ok(refusal)
+        } else if let Some(command) = &host_command {
+            self.harness.authorize_command(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                command.grouping(self.taint.sources()),
+                // As T3 Code runs it: what the classifier let through needs no card, unless the
+                // task met a secret file of the user (D3').
+                self.judged && command.grouping(self.taint.sources()) == command.grouping(&[]),
+                &stopped,
+            )
         } else if method == "rlm.job_start" {
             // The cell's approval cannot authorize the command it computes at runtime.
             self.harness.authorize_grouped(
@@ -1024,7 +1157,10 @@ impl TurnHandler<'_> {
                 self.mode,
                 self.taint.sources(),
                 request,
-                &self.worktree,
+                super::authorize::WriteSite {
+                    root: &self.worktree,
+                    created: self.created,
+                },
             )
         } else if method == "mcp.call" {
             let (server, tool) = (
@@ -1113,23 +1249,19 @@ impl TurnHandler<'_> {
         let mut answer_excerpt = None;
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
-            Decision::Allow if method == "command.once" => {
-                let result = super::host_command::run(
-                    params,
+            Decision::Allow if host_command.is_some() => {
+                let command = host_command.as_ref().expect("checked by the guard");
+                let result = command.run(
                     &self.worktree,
                     self.scratch,
                     &self.extra_directories,
-                    &|| {
-                        interrupted()
-                            || self.turn_control.interrupted()
-                            || self.turn_control.stopped().is_some()
-                    },
+                    &stopped,
                 );
                 self.harness.observe_tool(
                     super::hooks::ToolSite {
                         task_id: &self.task_id,
                         turn: self.turn,
-                        cwd: &self.worktree,
+                        cwd: &command.cwd,
                         protected: [&self.worktree, &self.placement.repo, self.scratch],
                         control: Some(self.turn_control),
                         tool_use_id: Some(&self.tool_id),
@@ -1156,7 +1288,8 @@ impl TurnHandler<'_> {
             Decision::Allow => self.execute(method, params, &stopped),
         };
         if let Ok(reply) = &mut result {
-            for source in result_taint(method, &reply.value, self.secrets.values()) {
+            let baseline = self.harness.config.baseline;
+            for source in result_taint(method, &reply.value, self.secrets.values(), baseline) {
                 self.taint(source);
             }
         }
@@ -1176,7 +1309,7 @@ impl TurnHandler<'_> {
                 Err(error) => *error = self.secrets.values().sanitize(error).text,
             }
         }
-        if method == "command.once" {
+        if host_command.is_some() {
             if let Ok(reply) = &mut result {
                 self.secrets.values().sanitize_value(&mut reply.value);
             }
@@ -1196,7 +1329,8 @@ impl TurnHandler<'_> {
                 }
                 Err(error) => {
                     let value = json!(error);
-                    for source in result_taint(method, &value, self.secrets.values()) {
+                    let baseline = self.harness.config.baseline;
+                    for source in result_taint(method, &value, self.secrets.values(), baseline) {
                         self.taint(source);
                     }
                     *error = self.secrets.values().sanitize(error).text;

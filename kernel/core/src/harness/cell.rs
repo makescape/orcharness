@@ -47,16 +47,16 @@ impl Harness {
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
         let turn = user_turn.unwrap_or(task.turn);
         let mut state_lost = false;
-        let mut restarted = None;
         let mut restored = None;
+        let mut restarted = self.prepare_secrets(task)?;
         task.kernel.config.retained_outputs = task
             .outputs
             .as_ref()
             .and_then(OutputStore::accessible_path)
             .map(ToOwned::to_owned);
         if let Some(start) = task.kernel.ensure_started()? {
-            state_lost = start.state_lost;
-            restarted = start.notice.clone();
+            state_lost = start.state_lost || restarted.is_some();
+            restarted = start.notice.clone().or(restarted);
             restored = start
                 .state
                 .as_ref()
@@ -76,9 +76,11 @@ impl Harness {
         };
         self.record(&task.id, Some(turn), "kernel.exec", payload)?;
         // Before it runs: a host call of this very cell may already be an exit.
-        let named: Vec<TaintSource> = crate::taint::named_secret_files(code)
-            .into_iter()
-            .map(|path| TaintSource::File { path })
+        let names = self.cell_names(code);
+        let named: Vec<TaintSource> = names
+            .iter()
+            .map(|path| TaintSource::File { path: path.clone() })
+            .filter(|source| task.contaminated_by(source))
             .collect();
         for source in &named {
             self.taint(&task.id, turn, &mut task.taint, source.clone(), tool_id)?;
@@ -86,14 +88,23 @@ impl Harness {
         if task.last_tree.is_none() {
             task.last_tree = snapshot_worktree(task).ok();
         }
-        // The kernel may have rewritten a secret file since the last cell.
-        self.refresh_secrets(task, Look::Known)?;
         self.collect_rlm_jobs(task)?;
         let jobs_before = task.rlm.jobs.launch_sequence();
         let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
         let host_command = task.host_command_available(task.mode) && engine.is_some();
+        // Judged by the engine's own classifier, which read `docker` in it (D3').
+        // ... in a session someone answers: its classifier may ask them (D3'). Whatever the
+        // cell's text (a helper of an earlier cell may run `docker`): the classifier judged
+        // the call in its context, and the program is the resolved Docker (`host_command`).
+        let judged = engine.is_some_and(|engine| engine.judges_cells())
+            && task.attended
+            && user_turn.is_none();
+        let view = task.secret_view();
         let mut handler = TurnHandler {
+            view,
+            naming: user_turn.is_none(),
             host_command,
+            judged,
             extra_directories: task.kernel.config.extra_directories.clone(),
             harness: self,
             task_id: task.id.clone(),
@@ -117,7 +128,16 @@ impl Harness {
             image_budget: &mut task.image_budget,
             images: Vec::new(),
             cell_images: CellImages::new(named),
-            secrets: task.secrets.cell(task.worktree.path.clone()),
+            created: &task.created,
+            // What the user runs in the task's kernel makes the user's files.
+            secrets: task.secrets.cell(
+                task.worktree.path.clone(),
+                if user_turn.is_some() {
+                    Vec::new()
+                } else {
+                    names
+                },
+            ),
             stream: Default::default(),
             rlm: &mut task.rlm,
             scratch: &task.scratch,
@@ -144,7 +164,7 @@ impl Harness {
         let mut cell_images = handler.cell_images;
         let cell_final = handler.cell_final;
         let provided = handler.secrets.take_provided();
-        let (touched, seen) = handler.secrets.into_parts();
+        let (touched, own, by_cell, seen) = handler.secrets.into_parts();
         // A credential the broker sent stays masked for the rest of the task.
         for (source, values) in provided {
             let values: Vec<crate::engine_env::SecretValue> = values
@@ -160,12 +180,15 @@ impl Harness {
         let mut changed = self.record_files(task, turn, tool_id)?;
         // A secret file this cell wrote: its values are masked from what follows.
         // `kernel.files` does not list an ignored `.env`; the watch saw it.
-        changed.extend(touched);
+        changed.extend(touched.iter().cloned());
         self.refresh_secrets(task, Look::Changed(&changed))?;
+        task.secrets
+            .keep_own(&touched, &own, &by_cell, user_turn.is_some());
         // The whole output, and the value of the last line, which no chunk carried,
         // with the values read during the cell too: the file may be gone since.
         let values = task.secrets.values_with(&seen);
-        let (mut output, held) = engine_output(&outcome, &output, state_lost, &values);
+        let (mut output, held) =
+            engine_output(&outcome, &output, state_lost, &values, self.config.baseline);
         if host_command
             && ["stdout", "error", "value"]
                 .iter()
@@ -206,6 +229,9 @@ impl Harness {
             output["variablesRestored"] = json!(note);
         }
         for source in held.sources("cell") {
+            if !task.contaminated_by(&source) {
+                continue;
+            }
             cell_images.met(&source);
             self.taint(&task.id, turn, &mut task.taint, source, tool_id)?;
         }
@@ -285,7 +311,8 @@ pub(super) fn snapshot_worktree(task: &Task) -> Result<String, orcharness_kernel
 }
 
 /// What a cell's output held before it reached the engine: a secret of a known
-/// format, values of the task's secret files. Either taints its task.
+/// format ([`crate::taint::tells_secret`]), values of the task's secret files. Either
+/// taints its task, but for the files the task made itself.
 pub(super) struct Held {
     redacted: bool,
     masked: Vec<Hit>,
@@ -307,11 +334,39 @@ impl Held {
 /// provider), so it is redacted like the journal and the values of the task's
 /// secret files are masked, in every form ([`crate::secret_values`]): a secret
 /// read from a repo file never reaches the provider verbatim, nor encoded.
+impl Harness {
+    /// Before a cell or a delegation decides anything from the task's secret files: read
+    /// again (the kernel or the user may have rewritten one since), a changed one the user's
+    /// again, and what the task no longer owns protected again, its commands that could
+    /// write it stopped as at a change of mode. What the model is told of the restart.
+    pub(super) fn prepare_secrets(&self, task: &mut Task) -> Result<Option<String>, HarnessError> {
+        self.refresh_secrets(task, Look::Known)?;
+        task.secrets.settle_own();
+        let (reclaimed, restarted) = task.reclaim_created();
+        if reclaimed {
+            self.stop_rlm_jobs(task)?;
+        }
+        Ok(restarted)
+    }
+
+    /// The secret files the code of a cell names, as the task's cells, its sub-agents' and
+    /// its reviewers' count them before they run: every name in a benchmark run
+    /// (`HarnessConfig::baseline`), none otherwise. There the kernel reports what it opens
+    /// and spawns while it runs ([`orcharness_kernel_python::ExecHandler::on_audit`]).
+    pub(super) fn cell_names(&self, code: &str) -> Vec<String> {
+        match self.config.baseline {
+            true => crate::taint::named_secret_files(code),
+            false => Vec::new(),
+        }
+    }
+}
+
 pub(super) fn engine_output(
     outcome: &ExecOutcome,
     output: &str,
     state_lost: bool,
     values: &SecretValues,
+    baseline: bool,
 ) -> (Value, Held) {
     let mut value = serde_json::to_value(outcome).unwrap_or(Value::Null);
     // Why a stuck kernel was killed is for the journal (`kernel.result`), not the model.
@@ -320,11 +375,12 @@ pub(super) fn engine_output(
     }
     value["stdout"] = json!(output);
     value["stateLost"] = json!(state_lost);
+    let redacted = crate::taint::value_tells(&value, baseline);
     let cleaned = values.sanitize_value(&mut value);
     (
         value,
         Held {
-            redacted: cleaned.redacted,
+            redacted,
             masked: cleaned.hits,
         },
     )

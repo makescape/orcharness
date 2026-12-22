@@ -424,7 +424,7 @@ fn a_known_value_after_bearer_in_a_fetched_page_is_masked_whole() {
     assert!(!events.iter().any(|e| e.payload.to_string().contains(tail)));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn a_host_command_needs_a_new_interactive_card_even_after_task_approval() {
     use orcharness_kernel::permissions::{Answer, Approver, Card};
@@ -487,7 +487,7 @@ fn a_host_command_needs_a_new_interactive_card_even_after_task_approval() {
 
 /// 09/12/2026: a model saw `docker` refused on its socket and never asked for a host
 /// command. The cell result now names the route, whether the refusal was printed or raised.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn a_refused_socket_in_a_cell_result_names_the_host_command_route() {
     use orcharness_kernel::permissions::{Answer, Approver, Card};

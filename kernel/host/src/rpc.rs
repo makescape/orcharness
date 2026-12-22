@@ -57,6 +57,12 @@ struct TurnFields {
     fast: Option<String>,
     model_context: Option<Value>,
     permission_mode: Option<PermissionMode>,
+    /// `orcli -p`: nobody answers this turn's cards. An older client sends none.
+    #[serde(default)]
+    unattended: bool,
+    /// Someone answers this turn's cards. Absent (`orcli -p`, older clients): nobody.
+    #[serde(default)]
+    attended: bool,
 }
 
 fn with_context(
@@ -95,6 +101,8 @@ impl TurnFields {
         turn.model = with_context(turn.model, self.model_context)?;
         turn.output_schema = output_schema.map(Box::new);
         turn.limits = limits;
+        turn.unattended = self.unattended;
+        turn.attended = self.attended && !self.unattended;
         Ok(turn)
     }
 }
@@ -788,10 +796,21 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
         }
         "harness_answer" => {
             let call: orcharness_rpc::session::AnswerCard = args(params)?;
-            json(host.answer(
-                &call.card_id,
-                answer(&call.decision, &call.scope, call.note.as_deref())?,
-            )?)
+            // Checked whoever answers: an invalid answer leaves the card pending.
+            let parsed = answer(&call.decision, &call.scope, call.note.as_deref())?;
+            // A client with nobody there (`orcli -p`) refuses for no one: never said to be
+            // the user's refusal, to the model or in the journal. It can only refuse.
+            if call.unattended {
+                if call.decision != "deny" {
+                    return Err("an unattended answer can only refuse".into());
+                }
+                // A rule for the project takes an approval, nobody's least of all.
+                if parsed.scope == orcharness_kernel_core::permissions::Scope::Project {
+                    return Err("an unattended refusal cannot hold for the project".into());
+                }
+                return json(host.answer_unattended(&call.card_id, call.note.as_deref())?);
+            }
+            json(host.answer(&call.card_id, parsed)?)
         }
         _ => Err("unknown method".into()),
     }
@@ -1553,13 +1572,35 @@ pub(crate) fn dispatch_on_connection(
     params: Value,
     disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
-    route(host, method, &params, disconnected).map_err(|error| public_error(&params, error))
+    route(host, method, &params, disconnected)
+        .map_err(|error| public_error(&params, error, &session_folder(method, &params)))
+}
+
+/// The folder a request names as its session's, as the client sent it and as resolved:
+/// the one echo [`public_error`] lets through, so that a refusal of that folder (too big,
+/// gone, changed) reaches the user who chose it. Only an absolute path to an existing
+/// folder: any other value of the field stays hidden as before.
+fn session_folder(method: &str, params: &Value) -> Vec<String> {
+    let field = match method {
+        "harness_start" | "harness_prepare" => "repo",
+        "harness_folder_kind" => "folder",
+        _ => return Vec::new(),
+    };
+    let Some(sent) = params[field].as_str() else {
+        return Vec::new();
+    };
+    match folder(sent) {
+        Ok(resolved) => vec![sent.to_owned(), resolved.display().to_string()],
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Bound the index by the error, never a multi-megabyte attachment. Only errors
 /// pay for this comparison. A 31-byte overlap contains at least one aligned
 /// 16-byte block of the input, even when a validator truncated it on both ends.
-fn public_error(params: &Value, error: String) -> String {
+///
+/// `allowed`: what the error may repeat of the request ([`session_folder`]).
+fn public_error(params: &Value, error: String, allowed: &[String]) -> String {
     use std::collections::HashSet;
     const BLOCK: usize = 16;
     const HIDDEN: &str = "request refused: the diagnostic contained client data";
@@ -1581,7 +1622,18 @@ fn public_error(params: &Value, error: String) -> String {
     if error.len() > 4096 {
         return "request refused: diagnostic too long".into();
     }
-    if error.len() >= BLOCK && echoes(params, &error.as_bytes().windows(BLOCK).collect()) {
+    // Checked without the allowed echoes, each cut out so that no block spans its place.
+    let mut checked = error.clone();
+    let mut allowed: Vec<&String> = allowed.iter().filter(|a| !a.is_empty()).collect();
+    allowed.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for echo in allowed {
+        checked = checked.replace(echo.as_str(), "\0");
+    }
+    let blocks = checked
+        .split('\0')
+        .flat_map(|part| part.as_bytes().windows(BLOCK))
+        .collect();
+    if checked.len() >= BLOCK && echoes(params, &blocks) {
         return HIDDEN.into();
     }
     error
@@ -2201,6 +2253,22 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(fields.permission_mode, Some(PermissionMode::Auto));
+        // An older client says nothing of who answers: not unattended for the classifier
+        // flag, and never attended for Docker (the same rule as Bash's).
+        let turn = fields.into_turn().unwrap();
+        assert!(!turn.unattended && !turn.attended);
+        let fields: TurnFields = args(json!({
+            "consigne": "Hello", "attachments": [], "model": null, "effort": null,
+            "fast": null, "attended": true,
+        }))
+        .unwrap();
+        assert!(fields.into_turn().unwrap().attended);
+        let fields: TurnFields = args(json!({
+            "consigne": "Hello", "attachments": [], "model": null, "effort": null,
+            "fast": null, "unattended": true,
+        }))
+        .unwrap();
+        assert!(fields.into_turn().unwrap().unattended);
     }
 
     /// `images` is optional (an older client sends none) and checked once, here: a type that
@@ -2671,6 +2739,8 @@ mod tests {
             runtime: None,
             review: None,
             request_review: false,
+            unattended: false,
+            attended: false,
             output_schema: None,
             limits: Default::default(),
             consigne: "Hello".into(),
@@ -3764,6 +3834,64 @@ Body.
         assert_eq!(listing[0]["archived"], false);
     }
 
+    /// B7 (fifth review): an unattended answer is checked as any answer before it is
+    /// dispatched, and only a refusal may be unattended: an invalid one leaves the card
+    /// pending.
+    #[test]
+    fn rpc_validates_unattended_answers_without_consuming_the_pending_card() {
+        use orcharness_kernel_core::permissions::{Approver, Card, RequestKind};
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().to_path_buf());
+        let ready = host.ready_ref().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        ready.hub.subscribe(move |update| send.send(update).is_ok());
+        let approver = ready.approver.clone();
+        let turn = std::thread::spawn(move || {
+            approver.decide_answered(
+                &Card {
+                    id: "card-1".into(),
+                    task_id: "desk-123".into(),
+                    turn: 1,
+                    kind: RequestKind::HostCall,
+                    name: "net.connect".into(),
+                    summary: "Connect to example.test:443".into(),
+                    input: json!({"host": "example.test", "port": 443}),
+                    groupable: true,
+                    taint: None,
+                    secret_request: None,
+                    project: None,
+                },
+                orcharness_kernel_core::permissions::CardPayload::from_redacted(&json!({})),
+                None,
+            )
+        });
+        assert!(matches!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            crate::hub::Update::Card { .. }
+        ));
+        let answer = |params| dispatch(&host, "harness_answer", params);
+        for invalid in [
+            json!({"cardId": "card-1", "decision": "deny", "scope": "forever", "unattended": true}),
+            json!({"cardId": "card-1", "decision": "deny", "scope": "once", "note": "  ", "unattended": true}),
+            json!({"cardId": "card-1", "decision": "allow", "scope": "once", "unattended": true}),
+            json!({"cardId": "card-1", "decision": "deny", "scope": "project", "unattended": true}),
+        ] {
+            assert!(answer(invalid.clone()).is_err(), "{invalid}");
+        }
+        let unattended =
+            json!({"cardId": "card-1", "decision": "deny", "scope": "once", "unattended": true});
+        assert_eq!(answer(unattended.clone()).unwrap(), Value::Null);
+        assert!(matches!(
+            turn.join().unwrap(),
+            Err(orcharness_kernel_core::permissions::Unanswered::Unattended(
+                _
+            ))
+        ));
+        assert!(answer(unattended).unwrap_err().contains("already handled"));
+    }
+
     #[test]
     fn rpc_validates_question_answers_without_consuming_the_pending_request() {
         use orcharness_kernel_core::permissions::Approver;
@@ -4173,12 +4301,71 @@ Body.
         let error = dispatch(&host, marker, Value::Null).unwrap_err();
         assert!(!error.contains(marker));
         let params = json!({"nested":[{"name": format!("start-{marker}-end")}]});
-        assert!(!public_error(&params, format!("invalid {marker}")).contains(marker));
-        assert!(!public_error(&json!({ marker: 1 }), marker.into()).contains(marker));
+        assert!(!public_error(&params, format!("invalid {marker}"), &[]).contains(marker));
+        assert!(!public_error(&json!({ marker: 1 }), marker.into(), &[]).contains(marker));
         assert_eq!(
-            public_error(&params, "missing field: account".into()),
+            public_error(&params, "missing field: account".into(), &[]),
             "missing field: account"
         );
+    }
+
+    /// The folder the user chose for the session is the one echo a refusal may make: of
+    /// that field only, when it is a folder, never of the message or of anything else.
+    #[test]
+    fn a_refusal_of_the_chosen_folder_reaches_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let chosen = dir.path().join("a-project-with-a-long-name");
+        std::fs::create_dir(&chosen).unwrap();
+        let sent = chosen.display().to_string();
+        let resolved = folder(&sent).unwrap().display().to_string();
+        let refusal = format!("{resolved} holds more than 20,000 files: choose a subfolder.");
+        for (method, field) in [
+            ("harness_folder_kind", "folder"),
+            ("harness_start", "repo"),
+            ("harness_prepare", "repo"),
+        ] {
+            let params = json!({ field: sent, "consigne": "Fix the build" });
+            let allowed = session_folder(method, &params);
+            assert_eq!(public_error(&params, refusal.clone(), &allowed), refusal);
+            // The protection holds for the rest of the request, beside the folder.
+            let secret = "sk-ant-a-key-the-client-sent-in-its-message";
+            let params = json!({ field: sent, "consigne": secret });
+            let echoed = format!("{resolved}: {secret}");
+            let allowed = session_folder(method, &params);
+            assert!(public_error(&params, echoed, &allowed).contains("client data"));
+        }
+        // Another method's field, or a value that is no folder, stays hidden.
+        let params = json!({ "path": sent });
+        assert!(session_folder("harness_read_file", &params).is_empty());
+        assert!(public_error(&params, refusal.clone(), &[]).contains("client data"));
+        let params = json!({ "folder": "client-payload-that-must-never-be-echoed" });
+        assert!(session_folder("harness_folder_kind", &params).is_empty());
+    }
+
+    /// The live case of 21/12/2026: a folder over the limit, asked about by the app. The
+    /// user reads why, the folder named, and what to do.
+    #[test]
+    fn a_crowded_folder_is_refused_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let chosen = dir.path().join("tmp");
+        let photos = chosen.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        for index in 0..=20_000 {
+            std::fs::File::create(photos.join(index.to_string())).unwrap();
+        }
+        let modules = chosen.join("api/node_modules/pkg");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::write(modules.join("index.js"), "x").unwrap();
+        let params = json!({ "folder": chosen.display().to_string() });
+        let refused = dispatch(&host, "harness_folder_kind", params.clone()).unwrap_err();
+        assert!(!refused.contains("client data"), "{refused}");
+        assert!(refused.contains("more than 20,000 files"), "{refused}");
+        assert!(refused.contains("most of them in photos"), "{refused}");
+        std::fs::remove_dir_all(&photos).unwrap();
+        // Dependency folders alone do not count.
+        let info = dispatch(&host, "harness_folder_kind", params).unwrap();
+        assert_eq!(info["kind"], "folder", "{info}");
     }
 
     /// The method table (`orcharness_rpc::METHODS`) is what `dispatch` serves, both ways: a
