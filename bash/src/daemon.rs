@@ -26,6 +26,8 @@ const SOCKET: &str = "orcharness-kerneld.sock";
 const LOCK: &str = "termorch-kerneld.lock";
 /// The folders of the sessions without a project.
 const SCRATCH: &str = "scratch";
+/// A session's package caches, kept from one turn to the next while the daemon runs.
+const CACHE: &str = "cache";
 const MARKER: &str = "orcharness-bash.data";
 const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
 const ENGINE: &str = "claude-bash";
@@ -102,6 +104,12 @@ struct Session {
     state: &'static str,
     /// The MCP tools the user allowed past one call, until the daemon ends.
     mcp_grants: Vec<McpGrant>,
+    /// The TCP ports of other programs when the session opened (`sandbox::taken_ports`), closed
+    /// to its commands. Read once: a container it starts keeps its port in the next turns.
+    taken_ports: Option<Vec<u16>>,
+    /// The Stop of the running turn was asked: what it asked runs nothing from then on, even
+    /// once its runner has taken the stop file. A new one each turn.
+    stopping: Arc<AtomicBool>,
 }
 
 /// The login a session's engine runs on: its CLI's own ([`CLI_LOGIN`]) without a `home`, else
@@ -185,7 +193,7 @@ impl Session {
             "account": self.login.account, "accountHome": self.login.home,
             "entries": self.entries, "usage": self.usage, "turns": self.turns,
             "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
-            "resumable": self.resumable,
+            "resumable": self.resumable, "takenPorts": self.taken_ports,
             "running": self.state == "running",
         });
         let temp = self.runs.join("session.next");
@@ -255,6 +263,12 @@ impl Session {
     fn stop_file(&self) -> PathBuf {
         turn_stop_file(&self.runs, self.turns)
     }
+
+    /// Asks the running turn to stop (`harness_stop`, the client gone).
+    fn stop(&self) -> std::io::Result<()> {
+        self.stopping.store(true, Ordering::Release);
+        File::create(self.stop_file()).map(drop)
+    }
 }
 
 /// The client that holds the MCP servers (`harness_mcp_serve`), and what it was asked.
@@ -283,11 +297,18 @@ struct PendingApproval {
 
 /// Who waits for the decision of a card.
 enum Reply {
-    /// The proxy of the turn, for one HTTPS connection.
-    Https(UnixStream),
+    /// The proxy of the turn, for one HTTPS connection or one `docker` command.
+    Proxy(UnixStream),
     /// An MCP call held by this daemon.
-    Mcp(Sender<bool>),
+    Mcp(Sender<Decided>),
 }
+
+/// What an MCP call that the Stop overtook reads.
+const STOPPED: &str = "the turn was stopped: the call was not made";
+
+/// An answer, what a refusal tells the model in place of the user's refusal (`note`), and an
+/// MCP grant for longer than the call, kept once the command that asked is seen there.
+type Decided = (Decision, Option<String>, Option<McpGrant>);
 
 struct Daemon {
     data: PathBuf,
@@ -464,6 +485,8 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
         let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
+        // Downloads, which the next turn makes again if it needs them.
+        let _ = fs::remove_dir_all(runs.join(CACHE));
         let _ = fs::remove_file(approval_socket(&runs, turns));
         let _ = fs::remove_file(crate::mcp::socket(&approval_socket(&runs, turns)));
         if record["running"] == true {
@@ -505,6 +528,8 @@ fn read_sessions(data: &Path) -> Result<State, String> {
                 resumable: record["resumable"] == true,
                 state: "closed",
                 mcp_grants: Vec::new(),
+                stopping: Default::default(),
+                taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
             },
         );
     }
@@ -612,7 +637,7 @@ impl Daemon {
         state.shutdown = true;
         for session in state.sessions.values() {
             if session.state == "running" {
-                let _ = File::create(session.stop_file());
+                let _ = session.stop();
             }
         }
         let _ = self
@@ -651,6 +676,9 @@ impl Daemon {
                 status["composerProtocol"] = json!(1);
                 // A client opts in for each full turn. Older clients stay offline.
                 status["npmRegistryProtocol"] = json!(1);
+                // A card's whole input on demand, and a refusal's note for the model.
+                status["cardPayloadProtocol"] = json!(1);
+                status["denialNoteProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -705,6 +733,7 @@ impl Daemon {
                 Ok(json!({ "tasks": tasks, "cards": cards, "questions": [] }))
             }
             "harness_answer" => self.answer(params),
+            "harness_card_payload" => self.card_payload(params),
             // The client holds the user's MCP servers: the calls of every session go to it.
             "harness_mcp_serve" => {
                 self.state.lock().unwrap().mcp.writer = Some(Arc::downgrade(writer));
@@ -727,7 +756,7 @@ impl Daemon {
                 let state = self.state.lock().unwrap();
                 let session = session(&state, params)?;
                 if session.state == "running" {
-                    File::create(session.stop_file()).map_err(|error| error.to_string())?;
+                    session.stop().map_err(|error| error.to_string())?;
                     let task = task_id(params)?;
                     let turn = session.turns;
                     let (_state, wait) = self
@@ -752,6 +781,7 @@ impl Daemon {
                     return Err("Stop the Bash turn before closing its session".into());
                 }
                 session.state = "closed";
+                let _ = fs::remove_dir_all(session.runs.join(CACHE));
                 let event = status(task, "closed", None);
                 emit(&state, event);
                 // Its MCP servers stop with it: nobody waits for the answer.
@@ -818,6 +848,9 @@ impl Daemon {
             if state.sessions.contains_key(&id) {
                 return Err("Bash session already exists".into());
             }
+            // Read by the runner, said here where the client gets the reason; before anything is
+            // kept or made, so that a refused start can be tried again.
+            crate::rules::user(requested_engine.unwrap_or(ENGINE))?;
             let project = match &params["repo"] {
                 Value::Null => None,
                 Value::String(path) if path.trim().is_empty() => None,
@@ -877,6 +910,8 @@ impl Daemon {
                     resumable: false,
                     state: "idle",
                     mcp_grants: Vec::new(),
+                    stopping: Default::default(),
+                    taken_ports: None,
                 },
             );
         }
@@ -892,7 +927,16 @@ impl Daemon {
         } else {
             validate_project(&session.folder, &self.data)?;
         }
+        if session.taken_ports.is_none() {
+            // Not read: the turn's runner tries again, and has no localhost without them.
+            session.taken_ports = crate::sandbox::taken_ports().ok();
+        }
         let engine = requested_engine.unwrap_or(&session.engine).to_owned();
+        // A first turn's were read before its session was kept; a later one's before anything
+        // of its message is written.
+        if !first {
+            crate::rules::user(&engine)?;
+        }
         // Without a word on the login, the session keeps its own, another engine its CLI's.
         let login = match Login::asked(params, &engine)? {
             Some(login) => login,
@@ -953,6 +997,13 @@ impl Daemon {
         if mode == "full" && params["npmRegistry"] == true {
             run.command.arg("--npm-registry");
         }
+        // Said by the client for this turn, never kept: nobody answers its cards (orcli -p), or
+        // a person does (inser, orcli's window). Saying nothing keeps Docker's card.
+        if params["unattended"] == true {
+            run.command.arg("--unattended");
+        } else if params["attended"] == true {
+            run.command.arg("--attended");
+        }
         let previous = (
             std::mem::replace(&mut session.engine, engine),
             std::mem::replace(&mut session.native_id, native_id),
@@ -966,6 +1017,7 @@ impl Daemon {
             std::mem::replace(&mut session.state, "running"),
             session.resumable,
         );
+        session.stopping = Default::default();
         let notice = switching.then(|| {
             sequence += 1;
             session.resumable = false;
@@ -1116,9 +1168,33 @@ impl Daemon {
         listener: &UnixListener,
         done: &AtomicBool,
     ) {
-        let stop = self.state.lock().unwrap().sessions[task].stop_file();
-        let over = || done.load(Ordering::Acquire) || stop.exists();
-        let over = &over;
+        self.each_connection(task, listener, done, |stream, over| {
+            let answer = match self.mcp_request(task, turn, mode, stream, over) {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": error}),
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.write_all(answer.to_string().as_bytes());
+        });
+    }
+
+    /// Gives each connection to a socket of the turn to `handle`, on a thread of its own, until
+    /// the turn is over (what `handle` also gets to ask).
+    fn each_connection(
+        &self,
+        task: &str,
+        listener: &UnixListener,
+        done: &AtomicBool,
+        handle: impl Fn(&mut UnixStream, &(dyn Fn() -> bool + Sync)) + Sync,
+    ) {
+        let (stop, stopping) = {
+            let state = self.state.lock().unwrap();
+            let session = &state.sessions[task];
+            (session.stop_file(), Arc::clone(&session.stopping))
+        };
+        let over =
+            || done.load(Ordering::Acquire) || stopping.load(Ordering::Acquire) || stop.exists();
+        let (over, handle) = (&over, &handle);
         thread::scope(|scope| {
             while !over() {
                 match listener.accept() {
@@ -1126,15 +1202,7 @@ impl Daemon {
                         let Ok(mut stream) = os::accepted(stream) else {
                             continue;
                         };
-                        scope.spawn(move || {
-                            let answered = self.mcp_request(task, turn, mode, &mut stream, over);
-                            let answer = match answered {
-                                Ok(result) => json!({"result": result}),
-                                Err(error) => json!({"error": error}),
-                            };
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                            let _ = stream.write_all(answer.to_string().as_bytes());
-                        });
+                        scope.spawn(move || handle(&mut stream, over));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(40));
@@ -1163,7 +1231,15 @@ impl Daemon {
             .map_err(|error| error.to_string())?;
         let asked: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
-        let mut gone = || over() || crate::mcp::left(stream);
+        let stream: &UnixStream = stream;
+        let asking = std::cell::Cell::new(false);
+        let mut gone = || {
+            if asking.get() {
+                // The user's time, not the command's (`mcp::forward`).
+                let _ = { stream }.write_all(b" ");
+            }
+            over() || crate::mcp::left(stream)
+        };
         let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
         let (op, server, tool) = (word("op"), word("server"), word("tool"));
         match op.as_str() {
@@ -1196,17 +1272,54 @@ impl Daemon {
         if mode == "plan" && decided["readOnly"] != true {
             return Err("Plan mode: only a tool its server marks read-only may be called".into());
         }
+        let mut grant = None;
         if mode != "full" && rule != Some("allow") {
-            let allowed = self.mcp_card(task, turn, &server, &tool, &asked["arguments"], &mut gone);
-            if !allowed {
-                return Err("the user did not approve this call".into());
+            asking.set(true);
+            let arguments = &asked["arguments"];
+            let (decision, note, given) =
+                self.mcp_card(task, turn, &server, &tool, arguments, &mut gone);
+            asking.set(false);
+            // A yes goes to a command the proxy says still waits, else it runs nothing and
+            // its grant for the turn or the session holds for no other call.
+            let decision = kept(decision, || confirmed(stream), over);
+            grant = given.filter(|_| decision != Decision::Unanswered);
+            match (decision, note) {
+                (Decision::Allow | Decision::AllowTurn, _) => {}
+                (Decision::Deny, Some(note)) => return Err(format!("refused: {note}")),
+                (Decision::Deny, None) => return Err("the user did not approve this call".into()),
+                (Decision::Unanswered, _) => return Err(proxy::UNANSWERED.into()),
             }
         }
-        self.ask_mcp(
-            json!({"op": "call", "session": task, "server": server, "tool": tool,
-                "arguments": asked["arguments"]}),
-            &mut gone,
-        )
+        let call = json!({"op": "call", "session": task, "server": server, "tool": tool,
+            "arguments": asked["arguments"]});
+        self.send_call(task, grant, call, over, &mut gone)
+    }
+
+    /// The call, and the grant the user gave with it, unless the turn stopped: looked at under
+    /// the lock the Stop takes to say so, so that the call goes before the Stop or nothing does,
+    /// no grant either.
+    fn send_call(
+        &self,
+        task: &str,
+        grant: Option<McpGrant>,
+        call: Value,
+        over: &dyn Fn() -> bool,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Answer {
+        let session = call["session"].clone();
+        let (id, answer) = {
+            let mut state = self.state.lock().unwrap();
+            if over() {
+                return Err(STOPPED.into());
+            }
+            if let Some(grant) = grant
+                && let Some(session) = state.sessions.get_mut(task)
+            {
+                session.mcp_grants.push(grant);
+            }
+            state.mcp.ask(call)?
+        };
+        self.await_mcp(id, session, &answer, gone)
     }
 
     /// Asks the user, unless this tool was allowed for the turn or the session. The card goes
@@ -1219,16 +1332,24 @@ impl Daemon {
         tool: &str,
         arguments: &Value,
         gone: &mut dyn FnMut() -> bool,
-    ) -> bool {
+    ) -> Decided {
         let (decided, decision) = channel();
-        let id = {
-            let mut state = self.state.lock().unwrap();
-            let granted = state.sessions[task].mcp_grants.iter().any(|grant| {
+        let granted = self.state.lock().unwrap().sessions[task]
+            .mcp_grants
+            .iter()
+            .any(|grant| {
                 grant.server == server && grant.tool == tool && grant.turn.is_none_or(|t| t == turn)
             });
-            if granted {
-                return true;
-            }
+        if granted {
+            return (Decision::Allow, None, None);
+        }
+        // The command's timer stops before the card shows (`mcp::forward`), not at the first
+        // heartbeat: one whose time ends meanwhile would lose its answer.
+        if gone() {
+            return (Decision::Unanswered, None, None);
+        }
+        let id = {
+            let mut state = self.state.lock().unwrap();
             state.sequence += 1;
             let id = format!("{task}-mcp-{turn}-{}", state.sequence);
             let card = json!({
@@ -1241,25 +1362,36 @@ impl Daemon {
                 PendingApproval {
                     card: card.clone(),
                     reply: Reply::Mcp(decided),
-                    deadline: Instant::now() + crate::mcp::APPROVAL_TIMEOUT,
+                    deadline: Instant::now() + APPROVAL_TIMEOUT,
                 },
             );
             emit(&state, json!({"type": "card", "card": card}));
             id
         };
-        let deadline = Instant::now() + crate::mcp::APPROVAL_TIMEOUT;
+        self.answered(&id, &decision, gone)
+    }
+
+    /// The answer to the card `id`. `Unanswered`, and the card goes away, once `gone` says that
+    /// nobody waits for it any more, or after `APPROVAL_TIMEOUT`.
+    fn answered(
+        &self,
+        id: &str,
+        decision: &Receiver<Decided>,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Decided {
+        let deadline = Instant::now() + APPROVAL_TIMEOUT;
         loop {
             match decision.recv_timeout(Duration::from_millis(100)) {
-                Ok(allow) => return allow,
-                Err(RecvTimeoutError::Disconnected) => return false,
+                Ok(decided) => return decided,
+                Err(RecvTimeoutError::Disconnected) => return (Decision::Unanswered, None, None),
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if gone() || Instant::now() > deadline {
                 let mut state = self.state.lock().unwrap();
-                if state.cards.contains_key(&id) {
-                    let _ = finish_card(&mut state, &id, Decision::Deny);
+                if state.cards.contains_key(id) {
+                    let _ = finish_card(&mut state, id, Decision::Unanswered, None, None);
                 }
-                return false;
+                return (Decision::Unanswered, None, None);
             }
         }
     }
@@ -1268,6 +1400,17 @@ impl Daemon {
     fn ask_mcp(&self, request: Value, gone: &mut dyn FnMut() -> bool) -> Answer {
         let session = request["session"].clone();
         let (id, answer) = self.state.lock().unwrap().mcp.ask(request)?;
+        self.await_mcp(id, session, &answer, gone)
+    }
+
+    /// The client's answer to the request `id`; `gone` ends the wait and cancels it there.
+    fn await_mcp(
+        &self,
+        id: u64,
+        session: Value,
+        answer: &Receiver<Answer>,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Answer {
         loop {
             match answer.recv_timeout(Duration::from_millis(100)) {
                 Ok(answer) => return answer,
@@ -1295,7 +1438,7 @@ impl Daemon {
             match listener.accept() {
                 Ok((stream, _)) => {
                     if let Ok(stream) = os::accepted(stream) {
-                        self.network_card(task, turn, stream);
+                        self.proxy_card(task, turn, stream);
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1308,61 +1451,103 @@ impl Daemon {
         self.expire_cards(task, true);
     }
 
-    fn network_card(&self, task: &str, turn: usize, stream: UnixStream) {
+    /// The card the turn's proxy asks for: one HTTPS connection to `{"host"}`, or one
+    /// `{"docker", "folder"}` command (`proxy::ask`).
+    fn proxy_card(&self, task: &str, turn: usize, stream: UnixStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let mut host = String::new();
+        let mut line = String::new();
+        let limit = crate::docker::MAX_REQUEST;
         if BufReader::new(&stream)
-            .take(255)
-            .read_line(&mut host)
+            .take(limit)
+            .read_line(&mut line)
             .is_err()
         {
             return;
         }
-        let Some(host) = host
-            .strip_suffix('\n')
+        let asked: Value = serde_json::from_str(&line).unwrap_or_default();
+        let (kind, summary, input) = if let Some(host) = asked["host"]
+            .as_str()
             .filter(|host| proxy::valid_approval_host(host))
-        else {
+        {
+            let summary = format!(
+                "Allow an HTTPS connection to {host}:443? Bash can send project data to this host."
+            );
+            ("https", summary, json!({"host": host, "port": 443}))
+        } else if let (Some(command), Some(folder)) =
+            (asked["docker"].as_str(), asked["folder"].as_str())
+        {
+            let machine = if cfg!(target_os = "macos") {
+                "this Mac"
+            } else {
+                "this machine"
+            };
+            let warning = format!(
+                "Docker gives the agent your account's rights on {machine}: it can then read, \
+                 change and delete your files, outside the project too, and use the network."
+            );
+            let summary = format!(
+                "Let the agent use Docker? {warning}\nIt wants to run, in {folder}:\n{command}"
+            );
+            // `warning` again for the clients that show the input alone.
+            let input = json!({"command": command, "folder": folder, "warning": warning});
+            ("docker", summary, input)
+        } else if let (Some(command), Some(folder), Some(reason)) = (
+            asked["command"].as_str(),
+            asked["folder"].as_str(),
+            asked["reason"].as_str(),
+        ) {
+            // Claude Code's auto mode asks before this command (`claude::ask_user`).
+            let summary = format!(
+                "Run this command? Claude Code's auto mode asks first: {reason}\nIn {folder}:\n{command}"
+            );
+            let input = json!({"command": command, "folder": folder, "reason": reason});
+            ("command", summary, input)
+        } else {
             return;
         };
+        // From here it only tells whether the command still waits (`expire_cards`).
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
         let mut state = self.state.lock().unwrap();
         if state.sessions[task].stop_file().exists() {
             return;
         }
         state.sequence += 1;
-        let id = format!("{task}-https-{turn}-{}", state.sequence);
-        let mut input = json!({"host": host, "port": 443});
-        if host == proxy::NPM_REGISTRY {
-            input["allowForTurn"] = json!(true);
-        }
-        let card = json!({
-            "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": "bash.https",
-            "summary": format!("Allow one HTTPS connection to {host}:443? Bash can send project data to this host."),
-            "input": input, "groupable": false,
+        let id = format!("{task}-{kind}-{turn}-{}", state.sequence);
+        let mut card = json!({
+            "id": id, "taskId": task, "turn": turn, "kind": "host_call", "name": format!("bash.{kind}"),
+            "summary": summary, "input": input, "groupable": false,
         });
+        // A command the classifier asks about is asked about alone.
+        card["input"]["allowForTurn"] = json!(kind != "command");
         state.cards.insert(
             id,
             PendingApproval {
                 card: card.clone(),
-                reply: Reply::Https(stream),
+                reply: Reply::Proxy(stream),
                 deadline: Instant::now() + APPROVAL_TIMEOUT,
             },
         );
         emit(&state, json!({"type": "card", "card": card}));
     }
 
+    /// Closes the cards past their time, those whose command has left, or `all`.
     fn expire_cards(&self, task: &str, all: bool) {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         let expired: Vec<_> = state
             .cards
-            .iter()
-            .filter(|(_, pending)| {
-                pending.card["taskId"] == task && (all || pending.deadline <= now)
+            .iter_mut()
+            .filter(|(_, pending)| pending.card["taskId"] == task)
+            .filter_map(|(id, pending)| {
+                let left = match &mut pending.reply {
+                    Reply::Proxy(stream) => crate::mcp::left(stream),
+                    Reply::Mcp(_) => false,
+                };
+                (all || left || pending.deadline <= now).then(|| id.clone())
             })
-            .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            let _ = finish_card(&mut state, &id, Decision::Deny);
+            let _ = finish_card(&mut state, &id, Decision::Unanswered, None, None);
         }
     }
 
@@ -1376,37 +1561,63 @@ impl Daemon {
             .ok_or("Bash approval already handled or unknown")?;
         let task = pending.card["taskId"].as_str().expect("Bash card task");
         if pending.deadline <= Instant::now() || state.sessions[task].stop_file().exists() {
-            let _ = finish_card(&mut state, &answer.card_id, Decision::Deny);
+            let _ = finish_card(
+                &mut state,
+                &answer.card_id,
+                Decision::Unanswered,
+                None,
+                None,
+            );
             return Err("Bash approval expired or the turn stopped".into());
         }
         let mcp = matches!(pending.reply, Reply::Mcp(_));
+        // A client's word to the model with a refusal (`denialNoteProtocol`): its own, as
+        // orcli's print mode that no one can answer, or the user's.
+        let note = answer.note.as_deref().map(str::trim);
+        match note {
+            Some(note) if answer.decision != "deny" => {
+                return Err(format!("A note goes with a refusal only: {note}"));
+            }
+            Some(note) if note.is_empty() || note.chars().count() > 2000 => {
+                return Err("A refusal's note has 1 to 2,000 characters".into());
+            }
+            _ => {}
+        }
         let decision = match (answer.decision.as_str(), answer.scope.as_str()) {
             ("deny", "once") => Decision::Deny,
             ("allow", "once") => Decision::Allow,
             ("allow", "turn" | "task") if mcp => Decision::Allow,
-            ("allow", "turn")
-                if pending.card["input"]["host"] == proxy::NPM_REGISTRY
-                    && pending.card["input"]["allowForTurn"] == true =>
-            {
-                Decision::AllowNpmTurn
+            ("allow", "turn") if pending.card["input"]["allowForTurn"] == true => {
+                Decision::AllowTurn
             }
-            _ => return Err("A Bash HTTPS card accepts a single allow or deny".into()),
+            _ => {
+                return Err("A Bash card accepts deny, or allow once or for the turn".into());
+            }
         };
-        if mcp && answer.scope != "once" {
+        // Kept by the call once its command is seen still there (`mcp_request`).
+        let grant = (mcp && answer.scope != "once").then(|| {
             let input = &pending.card["input"];
-            let grant = McpGrant {
+            McpGrant {
                 server: input["server"].as_str().unwrap_or_default().to_owned(),
                 tool: input["tool"].as_str().unwrap_or_default().to_owned(),
                 turn: (answer.scope == "turn")
                     .then_some(pending.card["turn"].as_u64().unwrap_or(0) as usize),
-            };
-            let task = task.to_owned();
-            if let Some(session) = state.sessions.get_mut(&task) {
-                session.mcp_grants.push(grant);
             }
-        }
-        finish_card(&mut state, &answer.card_id, decision).map_err(|error| error.to_string())?;
+        });
+        finish_card(&mut state, &answer.card_id, decision, note, grant)
+            .map_err(|error| error.to_string())?;
         Ok(Value::Null)
+    }
+
+    /// What a card asks, whole, for the client that shows its detail (`cardPayloadProtocol`).
+    fn card_payload(&self, params: &Value) -> Answer {
+        let id = params["cardId"].as_str().ok_or("cardId expected")?;
+        let state = self.state.lock().unwrap();
+        let pending = state
+            .cards
+            .get(id)
+            .ok_or("Bash approval already handled or unknown")?;
+        Ok(json!({"payload": pending.card["input"].to_string(), "truncated": false}))
     }
 
     fn finished(&self, id: &str, turn: usize, result: Result<Finished, String>) {
@@ -1522,15 +1733,43 @@ impl McpClient {
     }
 }
 
-fn finish_card(state: &mut State, id: &str, decision: Decision) -> std::io::Result<()> {
+/// A yes holds for a command the proxy says still waits (`confirmed`), and not past the Stop,
+/// which may come while it says so: the sandbox does not go at once.
+fn kept(decision: Decision, confirmed: impl FnOnce() -> bool, over: &dyn Fn() -> bool) -> Decision {
+    let yes = matches!(decision, Decision::Allow | Decision::AllowTurn);
+    match yes && (!confirmed() || over()) {
+        true => Decision::Unanswered,
+        false => decision,
+    }
+}
+
+/// Whether the proxy says that the command which asked still waits (`mcp::forward`), after
+/// its card was answered yes.
+fn confirmed(mut stream: &UnixStream) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut ack = [0];
+    let alive = stream.write_all(b"?").is_ok() && stream.read_exact(&mut ack).is_ok();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+    alive && ack == *b"!"
+}
+
+fn finish_card(
+    state: &mut State,
+    id: &str,
+    decision: Decision,
+    note: Option<&str>,
+    grant: Option<McpGrant>,
+) -> std::io::Result<()> {
     let pending = state.cards.remove(id).expect("pending card under lock");
     let result = match pending.reply {
-        Reply::Https(mut stream) => {
+        Reply::Proxy(mut stream) => {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            stream.write_all(&[decision as u8])
+            // The note after the decision, to the end of the stream (`proxy::ask`).
+            let note = note.unwrap_or_default().as_bytes();
+            stream.write_all(&[&[decision as u8], note].concat())
         }
         Reply::Mcp(decided) => decided
-            .send(decision == Decision::Allow)
+            .send((decision, note.map(str::to_owned), grant))
             .map_err(std::io::Error::other),
     };
     emit(
@@ -1903,6 +2142,8 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         resumable: false,
         state: "idle",
         mcp_grants: Vec::new(),
+        stopping: Default::default(),
+        taken_ports: None,
     };
     (session, cleanup)
 }
@@ -1976,6 +2217,99 @@ fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
 #[cfg(test)]
 const BENCH_FLAGS: [&str; 4] = ["--backend", "claude", "--max-tool-calls", "300"];
 
+/// The command that waits hears of the card before the card shows, not at the first heartbeat.
+#[test]
+fn an_mcp_card_is_announced_before_it_shows() {
+    let (session, _cleanup) = fixture_session("mcp-card-beat");
+    let daemon = Arc::new(Daemon {
+        data: session.runs.clone(),
+        state: Mutex::new(State::default()),
+        settled: Condvar::new(),
+    });
+    daemon
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .insert("t".into(), session);
+    let beats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asking = std::thread::spawn({
+        let (daemon, beats) = (Arc::clone(&daemon), Arc::clone(&beats));
+        move || {
+            let mut gone = || {
+                beats.fetch_add(1, Ordering::SeqCst);
+                false
+            };
+            daemon
+                .mcp_card("t", 1, "tools", "send", &json!({}), &mut gone)
+                .0
+        }
+    });
+    let id = loop {
+        if let Some(id) = daemon.state.lock().unwrap().cards.keys().next() {
+            break id.clone();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(beats.load(Ordering::SeqCst) > 0);
+    let mut state = daemon.state.lock().unwrap();
+    finish_card(&mut state, &id, Decision::Deny, None, None).unwrap();
+    drop(state);
+    assert_eq!(asking.join().unwrap(), Decision::Deny);
+}
+
+/// The Stop after the yes and before the call: nothing goes, and no grant stays for later.
+#[test]
+fn a_call_goes_before_the_stop_or_not_at_all() {
+    let (session, _cleanup) = fixture_session("send-call");
+    let daemon = Daemon {
+        data: session.runs.clone(),
+        state: Mutex::new(State::default()),
+        settled: Condvar::new(),
+    };
+    daemon
+        .state
+        .lock()
+        .unwrap()
+        .sessions
+        .insert("t".into(), session);
+    let grant = || McpGrant {
+        server: "tools".into(),
+        tool: "send".into(),
+        turn: None,
+    };
+    let call = json!({"op": "call", "session": "t", "server": "tools", "tool": "send"});
+    let grants = || daemon.state.lock().unwrap().sessions["t"].mcp_grants.len();
+    let stopped = daemon.send_call("t", Some(grant()), call.clone(), &|| true, &mut || false);
+    assert_eq!(stopped, Err(STOPPED.into()));
+    assert_eq!(grants(), 0);
+    // Before the Stop: the grant stays and the call goes (to no client here).
+    let sent = daemon.send_call("t", Some(grant()), call, &|| false, &mut || false);
+    assert!(sent.unwrap_err().contains("No client"));
+    assert_eq!(grants(), 1);
+}
+
+#[test]
+fn a_yes_holds_for_a_command_still_there_and_not_past_the_stop() {
+    let stopped = std::cell::Cell::new(false);
+    let over = || stopped.get();
+    assert_eq!(
+        kept(Decision::AllowTurn, || true, &over),
+        Decision::AllowTurn
+    );
+    assert_eq!(kept(Decision::Allow, || false, &over), Decision::Unanswered);
+    // The Stop comes while the proxy confirms: its yes holds for nothing.
+    let confirming = || {
+        stopped.set(true);
+        true
+    };
+    assert_eq!(
+        kept(Decision::AllowTurn, confirming, &over),
+        Decision::Unanswered
+    );
+    assert_eq!(kept(Decision::Deny, || true, &over), Decision::Deny);
+}
+
 #[test]
 fn the_daemon_runs_the_benchs_profile() {
     let (session, _cleanup) = fixture_session("bench-profile");
@@ -2011,17 +2345,23 @@ fn the_daemon_runs_the_benchs_profile() {
         bench.push(arg.to_owned());
     }
     let bench = crate::parse(&bench).unwrap().0;
-    assert_eq!(
+    let (mut daemon, bench) = (
         crate::agent::profile(&daemon),
-        crate::agent::profile(&bench)
+        crate::agent::profile(&bench),
     );
-    // The comparison profile: no request cap, the meter on, view_media offered.
-    let flags = &crate::agent::profile(&daemon)["flags"];
-    assert_eq!(flags["max_turns"], Value::Null);
+    // A session alone: its own prompt words and no meter (21/12/2026).
+    assert_ne!(daemon["prompt_fnv1a64"], bench["prompt_fnv1a64"]);
     assert_eq!(
-        (&flags["meter"], &flags["view_media"]),
-        (&json!(true), &json!(true))
+        (&daemon["flags"]["meter"], &bench["flags"]["meter"]),
+        (&json!(false), &json!(true))
     );
+    daemon["prompt_fnv1a64"] = bench["prompt_fnv1a64"].clone();
+    daemon["flags"]["meter"] = json!(true);
+    assert_eq!(daemon, bench);
+    // The comparison profile: no request cap, view_media offered.
+    let flags = &bench["flags"];
+    assert_eq!(flags["max_turns"], Value::Null);
+    assert_eq!(flags["view_media"], json!(true));
 }
 
 impl Drop for Turn {
@@ -2082,10 +2422,23 @@ impl Turn {
             .arg("--stop-file")
             .arg(&stop_file)
             // The bench's profile (P0-3): view_media where the engine carries images,
-            // no request cap, the meter on; only the sandbox and the mode differ.
-            .args(["--sandbox", crate::sandbox::Backend::native().name()]);
+            // no request cap; the sandbox, the mode and the session's own below differ.
+            .args(["--sandbox", crate::sandbox::Backend::native().name()])
+            // The session's own: its user's instructions, its prompt without the bench's call
+            // to few calls (`context::SESSION_START`), and what its task made before. No meter:
+            // its cost line at each call pushes the model to do less, and the user reads the
+            // usage from the journal, never from that line.
+            .arg("--user-rules")
+            .arg("--no-meter")
+            .arg("--created")
+            .arg(session.runs.join("created.json"))
+            .arg("--cache")
+            .arg(session.runs.join(CACHE));
         if engine.code_mode {
             command.arg("--code-mode");
+        }
+        if let Some(ports) = &session.taken_ports {
+            command.args(["--taken-ports", &crate::sandbox::port_list(ports)]);
         }
         let approval_path = (mode == "auto").then(|| approval_socket(&session.runs, turn));
         let mut approvals = None;

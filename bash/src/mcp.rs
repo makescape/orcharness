@@ -18,8 +18,6 @@ pub const HOST: &str = "mcp.orcharness.internal";
 pub const ENABLED: &str = "ORCHARNESS_MCP";
 /// One request, its arguments included.
 pub const MAX_REQUEST: u64 = 4 << 20;
-/// How long a call may wait for the user.
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 const USAGE: &str = "usage: mcp list [server] | mcp help <server> <tool> | \
                      mcp call <server> <tool> ['<json arguments>' | -]";
 
@@ -32,20 +30,6 @@ pub fn prompt(servers: &[String]) -> String {
          wait for the user's approval; if it is refused, continue without it.\n",
         servers.join(", ")
     )
-}
-
-/// Puts `mcp` first in the PATH of the sandbox: a script in its private temporary folder.
-pub fn install() -> std::io::Result<Vec<(String, String)>> {
-    // Its path in the sandbox: `/proc/self/exe` would name the shell that reads the script.
-    let exe = std::env::current_exe()?;
-    let bin = std::env::temp_dir().join(".orcharness-bin");
-    std::fs::create_dir_all(&bin)?;
-    let script = bin.join("mcp");
-    let quoted = crate::sandbox::quote(&exe.display().to_string());
-    std::fs::write(&script, format!("#!/bin/sh\nexec {quoted} mcp \"$@\"\n"))?;
-    crate::os::set_executable(&script)?;
-    let path = std::env::var("PATH").unwrap_or_default();
-    Ok(vec![("PATH".into(), format!("{}:{path}", bin.display()))])
 }
 
 /// `orcharness-bash mcp ...`, in the sandbox. `Err` is printed and ends with status 1.
@@ -143,24 +127,30 @@ fn result(value: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-/// One request through the run's proxy, waiting as long as the answer takes.
-fn ask(request: &Value) -> Result<Value, String> {
-    let gone = "MCP servers are not reachable from here: keep the http_proxy variable as given";
+/// Sends `body` to `host`, one of the names only the run's proxy knows, with the run's
+/// credential. The answer comes on the stream.
+pub fn post(host: &str, body: &str) -> Result<std::net::TcpStream, String> {
+    let gone = "the harness is not reachable from here: keep the http_proxy variable as given";
     let proxy = std::env::var("http_proxy").map_err(|_| gone)?;
     let (credential, address) = proxy
         .strip_prefix("http://")
         .and_then(|rest| rest.rsplit_once('@'))
         .ok_or(gone)?;
     let mut stream = std::net::TcpStream::connect(address).map_err(|e| format!("{gone} ({e})"))?;
-    let body = request.to_string();
     write!(
         stream,
-        "POST http://{HOST}/ HTTP/1.1\r\nHost: {HOST}\r\nProxy-Authorization: Basic {}\r\n\
+        "POST http://{host}/ HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Basic {}\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         crate::proxy::base64(credential.as_bytes()),
         body.len()
     )
     .map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// One request through the run's proxy, waiting as long as the answer takes.
+fn ask(request: &Value) -> Result<Value, String> {
+    let mut stream = post(HOST, &request.to_string())?;
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).map_err(|e| e.to_string())?;
     let answer = String::from_utf8_lossy(&answer);
@@ -179,24 +169,52 @@ fn ask(request: &Value) -> Result<Value, String> {
 
 /// Proxy side: `request` to the daemon's socket and its answer back to `client`. The daemon
 /// sees the client leave (its command timed out, the turn stopped) as the end of its socket.
-pub fn forward(socket: &Path, request: &[u8], client: &mut UnixStream) -> std::io::Result<()> {
+/// It sends spaces while the call waits for the user, before its JSON answer: that time counts
+/// in `waits`. Once the user said yes it sends `?`, answered `!` while the client is there:
+/// a call is made, and a grant kept, for a command that still waits only.
+pub fn forward(
+    socket: &Path,
+    request: &[u8],
+    client: &mut UnixStream,
+    waits: &crate::proxy::Waits,
+) -> std::io::Result<()> {
     let mut daemon = crate::proxy::at_approval_socket(socket, |path| UnixStream::connect(path))?;
     daemon.set_write_timeout(Some(Duration::from_secs(30)))?;
     daemon.write_all(request)?;
     daemon.write_all(b"\n")?;
     let mut answer = Vec::new();
+    let mut card = None;
     let mut chunk = [0; 16 << 10];
     daemon.set_read_timeout(Some(Duration::from_millis(200)))?;
     client.set_read_timeout(Some(Duration::from_millis(1)))?;
     loop {
+        // Looked at whatever comes: the spaces of an open card come faster than the timeout.
+        // Gone, the daemon sees its socket close and cancels the call or its card.
+        if left(client) {
+            return Ok(());
+        }
         match daemon.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => answer.extend_from_slice(&chunk[..n]),
-            Err(error) if waiting(&error) => {
-                if left(client) {
-                    return Ok(());
+            Ok(n) => {
+                let (mut bytes, mut open) = (&chunk[..n], false);
+                while answer.is_empty() && matches!(bytes.first(), Some(b' ' | b'?')) {
+                    if bytes[0] == b'?' {
+                        if left(client) {
+                            return Ok(());
+                        }
+                        daemon.write_all(b"!")?;
+                    }
+                    open = bytes[0] == b' ';
+                    bytes = &bytes[1..];
                 }
+                match (open, &card) {
+                    (true, None) => card = Some(waits.open()),
+                    (true, Some(_)) => waits.count(),
+                    (false, _) => card = None,
+                }
+                answer.extend_from_slice(bytes);
             }
+            Err(error) if waiting(&error) => {}
             Err(error) => return Err(error),
         }
     }
@@ -208,13 +226,13 @@ pub fn forward(socket: &Path, request: &[u8], client: &mut UnixStream) -> std::i
     client.write_all(&answer)
 }
 
-fn waiting(error: &std::io::Error) -> bool {
+pub fn waiting(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
     matches!(error.kind(), WouldBlock | TimedOut | Interrupted)
 }
 
 /// Whether the other side closed; `stream` has a short read timeout and sends nothing more.
-pub fn left(stream: &mut UnixStream) -> bool {
+pub fn left(mut stream: &UnixStream) -> bool {
     match stream.read(&mut [0]) {
         Ok(read) => read == 0,
         Err(error) => !waiting(&error),

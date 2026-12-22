@@ -13,9 +13,11 @@
 //!   writable and Git metadata is read-only, as with Bubblewrap; the folders
 //!   between the workdir and them cannot be renamed or removed, so that they
 //!   stay under their rule;
-//! - network: one TCP destination, the egress proxy's relay that the runner
-//!   listens on (`127.0.0.1:<port>`); no other connection, no listening socket,
-//!   no Unix socket, no DNS;
+//! - network: the egress proxy's relay that the runner listens on
+//!   (`127.0.0.1:<port>`) and, outside Plan, TCP servers of the session's own on this
+//!   Mac's addresses, less the ports other programs had taken (`loopback`); Unix sockets
+//!   beneath the folders the session writes, less those a host service holds there; no
+//!   other connection, no UDP, no DNS;
 //! - services: no Mach service but the user database (`getpwuid`), the
 //!   certificate checks (`trustd`, for HTTPS through an approved tunnel), the
 //!   notification center and the system log. The keychain (`securityd`), the
@@ -29,18 +31,24 @@
 //! network or mount namespace. Paths are the host's (`$TMPDIR` and `$HOME` are
 //! the run's own folders, `/tmp` is not writable, there is no `/run/lh`); a
 //! denied read fails with `Operation not permitted` instead of finding an empty
-//! folder or an empty `.env`; a TCP server a command starts cannot be reached,
-//! even from the sandbox (no private loopback); the session's processes are
-//! ended through their process groups (`os::child_groups` and the groups the
+//! folder or an empty `.env`; the loopback is this Mac's: a server that a command starts
+//! can be reached by the Mac's other programs and, bound to every address, by its
+//! network, and a service started after the ports were read can be reached by the
+//! session; the session's processes are ended through their process groups (`os::child_groups` and the groups the
 //! runner recorded), so a process that leaves its group with `setsid` or
 //! `setpgid` outlives the Stop and the end of the task; there are no cgroup
 //! limits on CPU, memory or tasks, and no 1 GiB cap on the temporary folder.
 
 use crate::os;
+use std::io::ErrorKind;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+/// A refusal comes at once; a port left open answers or refuses by itself within this.
+const LEAK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Roots that hold user data, denied before the task paths come back.
 const DENIED: &[&str] = &["/Users", "/private/var/folders", "/private/tmp", "/Volumes"];
@@ -54,6 +62,8 @@ const MACH_SERVICES: &[&str] = &[
     "com.apple.trustd.agent",
     "com.apple.system.notification_center",
     "com.apple.logd",
+    // File watchers (`node --watch`): the events of a folder that cannot be read never come.
+    "com.apple.FSEvents",
 ];
 
 /// From the Kernel's profile (kernel/sandbox/src/seatbelt.rs): processes of the
@@ -72,12 +82,16 @@ pub struct Grants<'a> {
     /// The run's private `$TMPDIR` and `$HOME`.
     pub tmp: &'a Path,
     pub home: &'a Path,
+    /// The session's package caches, writable as `tmp` and `home` are.
+    pub cache: Option<&'a Path>,
     pub outputs: Option<&'a Path>,
     pub exe: &'a Path,
     /// The proxy relay on the host's loopback.
     pub port: u16,
-    /// From `sandbox::project_guards`: `(path, true)` a `.env` to mask,
-    /// `(path, false)` a `.git` kept read-only.
+    /// The ports the session's localhost leaves out, never the relay's; `None`: no localhost.
+    pub loopback: Option<&'a [u16]>,
+    /// `(path, true)`: a `.env` (`guards::Guards`) or a host service's socket to mask;
+    /// `(path, false)`: a `.git` kept read-only.
     pub guards: &'a [(PathBuf, bool)],
 }
 
@@ -136,9 +150,8 @@ pub fn prepare_pnpm(home: &Path) -> std::io::Result<()> {
     )
 }
 
-/// Run inside the profile, after installing the optional MCP command. A spawn
-/// search through denied home directories can give pnpm two Node versions
-/// even though Bash itself only finds one. Keep the visible tools in order.
+/// Run inside the profile. A spawn search through denied home directories can give pnpm two
+/// Node versions even though Bash itself only finds one. Keep the visible tools in order.
 pub fn command_env(env: &mut Vec<(String, String)>) -> Result<(), String> {
     let path = env
         .iter()
@@ -160,6 +173,23 @@ pub fn command_env(env: &mut Vec<(String, String)>) -> Result<(), String> {
     let tmp = std::env::var("TMPDIR").map_err(|e| format!("private TMPDIR: {e}"))?;
     env.push(("XDG_RUNTIME_DIR".into(), tmp));
     Ok(())
+}
+
+/// Scripts in place of two programs (`sandbox::install`). The system's `nohup` asks to leave the
+/// login session, which is refused: it runs nothing. Apple's `git` first asks Xcode where Git
+/// is: a second and two lines of noise in each session, whose temporary folder is new.
+pub fn commands(path: &str) -> Vec<(&'static str, String)> {
+    let mut own = vec![("nohup", "trap '' HUP\nexec \"$@\"".to_owned())];
+    let git = path.split(':').map(|dir| Path::new(dir).join("git"));
+    if git.into_iter().find(|git| git.is_file()) == Some(PathBuf::from("/usr/bin/git"))
+        && let Ok(xcode) = std::fs::read_link("/var/db/xcode_select_link")
+        && let git = xcode.join("usr/bin/git")
+        && git.is_file()
+    {
+        let git = crate::sandbox::quote(&git.to_string_lossy());
+        own.push(("git", format!("exec {git} \"$@\"")));
+    }
+    own
 }
 
 /// A path as a quoted Seatbelt string.
@@ -202,7 +232,10 @@ pub fn profile(grants: &Grants) -> Result<String, String> {
     if let Some(outputs) = grants.outputs {
         read.push(canonical(outputs)?);
     }
-    let private = vec![canonical(grants.tmp)?, canonical(grants.home)?];
+    let mut private = vec![canonical(grants.tmp)?, canonical(grants.home)?];
+    if let Some(cache) = grants.cache {
+        private.push(canonical(cache)?);
+    }
     let denied = denied_roots();
     // `stat` on the folders that lead to a granted path through a denied root.
     let mut ancestors: Vec<PathBuf> = read
@@ -281,10 +314,28 @@ pub fn profile(grants: &Grants) -> Result<String, String> {
     }
     profile += "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") \
                 (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n";
-    profile += &format!(
-        "(allow network-outbound (remote ip \"localhost:{}\"))\n",
-        grants.port
-    );
+    profile += &match grants.loopback.filter(|_| !grants.read_only) {
+        // Its wildcard covers the relay.
+        Some(taken) => loopback(taken),
+        None => format!(
+            "(allow network-outbound (remote ip \"localhost:{}\"))\n",
+            grants.port
+        ),
+    };
+    if !grants.read_only {
+        // One rule a path: `unix-socket` heeds the first of several.
+        for own in private.iter().chain([&workdir]) {
+            let own = quoted(own)?;
+            profile += &format!(
+                "(allow network-bind (local unix-socket (subpath {own})))\n\
+                 (allow network-outbound (remote unix-socket (subpath {own})))\n"
+            );
+        }
+        for held in &secrets {
+            let held = quoted(held)?;
+            profile += &format!("(deny network-outbound (remote unix-socket (literal {held})))\n");
+        }
+    }
     profile += &format!(
         "(allow mach-lookup {})\n",
         MACH_SERVICES
@@ -295,6 +346,67 @@ pub fn profile(grants: &Grants) -> Result<String, String> {
     );
     profile += "(allow ipc-posix-shm-read* (ipc-posix-name \"apple.shm.notification_center\"))\n";
     Ok(profile)
+}
+
+/// The session's own servers, on any address of this Mac, never on a port of `taken`: to
+/// reach one is refused, to listen there answers `EADDRINUSE`, as it is.
+/// The forms matter: allowed as `tcp4` and `tcp6` and refused as `ip`, no refusal failed in
+/// 25,000 connections and 16,000 binds (macOS 26.6). Other pairs let some of the refused
+/// ports through, for a reason nobody documents: each session checks its own (`leak`).
+fn loopback(taken: &[u16]) -> String {
+    let mut rules = String::new();
+    for (action, side) in [
+        ("network-bind", "local"),
+        ("network-inbound", "local"),
+        ("network-outbound", "remote"),
+    ] {
+        rules += &format!(
+            "(allow {action} ({side} tcp4 \"localhost:*\") ({side} tcp6 \"localhost:*\"))\n"
+        );
+    }
+    for port in taken {
+        rules += &format!(
+            "(deny network-bind (local ip \"localhost:{port}\") (with errno 48))\n\
+             (deny network-outbound (remote ip \"localhost:{port}\"))\n"
+        );
+    }
+    rules
+}
+
+/// Run inside the profile: a port of `taken` that it leaves open.
+pub fn leak(taken: &[u16]) -> Option<u16> {
+    taken.iter().copied().find(|&port| {
+        ["127.0.0.1", "::1"].into_iter().any(|host| {
+            let host: std::net::IpAddr = host.parse().expect("an address");
+            let reached = TcpStream::connect_timeout(&(host, port).into(), LEAK_TIMEOUT);
+            !reached.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+                || TcpListener::bind((host, port)).is_ok()
+        })
+    })
+}
+
+/// The TCP ports this Mac listens on. A line that cannot be read fails them all.
+pub fn listening() -> Result<Vec<u16>, String> {
+    let out = Command::new("/usr/sbin/netstat")
+        .args(["-an", "-p", "tcp"])
+        .output()
+        .map_err(|error| format!("netstat: {error}"))?;
+    if !out.status.success() {
+        return Err(format!("netstat: {}", out.status));
+    }
+    let mut ports = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.trim_end().ends_with("LISTEN"))
+        .map(|line| {
+            let local = line.split_whitespace().nth(3);
+            local
+                .and_then(|local| local.rsplit_once('.')?.1.parse().ok())
+                .ok_or_else(|| format!("netstat: no port in `{line}`"))
+        })
+        .collect::<Result<Vec<u16>, String>>()?;
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
 }
 
 /// `sandbox-exec` with `profile`, running `program` in a new session.
@@ -352,6 +464,22 @@ mod tests {
         assert_eq!(env[1].0, "XDG_RUNTIME_DIR");
         assert_eq!(Path::new(&env[1].1), std::env::temp_dir());
         assert!(command_env(&mut vec![("PATH".into(), ".:/dev/null".into())]).is_err());
+        let names: Vec<_> = commands("/usr/bin").iter().map(|(name, _)| *name).collect();
+        assert_eq!(names[0], "nohup");
+        assert_eq!(commands("/nowhere").len(), 1);
+    }
+
+    #[test]
+    fn the_ports_in_use_are_read_and_a_reachable_one_is_a_leak() {
+        let taken = ["127.0.0.1:0", "[::1]:0"].map(|at| TcpListener::bind(at).unwrap());
+        let ports = taken.each_ref().map(|l| l.local_addr().unwrap().port());
+        let read = listening().unwrap();
+        assert!(ports.iter().all(|port| read.contains(port)), "{read:?}");
+        // No profile here: nothing is refused, whether a program listens there or not.
+        assert_eq!(leak(&ports), Some(ports[0]));
+        drop(taken);
+        assert_eq!(leak(&ports), Some(ports[0]));
+        assert_eq!(leak(&[]), None);
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //! the session, which covers it; its background processes are lost. A socket
 //! the sandbox binds lives in its own namespace and stays usable. A host
 //! socket bound later in another namespace (a container), or under a system
-//! directory, is not covered. Seatbelt refuses every Unix socket connection.
+//! directory, is not covered. Under Seatbelt only the sockets of the session's writable
+//! folders can be reached, less those a host service holds there when the run starts.
 //! `Docker("[user@]container")`: each command runs in a running container
 //! through `docker exec`, as `user` when given, with `timeout` inside
 //! (stopping the `docker` client does not stop the process in the container).
@@ -30,8 +31,10 @@
 //! on stdin to a private, temporary directory in the same container.
 
 use crate::context::{self, Files};
+use crate::guards::Guards;
 use crate::{bash, os, proxy};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -125,61 +128,322 @@ const DOCKER_ENV: &[&str] = &["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"];
 
 /// PRD 07: `$1` runs with its output in a log under `$TMPDIR`, in the
 /// process group of the call (killed by the Stop and at the end of the task),
-/// killed with it `$3` seconds after launch; writes past `$4` KiB fail
-/// (SIGXFSZ ignored). Over within `$2` seconds: its log is printed and
-/// removed, the exit code kept. Still running: the log so far is printed and
+/// killed with it `$3` seconds after launch, unless a `docker` command of its own still runs
+/// (`JOB`). The log is cut back to `$4` KiB and its name says so: by init, twenty times a
+/// second, when `$6` says init does (`bound_logs`), else by a loop here each second; then once
+/// more at the end. A file size limit would apply to every file the command writes. Over
+/// within `$2` seconds: its log is printed and removed (handed to init), the exit code kept. Still running: the log so far is printed and
 /// the job stays in the background, its log ending with its exit code. The
 /// last line is always `\x1flh-bg <group> <log>`, log `-` when it is over.
+/// `$5`, if any, counts the seconds the user took to answer cards (`proxy::Waits`),
+/// which count in neither delay.
 /// Bash 3.2 (macOS) and no GNU tool: no `timeout`, `wait -n` nor `mktemp`
 /// suffix; the timers are `sleep` subshells that signal the waiting shell.
 const BACKGROUND: &str = r#"d=${TMPDIR:-/tmp}/lh-bg-$(id -u)
 mkdir -p "$d" || exit 125
+cap=$4 waited=${5:-/dev/null}
+# Kept once the command is in the background: its share of the quota. Shown of a command that
+# returns: that share, never under 4 KiB, so that what `read_log` reads always shows whole.
+keep=$((cap * 1024))
+lim=$((keep > 4096 ? keep : 4096))
+# Past its seconds, the seconds the user took to answer cards meanwhile (`proxy::Waits`), two
+# more while one is open: a card that closes then has had them.
+delay() {
+  trap 'kill $t 2>/dev/null; exit' TERM
+  read -r a o <"$waited"; n=$1
+  while [ "$n" -gt 0 ]; do
+    sleep "$n" & t=$!
+    wait $t || return
+    read -r b o <"$waited"; b=$((${b:-0} + 2 * ${o:-0})); n=$((b - ${a:-0})); a=$b
+  done
+}
+# Succeeds when it cut something.
+trim() { [ $(($(wc -c <"$1" 2>/dev/null || echo 0))) -gt "$2" ] && dd if=/dev/null of="$1" bs=1 seek="$2" 2>/dev/null; }
+# The cut once the command ended, said in the 512 bytes the cuts leave (`LOG_END`); how it ended
+# is in a file of its own (`$log.status`), which no writer of the log pushes out. Only what
+# holds the log to its cap cuts it: two cuts at once could grow it back with zeros. A writer of
+# the command's own group that adds more than 512 bytes between this cut and its notice pushes
+# the notice past the next cut: accepted.
+ending() {
+  if [ $(($(wc -c <"$log"))) -gt $keep ]; then trim "$log" $keep; echo "[log cut at $keep bytes]" >>"$log"; fi
+}
+shown=0
+show() {
+  if [ $(($(wc -c <"$log"))) -gt $lim ]; then head -c $lim "$log"; echo "[log cut at $lim bytes]"; shown=1; else cat "$log"; fi
+}
+working() { for m in "$d/$$".docker.*; do [ -e "$m" ] && kill -0 "${m##*.}" 2>/dev/null && return; done; return 1; }
 log=
 for _ in 1 2 3 4 5; do
-  log=$d/$$-$RANDOM$RANDOM.log
+  log=$d/$$-$RANDOM$RANDOM-$cap.log
   (umask 077; set -C; : >"$log") 2>/dev/null && break
   log=
 done
 [ -n "$log" ] || exit 125
-(
-  (ulimit -f "$4"; trap '' XFSZ
-   bash -c "$1" &
-   c=$!
-   (trap 'kill $t 2>/dev/null; exit' TERM; sleep "$3" & t=$!; wait $t && kill -KILL "$c") </dev/null >/dev/null 2>&1 &
-   w=$!
-   wait "$c"; s=$?; kill "$w" 2>/dev/null; exit "$s")
-  s=$?
-  [ $(($(wc -c <"$log"))) -ge $(($4 * 1024)) ] && echo "[log cut at $(($4 * 1024)) bytes]"
-  kill -0 $$ 2>/dev/null && exit "$s"
-  if [ "$s" = 137 ] && [ "$SECONDS" -ge "$3" ]; then echo "[killed after ${3}s: --max-timeout reached]"; kill -KILL 0; fi
-  echo "[exit code: $s]"
-) </dev/null >"$log" 2>&1 &
-job=$!
-late=
-trap 'late=1' USR1
-(trap 'kill $t 2>/dev/null; exit' TERM; sleep "$2" & t=$!; wait $t && kill -USR1 $$) </dev/null >/dev/null 2>&1 &
-timer=$!
-wait "$job" 2>/dev/null; s=$?; cut=$late
-kill "$timer" 2>/dev/null
 group=$( (cut -d' ' -f5 /proc/$$/stat || ps -o pgid= -p $$) 2>/dev/null)
 group=${group// /}
 [ -n "$group" ] || group=0
-if kill -0 "$job" 2>/dev/null; then cat "$log"; printf '\n\037lh-bg %s %s\n' "$group" "$log"; exit 0; fi
+if [ -z "$6" ] && [ "$group" != 0 ]; then
+  # In a group of its own, as long as the command's has a process: one left writing, a
+  # server started with `&`, is held to the cap after the command too. Once the command is in
+  # the background (`.bg`), the cap is what the quota keeps, and the end of the command its own.
+  # Bash may fail its own `setpgid` there and say so: never in the command's output.
+  exec 3>&2 2>/dev/null
+  set -m
+  (pass() {
+     if [ -e "$log.bg" ]; then
+       [ -e "$log.done" ] && { ending; rm -f "$log.done"; }
+       trim "$log" $((keep + 512)) && later
+     else
+       for f in "$log" "$log.over"; do [ -e "$f" ] && trim "$f" $((lim + 512)); done
+     fi
+   }
+   # Zombies left out: a container's init that reaps nothing (`sleep`) keeps them for good.
+   held() {
+     if [ -r /proc/self/stat ]; then
+       for p in /proc/[0-9]*/stat; do
+         read -r l <"$p" || continue
+         set -- ${l##*\) }
+         [ "$3" = "$group" ] && [ "$1" != Z ] && return 0
+       done 2>/dev/null
+       return 1
+     fi
+     kill -0 -- -"$group" 2>/dev/null
+   }
+   # The first cut once the command ended, with how it ended: what a server it left writes
+   # past that is lost (`later_cut`).
+   later() {
+     [ -e "$log.done" ] && return
+     s1= s2=; { read -r s1; read -r s2; } <"$log.status"
+     case $s1 in "" | "[still running]") ;; *) [ -n "$s2" ] || echo "[log cut at $((keep + 512)) bytes]" >>"$log.status" ;; esac
+   }
+   # Gone at two looks in a row: one scan misses a process started while it runs.
+   while held || { sleep 0.05; held; }; do pass; sleep 0.05; done
+   pass
+   # Its group killed (`kill -- -<pid>`), the command never said how it ended (`STOPPED`): its
+   # cut as at an end, then that; unless the task's end took its log (`end_background`).
+   s1=; read -r s1 <"$log.status"
+   [ "$s1" = "[still running]" ] && [ -e "$log" ] && { ending; echo "[stopped by a signal]" >"$log.stop"; mv -f "$log.stop" "$log.status"; }
+   rm -f "$log.over" "$log.bg" "$log.done") </dev/null >/dev/null 2>&1 3>&- &
+  set +m
+  exec 2>&3 3>&-
+fi
+(
+  (ORCHARNESS_JOB=$d/$$ bash -c "$1" &
+   c=$!
+   (delay "$3" && { while working; do sleep 2 & t=$!; wait $t; done; : >"$log.late"; kill -KILL "$c"; }) </dev/null >/dev/null 2>&1 &
+   w=$!
+   wait "$c"; s=$?; kill "$w" 2>/dev/null; exit "$s")
+  s=$?
+  e="[exit code: $s]"
+  # Killed by the watcher above, not only after that long: a card's time is not the command's.
+  [ "$s" = 137 ] && [ -e "$log.late" ] && e="[killed after ${3}s: --max-timeout reached]"
+  rm -f "$log.late"
+  # The cut: by what holds the log, once the command is in the background (`.bg`), before the
+  # status says it ended (a cut after both is a later writer's); without either (no group
+  # known), here, if nobody waits.
+  { [ -n "$6" ] || [ "$group" != 0 ]; } && : >"$log.done"
+  # Always said; the wrapper drops it if the command did not go to the background.
+  echo "$e" >"$log.end"; mv -f "$log.end" "$log.status"
+  [ -n "$6" ] || [ "$group" != 0 ] || kill -0 $$ 2>/dev/null || ending
+  case $e in "[killed"*) kill -KILL 0 ;; esac
+  exit "$s"
+) </dev/null >>"$log" 2>&1 &
+job=$!
+late=
+trap 'late=1' USR1
+(delay "$2" && kill -USR1 $$) </dev/null >/dev/null 2>&1 &
+timer=$!
+wait "$job" 2>/dev/null; s=$?; cut=$late
+kill "$timer" 2>/dev/null
+if kill -0 "$job" 2>/dev/null; then
+  show
+  # Only once the output is read: in the background the log is kept shorter. How the command
+  # ended may already be said; if not, it still runs.
+  (set -C; echo "[still running]" >"$log.status") 2>/dev/null
+  : >"$log.bg"
+  printf '\n\037lh-bg %s %s %s\n' "$group" "$shown" "$log"; exit 0
+fi
 # A wait the timer cut short did not collect the status; one that ended first did.
 if [ -n "$cut" ] && [ "$s" -gt 128 ]; then wait "$job" 2>/dev/null; r=$?; [ "$r" = 127 ] || s=$r; fi
-cat "$log"; rm -f "$log"
-printf '\n\037lh-bg %s -\n' "$group"
+rm -f "$log.done" "$log.status"
+show
+# What still writes there is held to the cap by init (`bound`) or by the loop above.
+if [ -n "$6" ] || [ "$group" != 0 ]; then mv -f "$log" "$log.over"; else rm -f "$log"; fi
+printf '\n\037lh-bg %s %s -\n' "$group" "$shown"
 exit "$s""#;
+
+/// Names, for a `docker` command, the marks that tell its wrapper that it still works.
+pub const JOB: &str = "ORCHARNESS_JOB";
+
+/// Past a log's cap, room for how its command ended (`BACKGROUND`), whatever the quota left.
+const LOG_END: u64 = 512;
+/// A log's cap never under it, whatever the quota left: its command and `tail` show it.
+const LOG_SHOWN: u64 = 4096;
+
+/// What `read_log` reads of a log: with the status line, within what a command shows.
+const LOG_READ: u64 = LOG_SHOWN - 96;
+
+/// The command a backgrounded command's notice gives to read its log: how it ended, or that it
+/// still runs (`status_file`), then the log's last bytes.
+pub fn read_log(log: &str) -> String {
+    let (status, log) = (quote(&status_file(log)), quote(log));
+    format!("cat {status}; tail -c {LOG_READ} {log}")
+}
+
+/// Beside a background command's log, how the command ended, which no later writer of the log
+/// pushes out: `[still running]` (`BACKGROUND`), then `[exit code: <n>]`, the time-limit notice
+/// or `STOPPED`, and then `LATER_CUT` if a process it left overflows the log.
+pub fn status_file(log: &str) -> String {
+    format!("{log}.status")
+}
+
+/// What a background command's status says until it ends.
+const RUNNING: &str = "[still running]";
+
+/// Its group gone and nothing said: killed with it, as the notice's `kill -- -<pid>` does.
+const STOPPED: &str = "[stopped by a signal]";
+
+/// The first cut of a log after its command ended, said in its status: the output a server it
+/// left writes past that point is lost. `BACKGROUND`'s `later` says the same.
+fn later_cut(at: u64) -> String {
+    format!("[log cut at {at} bytes]")
+}
+
+/// Run by init: cuts each log of `BACKGROUND` back to the size its name gives, twenty times a
+/// second, and goes on once its command is over (`.over`, removed here) while a process the
+/// command left, such as a server started with `&`, still writes there.
+fn bound_logs(dir: PathBuf) {
+    std::thread::spawn(move || {
+        let mut held: HashMap<PathBuf, (std::fs::File, u64, u32)> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            for path in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = path.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let name = name.strip_suffix(".over").unwrap_or(&name);
+                let mut words = name.strip_suffix(".log").unwrap_or_default().split('-');
+                let (Some(group), Some(_), Some(cap)) = (words.next(), words.next(), words.next())
+                else {
+                    continue;
+                };
+                let (Ok(group), Ok(cap)) = (group.parse(), cap.parse::<u64>()) else {
+                    continue;
+                };
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                if let Ok(log) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    held.insert(path.clone(), (log, cap * 1024, group));
+                }
+                if path.extension().is_some_and(|ext| ext == "over") {
+                    let _ = std::fs::remove_file(&path);
+                    seen.remove(&path);
+                }
+            }
+            held.retain(|path, (log, keep, group)| {
+                let alive = tend(path, log, *keep, || os::group_alive(*group));
+                if !alive {
+                    for end in [".bg", ".done"] {
+                        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+                    }
+                }
+                alive
+            });
+        }
+    });
+}
+
+/// One pass over a held log; this thread alone cuts it. Before its command is in the
+/// background (`BACKGROUND`'s `.bg`), what it may show (`LOG_SHOWN`); after, what the quota
+/// keeps (`keep`), and once the command ended (`.done`), the cut said past it; a cut after that
+/// goes to its status (`status_file`), as a group gone without a status does. Whether its
+/// group still lives is read first: a command that ends meanwhile has written its `.done`, read
+/// now or at the next pass. A writer of the command's own group that adds more than `LOG_END`
+/// bytes between the cut and its notice pushes the notice past the next cut: accepted, how the
+/// command ended being in its status.
+fn tend(path: &Path, log: &std::fs::File, keep: u64, alive: impl FnOnce() -> bool) -> bool {
+    let alive = alive();
+    let named = |end: &str| PathBuf::from(format!("{}{end}", path.display()));
+    let background = named(".bg").exists();
+    let limit = match background {
+        true => keep,
+        false => keep.max(LOG_SHOWN),
+    };
+    if background && named(".done").exists() {
+        ending(path, log, keep);
+        let _ = std::fs::remove_file(named(".done"));
+    }
+    let status = PathBuf::from(status_file(&path.to_string_lossy()));
+    if log
+        .metadata()
+        .is_ok_and(|info| info.len() > limit + LOG_END)
+    {
+        let _ = log.set_len(limit + LOG_END);
+        let said = std::fs::read_to_string(&status).unwrap_or_default();
+        let mut lines = said.lines();
+        // Ended (said, and its own cut made: `.done` gone), and not said yet.
+        let ended = !matches!(lines.next(), None | Some(RUNNING)) && !named(".done").exists();
+        if background && ended && lines.next().is_none() {
+            let append = std::fs::OpenOptions::new().append(true).open(&status);
+            let cut = format!("{}\n", later_cut(limit + LOG_END));
+            let _ = append.and_then(|mut file| file.write_all(cut.as_bytes()));
+        }
+    }
+    // Unless the task's end took the log (`end_background`), which takes the status too.
+    let running = std::fs::read_to_string(&status).is_ok_and(|said| said.trim_end() == RUNNING);
+    if !alive && running && path.exists() {
+        ending(path, log, keep);
+        let stop = named(".stop");
+        let written = std::fs::write(&stop, format!("{STOPPED}\n"));
+        let _ = written.and_then(|()| std::fs::rename(&stop, &status));
+    }
+    alive
+}
+
+/// The cut of a log once its command ended or was stopped, said past it (`BACKGROUND`'s
+/// `ending`).
+fn ending(path: &Path, log: &std::fs::File, keep: u64) {
+    if log.metadata().is_ok_and(|info| info.len() > keep) {
+        let _ = log.set_len(keep);
+        let append = std::fs::OpenOptions::new().append(true).open(path);
+        let notice = format!("[log cut at {keep} bytes]\n");
+        let _ = append.and_then(|mut file| file.write_all(notice.as_bytes()));
+    }
+}
 
 /// Single-quoted for bash.
 pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// This binary's own commands in the sandbox, and the variable that asks init for each.
+const COMMANDS: [(&str, &str); 2] = [
+    ("mcp", crate::mcp::ENABLED),
+    ("docker", crate::docker::ENABLED),
+];
+
 const INNER_DIR: &str = "/run/lh";
+/// Set in the sandbox's environment when the policy names a loopback host, which is then
+/// reached through the proxy and not directly.
+const LOOPBACK_BY_PROXY: &str = "ORCHARNESS_LOOPBACK_BY_PROXY";
+/// The ports of `Sandbox::loopback`, for init to check that the profile refuses them.
+#[cfg(target_os = "macos")]
+const TAKEN_PORTS: &str = "ORCHARNESS_TAKEN_PORTS";
+/// The session's package caches (`Sandbox::cache`), for init to point npm, pnpm, Bun and pip at.
+const CACHE: &str = "ORCHARNESS_CACHE";
+/// Exit status of an init that could reach one of them.
+const LOOPBACK_LEAK: i32 = 78;
 /// Host-side wait for an answer beyond the command timeout (start-up, drain);
 /// past it the session is killed and the next call starts a new one.
 const EXCHANGE_GRACE: Duration = Duration::from_secs(30);
+
+/// `EXCHANGE_GRACE`, or `ORCHARNESS_BASH_GRACE_S` seconds (tests).
+fn exchange_grace() -> Duration {
+    let set = std::env::var("ORCHARNESS_BASH_GRACE_S").ok();
+    set.and_then(|seconds| seconds.parse().ok())
+        .map_or(EXCHANGE_GRACE, Duration::from_secs)
+}
 
 /// Host directories visible read-only in the sandbox. Everything else (home
 /// directories, /srv, /var, /mnt, host sockets) is absent.
@@ -197,15 +461,27 @@ pub struct Sandbox {
     pub read_only: bool,
     /// Gives the session the `mcp` command.
     pub mcp: bool,
+    /// Seatbelt: the TCP ports of other programs, which the session's localhost leaves out
+    /// (`taken_ports`); `Err`: it has no localhost, and why.
+    pub loopback: Result<Vec<u16>, String>,
+    /// A folder of the session that keeps the package managers' caches from one turn to the
+    /// next: each turn has a new `$HOME`, and its downloads came again (`--cache`).
+    pub cache: Option<PathBuf>,
+    loopback_by_proxy: bool,
+    /// Gives the session the `docker` command, for the host's Docker.
+    pub docker: bool,
     backend: Backend,
     workdir: PathBuf,
     skills_dir: PathBuf,
+    /// The `.env` files and Git metadata of the project kept from the run, found once: what
+    /// the run makes stays its own when a session restarts.
+    pub guards: Guards,
     socket: PathBuf,
     credential: String,
     names: Vec<String>,
     /// `None` backend: environment added to bash (proxy and tokens).
     env: Vec<(String, String)>,
-    /// Host sockets under the read-only mounts, hidden in the sandbox.
+    /// Host sockets under the mounts, hidden in the sandbox.
     sockets: Vec<PathBuf>,
     session: Option<Session>,
     /// `None` backend: background processes of the run, killed on drop.
@@ -390,14 +666,60 @@ fn start_relay(socket: PathBuf) -> std::io::Result<u16> {
 
 /// Environment given to bash on top of the allowlist: the proxy, with the
 /// per-run credential the proxy requires, and one placeholder token per secret.
-fn extra_env(port: u16, credential: &str, names: &[String]) -> Vec<(String, String)> {
+/// `by_proxy`: even localhost goes through the proxy, the policy names it.
+fn extra_env(
+    port: u16,
+    credential: &str,
+    names: &[String],
+    by_proxy: bool,
+) -> Vec<(String, String)> {
     let url = format!("http://{}:{credential}@127.0.0.1:{port}", proxy::USER);
     let mut env: Vec<(String, String)> = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"]
         .iter()
         .map(|k| (k.to_string(), url.clone()))
         .collect();
+    if !by_proxy {
+        let own = "localhost,127.0.0.1,::1";
+        env.extend(["no_proxy", "NO_PROXY"].map(|k| (k.into(), own.into())));
+    }
+    // npm checks for a newer npm in each new home, which is each turn's, and says so in five lines.
+    env.push(("NPM_CONFIG_UPDATE_NOTIFIER".into(), "false".into()));
+    if let Some(cache) = std::env::var_os(CACHE).map(PathBuf::from) {
+        for (name, folder) in [
+            ("XDG_CACHE_HOME", ""),
+            ("npm_config_cache", "npm"),
+            ("BUN_INSTALL_CACHE_DIR", "bun"),
+            ("PIP_CACHE_DIR", "pip"),
+        ] {
+            env.push((
+                name.into(),
+                cache.join(folder).to_string_lossy().into_owned(),
+            ));
+        }
+    }
     env.extend(names.iter().map(|n| (n.clone(), proxy::token(n))));
     env
+}
+
+/// Whether Node must be told to follow the proxy variables, for its own `fetch`: from
+/// version 24, since the ones before warn about it at every start.
+fn node_follows_proxy(env: &[(String, String)]) -> bool {
+    let mut node = Command::new("node");
+    node.arg("--version").stdin(Stdio::null());
+    node.envs(env.iter().map(|(k, v)| (k, v)));
+    let version = node.output().map(|out| out.stdout).unwrap_or_default();
+    let version = String::from_utf8_lossy(&version);
+    let major = version.trim_start_matches('v').split('.').next();
+    major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 24))
+}
+
+/// The TCP ports this machine listens on: the user's own services, which a session must not
+/// reach. Only Seatbelt needs them, bwrap's sessions have a loopback of their own.
+pub fn taken_ports() -> Result<Vec<u16>, String> {
+    #[cfg(target_os = "macos")]
+    return crate::seatbelt::listening();
+    #[cfg(not(target_os = "macos"))]
+    Ok(Vec::new())
 }
 
 /// Unix sockets under `dir`, symlinks not followed.
@@ -414,32 +736,42 @@ fn find_sockets(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn project_guards(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let path = entry.path();
-        let private = name == ".env"
-            || name.starts_with(".env.")
-                && !matches!(
-                    name.as_ref(),
-                    ".env.example" | ".env.sample" | ".env.template"
-                );
-        if private || name == ".git" {
-            if let Ok(real) = path.canonicalize()
-                && real.starts_with(root)
-                && real != root
-                && (!private || real.is_file())
-            {
-                out.push((real, private));
-            }
-        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            project_guards(root, &path, out);
-        }
+/// Puts `scripts` (name, body) first in the PATH of `env`: in a folder of the sandbox's own
+/// temporary folder, which only init writes.
+fn install(scripts: &[(&str, String)], env: &mut Vec<(String, String)>) -> std::io::Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
     }
+    let bin = std::env::temp_dir().join(".orcharness-bin");
+    std::fs::create_dir_all(&bin)?;
+    for (name, body) in scripts {
+        let script = bin.join(name);
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n"))?;
+        os::set_executable(&script)?;
+    }
+    let path = env
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, path)| path.clone());
+    let path = path
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    env.retain(|(key, _)| key != "PATH");
+    env.push(("PATH".into(), format!("{}:{path}", bin.display())));
+    Ok(())
+}
+
+/// `5432,3000`, as `--taken-ports` and `TAKEN_PORTS` carry them.
+pub fn ports(list: &str) -> Result<Vec<u16>, String> {
+    list.split(',')
+        .filter(|port| !port.is_empty())
+        .map(|port| port.parse().map_err(|_| format!("not a port: {port}")))
+        .collect()
+}
+
+pub fn port_list(ports: &[u16]) -> String {
+    let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+    ports.join(",")
 }
 
 /// Absolute paths of the Unix sockets bound in this process's network
@@ -484,12 +816,38 @@ pub fn init(args: &[String]) -> Result<(), String> {
         Some(port) => port.parse().map_err(|_| "relay: bad port".to_string())?,
         None => start_relay(PathBuf::from(proxy)).map_err(|e| format!("relay: {e}"))?,
     };
-    let mut env = extra_env(port, credential, names);
-    if std::env::var_os(crate::mcp::ENABLED).is_some() {
-        env.extend(crate::mcp::install().map_err(|e| format!("mcp command: {e}"))?);
-    }
     #[cfg(target_os = "macos")]
-    crate::seatbelt::command_env(&mut env)?;
+    if let Ok(taken) = std::env::var(TAKEN_PORTS)
+        && let Some(port) = crate::seatbelt::leak(&ports(&taken)?)
+    {
+        eprintln!("sandbox-init: port {port} of this Mac is not refused");
+        std::process::exit(LOOPBACK_LEAK);
+    }
+    let by_proxy = std::env::var_os(LOOPBACK_BY_PROXY).is_some();
+    let mut env = extra_env(port, credential, names, by_proxy);
+    // This binary's own commands first in the PATH, and two scripts under Seatbelt.
+    let exe = std::env::current_exe().map_err(|e| format!("this program: {e}"))?;
+    let exe = quote(&exe.to_string_lossy());
+    #[cfg(target_os = "macos")]
+    let platform = {
+        crate::seatbelt::command_env(&mut env)?;
+        let path = env.iter().find(|(key, _)| key == "PATH");
+        crate::seatbelt::commands(path.map_or("", |(_, path)| path))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let platform = Vec::new();
+    let enabled = COMMANDS
+        .iter()
+        .filter(|(_, v)| std::env::var_os(v).is_some());
+    let own: Vec<_> = enabled
+        .map(|(name, _)| (*name, format!("exec {exe} {name} \"$@\"")))
+        .chain(platform)
+        .collect();
+    install(&own, &mut env).map_err(|e| format!("own commands: {e}"))?;
+    bound_logs(std::env::temp_dir().join(format!("lh-bg-{}", os::user_id())));
+    if node_follows_proxy(&env) {
+        env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
+    }
     // The session is killed with its pid namespace at the end of the run;
     // this also kills the groups when init exits on its own.
     let mut groups = bash::Groups::default();
@@ -521,12 +879,20 @@ impl Sandbox {
         skills_dir: &Path,
         socket: &Path,
         credential: &str,
-        names: Vec<String>,
+        policy: &proxy::Policy,
+        created: Option<&Path>,
     ) -> std::io::Result<Self> {
+        let names: Vec<String> = policy.secrets.iter().map(|s| s.name.clone()).collect();
+        let loopback_by_proxy = policy.names_loopback();
         let mut relay = None;
         let mut private = None;
         let env = match backend {
-            Backend::None => extra_env(start_relay(socket.to_path_buf())?, credential, &names),
+            Backend::None => extra_env(
+                start_relay(socket.to_path_buf())?,
+                credential,
+                &names,
+                loopback_by_proxy,
+            ),
             Backend::Bwrap => Vec::new(),
             Backend::Seatbelt => {
                 relay = Some(start_relay(socket.to_path_buf())?);
@@ -561,10 +927,22 @@ impl Sandbox {
             // No session ran yet: a socket in the workdir is the host's, or a
             // leftover of an earlier run (then covered too, so not rebindable).
             find_sockets(workdir, &mut sockets);
+        } else if backend == Backend::Seatbelt {
+            // One that an earlier turn left behind, held by nobody, is the session's to use again.
+            find_sockets(workdir, &mut sockets);
+            sockets.retain(|socket| !os::abandoned_socket(socket));
         }
         Ok(Sandbox {
             read_only: false,
             mcp: false,
+            loopback: Err("the ports in use were not read".into()),
+            cache: None,
+            loopback_by_proxy,
+            docker: false,
+            guards: match backend.isolated() {
+                true => Guards::open(workdir, created),
+                false => Guards::default(),
+            },
             backend,
             workdir: workdir.to_path_buf(),
             skills_dir: skills_dir.to_path_buf(),
@@ -587,6 +965,14 @@ impl Sandbox {
         })
     }
 
+    /// Closes a port that the run itself listens on since: the next command gets a new session.
+    pub fn close_port(&mut self, port: u16) {
+        if let (Backend::Seatbelt, Ok(taken)) = (&self.backend, &mut self.loopback) {
+            taken.push(port);
+            self.session = None;
+        }
+    }
+
     /// `command` through `BACKGROUND`: its output without the marker, and
     /// `(group, log)` when it still runs after `after` seconds.
     pub fn exec_background(
@@ -596,17 +982,28 @@ impl Sandbox {
         max: u64,
         cap_kib: usize,
     ) -> std::io::Result<(bash::Output, Option<(u32, String)>)> {
+        let waited = self.waited(self.backend == Backend::Bwrap);
+        // `exec`: the wrapper's pid is its process group's, which names its log for init.
         let line = format!(
-            "bash -c {} lh {} {after} {max} {cap_kib}",
+            "exec bash -c {} lh {} {after} {max} {cap_kib} {} {}",
             quote(BACKGROUND),
-            quote(command)
+            quote(command),
+            quote(&waited.unwrap_or_default().to_string_lossy()),
+            if self.backend.isolated() {
+                "bound"
+            } else {
+                "''"
+            }
         );
         let mut out = self.exec(&line, Duration::from_secs(after + 5))?;
         let Some(at) = out.text.rfind("\n\x1flh-bg ") else {
             return Ok((out, None));
         };
         let marker = out.text.split_off(at);
-        let (group, log) = marker[8..].trim_end().split_once(' ').unwrap_or(("0", "-"));
+        let mut words = marker[8..].trim_end().splitn(3, ' ');
+        let (group, cut, log) = (words.next(), words.next(), words.next());
+        let (group, log) = (group.unwrap_or("0"), log.unwrap_or("-"));
+        out.cut = cut == Some("1");
         let group = if self.backend == Backend::Seatbelt {
             // Groups the host kills: only those init reported, never the sandbox's text.
             self.last_group.take()
@@ -618,6 +1015,17 @@ impl Sandbox {
         let log = (log != "-").then(|| log.to_string());
         self.logs.extend(log.clone());
         Ok((out, group.zip(log)))
+    }
+
+    /// The file that counts the user's answers (`proxy::Waits`), beside the kept outputs, which
+    /// commands read and cannot write; `inside`: its path in a bwrap session.
+    fn waited(&self, inside: bool) -> Option<PathBuf> {
+        let outputs = self.outputs.as_deref()?;
+        Some(if inside {
+            Path::new(INNER_DIR).join("outputs").join(proxy::WAITED)
+        } else {
+            outputs.join(proxy::WAITED)
+        })
     }
 
     /// Kill the process groups left running (the Stop, end of task);
@@ -634,7 +1042,8 @@ impl Sandbox {
         }
         if remove_logs {
             for log in self.logs.drain(..) {
-                script.push_str(&format!(" rm -f -- {};", quote(&log)));
+                let status = format!("{log}.status");
+                script.push_str(&format!(" rm -f -- {} {};", quote(&log), quote(&status)));
             }
         }
         if !script.is_empty() {
@@ -653,13 +1062,15 @@ impl Sandbox {
             .as_ref()
             .and_then(|dir| dir.join("tmp").canonicalize().ok());
         for log in self.logs.drain(..) {
-            let log = Path::new(&log);
-            let inside = log
+            let inside = Path::new(&log)
                 .parent()
                 .and_then(|dir| dir.canonicalize().ok())
                 .is_some_and(|dir| tmp.as_ref().is_some_and(|tmp| dir.starts_with(tmp)));
-            if remove_logs && inside && log.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                let _ = std::fs::remove_file(log);
+            for file in [log.clone(), format!("{log}.status")] {
+                let file = Path::new(&file);
+                if remove_logs && inside && file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    let _ = std::fs::remove_file(file);
+                }
             }
         }
     }
@@ -672,6 +1083,13 @@ impl Sandbox {
             self.docker_outputs = DockerOutputs::create(spec, &self.env);
         }
         self.docker_outputs.as_mut()?.store(spec, &self.env, text)
+    }
+
+    /// What tells init which commands of this binary to install.
+    fn commands(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let given = [self.mcp, self.docker];
+        let enabled = COMMANDS.iter().zip(given).filter(|(_, given)| *given);
+        enabled.map(|((_, variable), _)| (*variable, "1"))
     }
 
     /// Host-namespace sockets under the workdir or the skills dir.
@@ -745,9 +1163,16 @@ impl Sandbox {
         if !s.starts_with(w) {
             cmd.arg("--ro-bind-try").args([s, s]);
         }
-        let mut protected = Vec::new();
-        project_guards(w, w, &mut protected);
-        for (path, secret) in &protected {
+        if let Some(cache) = &self.cache {
+            cmd.arg("--bind").args([cache, cache]);
+        }
+        // bwrap would create the mount point of one that is gone.
+        for (path, secret) in self
+            .guards
+            .list
+            .iter()
+            .filter(|(path, _)| crate::guards::exists(path))
+        {
             let source = if *secret {
                 Path::new("/dev/null")
             } else {
@@ -789,7 +1214,10 @@ impl Sandbox {
             )
             // The host TMPDIR may not exist in the sandbox.
             .env("TMPDIR", "/tmp")
-            .envs(self.mcp.then_some((crate::mcp::ENABLED, "1")))
+            .envs(self.waited(true).map(|file| (bash::WAITED, file)))
+            .envs(self.cache.as_ref().map(|cache| (CACHE, cache)))
+            .envs(self.loopback_by_proxy.then_some((LOOPBACK_BY_PROXY, "1")))
+            .envs(self.commands())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         if scoped {
@@ -809,23 +1237,32 @@ impl Sandbox {
         let exe = std::env::current_exe()?;
         let private = self.private.as_ref().expect("Seatbelt private directory");
         let (tmp, home) = (private.join("tmp"), private.join("home"));
-        let mut guards = Vec::new();
-        project_guards(&self.workdir, &self.workdir, &mut guards);
+        let mut guards = self.guards.list.clone();
+        guards.extend(self.sockets.iter().map(|socket| (socket.clone(), true)));
+        let relay = self.relay.expect("Seatbelt relay");
+        // A program that had the relay's port when the list was read has left it since.
+        let taken = self.loopback.as_ref().ok().filter(|_| !self.read_only);
+        let taken = taken.map(|taken| {
+            let others = taken.iter().copied().filter(|&port| port != relay);
+            others.collect::<Vec<u16>>()
+        });
         let profile = crate::seatbelt::profile(&crate::seatbelt::Grants {
             workdir: &self.workdir,
             skills: &self.skills_dir,
             read_only: self.read_only,
             tmp: &tmp,
             home: &home,
+            cache: self.cache.as_deref(),
             outputs: self.outputs.as_deref(),
             exe: &exe,
-            port: self.relay.expect("Seatbelt relay"),
+            port: relay,
+            loopback: taken.as_deref(),
             guards: &guards,
         })
         .map_err(std::io::Error::other)?;
         let mut cmd = crate::seatbelt::command(&profile, &exe);
         cmd.arg("sandbox-init")
-            .arg(format!("127.0.0.1:{}", self.relay.unwrap_or_default()))
+            .arg(format!("127.0.0.1:{relay}"))
             .arg(&self.workdir)
             .arg(&self.credential)
             .args(&self.names)
@@ -837,7 +1274,11 @@ impl Sandbox {
                     .filter_map(|k| Some((k, std::env::var_os(k)?))),
             )
             .env("TMPDIR", &tmp)
-            .envs(self.mcp.then_some((crate::mcp::ENABLED, "1")))
+            .envs(taken.map(|taken| (TAKEN_PORTS, port_list(&taken))))
+            .envs(self.waited(false).map(|file| (bash::WAITED, file)))
+            .envs(self.cache.as_ref().map(|cache| (CACHE, cache)))
+            .envs(self.loopback_by_proxy.then_some((LOOPBACK_BY_PROXY, "1")))
+            .envs(self.commands())
             .env("HOME", &home);
         Session::start(cmd, Vec::new(), true)
     }
@@ -921,10 +1362,12 @@ exit "$status""#;
             self.forget_jobs(false);
             self.session = Some(self.spawn()?);
         }
+        let counter = self.waited(false);
+        let before = bash::waited(counter.as_deref());
         let s = self.session.as_mut().expect("session");
         // Kill a session that does not answer in time: its pipes close and
         // the write or read below returns.
-        let limit = timeout + EXCHANGE_GRACE;
+        let grace = timeout + exchange_grace();
         let (done, wait) = mpsc::channel::<()>();
         let child = Arc::clone(&s.child);
         let groups = s.groups;
@@ -932,10 +1375,17 @@ exit "$status""#;
         let started = Instant::now();
         // Some(true): out of time; Some(false): stopped by the stop file. Both kill the session.
         let watchdog = std::thread::spawn(move || {
+            let mut limit = grace;
             let why = loop {
-                let tick = Duration::from_millis(20).min(limit.saturating_sub(started.elapsed()));
-                match wait.recv_timeout(tick) {
-                    Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= limit => {
+                match wait.recv_timeout(Duration::from_millis(20)) {
+                    // The user's answers to cards are not the command's time: the deadline
+                    // moves by what they took before it is called a timeout.
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                        if started.elapsed() >= limit && {
+                            limit = grace + bash::waited(counter.as_deref()).saturating_sub(before);
+                            started.elapsed() >= limit
+                        } =>
+                    {
                         break Some(true);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -968,18 +1418,27 @@ exit "$status""#;
                 exit_code: None,
                 timed_out: false,
                 duration: started.elapsed(),
+                cut: false,
             });
         }
         if why == Some(true) {
             self.session = None;
             let msg = format!(
                 "the sandbox did not answer within {} s: session restarted",
-                limit.as_secs()
+                grace.as_secs()
             );
             return Err(std::io::Error::other(msg));
         }
         if !matches!(read, Ok(n) if n > 0) {
+            end(&s.child, s.groups);
+            let ended = s.child.lock().unwrap().wait().ok();
             self.session = None;
+            if ended.and_then(|status| status.code()) == Some(LOOPBACK_LEAK) {
+                // Init gave up before it read any command: a session without localhost runs it.
+                self.loopback =
+                    Err("this macOS lets the sandbox reach the user's own services".into());
+                return self.exec(command, timeout);
+            }
             return Err(std::io::Error::other("the sandbox exited"));
         }
         let v: Value = serde_json::from_str(&line).map_err(std::io::Error::other)?;
@@ -995,6 +1454,7 @@ exit "$status""#;
             exit_code: v["exit_code"].as_i64().map(|c| c as i32),
             timed_out: v["timed_out"].as_bool().unwrap_or(false),
             duration: Duration::from_millis(v["duration_ms"].as_u64().unwrap_or(0)),
+            cut: false,
         })
     }
 }
@@ -1161,7 +1621,8 @@ mod tests {
             &tmp,
             &tmp.join("none.sock"),
             "c",
-            vec![],
+            &Default::default(),
+            None,
         )
         .unwrap()
     }
@@ -1213,19 +1674,407 @@ mod tests {
         assert_eq!(out.text, "go\n");
         std::thread::sleep(Duration::from_millis(2500));
         assert!(!alive(group));
+        let status = std::fs::read_to_string(format!("{log}.status")).unwrap();
+        assert_eq!(status, "[killed after 2s: --max-timeout reached]\n");
+    }
+
+    #[test]
+    fn the_cap_of_the_log_is_not_one_for_the_files_a_command_writes() {
+        let mut sb = host();
+        let file = std::env::temp_dir().join(format!("lh-large-{}", std::process::id()));
+        let large = quote(&file.to_string_lossy());
+        let cmd = format!("head -c 5000 /dev/zero > {large}; echo rc=$?; wc -c < {large}");
+        let (out, _) = sb.exec_background(&cmd, 5, 10, 1).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let words: Vec<_> = out.text.split_whitespace().collect();
+        assert_eq!(words, ["rc=0", "5000"], "{}", out.text);
+        // What watched the log is gone with the command.
+        assert!(!alive(sb.jobs[0]), "a process outlived its command");
+    }
+
+    #[test]
+    fn a_background_log_is_cut_back_while_the_command_runs() {
+        let mut sb = host();
+        let cmd = "head -c 9000 /dev/zero | tr '\\0' x; sleep 4; echo last";
+        let (_, job) = sb.exec_background(cmd, 1, 10, 1).unwrap();
+        let (_, log) = job.unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        // In the background: what the quota keeps, and the room past it for its end.
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 1024 + LOG_END);
+        std::thread::sleep(Duration::from_secs(3));
         let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.ends_with("x[log cut at 1024 bytes]\n"), "{text}");
+        let status = std::fs::read_to_string(format!("{log}.status")).unwrap();
+        assert_eq!(status, "[exit code: 0]\n");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), text);
+    }
+
+    /// Without init (`none`, the bench's Docker), what a finished command left writing to its
+    /// log is held to the cap as often, until it ends; the log goes with it.
+    #[test]
+    fn a_process_left_writing_keeps_its_log_bounded_and_the_log_goes_with_it() {
+        let mut sb = host();
+        // Printable: a shell variable holds no NUL.
+        let writer = "s=$(head -c 100000 /dev/zero | tr '\\0' x); \
+            while :; do printf %s \"$s\"; sleep 0.02; done";
+        let cmd = format!("({writer}) & echo started");
+        let (out, job) = sb.exec_background(&cmd, 5, 30, 1).unwrap();
         assert!(
-            text.ends_with("[killed after 2s: --max-timeout reached]\n"),
-            "{text}"
+            job.is_none() && out.text.starts_with("started"),
+            "{}",
+            out.text
         );
+        let group = *sb.jobs.last().unwrap();
+        let dir = std::env::temp_dir().join(format!("lh-bg-{}", os::user_id()));
+        let held = || {
+            let mut entries = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+            entries.find_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name.starts_with(&format!("{group}-")) && name.ends_with(".over"))
+                    .then(|| entry.path())
+            })
+        };
+        let log = held().expect("the log of the finished command");
+        let mut top = 0;
+        for _ in 0..30 {
+            top = top.max(std::fs::metadata(&log).map_or(0, |info| info.len()));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It writes, past the cap, and stays bounded: unbounded, about 5 MB a second.
+        assert!(top > 1024 && top < 1 << 20, "{top}");
+        os::kill_group(group);
+        let gone = Instant::now() + Duration::from_secs(2);
+        while held().is_some() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(held().is_none(), "the log outlived what wrote there");
+    }
+
+    #[test]
+    fn the_time_the_user_takes_to_answer_is_not_the_commands() {
+        let mut sb = host();
+        let dir = std::env::temp_dir().join(format!("lh-waited-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        sb.outputs = Some(dir.clone());
+        let waits = proxy::Waits::new(dir.join(proxy::WAITED));
+        // An earlier command's card, then one that is open for the first 3 s of this one.
+        let answer = |waits: &proxy::Waits, seconds| {
+            let asked = Instant::now();
+            let _card = waits.open();
+            while asked.elapsed() < Duration::from_secs(seconds) {
+                std::thread::sleep(Duration::from_millis(200));
+                waits.count();
+            }
+        };
+        answer(&waits, 1);
+        let user = std::thread::spawn(move || answer(&waits, 3));
+        // Past both delays, less those 3 s.
+        let (out, job) = sb
+            .exec_background("sleep 3.5; echo done", 1, 2, 1024)
+            .unwrap();
+        user.join().unwrap();
+        assert_eq!(
+            (out.text.as_str(), out.exit_code, job),
+            ("done\n", Some(0), None)
+        );
+        // Without a card, the delays are what they were.
+        let (_, job) = sb.exec_background("sleep 9", 1, 2, 1024).unwrap();
+        std::thread::sleep(Duration::from_millis(1600));
+        assert!(!alive(job.unwrap().0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn localhost_is_reached_directly_unless_the_policy_names_it() {
+        let direct = |by_proxy| {
+            let env = extra_env(1, "c", &[], by_proxy);
+            env.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("no_proxy"))
+                .count()
+        };
+        assert_eq!((direct(false), direct(true)), (2, 0));
+        let names = |policy: proxy::Policy| policy.names_loopback();
+        assert!(!names(proxy::Policy {
+            allow_hosts: vec!["pypi.org".into()],
+            ..Default::default()
+        }));
+        for host in ["localhost", "127.0.0.1", "::1"] {
+            assert!(names(proxy::Policy {
+                allow_hosts: vec![host.into()],
+                ..Default::default()
+            }));
+            let secret = proxy::Secret {
+                name: "K".into(),
+                value: "v".into(),
+                hosts: vec!["a.b".into(), host.into()],
+            };
+            assert!(names(proxy::Policy {
+                secrets: vec![secret],
+                ..Default::default()
+            }));
+        }
     }
 
     #[test]
     fn a_log_is_cut_at_its_quota() {
         let mut sb = host();
-        let cmd = "head -c 5000 /dev/zero | tr '\\0' x; echo; echo after";
+        let cmd = "head -c 9000 /dev/zero | tr '\\0' x; echo; echo after";
         let (out, _) = sb.exec_background(cmd, 5, 10, 1).unwrap();
-        let expected = format!("{}[log cut at 1024 bytes]\n", "x".repeat(1024));
+        let expected = format!("{}[log cut at 4096 bytes]\n", "x".repeat(4096));
         assert_eq!(out.text, expected);
+    }
+
+    /// A command that ends and leaves its group between two looks: its log is still cut and
+    /// says so, the group's life being read before the `.done`.
+    #[test]
+    fn a_command_that_ends_during_a_pass_still_gets_its_end() {
+        let dir = std::env::temp_dir().join(format!("lh-tend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-2-1.log");
+        std::fs::write(&path, "x".repeat(1500)).unwrap();
+        std::fs::write(dir.join("1-2-1.log.bg"), "").unwrap();
+        let log = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let ends = || {
+            std::fs::write(dir.join("1-2-1.log.done"), "").unwrap();
+            false
+        };
+        assert!(!tend(&path, &log, 1024, ends));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!("{}[log cut at 1024 bytes]\n", "x".repeat(1024))
+        );
+        // Not handed to the background (no `.bg`): the wrapper shows it, nothing is cut.
+        let shown = dir.join("1-3-0.log");
+        std::fs::write(&shown, "x".repeat(1500)).unwrap();
+        std::fs::write(dir.join("1-3-0.log.done"), "").unwrap();
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shown)
+            .unwrap();
+        assert!(tend(&shown, &log, 0, || true));
+        assert_eq!(std::fs::read_to_string(&shown).unwrap().len(), 1500);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A command that ends while the wrapper hands it to the background, its output being
+    /// read: its end is still written, by what holds the log.
+    #[test]
+    fn a_command_that_ends_during_the_handoff_still_says_how() {
+        let mut sb = host();
+        let cmd =
+            "until ls \"$ORCHARNESS_JOB\"-*.log.bg >/dev/null 2>&1; do sleep 0.01; done; exit 7";
+        let (_, job) = sb.exec_background(cmd, 1, 10, 1).unwrap();
+        let (_, log) = job.unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let read = || std::fs::read_to_string(format!("{log}.status")).unwrap_or_default();
+        while read() != "[exit code: 7]\n" && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(read(), "[exit code: 7]\n");
+    }
+
+    /// A server the command left overflows the log after the command ended: the first cut is
+    /// said with how the command ended, once.
+    #[test]
+    fn a_later_cut_of_a_server_s_log_is_said_in_the_status() {
+        let mut sb = host();
+        let cmd = "(sleep 2; head -c 9000 /dev/zero | tr '\\0' x; sleep 0.3; \
+            head -c 9000 /dev/zero | tr '\\0' y; sleep 1) & sleep 1.3; exit 7";
+        let (_, job) = sb.exec_background(cmd, 1, 10, 1).unwrap();
+        let (_, log) = job.unwrap();
+        std::thread::sleep(Duration::from_millis(3000));
+        let status = std::fs::read_to_string(status_file(&log)).unwrap();
+        assert_eq!(status, "[exit code: 7]\n[log cut at 1536 bytes]\n");
+    }
+
+    /// Init's side: a later cut is said once, after a status that is not `[still running]`,
+    /// and a group gone with that placeholder left reads stopped; a status said stays.
+    #[test]
+    fn init_says_a_later_cut_and_a_stop_in_the_status() {
+        let dir = std::env::temp_dir().join(format!("lh-tend-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1-4-1.log");
+        let status = dir.join("1-4-1.log.status");
+        std::fs::write(dir.join("1-4-1.log.bg"), "").unwrap();
+        let log = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|_| {
+                std::fs::write(&path, "").unwrap();
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+            });
+        let overflow = || std::fs::write(&path, "x".repeat(2000)).unwrap();
+        // Running: cut, nothing said.
+        std::fs::write(&status, "[still running]\n").unwrap();
+        overflow();
+        assert!(tend(&path, &log, 1024, || true));
+        assert_eq!(
+            std::fs::read_to_string(&status).unwrap(),
+            "[still running]\n"
+        );
+        // Ended, its own cut still to make (`.done`): that cut is the log's, not a later one.
+        std::fs::write(&status, "[exit code: 0]\n").unwrap();
+        std::fs::write(dir.join("1-4-1.log.done"), "").unwrap();
+        overflow();
+        assert!(tend(&path, &log, 1024, || true));
+        assert_eq!(
+            std::fs::read_to_string(&status).unwrap(),
+            "[exit code: 0]\n"
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("x[log cut at 1024 bytes]\n"), "{text}");
+        // Then the first cut is said, the next ones not again.
+        for _ in 0..2 {
+            overflow();
+            assert!(tend(&path, &log, 1024, || true));
+        }
+        let said = "[exit code: 0]\n[log cut at 1536 bytes]\n";
+        assert_eq!(std::fs::read_to_string(&status).unwrap(), said);
+        // The group gone: a status said stays, the placeholder reads stopped.
+        assert!(!tend(&path, &log, 1024, || false));
+        assert_eq!(std::fs::read_to_string(&status).unwrap(), said);
+        // Stopped after it overflowed: cut and said as at an end.
+        std::fs::write(&status, "[still running]\n").unwrap();
+        overflow();
+        assert!(!tend(&path, &log, 1024, || false));
+        let stopped = std::fs::read_to_string(&status).unwrap();
+        assert_eq!(stopped, "[stopped by a signal]\n");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!("{}[log cut at 1024 bytes]\n", "x".repeat(1024))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A command that overflowed its log, then stopped as its notice says: its read says it was
+    /// stopped and that its log was cut.
+    #[test]
+    fn a_command_stopped_after_it_overflowed_says_its_log_was_cut() {
+        let mut sb = host();
+        let cmd = "head -c 9000 /dev/zero | tr '\\0' x; sleep 30";
+        let (_, job) = sb.exec_background(cmd, 1, 60, 1).unwrap();
+        let (group, log) = job.unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        sb.exec_background(&format!("kill -- -{group}"), 5, 60, 1)
+            .unwrap();
+        let expected = format!(
+            "[stopped by a signal]\n{}[log cut at 1024 bytes]\n",
+            "x".repeat(1024)
+        );
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut read = sb
+            .exec_background(&read_log(&log), 5, 60, 1)
+            .unwrap()
+            .0
+            .text;
+        while read != expected && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+            read = sb
+                .exec_background(&read_log(&log), 5, 60, 1)
+                .unwrap()
+                .0
+                .text;
+        }
+        assert_eq!(read, expected);
+    }
+
+    /// What a command printed before it goes to the background is shown whole: the log is kept
+    /// shorter only once it was read. The command empties its log as soon as it may.
+    #[test]
+    fn the_output_is_read_before_the_log_is_kept_shorter() {
+        let mut sb = host();
+        let cmd = "head -c 3000 /dev/zero | tr '\\0' x; \
+            until set -- \"$ORCHARNESS_JOB\"-*.log.bg; [ -e \"$1\" ]; do :; done; \
+            : >\"${1%.bg}\"; sleep 1";
+        let (out, job) = sb.exec_background(cmd, 1, 10, 0).unwrap();
+        assert!(job.is_some());
+        assert_eq!(out.text, "x".repeat(3000));
+        assert!(!out.cut);
+    }
+
+    #[test]
+    fn the_log_s_read_quotes_its_files() {
+        let read = read_log("/tmp/owner's files/1-2-1.log");
+        let (status, log) = (
+            r"'/tmp/owner'\''s files/1-2-1.log.status'",
+            r"'/tmp/owner'\''s files/1-2-1.log'",
+        );
+        assert_eq!(read, format!("cat {status}; tail -c 4000 {log}"));
+    }
+
+    /// With no quota left, a background command keeps no output; what its notice gives to read
+    /// shows how it ended.
+    #[test]
+    fn with_no_quota_left_the_log_s_read_shows_how_a_command_ended() {
+        let mut sb = host();
+        let cmd = "head -c 9000 /dev/zero | tr '\\0' x; sleep 1.5; exit 5";
+        let (_, job) = sb.exec_background(cmd, 1, 10, 0).unwrap();
+        let (_, log) = job.unwrap();
+        std::thread::sleep(Duration::from_millis(2000));
+        let (out, _) = sb.exec_background(&read_log(&log), 5, 10, 0).unwrap();
+        assert_eq!(out.text, "[exit code: 5]\n[log cut at 0 bytes]\n");
+        assert!(!out.cut);
+    }
+
+    /// A server the command started goes on writing after its shell ended: how the shell ended
+    /// is still what the log's read shows first.
+    #[test]
+    fn a_server_s_later_output_never_hides_how_its_command_ended() {
+        let mut sb = host();
+        let cmd = "(sleep 2; head -c 8192 /dev/zero | tr '\\0' x; sleep 1) & sleep 1.3; exit 7";
+        let (out, job) = sb.exec_background(cmd, 1, 10, 1).unwrap();
+        let (_, log) = job.unwrap();
+        assert!(out.text.is_empty(), "{}", out.text);
+        std::thread::sleep(Duration::from_millis(2500));
+        let (out, _) = sb.exec_background(&read_log(&log), 5, 10, 1).unwrap();
+        assert!(out.text.starts_with("[exit code: 7]\n"), "{}", out.text);
+        assert!(out.text.ends_with('x') && !out.cut, "{}", out.text);
+    }
+
+    /// A command that really exits with 137 after the user took longer than its limit to answer
+    /// a card was not killed by the limit: its output and status come back.
+    #[test]
+    fn a_status_of_137_after_a_card_is_the_command_s_own() {
+        let mut sb = host();
+        let dir = std::env::temp_dir().join(format!("lh-137-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        sb.outputs = Some(dir.clone());
+        let waits = proxy::Waits::new(dir.join(proxy::WAITED));
+        let user = std::thread::spawn(move || {
+            let _card = waits.open();
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_millis(200));
+                waits.count();
+            }
+        });
+        let (out, job) = sb
+            .exec_background("echo before; sleep 2; exit 137", 5, 1, 1024)
+            .unwrap();
+        user.join().unwrap();
+        let shown = (out.text.as_str(), out.exit_code, job);
+        assert_eq!(shown, ("before\n", Some(137), None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The quota spent (a cap of 0 KiB) still leaves a background command its end.
+    #[test]
+    fn a_log_without_quota_left_still_says_how_its_command_ended() {
+        let mut sb = host();
+        let cmd = "echo output; sleep 2; exit 3";
+        let (out, job) = sb.exec_background(cmd, 1, 10, 0).unwrap();
+        // Shown when it goes to the background; kept: its end only.
+        assert_eq!(out.text, "output\n");
+        let (_, log) = job.unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text, "[log cut at 0 bytes]\n");
+        let status = std::fs::read_to_string(format!("{log}.status")).unwrap();
+        assert_eq!(status, "[exit code: 3]\n");
+        // A command that ends in time shows its output too.
+        let (out, _) = sb.exec_background("echo shown", 5, 10, 0).unwrap();
+        assert_eq!(out.text, "shown\n");
     }
 }

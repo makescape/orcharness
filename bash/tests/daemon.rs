@@ -532,7 +532,10 @@ fn plan_auto_and_yolo_enforce_their_project_and_network_permissions() {
     let id = card["id"].as_str().unwrap();
     assert_eq!(card["taskId"], "auto-denied");
     assert_eq!(card["kind"], "host_call");
-    assert_eq!(card["input"], json!({"host":"example.invalid", "port":443}));
+    assert_eq!(
+        card["input"],
+        json!({"host":"example.invalid", "port":443, "allowForTurn":true})
+    );
     assert_eq!(card["groupable"], false);
     let mut observer = Rpc::connect(&trial.0.join("data/orcharness-kerneld.sock")).unwrap();
     assert_eq!(
@@ -620,7 +623,7 @@ fn plan_auto_and_yolo_enforce_their_project_and_network_permissions() {
     );
     for (task, decision, reason) in [
         ("plan", "denied", "host not allowed"),
-        ("auto-denied", "denied", "HTTPS access was refused"),
+        ("auto-denied", "denied", "refused by the user for this turn"),
         ("auto-allowed", "allowed", "user approved HTTPS tunnel"),
         ("yolo", "denied", "host not allowed"),
     ] {

@@ -5,13 +5,26 @@
 
 use std::path::{Path, PathBuf};
 
-const SYSTEM_START: &str = "You are a coding agent working in a shell. \
+macro_rules! system_start {
+    ($commands:literal) => {
+        concat!(
+            "You are a coding agent working in a shell. \
 Your only tool is `bash`: use it to inspect files, edit them and run commands. \
-Work in the working directory given in the first message unless told otherwise. Prefer \
-short, non-interactive commands; long outputs are truncated. Use as few bash calls as \
-possible: group inspection in one call, and edit then run the tests in the same call. \
-Do not reread a file you just wrote unless a check failed. Do not narrate routine \
-work nor restate the task.";
+Work in the working directory given in the first message unless told otherwise. Prefer ",
+            $commands,
+            "Do not reread a file you just wrote unless a check failed. Do not narrate routine \
+work nor restate the task."
+        )
+    };
+}
+/// The bench's. Asked for few calls, a model writes a whole project in one or two (measured
+/// 21/12/2026: 2 calls of 70k and 30k characters, a quarter of T3 Code's code for the same
+/// request): a user's session (`SESSION_START`) is not asked for it.
+const SYSTEM_START: &str = system_start!(
+    "short, non-interactive commands; long outputs are truncated. Use as few bash calls as \
+possible: group inspection in one call, and edit then run the tests in the same call. "
+);
+const SESSION_START: &str = system_start!("non-interactive commands; long outputs are truncated. ");
 const PYTHON_RULE: &str = "Python refuses to convert an integer of more than 4300 \
 digits between text and `int` (`int(text)`, `str(n)`, f-strings): every module of Python \
 code you write that must take numbers of any size calls `sys.set_int_max_str_digits(0)` \
@@ -99,9 +112,11 @@ pub struct Skill {
 }
 
 /// The harness's own words, before the workdir's AGENTS.md, skills and network note:
-/// the same for every project, so the comparison profile names it by its hash.
-pub fn base_prompt(python_rule: bool) -> String {
-    let mut out = format!("{SYSTEM_START} ");
+/// the same for every project, so the comparison profile names it by its hash. `session`: a
+/// user's session (`--user-rules`), the bench's otherwise.
+pub fn base_prompt(python_rule: bool, session: bool) -> String {
+    let start = if session { SESSION_START } else { SYSTEM_START };
+    let mut out = format!("{start} ");
     if python_rule {
         out.push_str(PYTHON_RULE);
         out.push(' ');
@@ -114,16 +129,21 @@ pub fn base_prompt(python_rule: bool) -> String {
 /// Build the system prompt. Its bytes depend only on the files read, never on
 /// the task nor the workdir path, so it stays identical across turns, tasks and
 /// runs (prompt cache): the path goes in the first message (`first_message`).
-/// `network` describes what the sandbox can reach (empty: no section).
+/// `network` describes what the sandbox can reach (empty: no section). `rules`: what
+/// `rules::section` puts in the place of the workdir's AGENTS.md, in a user's session alone
+/// (`base_prompt`).
 pub fn system_prompt(
     files: &mut dyn Files,
     workdir: &Path,
     skills_dir: &Path,
     network: &str,
     python_rule: bool,
+    rules: Option<&str>,
 ) -> String {
-    let mut out = base_prompt(python_rule);
-    if let Some(agents) = files.read_confined(&workdir.join("AGENTS.md"), workdir) {
+    let mut out = base_prompt(python_rule, rules.is_some());
+    if let Some(rules) = rules {
+        out.push_str(rules);
+    } else if let Some(agents) = files.read_confined(&workdir.join("AGENTS.md"), workdir) {
         out.push_str("\n# AGENTS.md\n\n");
         out.push_str(agents.trim_end());
         out.push('\n');
@@ -280,14 +300,14 @@ mod tests {
         std::fs::write(skills.join("alpha/SKILL.md"), "no front matter").unwrap();
         std::fs::write(dir.join("AGENTS.md"), "Be terse.\n").unwrap();
 
-        let prompt = system_prompt(&mut Host, &dir, &skills, "", true);
+        let prompt = system_prompt(&mut Host, &dir, &skills, "", true, None);
         assert!(prompt.contains("# AGENTS.md\n\nBe terse."));
         assert!(prompt.contains("- zeta: Last one. ("));
         assert!(prompt.find("- alpha:").unwrap() < prompt.find("- zeta:").unwrap());
         assert!(!prompt.contains("SECRET BODY"));
         assert_eq!(
             prompt,
-            system_prompt(&mut Host, &dir, &skills, "", true),
+            system_prompt(&mut Host, &dir, &skills, "", true, None),
             "prefix must be stable"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -357,7 +377,7 @@ mod tests {
                 std::fs::write(work.join("AGENTS.md"), "Be terse.\n").unwrap();
                 let skill = "---\nname: deploy\ndescription: How to deploy.\n---\n";
                 std::fs::write(work.join("skills/deploy/SKILL.md"), skill).unwrap();
-                system_prompt(&mut Host, &work, &work.join("skills"), "", true)
+                system_prompt(&mut Host, &work, &work.join("skills"), "", true, None)
             })
             .collect();
         assert_eq!(prompts[0].as_bytes(), prompts[1].as_bytes());
@@ -415,7 +435,7 @@ mod tests {
         });
         let prompts = runs
             .each_ref()
-            .map(|(work, skills)| system_prompt(&mut Host, work, skills, "", true));
+            .map(|(work, skills)| system_prompt(&mut Host, work, skills, "", true, None));
         assert_eq!(prompts[0].as_bytes(), prompts[1].as_bytes());
         assert!(prompts[0].contains("- deploy: How to deploy. (deploy/SKILL.md)"));
         assert!(
@@ -454,7 +474,7 @@ mod tests {
         symlink(&host, skills.join("outside")).unwrap();
 
         // Neither a file nor a directory linked outside, nor a directory named SKILL.md.
-        let prompt = system_prompt(&mut Host, &work, &skills, "", true);
+        let prompt = system_prompt(&mut Host, &work, &skills, "", true, None);
         assert!(
             !prompt.contains("# AGENTS.md") && !prompt.contains("# Skills"),
             "{prompt}"
@@ -467,7 +487,7 @@ mod tests {
         std::fs::write(work.join("rules.md"), "Be terse.").unwrap();
         std::fs::remove_file(work.join("AGENTS.md")).unwrap();
         symlink("rules.md", work.join("AGENTS.md")).unwrap();
-        assert!(system_prompt(&mut Host, &work, &skills, "", true).contains("Be terse."));
+        assert!(system_prompt(&mut Host, &work, &skills, "", true, None).contains("Be terse."));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

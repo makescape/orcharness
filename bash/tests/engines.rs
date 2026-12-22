@@ -582,3 +582,238 @@ fn a_resumed_codex_thread_counts_only_its_new_requests_and_gets_the_task_alone()
     );
     assert_eq!(inputs[1][0]["text"], "witness");
 }
+
+/// D3': in Auto, Claude Code's own auto mode judges the command that runs Docker, as T3 Code has
+/// it judge its Bash: no card of ours. Codex has no such classifier: Docker keeps its card.
+#[test]
+fn in_auto_claude_code_s_classifier_decides_on_docker_and_other_engines_ask_the_user() {
+    use std::io::{BufRead, BufReader, Write};
+    let trial = Trial::new("docker");
+    let docker = trial.bin().join("docker");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_docker.sh");
+    fs::copy(source, &docker).unwrap();
+    assert!(
+        Command::new("chmod")
+            .arg("700")
+            .arg(&docker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let socket = trial.0.join("cards.sock");
+    let cards = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (asked, questions) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for card in cards.incoming() {
+            let mut card = card.unwrap();
+            let mut question = String::new();
+            BufReader::new(&card).read_line(&mut question).unwrap();
+            let _ = asked.send(question);
+            let _ = card.write_all(b"1");
+        }
+    });
+    let auto = ["--approval-socket", socket.to_str().unwrap()];
+    // A client that says a person answers its cards (`--attended`, from `attended: true`).
+    let attended = ["--approval-socket", socket.to_str().unwrap(), "--attended"];
+    let claude = json!({"steps": [{"command": "docker ps; echo rc=$?"}, {"text": "Done."}]});
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    let (out, journal) = trial.run("claude", &attended, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(questions.try_iter().count(), 0, "{journal:?}");
+    let ran = || fs::read_to_string(trial.bin().join("docker.log")).unwrap_or_default();
+    assert_eq!(ran().matches("args <ps>").count(), 1, "{journal:?}");
+    assert!(trial.results("claude")[0].contains("rc=0"));
+    // When its classifier asks, the user gets the question; when it blocks, the journal says so.
+    let steps = json!({"steps": [{"command": "echo asked", "classifier": "ask"},
+        {"command": "echo blocked", "classifier": "block"}, {"text": "Done."}]});
+    fs::write(trial.bin().join("script.json"), steps.to_string()).unwrap();
+    fs::remove_file(trial.0.join("claude.jsonl")).unwrap();
+    fs::remove_file(trial.bin().join("log.jsonl")).unwrap();
+    let (out, journal) = trial.run("claude", &attended, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let asked: Vec<String> = questions.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let question: Value = serde_json::from_str(&asked[0]).unwrap();
+    assert_eq!(question["command"], "echo asked");
+    assert_eq!(question["reason"], "It changes files outside the project.");
+    let denied = journal
+        .iter()
+        .find(|line| line["role"] == "denied")
+        .unwrap();
+    assert_eq!(denied["source"], "engine", "{denied}");
+    let results = trial.results("claude");
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].starts_with("asked\n"), "{results:?}");
+
+    // A client that does not say a person is there (an older one): Docker keeps its card.
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    fs::remove_file(trial.0.join("claude.jsonl")).unwrap();
+    let (out, _) = trial.run("claude", &auto, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let asked: Vec<String> = questions.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("\"docker\":\"docker ps\""), "{asked:?}");
+    assert_eq!(ran().matches("args <ps>").count(), 2);
+    // A person there, but an account whose Claude Code falls back to `default`: the card too.
+    let mut fallback = claude.clone();
+    fallback["auto_unavailable"] = json!(true);
+    fs::write(trial.bin().join("script.json"), fallback.to_string()).unwrap();
+    fs::remove_file(trial.0.join("claude.jsonl")).unwrap();
+    let (out, journal) = trial.run("claude", &attended, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let asked: Vec<String> = questions.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let mode = journal
+        .iter()
+        .find(|line| line["role"] == "permission_mode")
+        .unwrap();
+    assert_eq!(
+        (&mode["requested"], &mode["effective"]),
+        (&json!("auto"), &json!("default"))
+    );
+    assert_eq!(ran().matches("args <ps>").count(), 3);
+
+    trial.codex_scenario(json!([{"bash": "docker ps; echo rc=$?"}, {"answer": "Done."}]));
+    let (out, _) = trial.run("codex", &auto, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let asked: Vec<String> = questions.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("\"docker\":\"docker ps\""), "{asked:?}");
+    assert_eq!(ran().matches("args <ps>").count(), 4);
+}
+
+/// What the cards did reaches the model with its next result, never inside the bytes of a
+/// command the harness reads itself: `view_media` reads its image while a card's line waits.
+#[test]
+fn a_card_s_lines_never_reach_the_bytes_view_media_reads() {
+    use std::io::{BufRead, BufReader, Write};
+    const PNG: [u8; 69] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0,
+        3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let trial = Trial::new("told");
+    fs::write(trial.work().join("pixel.png"), PNG).unwrap();
+    let socket = trial.0.join("cards.sock");
+    let cards = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for card in cards.incoming() {
+            let mut card = card.unwrap();
+            let mut question = String::new();
+            BufReader::new(&card).read_line(&mut question).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = card.write_all(b"0");
+        }
+    });
+    trial.codex_scenario(json!([
+        {"bash": "(curl -sS -m 9 https://late.invalid/ >/dev/null 2>&1 &); echo started"},
+        {"sleep": 1},
+        {"view_media": "pixel.png"},
+        {"bash": "sleep 2; echo after"},
+        {"answer": "Done."}
+    ]));
+    let auto = ["--approval-socket", socket.to_str().unwrap()];
+    let (out, _) = trial.run("codex", &auto, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let results: Vec<Value> = trial
+        .log("codex.log")
+        .into_iter()
+        .filter_map(|l| l.get("tool_result").cloned())
+        .collect();
+    assert_eq!(
+        results[1]["contentItems"][0]["type"], "inputImage",
+        "{results:?}"
+    );
+    // Each line once, with a result of the model's own commands.
+    let said: String = [&results[0], &results[2]]
+        .map(|result| {
+            result["contentItems"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .concat();
+    for line in [
+        "[waiting for the user's approval of: https://late.invalid]",
+        "[https://late.invalid: refused by the user for this turn]",
+    ] {
+        assert_eq!(said.matches(line).count(), 1, "{line}: {said}");
+    }
+}
+
+/// A card of Claude Code's classifier goes with Claude Code: the run does not wait for the user.
+#[test]
+fn a_classifier_card_goes_with_claude_code() {
+    use std::io::{BufRead, BufReader};
+    let trial = Trial::new("asked");
+    let socket = trial.0.join("cards.sock");
+    let cards = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (asked, questions) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for card in cards.incoming() {
+            // Never answered: the connection stays open until the runner leaves.
+            let card = card.unwrap();
+            let mut question = String::new();
+            BufReader::new(&card).read_line(&mut question).unwrap();
+            let _ = asked.send(question);
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            drop(card);
+        }
+    });
+    let steps =
+        json!({"steps": [{"command": "echo x", "classifier": "ask", "die_while_asked": true}]});
+    fs::write(trial.bin().join("script.json"), steps.to_string()).unwrap();
+    let started = Instant::now();
+    let (_, journal) = trial.run(
+        "claude",
+        &["--approval-socket", socket.to_str().unwrap(), "--attended"],
+        &[],
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{journal:?}"
+    );
+    assert_eq!(questions.try_iter().count(), 1);
+}
+
+/// A question Claude Code withdraws while another one's card waits never gets a card.
+#[test]
+fn a_classifier_question_withdrawn_meanwhile_gets_no_card() {
+    use std::io::{BufRead, BufReader, Write};
+    let trial = Trial::new("withdrawn");
+    let socket = trial.0.join("cards.sock");
+    let cards = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (asked, questions) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for card in cards.incoming() {
+            let mut card = card.unwrap();
+            let mut question = String::new();
+            BufReader::new(&card).read_line(&mut question).unwrap();
+            let _ = asked.send(question);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let _ = card.write_all(b"0");
+        }
+    });
+    let steps = json!({"steps": [{"overlap": true}, {"text": "Done."}]});
+    fs::write(trial.bin().join("script.json"), steps.to_string()).unwrap();
+    let attended = ["--approval-socket", socket.to_str().unwrap(), "--attended"];
+    let started = Instant::now();
+    let (out, _) = trial.run("claude", &attended, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let asked: Vec<String> = questions.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("Asked qa"), "{asked:?}");
+    let answers: Vec<Value> = trial
+        .log("log.jsonl")
+        .into_iter()
+        .filter(|line| line.get("overlap_answer").is_some())
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    for answer in &answers {
+        assert_eq!(
+            answer["response"]["response"]["behavior"], "deny",
+            "{answer}"
+        );
+    }
+}

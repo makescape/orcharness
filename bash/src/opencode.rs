@@ -40,8 +40,8 @@
 //!
 //! Sandboxes: Bubblewrap mounts none of OpenCode's folders; Seatbelt denies every home
 //! folder, where they are on macOS too (`~/.local/share/opencode`, `~/.config/opencode`;
-//! OpenCode 2.x keeps no folder under `~/Library`), and the session's only network
-//! destination is its proxy relay, not this module's MCP port. A workdir containing
+//! OpenCode 2.x keeps no folder under `~/Library`), and this module's MCP port is closed to
+//! the session (`Sandbox::close_port`). A workdir containing
 //! them, or a login folder outside the denied roots, is refused (`login_paths`).
 
 use crate::agent::{self, Backend, Harness};
@@ -670,6 +670,7 @@ impl Backend for OpenCode {
         let version = check_version(&program, &root)?;
         let (sender, messages) = mpsc::channel();
         let server = Server::start(sender.clone())?;
+        h.sandbox.close_port(server.port);
         let zen = zen(&h.cfg.model);
         let content = config(
             &instructions(system, &h.cfg.workdir),

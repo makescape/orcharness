@@ -152,6 +152,11 @@ fn turn(
         "attachments": [],
         "permissionMode": request.mode,
     });
+    if bash {
+        // Nobody answers a card here: Bash then refuses Docker even when Claude Code's auto
+        // mode would allow the command (its D3').
+        params["unattended"] = json!(true);
+    }
     if !request.images.is_empty() {
         params["images"] = json!(request.images);
     }
@@ -436,6 +441,11 @@ fn turn(
                 tr!(
                     "HTTPS access in Bash Auto needs an interactive orcli",
                     "l’accès HTTPS en Bash Auto demande un orcli interactif"
+                )
+            } else if name == "bash.docker" {
+                tr!(
+                    "Docker in Bash needs an interactive orcli in Auto mode",
+                    "Docker en Bash demande un orcli interactif en mode Auto"
                 )
             } else if name == "command.once" {
                 tr!(
@@ -825,6 +835,11 @@ fn refusal_note(card: &str) -> &'static str {
         "No one can answer: orcli runs this turn in print mode (-p), which refuses every \
          card. A host command needs an interactive orcli. Do not ask again in this turn; \
          tell the user what to run there."
+    } else if card == "bash.docker" || card == "bash.https" {
+        // YOLO has no network and refuses Docker: only a person can allow these.
+        "No one can answer: orcli runs this turn in print mode (-p), which refuses every \
+         card. This needs an interactive orcli in Auto mode. Do not ask again in this turn; \
+         tell the user what it needs."
     } else {
         "No one can answer: orcli runs this turn in print mode (-p), which refuses every \
          card. Do not ask again in this turn; tell the user what it needs: an interactive \
@@ -1259,6 +1274,15 @@ mod tests {
     /// 09/12/2026: a `-p` run refused every card the daemon broadcast, a window's
     /// `command.once` included. Only its own task's and its workers' now.
     #[test]
+    fn a_refused_docker_or_https_card_never_points_to_yolo() {
+        for card in ["bash.docker", "bash.https"] {
+            let note = refusal_note(card);
+            assert!(note.contains("Auto") && !note.contains("--yolo"), "{card}");
+        }
+        assert!(refusal_note("bash.mcp").contains("--yolo"));
+    }
+
+    #[test]
     fn only_cards_of_the_task_and_its_workers_are_refused() {
         let card = |task: &str| json!({ "id": "c", "taskId": task });
         assert!(card_of("desk-a", &card("desk-a")));
@@ -1436,6 +1460,14 @@ done
             methods.iter().any(|method| method == "harness_start"),
             "{methods:?}"
         );
+        // Nobody answers a card here: Bash refuses Docker even where Claude Code would allow it.
+        let start = fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|call| call["method"] == "harness_start")
+            .unwrap();
+        assert_eq!(start["params"]["unattended"], true, "{start}");
         assert!(
             !methods.iter().any(|method| method == "harness_account"),
             "{methods:?}"
@@ -1551,6 +1583,7 @@ done
             assert_eq!(start["params"]["systemDigest"], digest);
             assert_eq!(start["params"]["repo"], json!(nested));
             assert_eq!(start["params"]["permissionMode"], "auto");
+            assert!(start["params"].get("unattended").is_none(), "{start}");
         }
 
         fs::remove_file(capability).unwrap();

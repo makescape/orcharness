@@ -620,7 +620,7 @@ fn writable_retained_output_records_capture_loss_and_never_follows_a_symlink() {
     std::fs::write(dir.join("fake-secret.txt"), FAKE_KEY).unwrap();
     std::fs::write(dir.join("sentinel"), "unchanged").unwrap();
     let inspect = HARNESS_PID.to_string()
-        + r#"set -- "${TMPDIR:-/tmp}"/orcharness-bash-"$h"-*/outputs
+        + r#"set -- "${TMPDIR:-/tmp}"/obash-"$h"-*/outputs
 set -e
 grep -q '^\[REDACTED\]$' "$1/1.txt"
 grep -q 'bytes omitted' "$1/1.txt"

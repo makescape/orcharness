@@ -457,6 +457,198 @@ fn auto_asks_the_client_before_an_https_connection() {
     assert!(!output.contains("curl=0"), "{output}");
 }
 
+/// Plays the user of an Auto turn, who gives each card a decision and a scope, or no answer.
+/// The hosts asked, `closed` for each card that goes, and the text of the commands' results.
+fn play_cards(
+    daemon: &mut Daemon,
+    answer: impl Fn(&str) -> Option<(&'static str, &'static str)>,
+) -> (Vec<String>, String) {
+    let (mut seen, mut output, mut started) = (Vec::new(), String::new(), false);
+    loop {
+        let event = daemon.event();
+        match (event["type"].as_str(), event["state"].as_str()) {
+            (Some("card"), _) => {
+                let card = &event["card"];
+                assert_eq!(card["name"], "bash.https", "{card}");
+                assert_eq!(card["input"]["allowForTurn"], true, "{card}");
+                let host = card["input"]["host"].as_str().unwrap();
+                seen.push(host.to_owned());
+                if let Some((decision, scope)) = answer(host) {
+                    daemon.call(
+                        "harness_answer",
+                        json!({"cardId": card["id"], "decision": decision, "scope": scope}),
+                    );
+                }
+            }
+            (Some("cardClosed"), _) => seen.push("closed".into()),
+            (Some("entries"), _) => {
+                for entry in event["entries"].as_array().unwrap() {
+                    if let Some(text) = entry["content"][0]["output"].as_str() {
+                        output.push_str(text);
+                    }
+                }
+            }
+            (Some("status"), Some("running")) => started = true,
+            (Some("status"), Some("idle")) if started => return (seen, output),
+            _ => {}
+        }
+    }
+}
+
+fn auto(trial: &Trial, task: &str) -> Value {
+    json!({"taskId": task, "repo": trial.project(), "engine": "claude-bash",
+        "placement": "folder", "permissionMode": "auto", "consigne": "Fetch"})
+}
+
+#[test]
+fn a_host_is_asked_once_for_the_turn_and_the_result_says_what_became_of_its_card() {
+    let get = |host: &str| format!("curl -sS -m 9 https://{host}.invalid/ 2>&1; ");
+    let command = ["no", "no", "turn", "turn"].map(get).concat() + "echo end";
+    let trial = Trial::new(json!({"steps": [{"command": command}, {"text": "Done."}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_start", auto(&trial, "hosts"));
+    let (seen, output) = play_cards(&mut daemon, |host| match host {
+        "turn.invalid" => Some(("allow", "turn")),
+        _ => Some(("deny", "once")),
+    });
+    assert_eq!(seen, ["no.invalid", "closed", "turn.invalid", "closed"]);
+    // What became of each card, once, after the result of the command that waited for it.
+    for said in [
+        "[waiting for the user's approval of: https://no.invalid]",
+        "[https://no.invalid: refused by the user for this turn]",
+        "[waiting for the user's approval of: https://turn.invalid]",
+        "[https://turn.invalid: approved]",
+    ] {
+        assert_eq!(output.matches(said).count(), 1, "{said}: {output}");
+    }
+    assert!(output.contains("end"), "{output}");
+}
+
+/// A refusal that is not the user's, as orcli's print mode answers, is not worded as theirs:
+/// the model reads the client's note.
+#[test]
+fn a_refusal_with_a_note_tells_the_model_the_note_and_not_the_user_s_refusal() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "curl -sS -m 9 https://away.invalid/ 2>&1; curl -sS -m 9 https://away.invalid/ 2>&1; echo end"},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(
+        (
+            &status["denialNoteProtocol"],
+            &status["cardPayloadProtocol"]
+        ),
+        (&json!(1), &json!(1))
+    );
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_start", auto(&trial, "away"));
+    let note = "No one can answer: orcli runs this turn in print mode (-p).";
+    let (mut output, mut started, mut cards) = (String::new(), false, 0);
+    loop {
+        let event = daemon.event();
+        match (event["type"].as_str(), event["state"].as_str()) {
+            (Some("card"), _) => {
+                cards += 1;
+                let id = event["card"]["id"].clone();
+                let payload = daemon.call("harness_card_payload", json!({"cardId": id}));
+                let input: Value =
+                    serde_json::from_str(payload["payload"].as_str().unwrap()).unwrap();
+                assert_eq!(input, event["card"]["input"]);
+                let answer =
+                    json!({"cardId": id, "decision": "deny", "scope": "once", "note": note});
+                daemon.call("harness_answer", answer);
+            }
+            (Some("entries"), _) => {
+                for entry in event["entries"].as_array().unwrap() {
+                    if let Some(text) = entry["content"][0]["output"].as_str() {
+                        output.push_str(text);
+                    }
+                }
+            }
+            (Some("status"), Some("running")) => started = true,
+            (Some("status"), Some("idle")) if started => break,
+            _ => {}
+        }
+    }
+    // Asked once: the refusal holds for the turn, with its note.
+    assert_eq!(cards, 1);
+    let said = format!("[https://away.invalid: refused for this turn: {note}]");
+    assert_eq!(output.matches(&said).count(), 1, "{output}");
+    assert!(!output.contains("by the user"), "{output}");
+}
+
+#[test]
+fn a_card_goes_away_with_its_command_and_nobody_refused_it() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "curl -sS -m 1 https://slow.invalid/ 2>&1; echo curl=$?; sleep 1"},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_start", auto(&trial, "left"));
+    let (seen, output) = play_cards(&mut daemon, |_| None);
+    assert_eq!(seen, ["slow.invalid", "closed"]);
+    assert!(output.contains("curl=28"), "{output}");
+    assert!(output.contains("[https://slow.invalid: nobody answered the approval card]"));
+    assert!(!output.contains("refused"), "{output}");
+}
+
+#[test]
+fn the_time_a_card_waits_is_not_the_command_s() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "curl -sS -m 20 https://late.invalid/ 2>&1; echo end", "input": {"async_after": 2}},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_start", auto(&trial, "late"));
+    let (_, output) = play_cards(&mut daemon, |_| {
+        std::thread::sleep(Duration::from_secs(4));
+        Some(("deny", "once"))
+    });
+    assert!(output.contains("end\n"), "{output}");
+    assert!(!output.contains("still running"), "{output}");
+}
+
+/// On macOS the session shares the machine's loopback. The ports in use are read when it
+/// opens: what listens since, such as a container it started, stays reachable in every turn.
+#[test]
+#[cfg(target_os = "macos")]
+fn the_ports_in_use_when_a_session_opens_stay_closed_to_it_and_later_ones_open() {
+    let command =
+        "for p in $(cat ports); do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; echo $?; done";
+    let steps = json!([{"command": command}, {"text": "Done."}]);
+    let trial = Trial::new(json!({"steps": steps, "steps2": steps}));
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port().to_string();
+    let user = listen();
+    fs::write(trial.project().join("ports"), port(&user)).unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_start", auto(&trial, "ports"));
+    let (_, output) = play_cards(&mut daemon, |_| None);
+    assert!(output.starts_with("1\n"), "{output}");
+
+    let container = listen();
+    let both = format!("{} {}", port(&user), port(&container));
+    fs::write(trial.project().join("ports"), both).unwrap();
+    let again = json!({"taskId": "ports", "consigne": "Again", "permissionMode": "auto"});
+    daemon.call("harness_send", again.clone());
+    let (_, output) = play_cards(&mut daemon, |_| None);
+    assert!(output.starts_with("1\n0\n"), "{output}");
+
+    // The list is the session's, whatever the daemon that serves it.
+    daemon.close();
+    assert!(daemon.exit(Duration::from_secs(10)).success());
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_resume", again);
+    let (_, output) = play_cards(&mut daemon, |_| None);
+    assert!(output.starts_with("1\n0\n"), "{output}");
+}
+
 /// The user's Claude Code `SessionEnd` hook that a Grok reading Claude's settings runs
 /// at the end of each turn: TERM to every ancestor of the hook that belongs to this
 /// trial (the runner, the daemon), as `kill-session-shells.sh` did to whole shells.
@@ -738,6 +930,16 @@ fn a_session_without_a_project_has_its_own_folder_and_the_user_s_skills() {
 /// Plays the client that holds the MCP servers: `echo` (read-only), `send`, and `wipe`, which
 /// the user's rules refuse. Answers the cards with `scope`. The calls it received.
 fn play_mcp_turn(daemon: &mut Daemon, task: &str, scope: Option<&str>) -> (Vec<Value>, String) {
+    play_slow_mcp_turn(daemon, task, scope, Duration::ZERO)
+}
+
+/// The same, by a user who takes `delay` to answer a card.
+fn play_slow_mcp_turn(
+    daemon: &mut Daemon,
+    task: &str,
+    scope: Option<&str>,
+    delay: Duration,
+) -> (Vec<Value>, String) {
     let (mut calls, mut output, mut started) = (Vec::new(), String::new(), false);
     loop {
         let event = daemon.event();
@@ -766,6 +968,7 @@ fn play_mcp_turn(daemon: &mut Daemon, task: &str, scope: Option<&str>) -> (Vec<V
                 let card = &event["card"];
                 assert_eq!(card["name"], "bash.mcp", "{card}");
                 calls.push(json!({"card": card["input"]}));
+                std::thread::sleep(delay);
                 let (decision, scope) = scope.map_or(("deny", "once"), |scope| ("allow", scope));
                 daemon.call(
                     "harness_answer",
@@ -846,6 +1049,130 @@ fn the_mcp_command_reaches_the_client_s_servers_once_the_user_agrees() {
     let (calls, output) = play_mcp_turn(&mut daemon, "full", None);
     assert_eq!((called(&calls).len(), cards(&calls)), (3, 0));
     assert!(output.contains("permission rules"), "{output}");
+}
+
+#[test]
+fn the_time_an_mcp_card_waits_is_not_the_command_s() {
+    let trial = Trial::new(json!({"steps": [
+        {"command": "mcp call tools send '{}'; echo end", "input": {"async_after": 3}},
+        {"text": "Done."}
+    ]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_mcp_serve", Value::Null);
+    daemon.call("harness_start", auto(&trial, "slow"));
+    let slow = Duration::from_secs(5);
+    let (_, output) = play_slow_mcp_turn(&mut daemon, "slow", Some("once"), slow);
+    assert!(output.starts_with("got {}\nend\n"), "{output}");
+}
+
+/// A command killed while its card waits takes the card away, the turn going on: the user's
+/// answer that comes after calls nothing.
+#[test]
+fn a_killed_mcp_command_takes_its_card_away_and_a_late_answer_calls_nothing() {
+    let command = "mcp call tools send '{}' & until [ -e carded ]; do sleep 0.05; done; \
+        kill $!; wait; echo killed; sleep 2; echo end";
+    let trial = Trial::new(json!({"steps": [{"command": command}, {"text": "Done."}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_mcp_serve", Value::Null);
+    daemon.call("harness_start", auto(&trial, "killed"));
+    let (mut output, mut started, mut late) = (String::new(), false, Value::Null);
+    loop {
+        let event = daemon.event();
+        match (event["type"].as_str(), event["state"].as_str()) {
+            (Some("mcpRequest"), _) => {
+                let result = match event["request"]["op"].as_str().unwrap() {
+                    "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "decide" => json!({"rule": null, "readOnly": false}),
+                    "cancel" => continue,
+                    op => panic!("{op} after its command was killed"),
+                };
+                daemon.call(
+                    "harness_mcp_reply",
+                    json!({"id": event["id"], "result": result}),
+                );
+            }
+            (Some("card"), _) => {
+                // The command is killed once its card is open; the user answers after.
+                fs::write(trial.project().join("carded"), "").unwrap();
+                std::thread::sleep(Duration::from_millis(1500));
+                let allow =
+                    json!({"cardId": event["card"]["id"], "decision": "allow", "scope": "once"});
+                late = daemon.reply("harness_answer", allow);
+            }
+            (Some("entries"), _) => {
+                for entry in event["entries"].as_array().unwrap() {
+                    if let Some(text) = entry["content"][0]["output"].as_str() {
+                        output.push_str(text);
+                    }
+                }
+            }
+            (Some("status"), Some("running")) => started = true,
+            (Some("status"), Some("idle")) if started => break,
+            _ => {}
+        }
+    }
+    assert!(late["error"].is_string(), "{late}");
+    assert!(output.contains("killed\nend\n"), "{output}");
+}
+
+/// The same answered at once, before the next heartbeat, and for the turn: the call is not
+/// made, and the grant holds for no other call (the proxy confirms its command first).
+#[test]
+fn a_turn_grant_to_a_killed_mcp_command_calls_nothing_and_holds_for_no_other() {
+    let command = "mcp call tools send '{}' & until [ -e carded ]; do sleep 0.01; done; \
+        kill $!; touch killed; sleep 1; mcp call tools send '{\"n\":2}' 2>&1; echo end";
+    let trial = Trial::new(json!({"steps": [{"command": command}, {"text": "Done."}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_mcp_serve", Value::Null);
+    daemon.call("harness_start", auto(&trial, "raced"));
+    let (mut output, mut started, mut cards) = (String::new(), false, Vec::new());
+    loop {
+        let event = daemon.event();
+        match (event["type"].as_str(), event["state"].as_str()) {
+            (Some("mcpRequest"), _) => {
+                let result = match event["request"]["op"].as_str().unwrap() {
+                    "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "decide" => json!({"rule": null, "readOnly": false}),
+                    "cancel" => continue,
+                    op => panic!("{op}: {}", event["request"]),
+                };
+                daemon.call(
+                    "harness_mcp_reply",
+                    json!({"id": event["id"], "result": result}),
+                );
+            }
+            (Some("card"), _) => {
+                let card = &event["card"];
+                cards.push(card["input"]["arguments"].clone());
+                let answer = if cards.len() == 1 {
+                    fs::write(trial.project().join("carded"), "").unwrap();
+                    let killed = trial.project().join("killed");
+                    while !killed.exists() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    json!({"cardId": card["id"], "decision": "allow", "scope": "turn"})
+                } else {
+                    json!({"cardId": card["id"], "decision": "deny", "scope": "once"})
+                };
+                let _ = daemon.reply("harness_answer", answer);
+            }
+            (Some("entries"), _) => {
+                for entry in event["entries"].as_array().unwrap() {
+                    if let Some(text) = entry["content"][0]["output"].as_str() {
+                        output.push_str(text);
+                    }
+                }
+            }
+            (Some("status"), Some("running")) => started = true,
+            (Some("status"), Some("idle")) if started => break,
+            _ => {}
+        }
+    }
+    assert_eq!(cards, [json!({}), json!({"n": 2})], "{output}");
+    assert!(output.contains("end\n"), "{output}");
 }
 
 #[test]

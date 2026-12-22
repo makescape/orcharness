@@ -7,11 +7,19 @@ orcharness-bash gives `claude` an allowlisted environment only, so the scenario 
 `script.json` next to this file, and every message is logged to `log.jsonl` there.
 
 script.json:
-  tools         tools listed in system/init (default: the --allowedTools list, as
+  tools         tools listed in system/init (default: `bash` and the --allowedTools list, as
                 Claude Code lists the tools the lean server serves)
+  auto_unavailable  `--permission-mode auto` starts in `default`, as for an account
+                without that mode; system/init says which mode runs
   steps         in order, each one request to the "model" unless said otherwise:
                 {"command": "..."}   2 frames of one message id (the second with the full usage),
                                      can_use_tool for mcp__lean__bash, then tools/call `bash`;
+                                     in auto mode no can_use_tool, unless "classifier" is
+                                     "ask" (then a denied call is not made); "block": a
+                                     `permission_denied` notice, and no call; with
+                                     "die_while_asked", the process dies while it asks;
+                {"overlap": true}    in auto mode, two classifier questions at once, the second
+                                     withdrawn (`control_cancel_request`) at once;
                                      with "input": more tool input fields (async_after);
                                      with "late": a third frame of that id after the call;
                                      with "snapshot": log the harness journal that many
@@ -78,6 +86,13 @@ MODEL = ARGV[ARGV.index("--model") + 1] if "--model" in ARGV else "claude-fake"
 model = [MODEL]
 per_model = {}
 MAX_TURNS = int(ARGV[ARGV.index("--max-turns") + 1]) if "--max-turns" in ARGV else None
+# As Claude Code: `auto` falls back to `default` where the account has no such mode.
+MODE = ARGV[ARGV.index("--permission-mode") + 1] if "--permission-mode" in ARGV else "default"
+if MODE == "auto" and SCRIPT.get("auto_unavailable"):
+    MODE = "default"
+ALLOWED = ARGV[ARGV.index("--allowedTools") + 1].split(",") if "--allowedTools" in ARGV else []
+# The tools the lean server serves, allowed or not: `bash` always.
+SERVED = ["mcp__lean__bash"] + [tool for tool in ALLOWED if tool != "mcp__lean__bash"]
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
 
@@ -259,7 +274,7 @@ def play(prompt):
         steps = SCRIPT.get("steps_next", steps)
     if not SCRIPT.get("no_init"):
         send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
-              "tools": SCRIPT.get("tools", ARGV[ARGV.index("--allowedTools") + 1].split(",")), "apiKeySource": "none",
+              "tools": SCRIPT.get("tools", SERVED), "apiKeySource": "none", "permissionMode": MODE,
               "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
     for step in steps:
         if step.get("wait_interrupt"):
@@ -274,9 +289,27 @@ def play(prompt):
         if "command" in step:
             arguments = {"command": step["command"], "description": "step", **step.get("input", {})}
             frame = assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
-            answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
-                          "tool_use_id": "tu"})
-            log({"permission_answer": answer["response"]})
+            # Auto mode: its classifier allows the call unless the step says otherwise.
+            judged = step.get("classifier", "allow") if MODE == "auto" else "ask"
+            if judged == "block":
+                send({"type": "system", "subtype": "permission_denied", "tool_use_id": "tu",
+                      "tool_name": "mcp__lean__bash", "decision_reason_type": "classifier",
+                      "message": "Auto mode blocked this action: [Destructive or Unwanted Actions]",
+                      "session_id": SESSION, "uuid": str(uuid.uuid4())})
+                continue
+            if judged == "ask" and step.get("die_while_asked"):
+                # Claude Code gone while its question waits for the user.
+                send({"type": "control_request", "request_id": "asked", "request": {
+                    "subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
+                    "tool_use_id": "tu", "decision_reason": "It changes files outside the project."}})
+                threading.Event().wait(0.5)
+                os._exit(9)
+            if judged == "ask":
+                answer = ask({"subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
+                              "tool_use_id": "tu", "decision_reason": "It changes files outside the project."})
+                log({"permission_answer": answer["response"]})
+                if answer["response"].get("response", {}).get("behavior") == "deny":
+                    continue
             if "snapshot" in step:
                 snapshot_later(step["snapshot"])
             call("bash", arguments)
@@ -308,6 +341,19 @@ def play(prompt):
         elif "refuse" in step:
             if not refuse(step["refuse"], step.get("final", False)):
                 return
+        elif "overlap" in step:
+            # Two questions at once, the second withdrawn while the first waits for the user.
+            arguments = {"command": "echo overlap", "description": "step"}
+            for rid in ("qa", "qb"):
+                waiting[rid] = [threading.Event(), None]
+            for rid, tool_use in (("qa", "ta"), ("qb", "tb")):
+                send({"type": "control_request", "request_id": rid, "request": {
+                    "subtype": "can_use_tool", "tool_name": "mcp__lean__bash", "input": arguments,
+                    "tool_use_id": tool_use, "decision_reason": "Asked " + rid}})
+            send({"type": "control_cancel_request", "request_id": "qb"})
+            for rid in ("qa", "qb"):
+                waiting[rid][0].wait(30)
+                log({"overlap_answer": rid, "response": waiting.pop(rid)[1]})
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
                           "tool_use_id": "tx"})

@@ -2267,7 +2267,13 @@ impl App {
         }
     }
 
-    fn call(&self, call: Call, method: &'static str, params: Value) {
+    fn call(&self, call: Call, method: &'static str, mut params: Value) {
+        // A person answers this window's cards: Bash lets Claude Code's classifier stand in for
+        // Docker's card only then.
+        let turn = matches!(method, "harness_start" | "harness_send" | "harness_resume");
+        if self.bash_harness && turn && params.is_object() {
+            params["attended"] = json!(true);
+        }
         #[cfg(test)]
         self.sent.borrow_mut().push((method, params.clone()));
         let Some(daemon) = self.daemon.clone() else {
@@ -14645,6 +14651,7 @@ mod tests {
             start["extraDirectories"],
             json!(["../shared files", "/another"])
         );
+        assert!(start.get("attended").is_none(), "{start}");
         assert_ne!(start["taskId"], prepared);
         app.update(Msg::Reply(
             Call::Worktree(task.clone()),
@@ -24161,6 +24168,8 @@ mod tests {
 
         send_text(&mut app, "Connect to the public test host");
         let task = app.task.clone().unwrap();
+        // A person answers here (Bash's D3').
+        assert_eq!(calls_of(&app, "harness_start")[0]["attended"], true);
         let approval = |task: &str| {
             json!({"type": "card", "card": {
                 "id": "test-https", "taskId": task, "name": "bash.https", "groupable": false

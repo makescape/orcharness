@@ -52,7 +52,8 @@ pub struct Claude {
 /// The system prompt goes in a file: AGENTS.md and the skills index may
 /// exceed what one argument can hold (128 KiB on Linux).
 /// `session`: a kept session (`--session-id`), or with `true` its resume (`--resume`); `None`:
-/// `--no-session-persistence` (PRD 05).
+/// `--no-session-persistence` (PRD 05). `judged`: Claude Code's `auto` mode judges each `bash`
+/// call, as the Kernel's bridge has it judge `run_code` (`classified`).
 pub fn args(
     model: &str,
     system_file: &Path,
@@ -60,6 +61,7 @@ pub fn args(
     effort: Option<&str>,
     session: Option<(&str, bool)>,
     view_media: bool,
+    judged: bool,
 ) -> Vec<String> {
     let mcp = json!({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}});
     let mut args: Vec<String> = [
@@ -82,14 +84,20 @@ pub fn args(
     .map(String::from)
     .to_vec();
     args.push(mcp.to_string());
+    // An allowed tool skips the classifier: `bash` is not one when it judges.
+    let unjudged = allowed(view_media)
+        .into_iter()
+        .filter(|tool| !judged || *tool != TOOL);
+    let unjudged = unjudged.collect::<Vec<_>>().join(",");
+    if !unjudged.is_empty() {
+        args.extend(["--allowedTools".to_string(), unjudged]);
+    }
     for a in [
-        "--allowedTools",
-        &allowed(view_media).join(","),
         "--setting-sources=",
         "--safe-mode",
         "--no-chrome",
         "--permission-mode",
-        "default",
+        if judged { "auto" } else { "default" },
         "--permission-prompt-tool",
         "stdio",
         "--system-prompt-file",
@@ -157,6 +165,10 @@ struct Session {
     /// timer. `None`: stdin closed.
     stdin: Option<mpsc::Sender<String>>,
     lines: mpsc::Receiver<Value>,
+    /// Lines read while a card waited (`ask_user`), for the loop.
+    held: std::collections::VecDeque<Value>,
+    /// The questions Claude Code withdrew (`control_cancel_request`), seen while a card waited.
+    withdrawn: std::collections::HashSet<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u32,
 }
@@ -206,6 +218,8 @@ impl Session {
             child,
             stdin: Some(stdin),
             lines,
+            held: Default::default(),
+            withdrawn: Default::default(),
             stderr,
             next_id: 0,
         })
@@ -256,6 +270,54 @@ impl Drop for Session {
         // Its whole group, what it started included (`Claude::command`).
         crate::os::kill_group(self.child.id());
         let _ = self.child.wait();
+    }
+}
+
+/// Whether Claude Code's `auto` mode judges the commands (D3'): in Auto, where T3 Code has it
+/// judge its own Bash, for a client that says a person answers the cards (`--attended`). Docker
+/// then needs no card of ours; other engines, and clients that say nothing, keep it.
+pub fn classified(cfg: &Config) -> bool {
+    cfg.approval_socket.is_some() && !cfg.read_only && cfg.attended && !cfg.unattended
+}
+
+/// Asks the user through the daemon's card when Claude Code's auto mode asks before a command
+/// (its classifier paused, or wants a human). `left`: the turn is stopped.
+fn ask_user(h: &Harness, request: &Value, left: &mut dyn FnMut() -> bool) -> Value {
+    let input = &request["input"];
+    let command = input["command"].as_str().or(input["code"].as_str());
+    let reason = request["decision_reason"]
+        .as_str()
+        .or(request["title"].as_str())
+        .unwrap_or("Claude Code's auto mode asks before this command.");
+    let answered = match (&h.cfg.approval_socket, command) {
+        (Some(socket), Some(command)) => {
+            let question = json!({"command": command, "folder": h.cfg.workdir, "reason": reason});
+            // No command of this call runs yet: its wait is counted for none.
+            let waits = crate::proxy::Waits::new(h.run_dir.join(".asked"));
+            let settled = crate::proxy::Settled::default();
+            crate::proxy::ask(socket, &settled, &question, &waits, left, command).unwrap_or_else(
+                |error| match error.kind() {
+                    // Too long for a card: said as a refusal, with the way around it.
+                    std::io::ErrorKind::InvalidInput => {
+                        (crate::proxy::Decision::Deny, Some(error.to_string()))
+                    }
+                    _ => (crate::proxy::Decision::Unanswered, None),
+                },
+            )
+        }
+        _ => (crate::proxy::Decision::Unanswered, None),
+    };
+    let refused = |message: &str| json!({"behavior": "deny", "message": message, "toolUseID": request["tool_use_id"]});
+    match answered {
+        (crate::proxy::Decision::Allow | crate::proxy::Decision::AllowTurn, _) => {
+            json!({"behavior": "allow", "updatedInput": input, "toolUseID": request["tool_use_id"]})
+        }
+        (crate::proxy::Decision::Deny, Some(note)) => refused(&format!("Refused: {note}")),
+        (crate::proxy::Decision::Deny, None) => refused("The user refused this command."),
+        (crate::proxy::Decision::Unanswered, _) => refused(
+            "Nobody answered the approval card for this command: it did not run. Ask again \
+             later, or continue without it.",
+        ),
     }
 }
 
@@ -375,6 +437,7 @@ impl Claude {
             cfg.effort.as_deref(),
             session.map(|id| (id, cfg.resume)),
             cfg.view_media,
+            classified(cfg),
         );
         cmd.args(args).env_clear();
         if cfg.fast.is_some() {
@@ -664,6 +727,8 @@ impl Claude {
             .map(Duration::from_secs);
         let init_id = s.request(json!({"subtype": "initialize", "sdkMcpServers": [SERVER]}));
         let (mut checked, mut seen) = (false, Vec::<String>::new());
+        // Claude Code's auto mode is on: its classifier judged each command (`classified`).
+        let mut judging = false;
         let mut current: Option<Request> = None;
         let mut done: Vec<Request> = Vec::new();
         let mut stop: Option<String> = None;
@@ -706,7 +771,11 @@ impl Claude {
             if cfg.stop_file.is_some() {
                 wait = wait.min(Duration::from_millis(20));
             }
-            let msg = match s.lines.recv_timeout(wait) {
+            let next = match s.held.pop_front() {
+                Some(msg) => Ok(msg),
+                None => s.lines.recv_timeout(wait),
+            };
+            let msg = match next {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => {
@@ -788,6 +857,28 @@ impl Claude {
                         break;
                     }
                     checked = true;
+                    if classified(cfg) {
+                        // Not every account has the mode: Claude Code then starts in `default`
+                        // and asks for each command, which runs as before, Docker with its card.
+                        judging = msg["permissionMode"] == "auto";
+                        if !judging {
+                            h.write(json!({"role": "permission_mode", "requested": "auto",
+                                "effective": msg["permissionMode"]}))?;
+                        }
+                        if let Some(docker) = &h.docker {
+                            docker
+                                .judged
+                                .store(judging, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+                // Its classifier refused a command: the model reads why from Claude Code.
+                "system" if msg["subtype"] == "permission_denied" => {
+                    let reason = h
+                        .redactor
+                        .apply(msg["message"].as_str().unwrap_or_default());
+                    h.write(json!({"role": "denied", "source": "engine",
+                        "tool": msg["tool_name"], "reason": reason}))?;
                 }
                 // Claude Code's refusal notices (recorded with 2.1.336): the switch to
                 // another model, or a refusal no other model takes over.
@@ -1011,6 +1102,36 @@ impl Claude {
                             let reply = mcp_answer(cfg, &req["message"]);
                             s.mcp_reply(&id, reply);
                         }
+                        "can_use_tool" if req["tool_name"] == TOOL && judging && stop.is_none() => {
+                            let stopped = cfg.stop_file.clone();
+                            let (lines, held, child) = (&s.lines, &mut s.held, &mut s.child);
+                            let withdrawn = &mut s.withdrawn;
+                            // The card goes with the Stop, with Claude Code, or with its question,
+                            // withdrawn now or while another card waited.
+                            let left = &mut || {
+                                loop {
+                                    match lines.try_recv() {
+                                        Ok(line) => {
+                                            if line["type"] == "control_cancel_request" {
+                                                withdrawn.insert(line["request_id"].to_string());
+                                            }
+                                            held.push_back(line);
+                                        }
+                                        Err(mpsc::TryRecvError::Empty) => break,
+                                        Err(mpsc::TryRecvError::Disconnected) => return true,
+                                    }
+                                }
+                                withdrawn.contains(&id.to_string())
+                                    || stopped.as_ref().is_some_and(|file| file.exists())
+                                    || !matches!(child.try_wait(), Ok(None))
+                            };
+                            let answer = ask_user(h, req, left);
+                            s.withdrawn.remove(&id.to_string());
+                            s.respond(&id, answer);
+                            // The user's time is not Claude Code's silence.
+                            last_sent = Instant::now();
+                            progress = last_sent;
+                        }
                         "can_use_tool"
                             if allowed(cfg.view_media)
                                 .contains(&req["tool_name"].as_str().unwrap_or_default())
@@ -1071,6 +1192,10 @@ impl Claude {
                         .take()
                         .filter(|_| matches!(stop.as_deref(), Some("end_turn" | "stopped")))
                     {
+                        // A turn of its own: what the user allowed for the last one asks again.
+                        if let Some(approvals) = &h.approvals {
+                            approvals.new_turn();
+                        }
                         s.send(&json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
                             "message": {"role": "user", "content": [{"type": "text", "text": text}]}}));
                         (stop, interrupted, assistant_error, refused) = (None, None, None, None);
@@ -1156,11 +1281,11 @@ mod tests {
 
     #[test]
     fn flags_never_include_bare_and_keep_one_tool() {
-        let plain = args("m", Path::new("/s"), Some(1), None, None, false);
+        let plain = args("m", Path::new("/s"), Some(1), None, None, false, false);
         assert!(!plain.contains(&"--effort".to_string()));
         assert!(plain.contains(&"--no-session-persistence".to_string()));
         // No request cap by default (`agent::NO_LIMIT`): no `--max-turns` at all.
-        let uncapped = args("m", Path::new("/s"), None, None, None, false);
+        let uncapped = args("m", Path::new("/s"), None, None, None, false, false);
         assert!(!uncapped.contains(&"--max-turns".to_string()));
         let kept = args(
             "m",
@@ -1168,6 +1293,7 @@ mod tests {
             Some(1),
             None,
             Some(("id", false)),
+            false,
             false,
         );
         assert!(!kept.contains(&"--no-session-persistence".to_string()));
@@ -1179,6 +1305,7 @@ mod tests {
             None,
             Some(("id", true)),
             false,
+            false,
         );
         assert!(resumed.windows(2).any(|w| w == ["--resume", "id"]));
         let a = args(
@@ -1187,6 +1314,7 @@ mod tests {
             Some(7),
             Some("low"),
             None,
+            false,
             false,
         );
         assert!(!a.contains(&"--bare".to_string()));
@@ -1223,8 +1351,24 @@ mod tests {
     }
 
     #[test]
+    fn in_auto_claude_code_judges_bash_and_view_media_stays_allowed() {
+        let a = args("m", Path::new("/s"), Some(1), None, None, true, true);
+        let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+        assert_eq!(at("--permission-mode"), "auto");
+        assert_eq!(at("--allowedTools"), MEDIA_TOOL);
+        let a = args("m", Path::new("/s"), Some(1), None, None, false, true);
+        assert!(!a.contains(&"--allowedTools".to_string()), "{a:?}");
+        let a = args("m", Path::new("/s"), Some(1), None, None, false, false);
+        let at = |flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+        assert_eq!(
+            (at("--permission-mode"), at("--allowedTools")),
+            ("default".into(), TOOL.into())
+        );
+    }
+
+    #[test]
     fn view_media_is_listed_allowed_and_checked_only_when_enabled() {
-        let a = args("m", Path::new("/s"), Some(1), None, None, true);
+        let a = args("m", Path::new("/s"), Some(1), None, None, true, false);
         let at = a.iter().position(|x| x == "--allowedTools").unwrap() + 1;
         assert_eq!(a[at], "mcp__lean__bash,mcp__lean__view_media");
         let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});

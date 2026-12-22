@@ -5430,6 +5430,116 @@ mod tests {
         let rows = screen(&mut app, 100, 30);
         assert!(has(&rows, "Dossier : /fixture"));
         assert!(has(&rows, "Motif : Inspect the project"));
+
+        // Bash's Docker card: its folder and warning before the answer, not only its command.
+        let docker = json!({
+            "command": "docker run --rm alpine", "folder": "/fixture/api",
+            "warning": "Docker gives the agent your account's rights", "allowForTurn": true
+        });
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type": "card", "card": {
+                "id": "c3", "name": "bash.docker", "kind": "host_call", "input": docker,
+                "summary": "Let the agent use Docker?"
+            }
+        }))));
+        let rows = screen(&mut app, 100, 30);
+        assert!(has(&rows, "docker run --rm alpine"), "{rows:#?}");
+        assert!(has(&rows, "Dossier : /fixture/api"), "{rows:#?}");
+        assert!(has(&rows, "Docker gives the agent"), "{rows:#?}");
+
+        // At 80×24, the card as the daemon sends it, with a multiline `docker exec`: the
+        // warning and every answer show, the command gives way, its details one key away.
+        let warning = "Docker gives the agent your account's rights on this Mac: it can then \
+            read, change and delete your files, outside the project too, and use the network.";
+        let command = "docker exec -i pg psql -U app <<'SQL'\n".to_owned()
+            + &(1..=12)
+                .map(|n| format!("INSERT INTO items VALUES ({n}, 'item {n}');\n"))
+                .collect::<String>()
+            + "SQL";
+        let summary = format!(
+            "Let the agent use Docker? {warning}\nIt wants to run, in /fixture/api:\n{command}"
+        );
+        let card = json!({
+            "id": "t-docker-1-4", "taskId": "t", "turn": 1, "kind": "host_call",
+            "name": "bash.docker", "summary": summary, "groupable": false,
+            "input": {"command": command, "folder": "/fixture/api", "warning": warning,
+                "allowForTurn": true},
+        });
+        // As the daemon says: both protocols, so the footer has the most keys to fit.
+        app.update(Msg::Reply(
+            Call::Status,
+            Ok(json!({ "cardPayloadProtocol": 1, "denialNoteProtocol": 1 })),
+        ));
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({"type": "card", "card": card.clone()}),
+        )));
+        let small = screen(&mut app, 80, 24);
+        let joined = small.join("\n");
+        assert!(has(&small, "outside the project too"), "{joined}");
+        // Counted from the whole command and its folder: 4 of the 14 rows shown, 11 left.
+        assert!(
+            joined.contains("11 ligne(s) de plus : ctrl+f détails complets"),
+            "{joined}"
+        );
+        // Said in the card, the details key keeps its place: the note's still fits the footer.
+        assert!(has(&small, "refuser avec une note"), "{joined}");
+        // Whatever the height: the question, the warning and every answer.
+        for (columns, rows) in (12..=40).map(|rows| (80, rows)).chain([(60, 12), (60, 16)]) {
+            let shown = screen(&mut app, columns, rows);
+            let joined = shown.join("\n");
+            assert!(has(&shown, "Let the agent use Docker?"), "{joined}");
+            // The warning's own words: the question row is cut before them.
+            assert!(has(&shown, "rights on"), "{columns}×{rows}\n{joined}");
+            for (label, key, _, _) in dialog::card_answers(&card) {
+                let answer = format!("{label} ({key})");
+                assert!(has(&shown, &answer), "{columns}×{rows}\n{joined}");
+            }
+        }
+        // At 80×16 the command is hidden: how to see it is in the footer.
+        let short = screen(&mut app, 80, 16);
+        assert!(has(&short, "Ctrl+f:détails"), "{}", short.join("\n"));
+        // Without a warning, no row is kept for one: a command card's details fit at 80×24.
+        let asked = (1..=7)
+            .map(|n| format!("echo {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let classified = json!({
+            "id": "t-command-1-5", "taskId": "t", "turn": 1, "kind": "host_call",
+            "name": "bash.command", "summary": "Run this command?", "groupable": false,
+            "input": {"command": asked, "folder": "/fixture/api",
+                "reason": "Claude Code's auto mode asks.", "allowForTurn": false},
+        });
+        app.cards.clear();
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({"type": "card", "card": classified}),
+        )));
+        let fits = screen(&mut app, 80, 24);
+        let joined = fits.join("\n");
+        assert!(
+            has(&fits, "echo 7") && has(&fits, "Motif : Claude Code"),
+            "{joined}"
+        );
+        assert!(!joined.contains("ligne(s) de plus"), "{joined}");
+        // Two messages queued meanwhile: they give way to their count, the warning stays whole.
+        app.cards.clear();
+        app.busy = true;
+        for message in ["Then run the tests", "And commit"] {
+            type_text(&mut app, message);
+            press(&mut app, KeyCode::Enter);
+        }
+        assert_eq!(app.queued.len(), 2);
+        app.update(Msg::Daemon(Incoming::Event(
+            json!({"type": "card", "card": card.clone()}),
+        )));
+        let queued = screen(&mut app, 80, 16);
+        let joined = queued.join("\n");
+        assert!(has(&queued, "2 message(s) en file"), "{joined}");
+        assert!(has(&queued, "the network."), "{joined}");
+        for (label, key, _, _) in dialog::card_answers(&card) {
+            assert!(has(&queued, &format!("{label} ({key})")), "{joined}");
+        }
     }
 
     #[test]

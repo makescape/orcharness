@@ -752,7 +752,7 @@ fn the_docker_executor_runs_commands_and_reads_the_context_in_the_container() {
             .all(|l| l.contains(" trial-1 timeout -s KILL ")),
         "{calls}"
     );
-    assert!(execs[5].ends_with("bash -c bash -c 'd=${TMPDIR:-/tmp}/lh-bg-$(id -u)"));
+    assert!(execs[5].ends_with("bash -c exec bash -c 'd=${TMPDIR:-/tmp}/lh-bg-$(id -u)"));
     assert!(execs[6].contains(" bash -c kill -KILL -- -"), "{calls}");
     assert!(
         calls.contains("AGENTS.md") && calls.contains("SKILL.md"),
@@ -770,7 +770,8 @@ fn a_long_command_goes_on_in_the_background_of_the_sandbox_session() {
         "background",
         json!({"steps": [
             {"command": "echo up; sleep 2; echo fin", "input": {"async_after": 1}},
-            {"command": "sleep 3; cat $TMPDIR/lh-bg-*/*.log"},
+            // The log of the command that went to the background: the one with a status.
+            {"command": "sleep 3; for s in $TMPDIR/lh-bg-*/*.log.status; do cat \"$s\" \"${s%.status}\"; done"},
             {"text": "Done."}
         ]}),
     );
@@ -786,7 +787,7 @@ fn a_long_command_goes_on_in_the_background_of_the_sandbox_session() {
     };
     assert!(results[0].contains(logs), "{results:?}");
     assert!(
-        results[1].starts_with("up\nfin\n[exit code: 0]\n"),
+        results[1].starts_with("[exit code: 0]\nup\nfin\n"),
         "{results:?}"
     );
     let tool = t
@@ -1397,9 +1398,12 @@ fn a_docker_background_command_has_its_log_in_the_container_and_dies_with_the_ta
         "{results:?}"
     );
     assert!(results[1].starts_with("up\nfin\n"), "{results:?}");
-    // At the end of the task: no live `sleep 300` (the container's init reaps no zombie), no log.
+    // At the end of the task: no live `sleep 300` (the container's init reaps no zombie), no log
+    // once what held each log saw its group gone.
     let probe = "for p in /proc/[0-9]*; do [ \"$(cut -d' ' -f3 $p/stat)\" = Z ] || \
-                 { tr '\\0' ' ' < $p/cmdline; echo; }; done | grep -x 'sleep 300 '; ls /tmp/lh-bg-*/; true";
+                 { tr '\\0' ' ' < $p/cmdline; echo; }; done | grep -x 'sleep 300 '; \
+                 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -z \"$(ls /tmp/lh-bg-*/)\" ] && break; sleep 0.2; done; \
+                 ls /tmp/lh-bg-*/; true";
     let left = Command::new("docker")
         .args(["exec", &container.0, "bash", "-c", probe])
         .output()

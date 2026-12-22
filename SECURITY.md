@@ -181,8 +181,23 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
   sandboxed and stdio MCP servers run unconfined, as everywhere. Plan and `delegate` are refused there; the reason is logged and
   shown ([remote hosts](docs/agents/remote-hosts.md)). SSH login is the only authentication to the remote daemon.
 - **`engine.sandbox` off**: a user flag; the engine then runs unconfined while the kernel keeps its profile.
+- **The minimal harness (`orcharness-bash`)** has its own sandbox, not the kernel's
+  ([bash/README.md](bash/README.md#macos)). In Auto its commands reach seven public package registries without a
+  card, so they can send them the project's data. On macOS, outside Plan, they share the Mac's loopback: closed are the
+  ports in use when the session opened, not a service started later, and a server they start is reachable by
+  the Mac's programs and, on every address, by the local network. Host Unix sockets, Docker's included, stay closed.
 - **What the sandbox does not cover**: the model provider receives every cell output (protected only by redaction and
   masking); images are sent as is; reads through `open()` are not observed ([taint](docs/agents/taint.md)).
+
+- **Docker in the Bash harness**: an Auto session of `orcharness-bash` can run the machine's `docker` outside its
+  sandbox. Docker gives the account's rights: a container can mount the home, and nothing limits what a container
+  does. With Claude Code as the engine and a client that says a person answers the cards (`attended: true` on the
+  turn; D3', as in T3 Code), Claude Code's own auto mode judges each `bash` call and no card of ours is shown: **when
+  its classifier allows a call that runs Docker, the agent uses the account's rights without the user being asked**.
+  A question of the classifier reaches the user as a card; a refusal reaches the model. With the other engines, a
+  client that does not say a person is there, and a Claude account without that mode, the user agrees on a card
+  first, for one command or for the turn. Plan, YOLO and unattended runs (`orcli -p`) refuse it, whatever the classifier says
+  ([Bash harness](bash/README.md#docker)).
 
 ## Host writes and sandbox-controlled folders
 

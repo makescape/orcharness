@@ -4,18 +4,19 @@
 //! `Backend::native`), without re-cutting the modules that use them:
 //!
 //! - process control: `user_id`, `process_group`, `kill_group`, `new_session`,
-//!   `watch_parent` (a child dies with its parent), `detach` (an engine CLI in a
+//!   `terminate`, `watch_parent` (a child dies with its parent), `detach` (an engine CLI in a
 //!   session of its own that dies with its parent, on Linux and macOS),
 //!   `follow_parent` (the runner stops its turn when the daemon is gone, where
 //!   the kernel cannot kill it), `exec`, `self_exe`, `child_groups` (macOS);
 //!   `random_hex`;
 //! - private files and locks: `private`, `private_dir`, `set_private_dir`,
-//!   `create_in`, `nofollow`, `lock`, `owned`, `is_executable`, `is_socket`, `link`;
+//!   `create_in`, `nofollow`, `lock`, `owned`, `identity`, `is_executable`, `is_socket`,
+//!   `abandoned_socket`, `link`;
 //! - local IPC: `Listener` and `Stream` (Unix sockets: the daemon socket, the
 //!   proxy socket, the per-turn approval sockets), `accepted`, `at_socket_path`
 //!   and `SOCKET_PATH_MAX`;
 //! - identity and randomness: `uuid`, `account_home`;
-//! - standard streams: `take_stdout` (the `--stdio` transport).
+//! - standard streams: `take_stdout` (the `--stdio` transport), `one_output`.
 //!
 //! Linux and macOS share the Unix calls; the few constants and calls that differ
 //! between them are selected here with `cfg`.
@@ -71,6 +72,7 @@ mod flags {
 }
 
 const SIGKILL: c_int = 9;
+const SIGTERM: c_int = 15;
 
 pub fn user_id() -> u32 {
     // SAFETY: geteuid takes no arguments and returns the effective user ID.
@@ -86,6 +88,26 @@ pub fn process_group(command: &mut Command) -> &mut Command {
 pub fn kill_group(group: u32) {
     // SAFETY: kill takes plain integers; a negative pid names a process group.
     unsafe { kill(-(group as i32), SIGKILL) };
+}
+
+/// Asks the processes of the group `group` to end (`SIGTERM`).
+pub fn terminate_group(group: u32) {
+    // SAFETY: kill takes plain integers; a negative pid names a process group.
+    unsafe { kill(-(group as i32), SIGTERM) };
+}
+
+/// Asks the process `pid`, a child of this one not waited for yet, to end (`SIGTERM`).
+pub fn terminate(pid: u32) {
+    // SAFETY: kill takes plain integers; an unwaited child keeps its pid.
+    unsafe { kill(pid as i32, SIGTERM) };
+}
+
+/// Whether a process of the group `group` is still there.
+pub fn group_alive(group: u32) -> bool {
+    const EPERM: i32 = 1;
+    // SAFETY: kill takes plain integers; signal 0 only checks.
+    let checked = unsafe { kill(-(group as i32), 0) };
+    checked == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
 }
 
 /// The child leads a new session (no controlling terminal), and so its own
@@ -499,12 +521,28 @@ pub fn same_file(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
+/// Tells a file or folder from another made later at the same path.
+pub fn identity(info: &Metadata) -> String {
+    let born = info.created().ok();
+    let born = born.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let born = born.map_or(0, |time| time.as_nanos());
+    format!("{}:{}:{born}", info.dev(), info.ino())
+}
+
 pub fn is_executable(info: &Metadata) -> bool {
     info.is_file() && info.permissions().mode() & 0o111 != 0
 }
 
 pub fn is_socket(kind: &FileType) -> bool {
     kind.is_socket()
+}
+
+/// A socket file that no process holds any more. Asked with a datagram socket: a service that
+/// listens on it sees no connection.
+pub fn abandoned_socket(path: &Path) -> bool {
+    std::os::unix::net::UnixDatagram::unbound()
+        .and_then(|socket| socket.connect(path))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// `link` names `target` (a symbolic link).
@@ -612,6 +650,19 @@ pub fn system() -> String {
     match version.filter(|v| !v.is_empty()) {
         Some(version) => format!("{name} {version} ({})", std::env::consts::ARCH),
         None => format!("{name} ({})", std::env::consts::ARCH),
+    }
+}
+
+/// Whether standard output and error lead to the same place (`2>&1`).
+pub fn one_output() -> bool {
+    use std::os::fd::AsFd;
+    let info = |fd: std::os::fd::BorrowedFd<'_>| File::from(fd.try_clone_to_owned()?).metadata();
+    match (
+        info(std::io::stdout().as_fd()),
+        info(std::io::stderr().as_fd()),
+    ) {
+        (Ok(out), Ok(err)) => same_file(&out, &err),
+        _ => false,
     }
 }
 

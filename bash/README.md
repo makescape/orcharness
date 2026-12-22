@@ -44,7 +44,7 @@ Reading a completed build log proves only that the log could be read.
 ## Usage
 
 ```sh
-claude auth login   # once: the login stays with Claude Code, orcharness-bash never reads ~/.claude
+claude auth login   # once: the login stays with Claude Code, orcharness-bash never reads its files
 cargo run --release -p orcharness-bash -- run --task "Create hello.txt" --workdir /path/to/project \
   --max-turns 30 --journal /tmp/run.jsonl
 ```
@@ -131,10 +131,26 @@ The runner's equivalent is `--npm-registry`. It accepts only CONNECT to `registr
 through the public IPv4 check. This grants access to the host, including the ability to send data.
 The proxy cannot inspect the encrypted request or restrict it to downloads.
 
-In Auto, a `bash.https` card for that exact registry can advertise `input.allowForTurn: true`.
-The user can still deny or allow a single connection. An explicit `allow` with scope `turn`
-also covers the registry's parallel requests and later connections in this turn. No other
-host accepts this scope and no HTTPS card accepts a session-wide grant.
+In Auto, seven public package registries need no card: `registry.npmjs.org`, `pypi.org`,
+`files.pythonhosted.org`, `index.crates.io`, `static.crates.io`, `proxy.golang.org` and `sum.golang.org`
+(`REGISTRIES`, `src/proxy.rs`). These exact names, CONNECT to port 443, a public IPv4 address that the
+host resolved and checked, every connection in the journal. No credential goes there, but a command can send
+them data without a question, as it can through npm in YOLO.
+
+Any other public host raises a `bash.https` card, with `input.allowForTurn: true`: the user denies it, or
+allows it with scope `once` (one connection) or `turn`. No HTTPS card accepts a session-wide grant. One card at
+a time is open for a host, and the requests made meanwhile wait for it. A refusal holds for the rest
+of the turn. A card waits 15 minutes and goes away with its command; that time counts in neither
+`async_after` nor `--max-timeout`, and an answer that comes after its command left runs nothing. Programs only say
+that the proxy answered 403, and a model that sees nothing come takes a card for a hang: the next `bash` result
+gets `[waiting for the user's approval of: https://<host>]`, then the one after it ends, if not the same, how it ended, `[https://<host>: approved]`, `[https://<host>: refused by the user for this turn]` or
+`[https://<host>: nobody answered the approval card]` (`proxy::TOLD`). The same lines tell a Docker card. They
+follow the result the model reads, masked as its output is (in Code Mode, in the reply's `notifications` field), never
+the bytes of a command the harness reads itself (`view_media`, Code Mode's).
+A client that ignores `allowForTurn` answers `once`, as before. A refusal may carry a `note`, 1 to 2,000 characters
+(`denialNoteProtocol: 1`): the model reads `refused for this turn: <note>` in place of the user's refusal, as when
+orcli's print mode refuses because no one is there. `harness_card_payload` gives a card's whole input
+(`cardPayloadProtocol: 1`).
 
 Engine CLIs never reach the daemon or its client: each engine CLI (and each runner) leads a session of its
 own, without a terminal, so what it signals to its process group, its session or a terminal stays there; Stop
@@ -154,22 +170,49 @@ Grok read `~/.codex/auth.json` and `~/.grok/auth.json` as on Linux; OpenCode 2.x
 `~/.local/share/opencode/opencode.db` and its configuration in `~/.config/opencode` on macOS too (nothing under
 `~/Library`). None of these ever reaches the sandbox (the whole home is denied, and a login folder set outside
 it with `XDG_DATA_HOME` or `XDG_CONFIG_HOME` is refused). OpenCode's MCP port on `127.0.0.1` is not reachable
-from the sandbox: the relay is its only destination, and the proxy forwards to no loopback host. A graphical
+from the sandbox of its run, which refuses it by name, and the proxy forwards to no loopback host. A graphical
 app started from the Finder has a short `PATH`: pass the engines' folder (`/opt/homebrew/bin` for OpenCode)
 in `PATH` or `ORCHARNESS_BASH_OPENCODE`.
 
-What the macOS sandbox guarantees, as bwrap does: the project folder is the only writable host path
-(read-only in Plan); everything else of the user is unreadable, contents and metadata (`/Users`, so
+What the macOS sandbox guarantees, as bwrap does: the project folder is the only writable host path, with a daemon
+session's package cache (`<data>/<id>/cache`, `--cache`) (read-only in Plan, which has no cache); everything else of the user is unreadable, contents and metadata (`/Users`, so
 `$HOME` with `~/.claude`, `~/.codex`, `~/.grok`, `~/.ssh`; the per-user temporary folders; `/private/tmp`;
 `/Volumes`; `$HOME` and the account's home wherever they lie), except the project, the skills folder and the
 kept outputs (read-only) and two private folders of the run given as `$TMPDIR` and `$HOME`; existing `.env`
 files are neither readable nor writable, Git metadata is read-only, and the folders between the project and
-them cannot be renamed (no way to carry a `.env` out of its rule); the one network destination is the
-egress proxy's relay on `127.0.0.1` (no other TCP or UDP, no Unix socket, no DNS); no keychain, no
+them cannot be renamed (no way to carry a `.env` out of its rule); the network is the egress proxy's
+relay on `127.0.0.1` and, except in Plan, the session's own servers (see below): no other TCP, no UDP,
+no DNS; no keychain, no
 preferences daemon, no pasteboard (Mach services are denied but the user database, certificate checks,
-notifications and the system log); signals and process inspection reach only the session's own processes
+notifications, the system log and file events, which never tell of a folder that cannot be read); signals and process inspection reach only the session's own processes
 (`ps` cannot read the engine CLI's arguments or environment); background processes outlive their call, and
 the Stop or the end of the task kills the running command and the background jobs.
+
+A command can start servers and reach them, from the same command or a later one of the turn: TCP on
+this Mac's addresses (Seatbelt has no private loopback), and Unix sockets beneath the project, `$TMPDIR` and
+`$HOME`. Plan has neither. Closed to it, on every address of the Mac:
+
+- the TCP ports that programs listened on when the session opened: the user's databases and
+  servers, other harnesses, engines. To reach one fails with `Operation not permitted`, to listen on one with
+  `Address already in use`. The daemon reads them once per session (`netstat`), keeps them with it
+  and gives them to each turn, so that a container started by the agent stays reachable in the next turns;
+  `run` alone reads them at its start. The journal's `start` line lists them (`loopback.taken_ports`);
+- every host Unix socket, Docker's included, and those that a host service holds in the project when the
+  turn starts. A socket file that nobody holds any more can be used again.
+
+Nothing documents how Seatbelt weighs a refused port against the rule that opens the others, and only one pair of
+forms held in the measurements (`src/seatbelt.rs`, `loopback`). So `sandbox-init` tries every closed port
+before the first command. If one can be reached, or the list cannot be read, the session has no localhost
+at all, and the system prompt and the `start` line (`loopback.closed`) say why.
+
+`localhost`, `127.0.0.1` and `::1` are in `NO_PROXY`, unless `--secret` or `--allow-host` names one of them: the
+proxy then serves them. `NODE_USE_ENV_PROXY=1` makes Node's own `fetch` follow the proxy; it is set for Node 24 and
+newer, since older ones print a warning at every start.
+
+Scripts in a folder of the run come first in the PATH (`sandbox::install`): this binary's `mcp` and
+`docker` when the session has them, and under Seatbelt two more. `nohup`: the system's asks to leave the login
+session, which the sandbox refuses, and then runs nothing. `git` starts Xcode's own when it would be
+`/usr/bin/git`, which otherwise spends a second asking Xcode where Git is, in each turn, and prints two lines of noise.
 
 Package managers see the run's private temporary folder as `XDG_RUNTIME_DIR`, so pnpm 12
 can create its per-user store locks. The run's private pnpm preferences default to
@@ -177,7 +220,12 @@ can create its per-user store locks. The run's private pnpm preferences default 
 installation even though the sandbox home changes. Project settings and explicit
 store paths take precedence. Bash searches only absolute PATH directories visible
 inside Seatbelt. Install the tools in a readable location such as `/opt/homebrew/bin`.
-The session does not inherit personal npm credentials or a user-wide package cache.
+The session does not inherit personal npm credentials or a user-wide package cache. A daemon session keeps
+its own, `cache` in its private data (`--cache`): npm, pnpm's metadata, Bun and pip find there what an
+earlier turn downloaded. It is checked as the other folders the sandbox gets (never the home, a login, nor in or
+above the project), and Plan, which writes nothing, gets none. It is removed when the session closes and when the
+daemon starts. `NPM_CONFIG_UPDATE_NOTIFIER`
+is `false`: npm would announce its new version in each turn, whose home is new.
 The package manager still enforces the project's policy for dependency build scripts.
 
 Where Seatbelt differs from bwrap:
@@ -186,12 +234,30 @@ Where Seatbelt differs from bwrap:
   no `/run/lh` (kept outputs are under the run's folder); the system (`/usr`, `/opt`, `/Applications`,
   `/Library`...) is readable as a whole, not only `/usr /bin /sbin /lib* /etc /opt`;
 - a denied path fails with `Operation not permitted`, where bwrap shows an empty folder or an empty `.env`;
-- a TCP server a command starts cannot be reached, even from the sandbox: there is no private loopback;
+- the loopback is the Mac's. Its other programs can reach a server that a command starts and, when it
+  listens on every address (`0.0.0.0`, Node's default), so can the machines of the local network, as with a
+  plain shell. A service that the user starts after the session opened can be reached by its commands. An
+  IPv4 address written as IPv6 (`::ffff:127.0.0.1`, the JVM's habit) is refused;
 - processes are ended through their process groups, killed from the host: a process that leaves its group
   (`setsid`, `setpgid`) outlives the Stop and the end of the task, where bwrap's pid namespace takes it;
 - no cgroup limits on CPU, memory or tasks, and no 1 GiB cap on the temporary folder;
-- `.env` files and `.git` folders created after the session started are not covered (as with bwrap);
+- in Plan, a here-document fails unless the command first enters `$TMPDIR`: Apple's bash writes it in the
+  current folder when `/tmp` is closed;
 - a setuid program (`/bin/ps`) cannot run; `--editable-context` stays bwrap only.
+
+### What a task made is its own
+
+The `.env` files and Git metadata that are in the project when a session opens are kept from its task: masked, and
+read-only. What appears while a turn runs is the task's (`src/guards.rs`): the next turns read and change its `.env`,
+commit in the repository it made, move or delete its folder. The daemon passes every run of the session the same file,
+`created.json` in the session's private data, which the run reads when it starts and rewrites when it ends.
+
+- A `.env` of the task whose content is not what the last turn left is protected from then on: the user may have put
+  real keys in it. So is a `.git` that is no longer the same folder, and a `.env` over 1 MiB, never read to compare.
+- A file that anyone creates while a turn runs counts as the task's: nothing tells who wrote it. Not in Plan, which
+  writes nothing: a Plan turn keeps only what the task owned, unchanged.
+- A runner killed before it could write the list leaves the files of that turn protected.
+- A run started without the daemon has no such list: everything there at its start is protected.
 
 ### Use the Bash harness in orcli on Linux
 
@@ -209,8 +275,8 @@ orcli --harness bash doctor
 ```
 
 - **Plan** mounts the project read-only and blocks network access.
-- **Auto** is the default. Bash can write in the project. Each connection to a public HTTPS
-  host on port 443 requires a one-time approval. An unattended `-p` run denies the request.
+- **Auto** is the default. Bash can write in the project and reach the public package registries.
+  Any other public HTTPS host on port 443 requires an approval. An unattended `-p` run denies the request.
 - **YOLO** allows project writes with the default network block and no approval cards.
   `--mode full` is the equivalent spelling.
 
@@ -230,7 +296,8 @@ between turns to load the new binary on the next launch.
 
 ### Measurement and context options
 
-- The meter (Freehand's third pillar, on by default on every engine; `--no-meter` is the ablation) adds one line,
+- The meter (Freehand's third pillar, on by default on every engine; `--no-meter` is the ablation; off in a daemon's
+  sessions, whose user reads the usage from the journal and never from this line, which pushed the model to do less) adds one line,
   in Freehand's format, to the first tool result of each request:
   `[harness] turn 3 | context 12345 / 272000 tokens | total in 40000 (cached 30000) out 900 | $0.0123 | 1.5 min elapsed`.
   `context` is the prompt of the latest request the engine reported (input, cache read and write), `/ window` the
@@ -263,7 +330,8 @@ between turns to load the new binary on the next launch.
   The benchmark can then isolate the effect of that rule alone.
 
 Stable prefix (PRD 06): the system prompt (instructions, `AGENTS.md`, skills index with paths
-relative to the workdir) holds no data specific to the run nor to the platform. The first user message of a
+relative to the workdir) holds no data specific to the run. Its last section, on the network, depends on the
+mode and has one more line under Seatbelt. The first user message of a
 new session, the same on every engine, opens with Freehand's environment lines, then the task:
 
 ```
@@ -292,8 +360,33 @@ from its folder up to the root of its repository), then the user's (`~/.claude/s
 takes a name wins. They are copied, without hidden files nor links, into the session's private data before each turn
 (`src/skills.rs`): the sandbox reads that copy and never the folders that hold the logins. `harness_catalog` lists them.
 
+A daemon session also gives the model the instructions its user wrote, with Kernel's precedence
+([project rules](../docs/agents/project-rules.md), `src/rules.rs`), as `--user-rules` does for a single run:
+
+- the user's file, first: `$CLAUDE_CONFIG_DIR/CLAUDE.md` (else `~/.claude/CLAUDE.md`) for Claude,
+  `AGENTS.override.md`, else `AGENTS.md`, of `$CODEX_HOME` (else `~/.codex`) for Codex; without it, and for the other
+  engines, `$XDG_CONFIG_HOME/orcharness/AGENTS.md` (else `~/.config/orcharness/AGENTS.md`). One that is there but does
+  not read refuses the message, with its path. These files are read on the host, never in the sandbox; the logins
+  beside them are never read;
+- then the project's: Claude reads `CLAUDE.md` and `CLAUDE.local.md` in place of `AGENTS.md`, unless they include it
+  (`@AGENTS.md`, `@./AGENTS.md`, as Kernel reads an include: outside code); Codex reads `AGENTS.override.md` in place
+  of `AGENTS.md`; a file that is alone serves every engine.
+
+Each is cut at 32 KiB, and says so, but `AGENTS.md`, given whole as before. Unlike Kernel, only the session's folder is
+read, not its parents, and no other `@path` is followed: the model can read those of the project with `cat`. Without
+the flag, as on the bench, the system prompt holds the workdir's `AGENTS.md` alone, the same to the byte. `rules_bytes`
+on the journal's `start` line is what this part adds.
+
+With the flag the prompt is a session's: it does not ask for as few calls as possible (a model asked so put a whole
+project in two calls of 70k and 30k characters, a quarter of T3 Code's code for the same request). In Auto, localhost
+is not mentioned: it works, and only a Seatbelt session where it does not says so, with the reason; a sandbox without
+approvals says it has no network beyond localhost. Seatbelt also says that `/tmp` is not writable and that `ps` sees no
+process. Without
+it, the bench's prompt is a161c85's to the byte, on every sandbox (test `a_bench_prompt_is_a161c85_s_to_the_byte`).
+
 A daemon session may have no project (`repo` empty or absent, `noProjectProtocol: 1` in `harness_status`): it works in
-its own folder, `<data>/scratch/<id>`, the only part of the data its sandbox opens.
+its own folder, `<data>/scratch/<id>`. With its package cache (`<data>/<id>/cache`, except in Plan), that is all of the
+data its sandbox opens.
 
 ### What a message carries
 
@@ -341,8 +434,64 @@ permission rules. Servers run outside the sandbox, so each call is decided first
 | Plan | refused | called if the server marks the tool read-only | the same card, read-only tools only |
 | YOLO | refused | called | called |
 
-A card goes away with the command that waits for it, after ten minutes, or when the turn stops; a call in progress is
-then cancelled and never replayed.
+A card goes away with the command that waits for it, after 15 minutes, or when the turn stops; a call in progress is
+then cancelled and never replayed. The wait for the user is not the command's time.
+
+### Docker
+
+An agent types `docker` as in any shell, anywhere in a command: `docker run -d ... && docker exec pg pg_isready`,
+`docker build -t shop . | tail -5`, `docker compose up -d --wait`, `cat x.sql | docker exec -i pg psql`. The socket of
+Docker stays closed to the sandbox. A `docker` command first in its PATH goes the way of `mcp`, by the run's proxy, to
+the runner, which runs the machine's own Docker outside the sandbox (`src/docker.rs`): in the command's folder, with its
+standard input, its output as it comes and its exit code. It exists when the machine has a `docker` in the PATH of the
+harness. Programs that open the socket themselves (Testcontainers, `/usr/local/bin/docker` typed in full) stay refused.
+
+**Docker gives this account's rights.** `docker run -v /Users/me:/h` reads and writes the whole home: Docker runs
+outside the sandbox, as the account. `$HOME` in a command is expanded by the sandbox's shell first, so on macOS it names
+the run's private folder, not the account's home.
+
+In Auto with Claude Code, as in T3 Code, there is no card of ours when the client says that a person answers its cards
+(`attended: true` in `harness_start`, `harness_send` or `harness_resume`, as orcli's window sends; `--attended` for a
+run): Claude Code's own `auto` mode judges each `bash` call (`--permission-mode auto`, `bash` left out of
+`--allowedTools`, as Kernel's bridge does for `run_code`), the one that runs Docker among them. A client that does not
+say so, an older one included, keeps Docker's card. **So the agent can use Docker, and this account's rights, without the user being
+asked, when that classifier allows the call.** When it asks, the user gets a `bash.command` card (`input`: `command`,
+`folder`, `reason`; `once` or deny); when it refuses, the model reads why and the journal has `role: denied`, `source:
+engine`. An account without that mode gets Claude Code's `default` mode (journaled as `permission_mode`): every call
+runs as before, and Docker asks as with the other engines. A turn that nobody answers (`unattended: true` in
+`harness_start`, `harness_send` or `harness_resume`, as orcli's print mode sends; `--unattended` for a run) refuses
+Docker at once, whatever the classifier says.
+
+With the other engines, the first `docker` command of a turn asks (`bash.docker`, `input`: `command`, `folder`,
+`warning`, `allowForTurn`). The scope `once` is for that command, `turn` for all those of the turn; no answer lasts
+longer. A refusal holds for the turn. The card goes away with its command, when the turn stops, or after 15 minutes: the
+model then reads that nobody answered, not that the user refused. An answer that comes after its command left starts
+nothing. Plan, YOLO and runs without a daemon have nobody to ask and refuse at once. `docker --version`, `docker
+compose version` and `docker buildx version` alone ask nothing, from the same program as the rest.
+
+What the answer covers is one program, on the user's own configuration:
+
+- the `docker` found when the turn starts, never in a folder the task can write, and refused if it changed since;
+- a clean environment: the user's home, Docker's own variables of the harness (`DOCKER_HOST`...), a PATH without the
+  project's folders. The variables of the command's shell come too (Compose reads them: `PORT=4000 docker compose up`),
+  but those that choose a program, a library or a destination (`src/docker.rs`, `passes`);
+- `--config`, `--context`, `--host`, the TLS options and the variables that do the same are refused;
+- the folder is the project's or beneath it.
+
+Docker itself reads with the user's rights what the command names: a protected `.env` given to `--env-file` or loaded by
+Compose, a build context. It lives as long as its command: the Stop or the end of the turn sends it `SIGTERM`, then
+its group too (a plugin, a credential helper that outlives it), then `SIGKILL` to that group after three seconds.
+What a Docker that exited by itself left in its group holding its output ends the same way, at the Stop or two
+seconds after.
+Only Docker's own options are read where Docker reads them: in `docker exec "$id" grep -i error log`, `-i` is grep's,
+and the shell keeps its standard input. The command's standard input goes to Docker in these common forms only:
+`-i` or `--interactive` (alone or among one-letter flags, `-it`), `--password-stdin`, `-f -` or `--file -`
+(Compose, build), a `-` operand of `build`, `cp` and `import`, and `load`, `attach`, `login`, `prune`, `compose exec`,
+`compose run` and `compose rm`. The options' arity is known for the common ones (build's `--pull` takes nothing,
+run's `-a` takes a stream); this reading is best effort, not Docker's whole CLI, and another form gets no input. `--max-timeout` waits while a `docker` command of the call still runs, a first build or
+pull for instance (it marks itself `$ORCHARNESS_JOB.docker.<pid>`). Its card is asked as an HTTPS host's
+(`proxy::ask`), on the same socket, and the time it waits is not the command's. A container that runs detached stays, as after any shell. Each command is
+in the run's journal before it starts (`role: proxy`, host `docker.orcharness.internal`, the command as `reason`).
 
 ### Comparison profile, turn 0 and the engines' own harness
 
@@ -354,8 +503,8 @@ Beside it: `system_bytes` and `system_fnv1a64` (the system prompt as built for t
 environment lines the first message carried, null for a continued session) and `environment_bytes`,
 `new_session`, `max_tool_calls`, `sandbox` and `engine_compaction`. Each meter line is journaled too (`meter`, with
 its turn). The daemon's runs (inser, orcli) and the
-bench's run the same profile (no request cap, meter on, view_media where the engine carries images; test
-`the_daemon_runs_the_benchs_profile`); `bench/bench_results.py` refuses a report arm or a `repro` pair that mixes
+bench's run the same profile (no request cap, view_media where the engine carries images; test
+`the_daemon_runs_the_benchs_profile`) but a session's prompt words and its meter, off (21/12/2026); `bench/bench_results.py` refuses a report arm or a `repro` pair that mixes
 profiles. The `summary` gives `first_request_input_tokens`, the prompt of the run's first request as the engine
 counted it: the turn-0 size when `new_session` is true (otherwise it includes the session's history).
 
@@ -470,7 +619,8 @@ it would be mounted after the empty `$HOME` and would expose Claude Code's login
 The check covers `$HOME` and the account's home directory (`getent passwd <uid>`, which Claude Code takes without
 `$HOME`); if neither resolves, bwrap is refused (code 2).
 
-- Context: short system prompt + the workdir's `AGENTS.md` + skills index (name, description, path).
+- Context: short system prompt + the workdir's `AGENTS.md` (in a daemon session, the user's instructions too) + skills
+  index (name, description, path).
   The system prompt asks to report a prompt injection seen in a tool result before
   continuing (a sentence taken from Claude Code's prompt); it only forbids narrating the current work.
   The body of a skill enters the context only if the model reads it with `cat`. These files are read on the
@@ -487,13 +637,24 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
   - finished before `async_after`: its log is returned then erased, and the result is that of a direct command
     (output, exit code);
   - still running: it goes on in the background and the call returns the output received so far, then
-    ``[still running after 120s, in the background: pid <pid>, log <log>. Read it with `tail <log>`, stop it with `kill -- -<pid>`]``;
-    at its end, the log ends with `[exit code: <n>]`;
-  - its group is killed `--max-timeout` seconds after the start, and its log then ends with
-    `[killed after 600s: --max-timeout reached]`;
+    ``[still running after 120s, in the background: pid <pid>, log <log>. Read it with `cat <log>.status; tail -c 4000 <log>`, stop it with `kill -- -<pid>`]``;
+    `<log>.status`, a file of its own that no later writer of the log (a server the command started) pushes out,
+    says `[still running]`, then `[exit code: <n>]`, or `[stopped by a signal]` once its group is gone without a
+    status (the notice's `kill -- -<pid>`); a first cut of the log after the command ended, by such a writer, adds
+    `[log cut at <n> bytes]` there. Code Mode returns it as `statusFile`, beside `log`;
+  - its group is killed `--max-timeout` seconds after the start, unless one of its `docker` commands still
+    runs, and its status is then `[killed after 600s: --max-timeout reached]` (only when that watcher killed it: the
+    time the user takes to answer a card is not the command's);
   - a log is bounded to half of the run's remaining quota (64 MiB, shared with the output copies),
-    reserved if the command moves to the background: beyond it, writes fail and the log ends with
-    `[log cut at <n> bytes]`. A direct output longer than this bound is cut the same way;
+    reserved if the command moves to the background, and ends with `[log cut at <n> bytes]` in the 512 bytes left past
+    the bound. What a command shows when it returns is never under 4 KiB, even once the quota is spent, and is not kept
+    (the log is kept shorter only once that output is read); the read its notice gives fits within it, and in Code
+    Mode a cut sets `truncated`. A direct output
+    longer than this bound is cut the same way. The files that the command writes have no limit of their
+    own. Each log is cut back twenty times a second, and after its command ends while a process it left
+    (`server &` without a redirection) still writes there: by the sandbox's init in bwrap and Seatbelt (a
+    runaway output reached 158 MiB between two cuts under load), elsewhere (`none`, Docker) by a loop in a
+    process group of its own, which ends with the command's group and then erases the log of a finished command;
   - the groups left by a command (background, or `server &` of a finished command) are killed at the end
     of the task and at the Stop, and their logs erased at the end of the task (`none` and Docker through a `kill` in the
     sandbox; bwrap with the session).
@@ -515,7 +676,8 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
   one by one and relays the sandbox's `127.0.0.1` port to the proxy's Unix socket (`http_proxy`, `https_proxy`,
   with a random identifier per run that the proxy requires). No other network egress. `bwrap` must be
   installed and user namespaces allowed: the harness checks it before the first API call and stops
-  otherwise (code 1). If a command gets no answer within its `async_after` plus 35 s (30 s with `--no-background`), the session is killed and the
+  otherwise (code 1). If a command gets no answer within its `async_after` plus 35 s (30 s with `--no-background`, the user's answers
+  to cards not counted), the session is killed and the
   next one starts a new session (background processes are lost). `--sandbox none` runs bash on the host, with the same proxy and the same tokens, but **without
   isolation** (for a harness already inside the task's container): bash runs as the same user and can
   read the environment of the process that started the harness, so no secret must be exported there.
@@ -539,8 +701,8 @@ The check covers `$HOME` and the account's home directory (`getent passwd <uid>`
   Toward a local loopback address, the proxy and the API client ignore `HTTP_PROXY`, `ALL_PROXY`, etc.: this
   cleartext traffic never goes through an external proxy. Two secret names where one is a prefix of the other are refused. The model therefore calls
   `http://api.github.com/...`; the system prompt tells it so. An HTTPS tunnel (`CONNECT`) cannot carry a
-  secret. Tunnels require an `--allow-host` host, user approval, or the limited npm grant described
-  above. Other requests are refused (403), like a token sent
+  secret. Tunnels require an `--allow-host` host, a registry of Auto, user approval, or the limited npm grant
+  described above. Other requests are refused (403), like a token sent
   toward a host not declared for it. The API key stays on the host side: the loop calls the API, never the sandbox. The
   values are also masked (`[REDACTED]`) in outputs and in the journal, as defense in depth.
 - JSONL journal: one `assistant` line per request to the model (input, output, cache read and written tokens, duration, stop
@@ -591,6 +753,7 @@ inside the test only); `ORCHARNESS_BASH_OPENCODE_REAL=<opencode>` also runs the 
 model provider, with a private data home. The tests require the platform's sandbox, like the default
 mode: `bwrap` and user namespaces on Linux, `sandbox-exec` on macOS (`tests/seatbelt.rs` checks its refusals;
 `tests/stdio.rs` drives the `--stdio` transport on both, with fake Claude, Grok and OpenCode CLIs;
+`tests/session.rs` what a session asks and keeps from one turn to the next, with a fake Docker;
 `tests/socket.rs` the socket on both). Core budget (AGENTS.md, decision 1 of PRD 07): the loop, the bash tool and context loading,
 that is `src/agent.rs`, `src/bash.rs` and `src/context.rs`, tests included, at most 1,500 lines. Out of budget:
 `src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/opencode.rs`, `src/api.rs` and `src/media.rs`.

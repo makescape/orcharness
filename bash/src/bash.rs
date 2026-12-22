@@ -21,6 +21,33 @@ const CAPTURE_HALF: usize = 1 << 20;
 /// Upper bound for `--max-output-bytes`: the capture keeps no more.
 pub const MAX_OUTPUT_BYTES: usize = 2 * CAPTURE_HALF;
 
+/// Names, in the sandbox, the file that counts the seconds the user took to answer cards.
+pub const WAITED: &str = "ORCHARNESS_BASH_WAITED";
+
+/// The seconds that file counts (`proxy::Waits`), zero before the first card, and two more
+/// while a card is open: a reader late by less than that still finds time to add.
+pub fn waited(file: Option<&Path>) -> Duration {
+    let (seconds, open) = counted(file);
+    seconds + Duration::from_secs(2 * u64::from(open))
+}
+
+/// Where a reader starts counting: the seconds alone. Started while a card is open, it gets
+/// the two seconds ahead as the card goes on.
+pub fn waited_since(file: Option<&Path>) -> Duration {
+    counted(file).0
+}
+
+fn counted(file: Option<&Path>) -> (Duration, bool) {
+    let count = file.and_then(|file| std::fs::read_to_string(file).ok());
+    let count = count.unwrap_or_default();
+    let mut words = count.split_whitespace();
+    let seconds = words.next().and_then(|seconds| seconds.parse().ok());
+    (
+        Duration::from_secs(seconds.unwrap_or(0)),
+        words.next() == Some("1"),
+    )
+}
+
 pub struct Output {
     /// Head and tail of the output; `dropped` bytes between them were lost.
     pub text: String,
@@ -31,6 +58,8 @@ pub struct Output {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub duration: Duration,
+    /// The background wrapper showed its log cut (`sandbox::BACKGROUND`).
+    pub cut: bool,
 }
 
 /// Process groups started during a task. Background processes outlive their
@@ -85,6 +114,8 @@ pub fn run_io(
     input: Input<'_>,
 ) -> std::io::Result<Output> {
     let start = Instant::now();
+    let counter = std::env::var_os(WAITED).map(std::path::PathBuf::from);
+    let before = waited_since(counter.as_deref());
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{command}"))
@@ -136,13 +167,17 @@ pub fn run_io(
         let _ = done_tx.send(eof);
     });
 
-    let deadline = start + timeout;
+    let mut deadline = start + timeout;
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait()? {
             break (Some(status), false);
         }
         if control_input.is_some() && stop_file.is_some_and(Path::exists) {
             drop(control_input.take());
+        }
+        if Instant::now() >= deadline {
+            // The time the user took to answer a card is not the command's.
+            deadline = start + timeout + waited(counter.as_deref()).saturating_sub(before);
         }
         if Instant::now() >= deadline {
             kill_groups(&[child.id()]);
@@ -167,6 +202,7 @@ pub fn run_io(
         exit_code: status.and_then(|s| s.code()),
         timed_out,
         duration: start.elapsed(),
+        cut: false,
     })
 }
 

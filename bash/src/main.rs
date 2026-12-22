@@ -15,6 +15,8 @@ mod changes;
 mod claude;
 mod context;
 mod daemon;
+mod docker;
+mod guards;
 mod mcp;
 mod media;
 mod meter;
@@ -23,6 +25,7 @@ mod opencode;
 mod os;
 mod proxy;
 mod refusal;
+mod rules;
 mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;
@@ -72,6 +75,12 @@ options:
   --timeout <s>           default and upper bound of `async_after` in seconds (default 120)
   --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
                           `async_after` (default 600)
+  --user-rules            also give the model the user's own instructions, those the engine's CLI reads by
+                          itself, and for Claude the project's CLAUDE.md (off: AGENTS.md of the workdir only)
+  --unattended            nobody answers the cards (orcli -p): Docker is refused at once, even when Claude
+                          Code's auto mode would allow the command
+  --attended              a person answers the cards: in Auto, Claude Code's auto mode judges the commands,
+                          Docker's included (without it: Docker asks on a card)
   --skills-dir <dir>      skills directory (default <workdir>/skills)
   --journal <file>        new JSONL journal, outside the workdir (default ./orcharness-bash-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
@@ -224,6 +233,28 @@ fn exposes(dir: &Path, user: bool, home: &Path, tmpfs_home: &Path, secrets: &[Pa
     }
 }
 
+/// `path` where it will be: its longest existing ancestor with its links resolved, then the
+/// names that do not exist yet. A link that leads nowhere, or a `..` among those names, is an
+/// error: what it would make is not known.
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if at.symlink_metadata().is_ok() {
+            let real = at
+                .canonicalize()
+                .map_err(|_| format!("{} leads nowhere", at.display()))?;
+            return Ok(rest.iter().rev().fold(real, |path, name| path.join(name)));
+        }
+        let name = at.file_name().ok_or("no folder of it exists")?;
+        rest.push(name.to_owned());
+        at = at
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    }
+}
+
 /// Config, base URL (api backend), secret specs.
 type Parsed = (agent::Config, String, Vec<(String, Vec<String>)>);
 
@@ -255,8 +286,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         sandbox: sandbox::Backend::native(),
         read_only: false,
         approval_socket: None,
+        taken_ports: None,
         mcp_socket: None,
         mcp_servers: Vec::new(),
+        created: None,
+        package_cache: None,
+        user_rules: false,
+        unattended: false,
+        attended: false,
         policy: Arc::default(),
         session: None,
         resume: false,
@@ -307,6 +344,18 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--read-only-project" => {
                 cfg.read_only = true;
+                continue;
+            }
+            "--user-rules" => {
+                cfg.user_rules = true;
+                continue;
+            }
+            "--unattended" => {
+                cfg.unattended = true;
+                continue;
+            }
+            "--attended" => {
+                cfg.attended = true;
                 continue;
             }
             // `--meter` is the default, still accepted.
@@ -447,7 +496,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--session-id" | "--resume" => return Err(format!("{flag}: expected a UUID")),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(value)),
             "--approval-socket" => cfg.approval_socket = Some(PathBuf::from(value)),
+            "--taken-ports" => cfg.taken_ports = Some(sandbox::ports(value)?),
             "--mcp-socket" => cfg.mcp_socket = Some(PathBuf::from(value)),
+            "--created" => cfg.created = Some(PathBuf::from(value)),
+            "--cache" => cfg.package_cache = Some(PathBuf::from(value)),
             "--mcp-servers" => {
                 cfg.mcp_servers = value.split(',').map(str::to_owned).collect();
             }
@@ -589,6 +641,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             .canonicalize()
             .map_err(|e| format!("--workdir {}: {e}", cfg.workdir.display()))?
     };
+    // Where Claude Code finds it: from its working directory, the workdir (with docker, the
+    // run's own folder, not known yet: absolute then). Resolved once, checked and given so.
+    if let Some(home) = cfg.account_home.take() {
+        let from = if home.is_absolute() {
+            home.clone()
+        } else if docker {
+            return Err("--account-home: an absolute path with docker".into());
+        } else {
+            cfg.workdir.join(&home)
+        };
+        let real =
+            resolved(&from).map_err(|why| format!("--account-home {}: {why}", home.display()))?;
+        cfg.account_home = Some(real);
+    }
     // Absolute: the index shows these paths to the model, whose bash runs in the
     // workdir. With docker, a relative one is under the container's workdir.
     cfg.skills_dir = match skills_dir {
@@ -648,6 +714,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             cfg.sandbox.name()
         ));
     }
+    // Writable in the sandbox, made by the run: checked below where it will be, its links
+    // resolved, as the other paths the sandbox gets, and never in the project, which Plan
+    // keeps read-only. The run grants it only if it is still there (`agent::run`).
+    if let Some(cache) = cfg.package_cache.take() {
+        let real = resolved(&cache).map_err(|why| format!("--cache {}: {why}", cache.display()))?;
+        let work = resolved(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
+        if real.starts_with(&work) || work.starts_with(&real) {
+            return Err(format!(
+                "--cache {}: a package cache is never in the project",
+                cache.display()
+            ));
+        }
+        cfg.package_cache = Some(real);
+    }
     for home in homes.iter().filter(|_| cfg.sandbox.isolated()) {
         // The CLI homes and credentials, including legacy files behind symlinks.
         let login = home.join(".claude");
@@ -669,10 +749,13 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 secrets.push(path.canonicalize().unwrap_or(path));
             }
         }
-        let user = [
+        let mut user = vec![
             ("--workdir", &cfg.workdir),
             ("--skills-dir", &cfg.skills_dir),
         ];
+        if let Some(cache) = &cfg.package_cache {
+            user.push(("--cache", cache));
+        }
         // Seatbelt reads the whole system but the denied roots: a login store
         // outside them (linked out of the home) is exposed wherever it lies.
         if cfg.sandbox == sandbox::Backend::Seatbelt
@@ -688,8 +771,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             .filter(|_| cfg.sandbox == sandbox::Backend::Bwrap)
             .map(|d| ("a system mount of the sandbox", Path::new(d)));
         for (flag, dir) in user
-            .map(|(f, d)| (f, d.as_path()))
             .into_iter()
+            .map(|(f, d)| (f, d.as_path()))
             .chain(system)
         {
             let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -698,6 +781,25 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     "{flag} {}: the sandbox would expose $HOME, ~/.claude, ~/.codex or ~/.grok (credentials, \
                      shell rc); pick a project directory",
                     dir.display()
+                ));
+            }
+        }
+        if let Some(cache) = &cfg.package_cache {
+            // Written by the sandbox: never in a login, the account's home included, nor
+            // holding one.
+            // The account's home is already where Claude Code finds it (`resolved` above).
+            let logins = secrets
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(cfg.account_home.as_deref());
+            if let Some(login) = logins
+                .into_iter()
+                .find(|login| cache.starts_with(login) || login.starts_with(cache))
+            {
+                return Err(format!(
+                    "--cache {}: a package cache is never in a login, nor holds one ({})",
+                    cache.display(),
+                    login.display()
                 ));
             }
         }
@@ -763,6 +865,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if args.first().map(String::as_str) == Some("docker") {
+        return ExitCode::from(docker::command(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("sandbox-init") {
         return match sandbox::init(&args[1..]) {
@@ -853,7 +958,7 @@ mod tests {
         assert!(!parse(&args(&[])).unwrap().0.policy.npm_registry);
         let cfg = parse(&args(&["--npm-registry"])).unwrap().0;
         assert!(cfg.policy.npm_registry && cfg.policy.allow_hosts.is_empty());
-        assert!(cfg.policy.prompt_note().contains(proxy::NPM_REGISTRY));
+        assert!(cfg.policy.prompt_note(false).contains(proxy::NPM_REGISTRY));
         for flags in [
             &["--npm-registry", "--read-only-project"][..],
             &["--npm-registry", "--approval-socket", "approval.sock"],
@@ -1186,5 +1291,177 @@ mod tests {
             let err = parse(&args(&both)).err().unwrap();
             assert!(err.contains("clashes"), "{err}");
         }
+    }
+
+    /// The bench's prompts, for each sandbox and the flags it may give, as a161c85 wrote them
+    /// (FNV-1a digests of its whole system prompt, taken by running a161c85's own code on the
+    /// same project): a run without `--user-rules` has no word of the daemon's sessions.
+    #[test]
+    fn a_bench_prompt_is_a161c85_s_to_the_byte() {
+        let dir = std::env::temp_dir().join(format!("ob-bench-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skills/deploy")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "Be terse.\n").unwrap();
+        let skill = "---\nname: deploy\ndescription: How to deploy.\n---\n";
+        std::fs::write(dir.join("skills/deploy/SKILL.md"), skill).unwrap();
+        let fnv = |text: &str| agent::fnv1a64(text.as_bytes());
+        let docker = || sandbox::Backend::Docker("c".into());
+        let cases: [(sandbox::Backend, &[&str], &str); 7] = [
+            (sandbox::Backend::Bwrap, &[], "47679fecd72ecffa"),
+            (sandbox::Backend::Seatbelt, &[], "47679fecd72ecffa"),
+            (docker(), &[], "54d35895c1593cf4"),
+            (sandbox::Backend::None, &[], "54d35895c1593cf4"),
+            (
+                sandbox::Backend::Bwrap,
+                &["--npm-registry"],
+                "b6dae00212534b19",
+            ),
+            (
+                docker(),
+                &["--allow-host", "example.com"],
+                "107a1fdc7123f15e",
+            ),
+            (
+                sandbox::Backend::Seatbelt,
+                &["--read-only-project"],
+                "3328b7fa146c3426",
+            ),
+        ];
+        let mut seen = Vec::new();
+        for (backend, flags, digest) in cases {
+            let mut cfg = parse(&args(flags)).unwrap().0;
+            (cfg.workdir, cfg.skills_dir) = (dir.clone(), dir.join("skills"));
+            cfg.sandbox = backend;
+            let failed = Some("closed");
+            let (system, _) =
+                agent::system_prompt(&cfg, &mut crate::context::Host, failed).unwrap();
+            seen.push(format!("{} {flags:?} {}", cfg.sandbox.name(), fnv(&system)));
+            assert_eq!(fnv(&system), digest, "{seen:#?}\n{system}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where a cache will be is checked, through links, even when none of its folders exist.
+    #[test]
+    fn a_package_cache_is_checked_where_its_links_lead() {
+        let root = std::env::temp_dir().join(format!("ob-cache-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("project");
+        std::fs::create_dir_all(&work).unwrap();
+        let link = |name: &str, to: &Path| {
+            std::os::unix::fs::symlink(to, root.join(name)).unwrap();
+            root.join(name).join("a/b")
+        };
+        let parsed = |cache: &Path| {
+            let flags = [
+                "run",
+                "--task",
+                "t",
+                "--workdir",
+                work.to_str().unwrap(),
+                "--cache",
+            ];
+            let args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            let args = [args, vec![cache.to_str().unwrap().to_owned()]].concat();
+            parse(&args).map(|parsed| parsed.0.package_cache)
+        };
+        let error = parsed(&link("to-project", &work)).unwrap_err();
+        assert!(error.contains("never in the project"), "{error}");
+        let error = parsed(&link("nowhere", &root.join("gone"))).unwrap_err();
+        assert!(error.contains("leads nowhere"), "{error}");
+        let login = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude");
+        if login.is_dir() {
+            let error = parsed(&link("to-login", &login)).unwrap_err();
+            assert!(error.contains("expose $HOME"), "{error}");
+        }
+        // Every login, the account's home of `--account-home` included, both ways.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let error = parsed(&home.join(".codex/cache")).unwrap_err();
+        assert!(error.contains("never in a login"), "{error}");
+        let account = root.join("logins/account");
+        let with_account = |cache: &Path| {
+            let flags = ["run", "--task", "t", "--workdir", work.to_str().unwrap()];
+            let mut args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            args.extend(["--account-home".into(), account.to_str().unwrap().into()]);
+            args.extend(["--cache".into(), cache.to_str().unwrap().into()]);
+            parse(&args).map(drop)
+        };
+        for cache in [account.join("cache"), root.join("logins")] {
+            let error = with_account(&cache).unwrap_err();
+            assert!(error.contains("never in a login"), "{cache:?}: {error}");
+        }
+        assert!(with_account(&root.join("cache")).is_ok());
+        // A relative account home is where Claude Code finds it, from the workdir.
+        let relative = |cache: &Path| {
+            let flags = ["run", "--task", "t", "--workdir", work.to_str().unwrap()];
+            let mut args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            args.extend(["--account-home".into(), "../logins/account".into()]);
+            args.extend(["--cache".into(), cache.to_str().unwrap().into()]);
+            parse(&args).map(|parsed| parsed.0.account_home)
+        };
+        let error = relative(&account.join("cache")).unwrap_err();
+        assert!(error.contains("never in a login"), "{error}");
+        let home = relative(&root.join("cache")).unwrap().unwrap();
+        assert_eq!(home, root.canonicalize().unwrap().join("logins/account"));
+        let fine = parsed(&root.join("cache/a")).unwrap().unwrap();
+        assert_eq!(fine, root.canonicalize().unwrap().join("cache/a"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The sessions' package cache is checked as the other paths the sandbox gets.
+    #[test]
+    fn a_package_cache_is_never_the_home_a_login_or_the_project() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let tmp = std::env::temp_dir();
+        let inside = tmp.join("cache");
+        for (cache, why) in [
+            (home.as_path(), "expose $HOME"),
+            (&home.join(".claude/cache"), "expose $HOME"),
+            (inside.as_path(), "never in the project"),
+        ] {
+            let error = parse(&args(&["--cache", cache.to_str().unwrap()])).err();
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(why)),
+                "{cache:?}: {error:?}"
+            );
+        }
+        let outside = home.join("Library/Caches/ob-test-cache");
+        let parsed = parse(&args(&["--cache", outside.to_str().unwrap()]));
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
+
+    /// A user's session is not asked for few calls (a whole project went into two, 21/12/2026)
+    /// and is told that localhost works; the rest of the bench's words stay.
+    #[test]
+    fn a_session_s_prompt_asks_for_no_fewer_calls_and_says_what_localhost_does() {
+        let (bench, session) = (
+            crate::context::base_prompt(true, false),
+            crate::context::base_prompt(true, true),
+        );
+        let few = " Use as few bash calls as possible: group inspection in one call, and edit \
+            then run the tests in the same call.";
+        let prefer = "Prefer short, non-interactive commands";
+        assert_eq!(
+            bench
+                .replacen(few, "", 1)
+                .replacen(prefer, "Prefer non-interactive commands", 1),
+            session
+        );
+        for kept in [
+            "long outputs are truncated.",
+            "Do not reread a file you just wrote",
+        ] {
+            assert!(session.contains(kept), "{kept}");
+        }
+        let mut cfg = parse(&args(&[])).unwrap().0;
+        (cfg.user_rules, cfg.sandbox) = (true, sandbox::Backend::Bwrap);
+        let note = agent::note(&cfg, None);
+        assert_eq!(
+            note,
+            "The sandbox has no network access beyond localhost.\n"
+        );
+        cfg.sandbox = sandbox::Backend::Seatbelt;
+        let note = agent::note(&cfg, Some("closed"));
+        assert!(note.contains("`/tmp` is not writable") && note.contains("localhost: closed."));
     }
 }

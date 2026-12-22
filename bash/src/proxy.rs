@@ -6,19 +6,21 @@
 //! value back into the token in the reply; a reply holding a value in another
 //! form (hex, base64, escaped, other case) is refused. Other destinations need
 //! an explicit `--allow-host`, a public HTTPS approval, or the limited npm
-//! registry grant. Clients must present the per-run proxy credential.
+//! registry grant; in Auto, where cards are possible, the public package registries
+//! (`REGISTRIES`) need none. Clients must present the per-run proxy credential.
 //! Each decision is written to the journal through `events` before the request
 //! leaves; request paths are never logged. While `events` is empty (before and
 //! after the run) or when that write fails, nothing is forwarded.
 
 use crate::os::{Listener as UnixListener, Stream as UnixStream};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 64 << 10;
 const MAX_BODY: u64 = 256 << 20;
@@ -34,18 +36,41 @@ pub const MIN_SECRET_LEN: usize = 8;
 pub type Events = Arc<Mutex<Option<Box<dyn FnMut(Value) -> std::io::Result<()> + Send>>>>;
 /// Longest wait for each read of a request head or body from the sandbox.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a card waits for the user, as the Kernel's.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Between two looks at a client that waits for the user's answer.
+const TICK: Duration = Duration::from_millis(200);
+/// The file of the run's `outputs` that counts the time of these waits (`Waits`).
+pub const WAITED: &str = ".waited";
+/// Beside it, what the model is told of the cards: a line when one opens, one when it is
+/// answered (`Waits::tell`), after its next `bash` result (`Harness::tell`).
+pub const TOLD: &str = ".told";
+/// What a card came to, in the journal and in the command's result.
+pub const REFUSED: &str = "refused by the user for this turn";
+pub const UNANSWERED: &str = "nobody answered the approval card";
 /// User name of the proxy credential (`http://lh:<credential>@127.0.0.1:<port>`).
 pub const USER: &str = "lh";
 pub const NPM_REGISTRY: &str = "registry.npmjs.org";
+/// Public package registries: npm, PyPI, crates.io and Go. Reached in Auto without a card.
+const REGISTRIES: [&str; 7] = [
+    NPM_REGISTRY,
+    "pypi.org",
+    "files.pythonhosted.org",
+    "index.crates.io",
+    "static.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+];
 
 /// One byte on the private daemon-to-proxy approval socket.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Decision {
     Deny = b'0',
     Allow = b'1',
-    AllowNpmTurn = b'2',
+    AllowTurn = b'2',
+    /// No answer in time, or nobody left to give one.
+    Unanswered = b'3',
 }
 
 pub struct Secret {
@@ -68,7 +93,8 @@ pub fn token(name: &str) -> String {
 
 impl Policy {
     /// Network section of the system prompt; empty when nothing is reachable.
-    pub fn prompt_note(&self) -> String {
+    /// `local`: localhost is reachable and said so (a session's prompt, `agent::system_prompt`).
+    pub fn prompt_note(&self, local: bool) -> String {
         let mut out = String::new();
         if self.npm_registry {
             out.push_str("The public npm registry is reachable via the HTTPS proxy at https://registry.npmjs.org/ for package installs.\n");
@@ -91,9 +117,21 @@ impl Policy {
             }
         }
         if !out.is_empty() {
-            out.push_str("Any other destination is refused.\n");
+            out.push_str(match local {
+                true => "Any other remote destination is refused.\n",
+                false => "Any other destination is refused.\n",
+            });
         }
         out
+    }
+
+    /// Whether the commands must reach their localhost through the proxy.
+    pub fn names_loopback(&self) -> bool {
+        let secret_hosts = self.secrets.iter().flat_map(|s| &s.hosts);
+        self.allow_hosts
+            .iter()
+            .chain(secret_hosts)
+            .any(|h| is_loopback(h))
     }
 
     fn allowed(&self, host: &str) -> bool {
@@ -141,16 +179,30 @@ fn agent_config(loopback: bool) -> ureq::config::ConfigBuilder<ureq::typestate::
     if loopback { config.proxy(None) } else { config }
 }
 
+/// What the user settled through this proxy, for `--then`'s next turn to start anew.
+pub struct Approvals(Arc<Shared>);
+
+impl Approvals {
+    /// Hosts and Docker are asked again; a card still open answers only its own turn.
+    pub fn new_turn(&self) {
+        self.0.hosts.lock().unwrap().clear();
+        if let Some(docker) = &self.0.docker {
+            docker.new_turn();
+        }
+    }
+}
+
 /// Listen on `socket` until the process exits. Returns the random credential
 /// clients must send: the relay port on the host (`--sandbox none`) is open
-/// to every local user.
+/// to every local user, and what starts a new turn of approvals.
 pub fn start(
     socket: &Path,
     policy: Arc<Policy>,
     events: Events,
     approval_socket: Option<std::path::PathBuf>,
     mcp_socket: Option<std::path::PathBuf>,
-) -> std::io::Result<String> {
+    docker: Option<Arc<crate::docker::Docker>>,
+) -> std::io::Result<(String, Approvals)> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let credential: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -162,8 +214,10 @@ pub fn start(
     let shared = Arc::new(Shared {
         policy,
         approval_socket,
-        npm_granted: Mutex::new(false),
+        hosts: Mutex::default(),
+        waits: Waits::new(socket.with_file_name("outputs").join(WAITED)),
         mcp_socket,
+        docker,
         // An upstream can close an idle connection just after ureq probes it.
         agents: [false, true].map(|loopback| {
             agent_config(loopback)
@@ -176,6 +230,7 @@ pub fn start(
         buffered: AtomicU64::new(0),
         active: AtomicUsize::new(0),
     });
+    let approvals = Approvals(Arc::clone(&shared));
     std::thread::spawn(move || {
         for mut conn in listener.incoming().flatten() {
             if shared.active.fetch_add(1, SeqCst) >= MAX_CONNS {
@@ -194,23 +249,90 @@ pub fn start(
             });
         }
     });
-    Ok(credential)
+    Ok((credential, approvals))
 }
 
 struct Shared {
     policy: Arc<Policy>,
     approval_socket: Option<std::path::PathBuf>,
-    /// A proxy lives for one turn. Serialize the registry's parallel requests
-    /// only while a card is pending, never while transferring packages.
-    npm_granted: Mutex<bool>,
+    /// What the user said of a host for the turn, as long as this proxy lives. Its lock is held
+    /// while the host's card is open: the requests made meanwhile wait for that answer.
+    hosts: Mutex<HashMap<String, Arc<Settled>>>,
+    waits: Waits,
     /// The daemon's socket for the MCP calls of the turn (`mcp`).
     mcp_socket: Option<std::path::PathBuf>,
+    /// The machine's Docker, for the `docker` command of the sandbox.
+    docker: Option<Arc<crate::docker::Docker>>,
     agents: [ureq::Agent; 2],
     events: Events,
     auth: String,
     /// Body bytes held by all connections, at most `MAX_BUFFERED`.
     buffered: AtomicU64,
     active: AtomicUsize,
+}
+
+/// The time the user takes to answer cards, in whole seconds in a file that the timers of the
+/// commands read (`bash::waited`, `sandbox::BACKGROUND`): it is not the commands' time.
+pub struct Waits {
+    file: PathBuf,
+    /// The total, when it was last added to, and the cards open now.
+    counted: Mutex<(Duration, Instant, usize)>,
+}
+
+/// A card open, counted until dropped.
+pub struct Open<'a>(&'a Waits);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.add(-1);
+    }
+}
+
+impl Waits {
+    pub fn new(file: PathBuf) -> Self {
+        let counted = Mutex::new((Duration::ZERO, Instant::now(), 0));
+        Self { file, counted }
+    }
+
+    /// A card opens: counted from now, until the guard drops.
+    pub fn open(&self) -> Open<'_> {
+        self.add(1);
+        Open(self)
+    }
+
+    /// Called at each `TICK` of an open card. Two cards open at once count once. While one is
+    /// open, until the last closes, the count runs two seconds ahead, more than a reader can
+    /// be late: a timer that ends then always finds time to add.
+    pub fn count(&self) {
+        self.add(0);
+    }
+
+    fn add(&self, cards: isize) {
+        let mut counted = self.counted.lock().unwrap();
+        let since = std::mem::replace(&mut counted.1, Instant::now());
+        if counted.2 > 0 {
+            counted.0 += since.elapsed().min(TICK * 2);
+        }
+        counted.2 = counted.2.saturating_add_signed(cards);
+        let (seconds, open) = (counted.0.as_secs(), u8::from(counted.2 > 0));
+        // One write over the same bytes: a reader never finds the file empty.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.file)
+            .and_then(|mut file| file.write_all(format!("{seconds:<8} {open}\n").as_bytes()));
+    }
+
+    /// One line for the commands: a model that sees nothing come takes a card for a hang.
+    pub fn tell(&self, line: &str) {
+        let told = self.file.with_file_name(TOLD);
+        let _ = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(told)
+            .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+    }
 }
 
 /// One connection's share of `Shared::buffered`, given back on drop.
@@ -248,7 +370,7 @@ pub fn splice(unix: UnixStream, tcp: TcpStream) {
     let _ = up.join();
 }
 
-fn reply(client: &mut UnixStream, status: &str, text: &str) {
+pub fn reply(client: &mut UnixStream, status: &str, text: &str) {
     let body = format!("orcharness-bash proxy: {text}\n");
     let _ = write!(
         client,
@@ -417,24 +539,123 @@ pub fn valid_approval_host(host: &str) -> bool {
         })
 }
 
-fn approved(path: &Path, host: &str, npm_granted: &Mutex<bool>) -> std::io::Result<bool> {
-    let grant = (host == NPM_REGISTRY).then(|| npm_granted.lock().unwrap());
-    if grant.as_deref() == Some(&true) {
-        return Ok(true);
+/// What the user settled for the rest of the turn about a host, or Docker: refused, or allowed.
+/// The user's answer for the turn, with the note a refusal came with (`daemon::answer`).
+pub type Settled = Mutex<Option<Answered>>;
+
+/// Past this, a card could not show what it asks about: put in a file, it can.
+pub const MAX_SHOWN: usize = 16 << 10;
+pub type Answered = (Decision, Option<String>);
+
+/// Asks the user for one connection to `host`, unless they settled it for the turn.
+fn approved(
+    shared: &Shared,
+    path: &Path,
+    host: &str,
+    client: &mut UnixStream,
+) -> std::io::Result<Answered> {
+    let settled = Arc::clone(shared.hosts.lock().unwrap().entry(host.into()).or_default());
+    let question = json!({ "host": host });
+    client.set_read_timeout(Some(Duration::from_millis(1)))?;
+    let shown = format!("https://{host}");
+    let left = &mut || crate::mcp::left(client);
+    ask(path, &settled, &question, &shared.waits, left, &shown)
+}
+
+/// Puts `question` (`{"host"}`, `{"docker", "folder"}`, `{"command", "folder", "reason"}`) to
+/// the user through the daemon's `socket`, unless `settled` holds their answer for the turn.
+/// One card at a time: the requests made meanwhile wait for its answer. The card lasts as
+/// long as its caller waits (`left`), at most `APPROVAL_TIMEOUT`; its time counts in `waits`,
+/// which tells the commands of `shown` when it opens and how it ended. A caller gone when the
+/// answer comes gets `Unanswered`: what it asked never runs.
+pub fn ask(
+    socket: &Path,
+    settled: &Settled,
+    question: &Value,
+    waits: &Waits,
+    left: &mut dyn FnMut() -> bool,
+    shown: &str,
+) -> std::io::Result<Answered> {
+    use crate::mcp::waiting;
+    let mut settled = loop {
+        let settled = settled.try_lock();
+        if left() {
+            return Ok((Decision::Unanswered, None));
+        }
+        match settled {
+            Err(TryLockError::WouldBlock) => std::thread::sleep(TICK),
+            settled => break settled.unwrap(),
+        }
+    };
+    if let Some(answered) = settled.clone() {
+        return Ok(answered);
     }
-    let mut socket = at_approval_socket(path, |path| UnixStream::connect(path))?;
-    socket.set_write_timeout(Some(READ_TIMEOUT))?;
-    socket.set_read_timeout(Some(APPROVAL_TIMEOUT + READ_TIMEOUT))?;
-    writeln!(socket, "{host}")?;
-    let mut decision = [0];
-    socket.read_exact(&mut decision)?;
-    if decision[0] == Decision::AllowNpmTurn as u8
-        && let Some(mut granted) = grant
-    {
-        *granted = true;
-        return Ok(true);
+    // Checked here, under the turn's answer: a command it covers needs no card, whatever its size.
+    if shown.len() > MAX_SHOWN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "this command is too long to show to the user: put it in a file.",
+        ));
     }
-    Ok(decision[0] == Decision::Allow as u8)
+    let mut daemon = at_approval_socket(socket, |path| UnixStream::connect(path))?;
+    daemon.set_write_timeout(Some(READ_TIMEOUT))?;
+    daemon.set_read_timeout(Some(TICK))?;
+    // Open from now: a command whose time ends before the first tick still waits for it.
+    let open = waits.open();
+    writeln!(daemon, "{question}")?;
+    waits.tell(&format!("[waiting for the user's approval of: {shown}]"));
+    let asked = Instant::now();
+    let mut answer = [Decision::Unanswered as u8];
+    let mut gone = false;
+    loop {
+        match daemon.read(&mut answer) {
+            Err(error) if waiting(&error) && asked.elapsed() < APPROVAL_TIMEOUT + READ_TIMEOUT => {
+                gone = left();
+                if gone {
+                    break;
+                }
+                waits.count();
+            }
+            _ => break,
+        }
+    }
+    drop(open);
+    let kept = [Decision::Deny, Decision::Allow, Decision::AllowTurn];
+    let decision = kept.into_iter().find(|kept| *kept as u8 == answer[0]);
+    let decision = decision.unwrap_or(Decision::Unanswered);
+    // A refusal's note follows its byte, to the end of the stream.
+    let mut note = Vec::new();
+    // macOS refuses a timeout on a socket its peer closed (EINVAL): the note is there then.
+    if decision == Decision::Deny {
+        let _ = daemon.set_read_timeout(Some(READ_TIMEOUT));
+        let _ = (&mut daemon).take(8 << 10).read_to_end(&mut note);
+    }
+    let note = String::from_utf8_lossy(&note).trim().to_owned();
+    let answered = (decision, Some(note).filter(|note| !note.is_empty()));
+    // A caller gone meanwhile runs nothing, and its answer holds for no other: a turn's grant
+    // given to a command that left would let the next one in unasked.
+    if gone || left() {
+        waits.tell(&format!("[{shown}: {UNANSWERED}]"));
+        return Ok((Decision::Unanswered, None));
+    }
+    if matches!(decision, Decision::Deny | Decision::AllowTurn) {
+        *settled = Some(answered.clone());
+    }
+    waits.tell(&format!(
+        "[{shown}: {}]",
+        refusal(&answered).unwrap_or("approved".into())
+    ));
+    Ok(answered)
+}
+
+/// What an answer that is no yes tells the model; `None` for a yes.
+pub fn refusal(answered: &Answered) -> Option<std::borrow::Cow<'static, str>> {
+    match answered {
+        (Decision::Allow | Decision::AllowTurn, _) => None,
+        (Decision::Deny, Some(note)) => Some(format!("refused for this turn: {note}").into()),
+        (Decision::Deny, None) => Some(REFUSED.into()),
+        (Decision::Unanswered, _) => Some(UNANSWERED.into()),
+    }
 }
 
 fn public_ipv4(ip: Ipv4Addr) -> bool {
@@ -539,6 +760,7 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             .approval_socket
             .as_ref()
             .filter(|_| port == 443 && valid_approval_host(&host));
+        let registry = approvable.is_some() && REGISTRIES.contains(&host.as_str());
         if !preset && !npm && approvable.is_none() {
             let reason = if policy.secret_host(&host) {
                 "HTTPS tunnels cannot carry secrets: use a plain http:// URL, the proxy adds TLS"
@@ -548,18 +770,20 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             decide(&mut client, false, reason, &[]);
             return;
         }
-        let allowed = preset
-            || npm
-            || approvable.is_some_and(|socket| {
-                matches!(approved(socket, &host, &shared.npm_granted), Ok(true))
-            });
-        let reason = match (preset, npm, allowed) {
-            (true, _, _) => "allow-host tunnel",
-            (_, true, _) => "public npm registry tunnel",
-            (_, _, true) => "user approved HTTPS tunnel",
-            _ => "HTTPS access was refused",
+        let (allowed, reason): (bool, std::borrow::Cow<str>) = match approvable {
+            _ if preset => (true, "allow-host tunnel".into()),
+            _ if npm => (true, "public npm registry tunnel".into()),
+            _ if registry => (true, "public package registry tunnel".into()),
+            Some(socket) => match approved(shared, socket, &host, &mut client) {
+                Ok(answered) => match refusal(&answered) {
+                    None => (true, "user approved HTTPS tunnel".into()),
+                    Some(why) => (false, why),
+                },
+                Err(_) => (false, "the approval could not be asked".into()),
+            },
+            None => (false, "host not allowed".into()),
         };
-        if !decide(&mut client, allowed, reason, &[]) {
+        if !decide(&mut client, allowed, &reason, &[]) {
             return;
         }
         let _ = client.set_read_timeout(None);
@@ -592,6 +816,32 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         return reply(&mut client, "413 Content Too Large", "request body");
     }
 
+    if let Some(docker) = shared
+        .docker
+        .as_ref()
+        .filter(|_| host == crate::docker::HOST)
+    {
+        if len > crate::docker::MAX_REQUEST {
+            return reply(&mut client, "413 Content Too Large", "Docker command");
+        }
+        let mut body = Vec::new();
+        let read = (&mut reader).take(len).read_to_end(&mut body);
+        if read.is_err() || body.len() as u64 != len {
+            return reply(&mut client, "400 Bad Request", "invalid Docker request");
+        }
+        match docker.admit(&body, &mut client, &shared.waits) {
+            Ok(call) => {
+                if decide(&mut client, true, &call.shown(), &[]) {
+                    docker.run(call, client);
+                }
+            }
+            Err(reason) => {
+                decide(&mut client, false, &reason, &[]);
+            }
+        }
+        return;
+    }
+
     if let Some(socket) = shared
         .mcp_socket
         .as_ref()
@@ -609,7 +859,7 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
         let reason = format!("mcp {} {} {}", word("op"), word("server"), word("tool"));
         if decide(&mut client, true, reason.trim_end(), &[])
-            && let Err(error) = crate::mcp::forward(socket, &body, &mut client)
+            && let Err(error) = crate::mcp::forward(socket, &body, &mut client, &shared.waits)
         {
             reply(&mut client, "502 Bad Gateway", &format!("MCP: {error}"));
         }
@@ -793,6 +1043,53 @@ fn handle(mut client: UnixStream, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two cards open: the answer to one leaves the other's allowance.
+    #[test]
+    fn the_allowance_holds_while_any_card_is_open() {
+        let dir = std::env::temp_dir().join(format!("ob-two-cards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(WAITED);
+        let waits = Waits::new(file.clone());
+        let read = || crate::bash::waited(Some(&file));
+        let (first, second) = (waits.open(), waits.open());
+        drop(first);
+        assert_eq!(read(), Duration::from_secs(2));
+        drop(second);
+        assert_eq!(read(), Duration::ZERO);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The card is open for the commands' timers as soon as it is asked, not at the first tick.
+    #[test]
+    fn a_card_counts_as_open_from_the_moment_it_is_asked() {
+        let dir = std::env::temp_dir().join(format!("ob-open-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("cards.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let file = dir.join(WAITED);
+        let seen = std::thread::spawn({
+            let file = file.clone();
+            move || {
+                let (mut card, _) = listener.accept().unwrap();
+                let mut question = String::new();
+                std::io::BufReader::new(&card)
+                    .read_line(&mut question)
+                    .unwrap();
+                let seen = crate::bash::waited(Some(&file));
+                card.write_all(b"1").unwrap();
+                seen
+            }
+        });
+        let waits = Waits::new(file);
+        let question = json!({"host": "x.invalid"});
+        let settled = Settled::default();
+        let answered = ask(&socket, &settled, &question, &waits, &mut || false, "x").unwrap();
+        assert_eq!(answered.0, Decision::Allow);
+        assert_eq!(seen.join().unwrap(), Duration::from_secs(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -928,7 +1225,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let journal = move |line| tx.send(line).map_err(std::io::Error::other);
         let events: Events = Arc::new(Mutex::new(Some(Box::new(journal))));
-        let credential = start(&socket, Arc::new(policy), Arc::clone(&events), None, None).unwrap();
+        let (credential, _) = start(
+            &socket,
+            Arc::new(policy),
+            Arc::clone(&events),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
         (socket, auth, rx, events)
     }
@@ -965,13 +1270,197 @@ mod tests {
         std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
     }
 
+    /// Plays the daemon: answers each card by its host, and tells which hosts were asked.
+    /// `None`: no answer, until the proxy leaves (then told as `left <host>`).
+    fn approver(dir: &Path, answer: fn(&str) -> Option<Decision>) -> mpsc::Receiver<String> {
+        let listener = UnixListener::bind(dir.join("cards.sock")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for card in listener.incoming() {
+                let (mut card, tx) = (card.unwrap(), tx.clone());
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(card.try_clone().unwrap());
+                    reader.read_line(&mut line).unwrap();
+                    let asked: Value = serde_json::from_str(&line).unwrap();
+                    let host = asked["host"].as_str().unwrap();
+                    tx.send(host.to_owned()).unwrap();
+                    match answer(host) {
+                        Some(decision) => card.write_all(&[decision as u8]).unwrap(),
+                        None => {
+                            assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+                            let _ = tx.send(format!("left {host}"));
+                        }
+                    }
+                });
+            }
+        });
+        rx
+    }
+
+    /// `start_proxy` in Auto: with cards, in a run folder that keeps outputs.
+    fn start_auto(name: &str) -> (PathBuf, String, mpsc::Receiver<Value>, Events) {
+        let (socket, auth, events, slot, _) = start_approving(name);
+        (socket, auth, events, slot)
+    }
+
+    /// `start_auto`, with what starts a new turn of approvals.
+    fn start_approving(name: &str) -> (PathBuf, String, mpsc::Receiver<Value>, Events, Approvals) {
+        let dir = std::env::temp_dir().join(format!("lh-auto-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("outputs")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let journal = move |line| tx.send(line).map_err(std::io::Error::other);
+        let events: Events = Arc::new(Mutex::new(Some(Box::new(journal))));
+        let socket = dir.join("p.sock");
+        let cards = Some(dir.join("cards.sock"));
+        let (credential, approvals) = start(
+            &socket,
+            Arc::default(),
+            Arc::clone(&events),
+            cards,
+            None,
+            None,
+        )
+        .unwrap();
+        let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
+        (socket, auth, rx, events, approvals)
+    }
+
+    /// `--then`'s next turn asks again what the last one allowed for the turn.
     #[test]
-    fn npm_registry_turn_grant_cannot_approve_another_host_or_a_fresh_turn() {
-        let missing = Path::new("/dev/null/approval.sock");
-        let granted = Mutex::new(true);
-        assert!(approved(missing, NPM_REGISTRY, &granted).unwrap());
-        assert!(approved(missing, "example.org", &granted).is_err());
-        assert!(approved(missing, NPM_REGISTRY, &Mutex::new(false)).is_err());
+    fn a_new_turn_asks_again() {
+        let (socket, auth, _events, _slot, approvals) = start_approving("new-turn");
+        let dir = socket.parent().unwrap();
+        let cards = approver(dir, |_| Some(Decision::AllowTurn));
+        let connect = || send(&socket, "CONNECT turn.invalid:443 HTTP/1.1", &auth);
+        connect();
+        connect();
+        assert_eq!(cards.try_iter().count(), 1);
+        approvals.new_turn();
+        connect();
+        assert_eq!(cards.try_iter().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Too long for a card: refused at once, unless the turn's answer already covers it.
+    #[test]
+    fn only_a_card_is_bounded_in_size() {
+        let dir = std::env::temp_dir().join(format!("ob-too-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let waits = Waits::new(dir.join(WAITED));
+        let long = "x".repeat(MAX_SHOWN + 1);
+        let (socket, question) = (dir.join("none.sock"), json!({"docker": long}));
+        let fresh = Settled::default();
+        let refused = ask(&socket, &fresh, &question, &waits, &mut || false, &long).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        let granted = Settled::new(Some((Decision::AllowTurn, None)));
+        let kept = ask(&socket, &granted, &question, &waits, &mut || false, &long).unwrap();
+        assert_eq!(kept.0, Decision::AllowTurn);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_card_is_settled_once_or_for_the_turn_and_a_refusal_is_not_asked_again() {
+        let (socket, auth, events, _slot) = start_auto("cards");
+        let dir = socket.parent().unwrap();
+        let cards = approver(dir, |host| match host {
+            "once.invalid" => Some(Decision::Allow),
+            "turn.invalid" => Some(Decision::AllowTurn),
+            "no.invalid" => Some(Decision::Deny),
+            _ => Some(Decision::Unanswered),
+        });
+        // An allowed connection goes on to a name that resolves nowhere: 502.
+        for (host, asked, status, reason) in [
+            ("once.invalid", 2, "502", "user approved HTTPS tunnel"),
+            ("turn.invalid", 1, "502", "user approved HTTPS tunnel"),
+            ("no.invalid", 1, "403", REFUSED),
+            ("nobody.invalid", 2, "403", UNANSWERED),
+        ] {
+            for _ in 0..2 {
+                let out = send(&socket, &format!("CONNECT {host}:443 HTTP/1.1"), &auth);
+                assert!(
+                    out.starts_with(&format!("HTTP/1.1 {status}")),
+                    "{host}: {out}"
+                );
+                assert_eq!(events.recv().unwrap()["reason"], reason);
+            }
+            assert_eq!(cards.try_iter().collect::<Vec<_>>(), vec![host; asked]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn auto_reaches_the_public_registries_without_a_card_and_no_look_alike() {
+        let (socket, auth, _events, slot) = start_auto("registries");
+        let dir = socket.parent().unwrap();
+        let cards = approver(dir, |_| Some(Decision::Deny));
+        // A journal that refuses its line keeps the test off the network.
+        let (tx, events) = mpsc::channel();
+        *slot.lock().unwrap() = Some(Box::new(move |line| {
+            tx.send(line).unwrap();
+            Err(std::io::Error::other("journal closed"))
+        }));
+        for host in REGISTRIES {
+            let out = send(&socket, &format!("CONNECT {host}:443 HTTP/1.1"), &auth);
+            assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+            let event = events.recv().unwrap();
+            assert_eq!(event["decision"], "allowed", "{event}");
+            assert_eq!(event["reason"], "public package registry tunnel");
+        }
+        assert!(cards.try_recv().is_err());
+        for host in ["pypi.org.example.com", "www.pypi.org", "xpypi.org"] {
+            send(&socket, &format!("CONNECT {host}:443 HTTP/1.1"), &auth);
+            assert_eq!(events.recv().unwrap()["decision"], "denied");
+            assert_eq!(cards.recv().unwrap(), host);
+        }
+        for head in ["CONNECT pypi.org:8443", "GET http://pypi.org/simple/"] {
+            send(&socket, &format!("{head} HTTP/1.1"), &auth);
+            assert_eq!(events.recv().unwrap()["decision"], "denied");
+        }
+        assert!(cards.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+        // Plan and YOLO have no card, and no registry either.
+        let (socket, auth, events, _slot) = start_proxy("no-cards", Policy::default());
+        send(&socket, "CONNECT pypi.org:443 HTTP/1.1", &auth);
+        assert_eq!(events.recv().unwrap()["reason"], "host not allowed");
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_card_leaves_with_its_client_and_the_wait_is_counted_apart() {
+        let (socket, auth, events, _slot) = start_auto("left");
+        let dir = socket.parent().unwrap();
+        let cards = approver(dir, |_| None);
+        let ask = || {
+            let mut client = UnixStream::connect(&socket).unwrap();
+            let head = "CONNECT slow.invalid:443 HTTP/1.1";
+            write!(client, "{head}\r\nProxy-Authorization: {auth}\r\n\r\n").unwrap();
+            client
+        };
+        let waited = || crate::bash::waited(Some(&dir.join("outputs").join(WAITED)));
+        assert_eq!(waited(), Duration::ZERO);
+        let (first, second) = (ask(), ask());
+        let soon = Duration::from_secs(5);
+        assert_eq!(cards.recv_timeout(soon).unwrap(), "slow.invalid");
+        std::thread::sleep(Duration::from_millis(1500));
+        // Two seconds ahead while the card is open, and one card for both requests.
+        assert!(waited() >= Duration::from_secs(3), "{:?}", waited());
+        assert!(cards.try_recv().is_err());
+        drop((first, second));
+        assert_eq!(cards.recv_timeout(soon).unwrap(), "left slow.invalid");
+        for _ in 0..2 {
+            assert_eq!(events.recv_timeout(soon).unwrap()["reason"], UNANSWERED);
+        }
+        assert!(
+            cards.try_recv().is_err(),
+            "a card for a client that had left"
+        );
+        let total = waited();
+        assert!(total >= Duration::from_secs(1), "{total:?}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(waited(), total);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

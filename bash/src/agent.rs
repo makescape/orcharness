@@ -58,9 +58,23 @@ pub struct Config {
     pub sandbox: sandbox::Backend,
     pub read_only: bool,
     pub approval_socket: Option<PathBuf>,
+    /// The ports other programs had when the daemon's task opened (`sandbox::taken_ports`);
+    /// `None`: read when the run starts.
+    pub taken_ports: Option<Vec<u16>>,
     /// The daemon's socket for MCP calls, and the servers the session may name.
     pub mcp_socket: Option<PathBuf>,
     pub mcp_servers: Vec<String>,
+    /// Where the runs of a session keep what its task made (`guards.rs`).
+    pub created: Option<PathBuf>,
+    /// The session's package caches (`Sandbox::cache`).
+    pub package_cache: Option<PathBuf>,
+    /// The user's own instructions and the project's CLAUDE.md too (`rules.rs`).
+    pub user_rules: bool,
+    /// Nobody answers the cards (`orcli -p`): Docker is refused, whatever the engine allows.
+    pub unattended: bool,
+    /// The client says that a person answers the cards (`attended: true` on the turn): only then
+    /// does Claude Code's classifier stand in for Docker's card (`claude::classified`).
+    pub attended: bool,
     pub policy: Arc<proxy::Policy>,
     /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
     pub session: Option<String>,
@@ -244,7 +258,7 @@ pub fn profile(cfg: &Config) -> Value {
             "description": crate::media::description(), "input_schema": crate::media::input_schema()}));
     }
     json!({
-        "prompt_fnv1a64": fnv1a64(context::base_prompt(cfg.python_rule).as_bytes()),
+        "prompt_fnv1a64": fnv1a64(context::base_prompt(cfg.python_rule, cfg.user_rules).as_bytes()),
         "tools_fnv1a64": fnv1a64(definitions.to_string().as_bytes()),
         "flags": {
             "meter": cfg.meter,
@@ -310,6 +324,12 @@ pub struct Harness<'a> {
     /// Sizes and hash of what the harness sends, added to the `start` line.
     start_facts: Value,
     pub(crate) sandbox: Sandbox,
+    /// The host's Docker of this run, when the sandbox gets it.
+    pub(crate) docker: Option<Arc<crate::docker::Docker>>,
+    /// What the user settled for the turn, cleared for `--then`'s next one.
+    pub(crate) approvals: Option<proxy::Approvals>,
+    /// How far the results told what the cards did (`proxy::TOLD`).
+    told: u64,
     journal: Arc<Mutex<Journal>>,
 }
 
@@ -398,6 +418,48 @@ impl Harness<'_> {
             record.as_object_mut().unwrap().extend(map);
         }
         self.write(record)
+    }
+
+    /// What the cards did since the last result (`proxy::TOLD`), naming their host or command,
+    /// masked as an output is: for the model-facing result only, never in the bytes of a
+    /// command the harness reads itself (`view_media`, Code Mode's).
+    pub(crate) fn told(&mut self) -> Vec<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = self.run_dir.join("outputs").join(proxy::TOLD);
+        let Ok(mut file) = File::open(file) else {
+            return Vec::new();
+        };
+        const BATCH: usize = 64 << 10;
+        let size = file.metadata().map_or(0, |info| info.len());
+        let mut bytes = Vec::new();
+        if size <= self.told || file.seek(SeekFrom::Start(self.told)).is_err() {
+            return Vec::new();
+        }
+        // Whole lines, as bytes, a batch at most: a character cut at the end waits for its
+        // line to end, and a line longer than a batch comes in parts, each ended on a character.
+        let _ = file
+            .take((size - self.told).min(BATCH as u64))
+            .read_to_end(&mut bytes);
+        let end = match bytes.iter().rposition(|byte| *byte == b'\n') {
+            Some(end) => end + 1,
+            None if bytes.len() == BATCH => match std::str::from_utf8(&bytes) {
+                Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                _ => BATCH,
+            },
+            None => 0,
+        };
+        bytes.truncate(end);
+        self.told += bytes.len() as u64;
+        let told = self.redactor.apply(&String::from_utf8_lossy(&bytes));
+        told.lines().map(str::to_owned).collect()
+    }
+
+    /// `told`, after an ordinary result.
+    fn tell(&mut self, text: &mut String) {
+        for line in self.told() {
+            text.push('\n');
+            text.push_str(&line);
+        }
     }
 
     /// The meter line, once per request, added to `text` and journaled (`meter`).
@@ -517,6 +579,8 @@ impl Harness<'_> {
         }
         if cfg.code_mode {
             output.truncate(captured_size);
+        } else {
+            self.tell(&mut output);
         }
         self.totals.tool_errors += is_error as u32;
         record["description"] = input["description"].clone();
@@ -614,6 +678,7 @@ fn run_tool(
                 "output_bytes": out.text.len() + out.dropped,
                 "capture_dropped_bytes": out.dropped,
                 "capture_complete": out.complete,
+                "log_cut": out.cut,
                 "async_after": secs,
                 "async_after_asked": asked,
             });
@@ -621,12 +686,14 @@ fn run_tool(
                 if cfg.code_mode {
                     text = clean;
                 } else {
+                    let read = sandbox::read_log(&log);
                     text.push_str(&format!(
                         "\n[still running after {secs}s, in the background: pid {pid}, log {log}. \
-                     Read it with `tail {log}`, stop it with `kill -- -{pid}`]"
+                     Read it with `{read}`, stop it with `kill -- -{pid}`]"
                     ));
                 }
                 (record["backgrounded"], record["pid"]) = (json!(true), json!(pid));
+                record["status_file"] = json!(sandbox::status_file(&log));
                 record["log"] = json!(log);
                 return (text, false, record, None);
             }
@@ -663,6 +730,84 @@ fn run_tool(
 /// Run the task with `backend`. `secrets` (API key, OAuth token) are masked
 /// everywhere. Returns the stop reason and the summary, also the last
 /// journal line.
+/// The system prompt: the base, the project's instructions, what the sandbox can reach.
+/// `loopback_failed`: why commands cannot use localhost (`Sandbox::loopback`). A run without
+/// `--user-rules`, as the bench's, has no user: its prompt is a161c85's to the byte
+/// (`main.rs`, `a_bench_prompt_is_a161c85_s_to_the_byte`); what came with the daemon's
+/// sessions (localhost, Seatbelt's facts) is said to a session's model only. With the size of
+/// the instructions `--user-rules` gave.
+pub fn system_prompt(
+    cfg: &Config,
+    files: &mut dyn Files,
+    loopback_failed: Option<&str>,
+) -> Result<(String, Option<usize>), String> {
+    with_rules(cfg, files, &note(cfg, loopback_failed))
+}
+
+/// What the model is told of its mode and of what its sandbox reaches. `loopback_failed`: as
+/// for `system_prompt`. A session's (`--user-rules`) words on localhost are its own.
+pub fn note(cfg: &Config, loopback_failed: Option<&str>) -> String {
+    let session = cfg.user_rules;
+    let mut note = cfg.policy.prompt_note(session);
+    if cfg.read_only {
+        note = "Plan mode: inspect the project and propose a plan. The project is read-only and network access is blocked.\n".into();
+    } else if cfg.approval_socket.is_some() {
+        // The daemon's alone: its registries open without a card, whoever asks.
+        note = "Auto mode: work inside the project. HTTPS hosts other than the npm, PyPI, crates.io and Go registries need the user's approval. If refused, continue without that connection.\n".into();
+    } else if note.is_empty() && cfg.sandbox.isolated() {
+        note = match session {
+            true => "The sandbox has no network access beyond localhost.\n",
+            false => "The sandbox has no network access.\n",
+        }
+        .into();
+    }
+    if cfg.sandbox == sandbox::Backend::Seatbelt && session {
+        note.push_str("`/tmp` is not writable: use `$TMPDIR`. `ps`, `lsof` and `pkill` see no process: keep the pid of what you start.\n");
+        // Only when it failed: a localhost that works needs no word.
+        if let Some(why) = loopback_failed.filter(|_| !cfg.read_only) {
+            note.push_str(&format!(
+                "No command can listen or connect on localhost: {why}.\n"
+            ));
+        }
+    }
+    note
+}
+
+/// The system prompt with `note`, from the files read.
+fn with_rules(
+    cfg: &Config,
+    files: &mut dyn Files,
+    note: &str,
+) -> Result<(String, Option<usize>), String> {
+    let engine = match cfg.backend {
+        BackendKind::Claude | BackendKind::Api => "claude",
+        BackendKind::Codex => "codex",
+        BackendKind::Grok => "grok",
+        BackendKind::OpenCode => "opencode",
+    };
+    // AGENTS.md and the skills index are read where bash runs, the user's file here.
+    let rules = match cfg.user_rules {
+        true => {
+            let user = crate::rules::user(engine)?.map(|(_, text)| text);
+            let (w, user) = (&cfg.workdir, user.as_deref());
+            Some(crate::rules::section(files, w, engine, user))
+        }
+        false => None,
+    };
+    let mut system = context::system_prompt(
+        files,
+        &cfg.workdir,
+        &cfg.skills_dir,
+        note,
+        cfg.python_rule,
+        rules.as_deref(),
+    );
+    if cfg.mcp_socket.is_some() {
+        system.push_str(&crate::mcp::prompt(&cfg.mcp_servers));
+    }
+    Ok((system, rules.map(|rules| rules.len())))
+}
+
 pub fn run(
     cfg: &Config,
     backend: &mut dyn Backend,
@@ -679,11 +824,12 @@ pub fn run(
 
     // Private directory for the proxy socket, removed on every exit path.
     let run_dir = RunDir(std::env::temp_dir().join(format!(
-        "orcharness-bash-{}-{}",
+        // Short: programs put Unix sockets in its `tmp`, whose paths hold 103 bytes on macOS.
+        "obash-{}-{:x}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
+            .map_or(0, |d| d.subsec_nanos())
     )));
     crate::os::private_dir(&mut std::fs::DirBuilder::new())
         .create(&run_dir.0)
@@ -691,26 +837,73 @@ pub fn run(
     let socket = run_dir.0.join("proxy.sock");
     // Empty until the journal exists: the proxy forwards nothing before.
     let events: proxy::Events = Arc::new(Mutex::new(None));
-    let credential = proxy::start(
+    let docker = cfg.sandbox.isolated().then(|| {
+        let approval = cfg.approval_socket.as_deref();
+        let unattended = cfg.unattended;
+        crate::docker::Docker::find(
+            &cfg.workdir,
+            &run_dir.0,
+            cfg.read_only,
+            unattended,
+            approval,
+        )
+    });
+    let docker = docker.flatten().map(Arc::new);
+    let (credential, approvals) = proxy::start(
         &socket,
         Arc::clone(&cfg.policy),
         Arc::clone(&events),
         cfg.approval_socket.clone(),
         cfg.mcp_socket.clone(),
+        docker.clone(),
     )
     .map_err(|e| format!("proxy: {e}"))?;
     secrets.push(&credential);
-    let names = cfg.policy.secrets.iter().map(|s| s.name.clone()).collect();
     let (w, s) = (&cfg.workdir, &cfg.skills_dir);
-    let mut sandbox = Sandbox::new(cfg.sandbox.clone(), w, s, &socket, &credential, names)
-        .map_err(|e| format!("sandbox: {e}"))?;
+    let mut sandbox = Sandbox::new(
+        cfg.sandbox.clone(),
+        w,
+        s,
+        &socket,
+        &credential,
+        &cfg.policy,
+        cfg.created.as_deref(),
+    )
+    .map_err(|e| format!("sandbox: {e}"))?;
     sandbox.read_only = cfg.read_only;
+    // Plan writes nothing, the caches neither: its commands get none.
+    let cache = cfg.package_cache.as_ref();
+    if let Some(cache) = cache.filter(|_| cfg.sandbox.isolated() && !cfg.read_only) {
+        let made = crate::os::private_dir(std::fs::DirBuilder::new().recursive(true))
+            .create(cache)
+            .and_then(|()| cache.canonicalize())
+            .map_err(|e| format!("--cache {}: {e}", cache.display()))?;
+        // Where `main` checked it (`resolved`), not where a link changed since leads.
+        if made != *cache {
+            return Err(format!(
+                "--cache {}: it moved to {}",
+                cache.display(),
+                made.display()
+            ));
+        }
+        sandbox.cache = Some(made);
+    }
+    sandbox.loopback = cfg
+        .taken_ports
+        .clone()
+        .map_or_else(sandbox::taken_ports, Ok);
     sandbox.mcp = cfg.mcp_socket.is_some();
-    let outputs = if cfg.keep_outputs && !matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
+    sandbox.docker = docker.is_some();
+    // The folder also holds the count of the user's answers (`proxy::WAITED`), which the
+    // commands' timers read: there whenever someone can be asked, kept outputs or not.
+    let asks = cfg.approval_socket.is_some() || cfg.mcp_socket.is_some();
+    let container = matches!(cfg.sandbox, sandbox::Backend::Docker(_));
+    let outputs = if (cfg.keep_outputs || asks) && !container {
         let path = run_dir.0.join("outputs");
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
         sandbox.outputs = Some(path.clone());
-        Some(File::open(path).map_err(|e| e.to_string())?)
+        let kept = cfg.keep_outputs.then(|| File::open(path));
+        kept.transpose().map_err(|e| e.to_string())?
     } else {
         None
     };
@@ -746,29 +939,14 @@ pub fn run(
     *events.lock().unwrap() = Some(Box::new(move |mut ev: Value| {
         let mut journal = shared.lock().unwrap();
         journal.proxy_denied += (ev["decision"] == "denied") as u32;
+        // What became of a card the model reads after its next result, by the host it names
+        // (`Harness::tell`): most programs only say that the proxy answered 403.
         ev["turn"] = json!(journal.turn);
         journal.write(&mut ev)
     }));
 
-    let mut note = cfg.policy.prompt_note();
-    if cfg.read_only {
-        note = "Plan mode: inspect the project and propose a plan. The project is read-only and network access is blocked.\n".into();
-    } else if cfg.approval_socket.is_some() {
-        note = "Auto mode: work inside the project. Public HTTPS connections need the user's approval. The user can allow the public npm registry for this turn. If refused, continue without that connection.\n".into();
-    } else if note.is_empty() && cfg.sandbox.isolated() {
-        note = "The sandbox has no network access.\n".into();
-    }
-    // AGENTS.md and the skills index are read where bash runs.
-    let mut system = context::system_prompt(
-        &mut sandbox,
-        &cfg.workdir,
-        &cfg.skills_dir,
-        &note,
-        cfg.python_rule,
-    );
-    if cfg.mcp_socket.is_some() {
-        system.push_str(&crate::mcp::prompt(&cfg.mcp_servers));
-    }
+    let failed = sandbox.loopback.as_ref().err().cloned();
+    let (mut system, rules) = system_prompt(cfg, &mut sandbox, failed.as_deref())?;
     // Where bash runs: the host, or the container with docker.
     let (system_name, repository) = sandbox.system_and_repository(&cfg.workdir);
     let environment = context::environment(
@@ -791,6 +969,9 @@ pub fn run(
         environment,
         profile: profile(cfg),
         new_session: false,
+        docker: docker.clone(),
+        approvals: Some(approvals),
+        told: 0,
         first_request: None,
         start_facts: Value::Null,
         sandbox,
@@ -809,9 +990,18 @@ pub fn run(
         "system_fnv1a64": fnv1a64(system.as_bytes()),
         "environment_bytes": h.environment.len(),
     });
+    if cfg.sandbox == sandbox::Backend::Seatbelt && !cfg.read_only {
+        h.start_facts["loopback"] = match &h.sandbox.loopback {
+            Ok(taken) => json!({"taken_ports": taken}),
+            Err(why) => json!({"closed": why}),
+        };
+    }
+    if let Some(rules) = rules {
+        h.start_facts["rules_bytes"] = json!(rules);
+    }
     let stop = backend.run(&mut h, &system);
     let Harness {
-        sandbox,
+        mut sandbox,
         journal,
         mut totals,
         meter,
@@ -819,9 +1009,16 @@ pub fn run(
         first_request,
         ..
     } = h;
-    let stop = stop?;
+    let guards = std::mem::take(&mut sandbox.guards);
     // Background processes of the task die with the sandbox, on every exit path.
     drop(sandbox);
+    if let Some(docker) = docker {
+        docker.settle();
+    }
+    if let Err(error) = guards.keep(cfg.read_only) {
+        eprintln!("warning: the files of this turn will be protected in the next one: {error}");
+    }
+    let stop = stop?;
     // From here the proxy forwards nothing; every request it let out is already journaled.
     events.lock().unwrap().take();
     totals.proxy_denied = journal.lock().unwrap().proxy_denied;
@@ -880,8 +1077,14 @@ pub mod tests {
             sandbox: sandbox::Backend::None,
             read_only: false,
             approval_socket: None,
+            taken_ports: None,
             mcp_socket: None,
             mcp_servers: Vec::new(),
+            created: None,
+            package_cache: None,
+            user_rules: false,
+            unattended: false,
+            attended: false,
             policy: Arc::default(),
             session: None,
             resume: false,
@@ -908,7 +1111,8 @@ pub mod tests {
             &tmp,
             &tmp.join("none.sock"),
             "c",
-            vec![],
+            &Default::default(),
+            None,
         )
         .unwrap()
     }
@@ -1041,6 +1245,32 @@ pub mod tests {
         assert_eq!(rec["async_after"], json!(5));
     }
 
+    /// The notice's own commands, as the model runs them: stopped, the command says so.
+    #[test]
+    fn a_background_command_stopped_as_its_notice_says_reads_stopped() {
+        let input = json!({"command": "echo up; sleep 30", "description": "d", "async_after": 1});
+        let mut sb = none_sandbox();
+        let run = |sb: &mut Sandbox, command: &str| {
+            let input = json!({"command": command, "description": "d"});
+            run_tool(&cfg(true), sb, &input, &Redactor(vec![]), 1024).0
+        };
+        let (out, _, _, _) = run_tool(&cfg(true), &mut sb, &input, &Redactor(vec![]), 1024);
+        let quoted = |after: &str| {
+            let rest = &out[out.find(after).unwrap() + after.len()..];
+            rest[..rest.find('`').unwrap()].to_owned()
+        };
+        let (read, stop) = (quoted("Read it with `"), quoted("stop it with `"));
+        assert!(run(&mut sb, &read).starts_with("[still running]\nup\n"));
+        run(&mut sb, &stop);
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut said = run(&mut sb, &read);
+        while !said.starts_with("[stopped by a signal]\nup\n") && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+            said = run(&mut sb, &read);
+        }
+        assert!(said.starts_with("[stopped by a signal]\nup\n"), "{said}");
+    }
+
     #[test]
     fn a_command_past_async_after_goes_on_in_the_background() {
         let input = json!({"command": "echo start; sleep 3; echo fin", "description": "d", "async_after": 1});
@@ -1049,18 +1279,25 @@ pub mod tests {
             run_tool(&cfg(true), &mut sb, &input, &Redactor(vec![]), 1024);
         assert!(start.elapsed() < Duration::from_secs(3) && !is_error && kept.is_none());
         let log = rec["log"].as_str().unwrap();
+        let (status, quoted) = (
+            sandbox::quote(&format!("{log}.status")),
+            sandbox::quote(log),
+        );
         let hint = format!(
-            "Read it with `tail {log}`, stop it with `kill -- -{}`]",
+            "Read it with `cat {status}; tail -c 4000 {quoted}`, stop it with `kill -- -{}`]",
             rec["pid"]
         );
         assert!(out.starts_with("start\n") && out.ends_with(&hint), "{out}");
         assert_eq!(rec["backgrounded"], true);
         std::thread::sleep(Duration::from_secs(3));
         let text = std::fs::read_to_string(log).unwrap();
-        assert!(text.ends_with("fin\n[exit code: 0]\n"), "{text}");
+        assert!(text.ends_with("fin\n"), "{text}");
+        let status = std::fs::read_to_string(format!("{log}.status")).unwrap();
+        assert_eq!(status, "[exit code: 0]\n");
         drop(sb);
         assert!(
-            !std::path::Path::new(log).exists(),
+            !std::path::Path::new(log).exists()
+                && !std::path::Path::new(&format!("{log}.status")).exists(),
             "log kept after the task"
         );
     }

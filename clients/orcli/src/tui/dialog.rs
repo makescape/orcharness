@@ -1037,12 +1037,15 @@ pub fn value_kind(id: &str) -> Option<PickerKind> {
 }
 
 /// The answers a card offers, as `(label, key, decision, scope)`: the turn and the task
-/// only for a card that may be grouped.
+/// only for a card that may be grouped; the turn also for one that says it takes it (Bash's
+/// HTTPS host and Docker cards, `input.allowForTurn`).
 pub fn card_answers(card: &Value) -> Vec<(&'static str, char, &'static str, &'static str)> {
     let mut answers = vec![(tr!("Allow", "Autoriser"), tr!('y', 'o'), "allow", "once")];
     if card["groupable"].as_bool().unwrap_or(false) {
         answers.push((tr!("Whole turn", "Tout le tour"), 't', "allow", "turn"));
         answers.push((tr!("Whole task", "Toute la tâche"), 'T', "allow", "task"));
+    } else if card["input"]["allowForTurn"] == true {
+        answers.push((tr!("Whole turn", "Tout le tour"), 't', "allow", "turn"));
     }
     answers.push((tr!("Deny", "Refuser"), 'n', "deny", "once"));
     answers
@@ -1092,6 +1095,8 @@ mod tests {
             ["once", "turn", "task", "once"]
         );
         assert_eq!(scopes(json!({})), ["once", "once"]);
+        let turn = json!({ "name": "bash.docker", "input": { "allowForTurn": true } });
+        assert_eq!(scopes(turn), ["once", "turn", "once"]);
     }
 
     #[test]

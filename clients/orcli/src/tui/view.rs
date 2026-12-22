@@ -1193,7 +1193,16 @@ pub(super) fn card_input(input: &Value) -> (String, &str) {
 /// asked as its question (`Permission requested` without one), its command or code right
 /// under it, then the answers the daemon offers as radio rows numbered from 1 (a digit
 /// chooses and answers); its keys go to the footer.
-fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'static>> {
+/// A pending card's rows within `height`, its share of the screen; what is never cut (its
+/// question, taint, warning and answers) may take up to `most`, the rows down to the status
+/// line.
+fn card_lines(
+    card: &Value,
+    room: usize,
+    height: usize,
+    most: usize,
+    app: &App,
+) -> Vec<Line<'static>> {
     let text = |key: &str| card[key].as_str().unwrap_or_default();
     let more = match app.cards.len() {
         0 | 1 => String::new(),
@@ -1219,35 +1228,30 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
                 .is_some_and(|full| full != card["input"])
     });
     let diff = card_write_diff(app, payload);
-    let code = if let Some(diff) = diff {
-        lines.extend(card_destination(card, room));
+    // The details: what the card runs (at most 8 rows of it), then where and why. They alone
+    // give way to the height, after the folder its preview; one row says what they lost.
+    let (preview, total) = if let Some(diff) = diff {
+        let mut rows: Vec<_> = card_destination(card, room).collect();
         // Leave the hint, taint, answers and conversation visible on short terminals.
-        let visible = height.saturating_sub(lines.len() + 9).min(8);
+        let visible = height.saturating_sub(rows.len() + 10).min(8);
         let path = card["input"]["path"].as_str().unwrap_or_default();
-        lines.extend(super::diff::approval_rows(diff, path, room, visible));
-        Vec::new()
+        rows.extend(super::diff::approval_rows(diff, path, room, visible));
+        let total = rows.len();
+        (rows, total)
     } else {
         let code = card_code(input.trim_end(), language, room);
-        lines.extend(code.iter().take(8).cloned());
-        code
+        let total = code.len();
+        (code.into_iter().take(8).collect(), total)
     };
-    let details =
-        app.supports("cardPayloadProtocol") && (code.len() > 8 || daemon_cut || diff.is_some());
-    if let Some(key) = app.keys.label(KeyAction::CardDetails).filter(|_| details) {
-        lines.push(Line::styled(
-            trf!("┆ … {key} full details", "┆ … {key} détails complets"),
-            theme::on_surface(FAINT),
-        ));
-    } else if code.len() > 8 {
-        let left = code.len() - 8;
-        lines.push(Line::styled(
-            trf!("┆ … {left} more line(s)", "┆ … {left} ligne(s) de plus"),
-            theme::on_surface(FAINT),
-        ));
-    }
-    if card["input"]["argv"].is_array() {
+    let mut place = Vec::new();
+    // Where and why, before the answer: a host command's, and Bash's Docker or command card.
+    let argv = card["input"]["argv"].is_array();
+    if argv || card["input"]["command"].is_string() {
         for (field, label) in [
-            ("cwd", tr!("Directory", "Dossier")),
+            (
+                if argv { "cwd" } else { "folder" },
+                tr!("Directory", "Dossier"),
+            ),
             ("reason", tr!("Reason", "Motif")),
         ] {
             if let Some(value) = card["input"][field]
@@ -1255,18 +1259,32 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
                 .filter(|value| !value.is_empty())
             {
                 let detail = trf!("{label}: {value}", "{label} : {value}");
-                lines.extend(card_code(&detail, "", room));
+                place.extend(card_code(&detail, "", room));
             }
         }
     }
-    if let Some(taint) = card["taint"].as_str() {
-        lines.push(Line::styled(taint.to_owned(), theme::on_surface(RED)));
+    // What is never cut: the taint, the warning (Docker: the account's rights) and the choices.
+    let mut taint = Vec::new();
+    if let Some(text) = card["taint"].as_str() {
+        taint.push(Line::styled(text.to_owned(), theme::on_surface(RED)));
     }
-    lines.push(Line::default());
+    let warning = card["input"]["warning"]
+        .as_str()
+        .filter(|warning| !warning.trim().is_empty())
+        .unwrap_or_default();
+    let rows = match warning.is_empty() {
+        true => Vec::new(),
+        false => wrap(warning, room.saturating_sub(2).max(1)),
+    };
+    let mut warned: Vec<_> = rows
+        .into_iter()
+        .map(|row| Line::styled(row, theme::on_surface(YELLOW)))
+        .collect();
+    let mut answers = Vec::new();
     let choices = dialog::card_answers(card);
     for (at, (label, key, decision, _)) in choices.iter().enumerate() {
         let label = format!("{label} ({key})");
-        lines.extend(radio_row(
+        answers.extend(radio_row(
             Some(at + 1),
             &label,
             at == app.card_selected,
@@ -1284,7 +1302,7 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
             .keys
             .label(KeyAction::CardAllowProject)
             .map_or_else(|| label.clone(), |key| format!("{label} ({key})"));
-        lines.extend(radio_row(
+        answers.extend(radio_row(
             Some(choices.len() + 1),
             &label,
             app.card_selected == choices.len(),
@@ -1292,8 +1310,67 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
             room,
         ));
     }
+    // The rows the card may take: its share, or, for what is never cut, down to the status line
+    // (`most`, the caller drops its margins and the conversation's rows). Below even that, the
+    // warning takes one row before an answer is lost.
+    let fixed = lines.len() + taint.len() + answers.len();
+    if fixed + warned.len() > most && warned.len() > 1 {
+        warned = vec![Line::styled(
+            truncate(warning, room.saturating_sub(2).max(1)),
+            theme::on_surface(YELLOW),
+        )];
+    }
+    let essential = fixed + warned.len();
+    let blank = usize::from(essential < height);
+    let space = height.saturating_sub(essential + blank);
+    let complete = total + place.len();
+    let mut shown = preview.len().min(space);
+    let mut placed = place.len().min(space - shown);
+    let protocol = app.supports("cardPayloadProtocol");
+    let key = app.keys.label(KeyAction::CardDetails);
+    let flagged = protocol && (daemon_cut || diff.is_some());
+    // One row says what is left out, counted from the complete content; it takes the last row
+    // of the details if they fill their room, the folder's before the preview's.
+    let hint = space > 0 && (complete > shown + placed || (flagged && key.is_some()));
+    if hint && shown + placed == space {
+        match placed {
+            0 => shown -= 1,
+            _ => placed -= 1,
+        }
+    }
+    let left = complete - shown - placed;
+    let details = flagged || (protocol && left > 0);
+    lines.extend(preview.into_iter().take(shown));
+    if hint {
+        let text = match (key.filter(|_| details), left) {
+            (Some(key), 0) => trf!("┆ … {key} full details", "┆ … {key} détails complets"),
+            (Some(key), left) => trf!(
+                "┆ … {left} more line(s): {key} full details",
+                "┆ … {left} ligne(s) de plus : {key} détails complets"
+            ),
+            (None, left) => trf!("┆ … {left} more line(s)", "┆ … {left} ligne(s) de plus"),
+        };
+        lines.push(Line::styled(text, theme::on_surface(FAINT)));
+    }
+    lines.extend(place.into_iter().take(placed));
+    lines.extend(taint);
+    lines.extend(warned);
+    if blank == 1 {
+        lines.push(Line::default());
+    }
+    lines.extend(answers);
     let count = choices.len() + usize::from(rule.is_some());
     let mut hints = vec![(format!("1–{count}"), tr!("answer", "répondre").to_owned())];
+    let details_hint = modal::bound(
+        &app.keys,
+        &[(KeyAction::CardDetails, tr!("details", "détails"))],
+    );
+    // Something left out and no row says how to see it: the key comes before every other one,
+    // that the footer may cut.
+    let hidden = details && left > 0 && !hint;
+    if hidden {
+        hints.extend(details_hint.clone());
+    }
     hints.extend(modal::bound(
         &app.keys,
         &[(KeyAction::Complete, tr!("next option", "option suivante"))],
@@ -1316,11 +1393,8 @@ fn card_lines(card: &Value, room: usize, height: usize, app: &App) -> Vec<Line<'
             )],
         ));
     }
-    if details {
-        hints.extend(modal::bound(
-            &app.keys,
-            &[(KeyAction::CardDetails, tr!("details", "détails"))],
-        ));
+    if details && !hidden {
+        hints.extend(details_hint);
     }
     hints.extend(modal::bound(
         &app.keys,
@@ -2577,7 +2651,30 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     // The card's rows: its bar, two columns, then its text up to a column before its edge.
     let room = usize::from(area.width.saturating_sub(5)).max(1);
     let finding = app.finding();
-    let queue = queue_lines(app, usize::from(area.width));
+    let mut queue = queue_lines(app, usize::from(area.width));
+    let height = usize::from(area.height);
+    // A card whose warning would be cut leaves the queued messages their count alone.
+    let cut = |card: &Value| {
+        let whole = card_lines(
+            card,
+            room,
+            height.saturating_sub(queue.len() + 5),
+            usize::MAX,
+            app,
+        );
+        whole.len() > height.saturating_sub(queue.len() + 1)
+    };
+    if queue.len() > 1 && app.cards.front().is_some_and(cut) {
+        let count = app.queued.len();
+        queue = vec![Line::styled(
+            trf!(
+                "  › {count} queued message(s)",
+                "  › {count} message(s) en file"
+            ),
+            theme::fg(MUTED),
+        )];
+    }
+    let share = height.saturating_sub(queue.len() + 5);
     let card = match (
         app.cards.front(),
         app.questions.front(),
@@ -2586,7 +2683,8 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         (Some(card), _, _) => Some(card_lines(
             card,
             room,
-            usize::from(area.height).saturating_sub(queue.len() + 5),
+            share,
+            usize::from(area.height).saturating_sub(queue.len() + 1),
             app,
         )),
         (None, Some(request), _) => Some(question_lines(
@@ -2602,17 +2700,22 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
         (None, None, Some(selected)) => Some(plan_lines(selected, room, app)),
         (None, None, None) => None,
     };
+    // Past its share, a card drops its margins and takes the conversation's rows, down to the
+    // status line (`card_lines`).
+    let tight = app.cards.front().is_some() && card.as_ref().is_some_and(|l| l.len() > share);
     let low = match &card {
+        Some(lines) if tight => lines.len() as u16,
         Some(lines) => lines.len() as u16 + 2,
         None if finding && !matches!(app.dialog, Some(Dialog::Find)) => 3,
         None => input_height(app, area.width),
     };
+    let rest = area.height.saturating_sub(queue.len() as u16 + 1 + low);
     // A blank row between the status line and the composer, so that neither touches.
     let [talk, waiting, status, activity, bottom] = Layout::vertical([
-        Constraint::Min(1),
+        Constraint::Min(u16::from(!tight)),
         Constraint::Length(queue.len() as u16),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(if tight { rest.min(1) } else { 1 }),
         Constraint::Length(low),
     ])
     .areas(area);
@@ -2639,7 +2742,10 @@ fn session(frame: &mut Frame, area: Rect, app: &mut App, sidebar: bool) {
     }
     match card {
         Some(lines) => {
-            let inner = panel(frame, bottom);
+            let mut inner = panel(frame, bottom);
+            if tight {
+                (inner.y, inner.height) = (bottom.y, bottom.height);
+            }
             frame.render_widget(Paragraph::new(lines), inner);
         }
         None => match &app.find {

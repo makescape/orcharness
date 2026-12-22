@@ -282,7 +282,8 @@ pub mod tests {
 
     fn sandbox_at(dir: &std::path::Path) -> Sandbox {
         let sock = dir.join("none.sock");
-        Sandbox::new(sandbox::Backend::None, dir, dir, &sock, "c", vec![]).unwrap()
+        let policy = Default::default();
+        Sandbox::new(sandbox::Backend::None, dir, dir, &sock, "c", &policy, None).unwrap()
     }
 
     #[test]
