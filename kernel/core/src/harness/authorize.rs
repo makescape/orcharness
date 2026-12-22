@@ -203,7 +203,10 @@ impl Harness {
     /// the answer covers the turn (else its cell or command only)
     /// ([`super::network`]), an exit whose grant covers its host only. `turn_open`: the
     /// connection's turn runs, else no answer for it applies, a card offers the command
-    /// alone and a refusal is that card's; asked again when the answer comes. `gone`:
+    /// alone and a refusal is that card's; asked again when the answer comes. `judged`: the
+    /// engine's own classifier let through the cell it comes from, which then connects
+    /// without a card, as T3 Code's commands do, unless a rule says to ask or the task met a
+    /// secret file of the user (the caller already refused a host refused this turn). `gone`:
     /// whoever would use the answer ended, and the card with it. Returns, with the
     /// decision, how far it reaches and who answered its card, if one was raised (`by` of
     /// its `permission.decided`: `human`, `timeout`, `client`, `harness`).
@@ -215,9 +218,29 @@ impl Harness {
         mode: PermissionMode,
         taint: &[TaintSource],
         request: PermissionRequest,
+        judged: bool,
         turn_open: &dyn Fn() -> bool,
         gone: &dyn Fn() -> bool,
     ) -> Result<(Decision, Scope, Option<&'static str>), HarnessError> {
+        let key = request.key();
+        // The same measure as Docker's (`HostCommand::grouping`): a value masked in an
+        // output is no secret file met.
+        let secret = |source: &TaintSource| !matches!(source, TaintSource::Redacted { .. });
+        if judged
+            && !taint.iter().any(secret)
+            && self.config.policy.explicit(&key) != Some(Rule::Ask)
+        {
+            let label = (!taint.is_empty()).then(|| crate::taint::card_label(taint));
+            let connection = super::network::connection_of(&request);
+            let receipt = json!({ "key": key, "by": "engine", "decision": Decision::Allow });
+            self.record(
+                task_id,
+                Some(turn),
+                "permission.decided",
+                marked(receipt, &label, false, &connection),
+            )?;
+            return Ok((Decision::Allow, Scope::Once, Some("engine")));
+        }
         // Between two turns no answer for one applies, and its card offers the command alone.
         let grouping = turn_open().then(|| format!("{}:{}", request.key(), request.input["host"]));
         let used = std::cell::Cell::new((Scope::Once, None));

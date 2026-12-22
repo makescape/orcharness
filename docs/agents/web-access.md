@@ -76,12 +76,23 @@ kernel keeps its own local servers, and its engine is told that no connection le
   `static.crates.io`, `proxy.golang.org` and `sum.golang.org`, by exact name (`REGISTRIES` in
   `kernel/core/src/harness/network.rs`), from a tainted task too: an install after a cell named `.env` is still an
   install.
-- **Any other public host** raises a card `net.connect` that names it. « Once » covers the cell or the command that
+- **Any other public host** raises a card `net.connect` that names it, unless the engine's classifier judged the cell (next
+  point). « Once » covers the cell or the command that
   asked, whatever its number of connections; « for this turn » covers that host only, and the turn is the widest answer:
   the card says so (`allowForTurn: true`), and an older client that still answers « for the task » gets the turn. A refusal
   holds for the turn, as one of Docker does (`Grants::refused`, `harness/authorize.rs`). The card goes when its cell or command ends or the turn is stopped, and that is not recorded as
   a refusal of the user (`by: "harness"`). The time it waits is not counted in the time limit of the cell or command.
   In a tainted task the card is an exit's: its own, never grouped.
+- **Judged by the engine** (D3', owner decision of 22/12/2026, « iso comme Claude Code […], on se base sur T3 Code »):
+  when Claude Code's classifier judged the cell in an attended session (the conditions of [Docker judged by the
+  engine](permission-modes.md)), its connections to other public hosts raise no card, nor do those of the background
+  commands it starts (`Door::command`, `TaskProxy::judged`). T3 Code runs Claude Code in its `auto` mode without a
+  sandbox: the classifier is what decides there too. For the user this means that **in Auto, a cell the classifier let
+  through can send what it read to any public HTTPS host without being asked**. The card comes back once the task met a
+  secret file of the user, under an explicit `Ask` rule for `host:net.connect`, after a refusal of the turn, in an
+  unattended session and with an engine that judges nothing (Codex, Grok, OpenCode). Port 443 and public addresses only,
+  as before. Journaled `permission.decided` with `by: "engine"`; the tunnel lasts as « once ». Test:
+  `a_cell_the_engines_classifier_judged_reaches_public_hosts_without_a_card`.
 - **How long a tunnel lasts** (ninth review): as the answer that opened it (`Lease`, `harness/network.rs`). « Once »:
   until its cell or background command ends; « for this turn »: until the turn ends; either closes as soon as the task
   meets a new secret. A persistent HTTP session that keeps a connection finds it closed in the next cell, whose own

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -183,6 +183,15 @@ fn agent_config(loopback: bool) -> ureq::config::ConfigBuilder<ureq::typestate::
 pub struct Approvals(Arc<Shared>);
 
 impl Approvals {
+    /// Claude Code's auto mode judges the commands of the run, or not (`claude::classified`):
+    /// what it lets through reaches public hosts and Docker without a card of ours.
+    pub fn judged(&self, judged: bool) {
+        self.0.judged.store(judged, SeqCst);
+        if let Some(docker) = &self.0.docker {
+            docker.judged.store(judged, SeqCst);
+        }
+    }
+
     /// Hosts and Docker are asked again; a card still open answers only its own turn.
     pub fn new_turn(&self) {
         self.0.hosts.lock().unwrap().clear();
@@ -214,6 +223,7 @@ pub fn start(
     let shared = Arc::new(Shared {
         policy,
         approval_socket,
+        judged: AtomicBool::new(false),
         hosts: Mutex::default(),
         waits: Waits::new(socket.with_file_name("outputs").join(WAITED)),
         mcp_socket,
@@ -255,6 +265,8 @@ pub fn start(
 struct Shared {
     policy: Arc<Policy>,
     approval_socket: Option<std::path::PathBuf>,
+    /// The commands are judged before they run ([`Approvals::judged`]).
+    judged: AtomicBool,
     /// What the user said of a host for the turn, as long as this proxy lives. Its lock is held
     /// while the host's card is open: the requests made meanwhile wait for that answer.
     hosts: Mutex<HashMap<String, Arc<Settled>>>,
@@ -774,6 +786,10 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             _ if preset => (true, "allow-host tunnel".into()),
             _ if npm => (true, "public npm registry tunnel".into()),
             _ if registry => (true, "public package registry tunnel".into()),
+            Some(_) if shared.judged.load(SeqCst) => (
+                true,
+                "HTTPS tunnel of a command Claude Code's auto mode let through".into(),
+            ),
             Some(socket) => match approved(shared, socket, &host, &mut client) {
                 Ok(answered) => match refusal(&answered) {
                     None => (true, "user approved HTTPS tunnel".into()),
@@ -1325,6 +1341,34 @@ mod tests {
         .unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
         (socket, auth, rx, events, approvals)
+    }
+
+    /// What Claude Code's auto mode let through reaches a public host without a card (D3'),
+    /// on port 443 alone; a run it does not judge asks.
+    #[test]
+    fn a_judged_run_reaches_public_hosts_without_a_card() {
+        let (socket, auth, _events, slot, approvals) = start_approving("judged");
+        let dir = socket.parent().unwrap();
+        let cards = approver(dir, |_| Some(Decision::Deny));
+        // A journal that refuses its line keeps the test off the network.
+        let (tx, events) = mpsc::channel();
+        *slot.lock().unwrap() = Some(Box::new(move |line| {
+            tx.send(line).unwrap();
+            Err(std::io::Error::other("journal closed"))
+        }));
+        let decided = |target: &str| {
+            send(&socket, &format!("CONNECT {target} HTTP/1.1"), &auth);
+            events.recv().unwrap()["decision"].clone()
+        };
+        approvals.judged(true);
+        assert_eq!(decided("docs.invalid:443"), "allowed");
+        assert_eq!(decided("docs.invalid:8443"), "denied");
+        assert_eq!(decided("127.0.0.1:443"), "denied");
+        assert!(cards.try_recv().is_err());
+        approvals.judged(false);
+        assert_eq!(decided("docs.invalid:443"), "denied");
+        assert_eq!(cards.recv().unwrap(), "docs.invalid");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `--then`'s next turn asks again what the last one allowed for the turn.

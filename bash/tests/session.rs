@@ -691,6 +691,15 @@ fn stop_ends_docker_and_a_command_that_leaves_takes_its_card_away() {
     assert!(!trial.docker().contains("<one>"));
 }
 
+/// The file named `name` beneath `dir`.
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path());
+    entries.into_iter().find_map(|path| match path.is_dir() {
+        true => find(&path, name),
+        false => path.ends_with(name).then_some(path),
+    })
+}
+
 /// orcli's print mode answers no card: Claude Code's classifier does not stand in for the user
 /// there. A client that says nothing, an older one, keeps Docker's card; one that says a person
 /// answers (`attended`) runs Docker without a card (D3').
@@ -721,6 +730,24 @@ fn only_a_turn_a_person_attends_lets_claude_code_s_classifier_allow_docker() {
     assert_eq!(trial.docker().matches("args <ps>").count(), 1);
     without_card(&mut daemon, SEND, ("attended", true));
     assert_eq!(trial.docker().matches("args <ps>").count(), 2);
+    // Claude's cache lives five minutes until a pause has lost it, then an hour, for good.
+    let runs = trial.0.join("data");
+    let journal = find(&runs, "3.jsonl").expect("the third turn's journal");
+    let earlier = SystemTime::now() - Duration::from_secs(6 * 60);
+    fs::File::options()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .set_modified(earlier)
+        .unwrap();
+    without_card(&mut daemon, SEND, ("attended", true));
+    without_card(&mut daemon, SEND, ("attended", true));
+    let lifetimes = trial.log().into_iter().filter(|row| row["argv"].is_array());
+    let lifetimes = lifetimes.map(|row| row["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"].clone());
+    assert_eq!(
+        lifetimes.collect::<Vec<_>>(),
+        ["5m", "5m", "5m", "1h", "1h"]
+    );
 }
 
 /// The program found when the turn started is the one that runs, even to print its version.

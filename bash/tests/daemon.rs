@@ -695,3 +695,98 @@ fn worktree_keeps_changes_separate_and_protects_git_and_local_secrets() {
     );
     assert!(!changes.to_string().contains("fixture-secret"));
 }
+
+#[test]
+fn attended_titles_run_in_parallel_and_keep_the_main_request_context() {
+    for (mode, attended) in [("ok", true), ("ok", false), ("fail", true), ("hang", true)] {
+        let (trial, mut daemon, project, mut rpc, mut events) = start_daemon(json!({
+            "title": mode, "gate_main": true,
+            "steps": [{"text": "Main answer"}], "steps2": [{"text": "Second answer"}],
+            "result_extra": {"total_cost_usd": 0.02},
+        }));
+        let login = trial.0.join("account");
+        fs::create_dir(&login).unwrap();
+        let task = "title-test";
+        rpc.call("harness_start", json!({
+            "taskId": task, "repo": project, "consigne": "Réparer les titres",
+            "engine": "claude-bash", "permissionMode": "plan",
+            "attended": attended, "unattended": !attended, "account": "work", "accountHome": login,
+        }));
+        let journal = |rpc: &mut Rpc, kind: &str| {
+            rpc.call("harness_journal", json!({"taskId": task, "kind": kind}))
+        };
+        let launches = || {
+            fs::read_to_string(trial.0.join("log.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row.get("title_prompt").is_some())
+                .collect::<Vec<_>>()
+        };
+        let success = mode == "ok" && attended;
+        if success {
+            assert_eq!(events.until("status")["state"], "running");
+            let change = events.until("sessionMetadataChanged");
+            assert_eq!(change["title"], "Réparer les titres");
+            assert_eq!(journal(&mut rpc, "task.title_set")[0]["seq"], change["seq"]);
+            let mut snapshot = Rpc::connect(&trial.0.join("data/orcharness-kerneld.sock")).unwrap();
+            assert_eq!(
+                snapshot.call("subscribe", Value::Null)["tasks"][0]["title"],
+                "Réparer les titres"
+            );
+        } else if attended {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while if mode == "hang" {
+                launches().is_empty()
+            } else {
+                journal(&mut rpc, "task.title_generation_failed") == json!([])
+            } {
+                assert!(Instant::now() < deadline, "title did not reach {mode}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        fs::write(trial.0.join("release"), "").unwrap();
+        let idle = if success {
+            events.until("status")
+        } else {
+            events.finish_turn(task).0
+        };
+        assert_eq!(idle["state"], "idle");
+        assert!(idle["error"].is_null(), "{idle}");
+        assert_eq!(
+            journal(&mut rpc, "engine.claude.context")
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        if attended && mode != "hang" {
+            let budget = journal(&mut rpc, "budget.usage");
+            let rows = budget.as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!((rows[0]["payload"]["usd"].as_f64().unwrap() - 0.021).abs() < 1e-9);
+            assert!(
+                rows.iter()
+                    .any(|row| row["payload"]["source"] == "session_title"
+                        && row["payload"]["added"]["usd"] == 0.001)
+            );
+        }
+        rpc.call("harness_send", json!({
+            "taskId": task, "consigne": "Deuxième message", "permissionMode": "plan", "attended": true,
+        }));
+        assert!(events.finish_turn(task).0["error"].is_null());
+        let launches = launches();
+        assert_eq!(launches.len(), usize::from(attended));
+        if attended {
+            assert_eq!(launches[0]["title_prompt"], "Réparer les titres");
+            assert_eq!(launches[0]["account_home"], login.to_str().unwrap());
+            assert_eq!(launches[0]["empty_cwd"], true);
+        }
+        rpc.call("server_shutdown", Value::Null);
+        assert!(daemon.0.wait().unwrap().success());
+        if mode == "hang" {
+            let pid = launches[0]["pid"].as_u64().unwrap();
+            assert!(!Path::new("/proc").join(pid.to_string()).exists());
+        }
+    }
+}

@@ -108,6 +108,18 @@ pub(in crate::harness) fn shown_command(params: &Value) -> String {
     text.chars().take(SHOWN_COMMAND_CHARS).collect()
 }
 
+/// The first line of the redacted command carried by a completion event.
+fn command_preview(command: &Value) -> Option<String> {
+    let line = command.as_str()?.trim().lines().next()?;
+    let mut chars = line.chars();
+    let mut preview: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        preview.pop();
+        preview.push('…');
+    }
+    Some(preview)
+}
+
 #[derive(Default)]
 pub(in crate::harness) struct Jobs {
     sequence: u64,
@@ -116,6 +128,7 @@ pub(in crate::harness) struct Jobs {
 
 struct Job {
     id: String,
+    command: Option<String>,
     turn: u32,
     output: Arc<Mutex<Captured>>,
     cancel: Arc<AtomicBool>,
@@ -245,7 +258,7 @@ impl Jobs {
         // The job's output is read through its handle, never cut for a model.
         config.retained_outputs = None;
         let code = format!("_orcharness_kernel_run_job({encoded})");
-        harness
+        let event = harness
             .record(
                 task,
                 Some(turn),
@@ -289,6 +302,7 @@ impl Jobs {
         };
         self.entries.push_back(Job {
             id: id.clone(),
+            command: command_preview(&event.payload["command"]),
             turn,
             output,
             cancel,
@@ -515,12 +529,11 @@ impl Jobs {
                 job.finish();
             }
             if let Some(completion) = job.completion.as_ref().filter(|_| !job.journaled) {
-                harness.record(
-                    task,
-                    Some(job.turn),
-                    "kernel.job_finished",
-                    completion.payload(&job.id),
-                )?;
+                let mut payload = completion.payload(&job.id);
+                if let Some(command) = &job.command {
+                    payload["command"] = json!(command);
+                }
+                harness.record(task, Some(job.turn), "kernel.job_finished", payload)?;
                 job.journaled = true;
                 finished = true;
             }
@@ -736,12 +749,11 @@ impl Harness {
                 .as_str()
                 .filter(|id| !finished.contains(id))
             {
-                self.record(
-                    task,
-                    started.turn,
-                    "kernel.job_finished",
-                    json!({"id": id, "status": "interrupted", "durationMs": null}),
-                )?;
+                let mut payload = json!({"id": id, "status": "interrupted", "durationMs": null});
+                if let Some(command) = command_preview(&started.payload["command"]) {
+                    payload["command"] = json!(command);
+                }
+                self.record(task, started.turn, "kernel.job_finished", payload)?;
             }
         }
         Ok(())
@@ -778,6 +790,18 @@ fn tail_text(
 
 #[cfg(test)]
 mod capture_tests {
+    #[test]
+    fn completion_command_is_the_first_line_capped_in_characters() {
+        assert_eq!(
+            command_preview(&json!("bun test\nls")).as_deref(),
+            Some("bun test")
+        );
+        let line = format!("{}\nls", "é".repeat(121));
+        let preview = command_preview(&json!(line)).unwrap();
+        assert_eq!(preview, format!("{}…", "é".repeat(119)));
+        assert_eq!(command_preview(&Value::Null), None);
+    }
+
     use super::*;
 
     #[test]

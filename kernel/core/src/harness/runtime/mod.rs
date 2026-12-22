@@ -383,7 +383,9 @@ impl Harness {
         use super::session_metadata::{explicit_title, MAX_TITLE_CHARS};
 
         if !cfg!(feature = "orchestration")
-            || !self.config.flags.on(Flag::SessionAutoTitle)
+            || !task.auto_title
+            || self.config.flags.source(Flag::SessionAutoTitle) == crate::flags::Source::Default
+            || engine.id() == "claude"
             || engine.uses_native_tools()
         {
             return Ok(());

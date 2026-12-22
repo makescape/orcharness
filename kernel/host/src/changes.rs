@@ -46,8 +46,9 @@ fn apply_recovery(repo: &Path, event: &orcharness_kernel_store::journal::Event) 
     }
 }
 
-/// Lines kept for the whole diff; the file list stays complete beyond it.
-pub(crate) const MAX_LINES: usize = 4000;
+/// Lines kept for the whole diff; the file list stays complete beyond it. A whole project in
+/// one task is about 5,000 lines with its lockfile: the limit is for what nobody reads.
+pub(crate) const MAX_LINES: usize = 20_000;
 
 pub use orcharness_rpc::changes::{ApplyRecovery, Changes, ChangesState, DiffLine, FileChange};
 

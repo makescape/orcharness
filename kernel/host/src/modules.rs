@@ -24,6 +24,7 @@ const SETTABLE: &[Flag] = &[
     Flag::ChangesPublish,
     Flag::ChangesRebase,
     Flag::ClaudeAutoClassifier,
+    Flag::ClaudeShortPrompt,
     Flag::WebAccess,
 ];
 

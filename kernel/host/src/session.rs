@@ -1612,6 +1612,10 @@ fn run(
         // itself (mail, goal) keeps the last message's.
         if source == TurnSource::User {
             task.set_attended(turn.attended);
+            task.set_auto_title(
+                session_flags(spec.flags.clone(), Some(&turn))
+                    .on(orcharness_kernel_core::flags::Flag::SessionAutoTitle),
+            );
         }
         let mode = turn.permission_mode.unwrap_or_else(|| task.mode());
         let moved = turn

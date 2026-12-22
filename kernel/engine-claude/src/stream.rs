@@ -625,24 +625,30 @@ impl Drop for ClaudeProcess {
                     deadline.saturating_duration_since(Instant::now()),
                 );
             }
-            #[cfg(unix)]
-            // Always, even once the bridge is gone: its Claude Code, in the same group, can
-            // outlive it (one that ignores SIGTERM, a bridge stopped past its own grace).
-            kill_group(&self.child);
-            #[cfg(windows)]
-            if !exited_unreaped(&mut self.child) {
-                let executable = std::env::var_os("SystemRoot")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
-                    .join("System32/taskkill.exe");
-                let _ = Command::new(executable)
-                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
-                    .output();
-            }
+            // A transport's descendants can outlive it.
+            kill_process_tree(&mut self.child);
+        } else {
+            let _ = self.child.kill();
         }
-        let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Terminates the process group of a CLI started for a single request.
+pub(crate) fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    kill_group(child);
+    #[cfg(windows)]
+    if !exited_unreaped(child) {
+        let executable = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("System32/taskkill.exe");
+        let _ = Command::new(executable)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .output();
+    }
+    let _ = child.kill();
 }
 
 /// Waits up to `limit` for the child to exit, without reaping it; whether it did.

@@ -418,7 +418,14 @@ impl Harness {
             "checkpoint.before_turn",
             json!({"commit":before.commit, "base":task.worktree.base}),
         )?;
-        self.record(&task.id, Some(turn), "turn.started", started)?;
+        let started = self.record(&task.id, Some(turn), "turn.started", started)?;
+        if let Some(request) = (turn == 1 && task.auto_title && origin.operator())
+            .then(|| engine.session_title_request())
+            .flatten()
+        {
+            task.spend.title_possible = true;
+            self.start_session_title(task, engine.name(), started, request);
+        }
         self.record_hooks(task, turn, hooks.events)?;
         task.goal_turn = None;
         // A turn waits for a place of its engine; it holds it to its end.

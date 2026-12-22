@@ -3,7 +3,7 @@ import { z } from 'zod'
 import packageJson from '../package.json'
 
 // 4: Orcharness bridge options use the --orcharness-sdk- prefix.
-export const VERSION = 5
+export const VERSION = 6
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 
@@ -38,7 +38,7 @@ export function argumentsFor(args: string[]) {
     '--include-partial-messages', '--strict-mcp-config', '--exclude-dynamic-system-prompt-sections',
     '--setting-sources=', '--safe-mode', '--orcharness-sdk-harness-compaction'])
   const pairs = new Set(['--orcharness-sdk-cli', '--output-format', '--input-format', '--model', '--effort',
-    '--fast-mode', '--append-system-prompt', '--tools', '--mcp-config', '--permission-mode',
+    '--fast-mode', '--append-system-prompt', '--system-prompt', '--tools', '--mcp-config', '--permission-mode',
     '--permission-prompt-tool', '--allowedTools', '--orcharness-sdk-resume', '--orcharness-sdk-session'])
   for (let i = 0; i < args.length; i++) {
     const key = args[i]

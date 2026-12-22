@@ -42,7 +42,11 @@ modes](docs/agents/permission-modes.md)):
   [permission modes](docs/agents/permission-modes.md).
 - **Kernel network on macOS** (Auto): its own local servers and Unix sockets beneath its folders; package
   registries through the host's proxy without a card, even for a tainted task; any other public HTTPS host after
-  its card (once or for the turn, never the task). Linux and Windows kernels have no network.
+  its card (once or for the turn, never the task), or without one when Claude Code's own classifier judged the cell in
+  an attended session: **the agent can then send what it read to any public host without being asked**, unless the
+  task read a secret file of the user, an `Ask` rule asks for it, or a refusal of the turn holds. The Bash harness
+  follows the same classifier but does not track the secret files a command read. Linux and Windows kernels have no
+  network.
 - **Full access**: the kernel runs outside the sandbox (see below).
 
 A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). A mode
@@ -91,7 +95,8 @@ Per platform, for the kernel:
     Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files)). Not covered: a program that
     starts to listen later is reachable; what the agent serves on every interface, the local network reaches too.
   - *the host's HTTPS proxy*, the one way off the machine, to public addresses only: package registries without a card,
-    a tainted task's included, any other host behind one that names it ([connections of the
+    a tainted task's included, any other host behind one that names it, or without one when Claude Code's classifier
+    judged the cell in an attended session ([connections of the
     kernel](docs/agents/web-access.md#connections-of-the-kernel-macos)). Not covered: a registry is an exit (names and
     paths asked of it can carry project data, and code with a token of its own could publish), and nothing looks at
     what a tunnel carries.

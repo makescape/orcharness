@@ -55,6 +55,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         request_usage: BTreeMap::new(),
         streaming_request: None,
         plan_preview: None,
+        pending_thinking: Vec::new(),
         streamed_requests: BTreeMap::new(),
         handled_permissions: HashSet::new(),
         tool_errors: BTreeMap::new(),
@@ -296,6 +297,104 @@ fn only_an_unanswered_main_thread_output_cut_in_orcharness_kernel_mode_triggers_
         }
         assert_eq!(std::mem::take(&mut engine.reasoning_cut), expected);
     }
+}
+
+/// Claude 5.1 and later write what they say before a tool call in a second thinking block: the
+/// user reads it as a message, as in T3 Code. A thinking block alone, one followed by text or
+/// by another response, and an older model's stay reasoning; an empty first block counts.
+#[test]
+fn a_second_thinking_block_before_a_tool_call_is_said_to_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    let thinking = |text: &str| json!({"type": "thinking", "thinking": text});
+    let tool =
+        || json!({"type": "tool_use", "id": "t1", "name": "mcp__kernel__run_code", "input": {}});
+    let text = || json!({"type": "text", "text": "Done."});
+    let mut told = |model: &str, frames: &[(&str, Option<&str>, Value)]| {
+        engine.steps.clear();
+        for (response, parent, block) in frames {
+            let message = json!({"id": response, "model": model, "content": [block]});
+            engine
+                .handle(
+                    json!({"type": "assistant", "parent_tool_use_id": parent, "message": message}),
+                    false,
+                )
+                .unwrap();
+        }
+        engine
+            .handle(json!({"type": "result", "subtype": "success"}), false)
+            .unwrap();
+        let steps = engine.steps.drain(..).filter_map(|step| match step {
+            EngineStep::Say { text } => Some(format!("say {text}")),
+            EngineStep::Event { kind, payload } if kind == "claude.reasoning" => {
+                Some(format!("thought {}", payload["text"].as_str().unwrap()))
+            }
+            _ => None,
+        });
+        steps.collect::<Vec<_>>()
+    };
+    let opus = "claude-opus-5-6";
+    let update = [
+        ("a", None, thinking("Why.")),
+        ("a", None, thinking("29 of 30 pass.")),
+        ("a", None, tool()),
+    ];
+    assert_eq!(told(opus, &update), ["thought Why.", "say 29 of 30 pass."]);
+    let hidden = [
+        ("b", None, thinking("")),
+        ("b", None, thinking("I install.")),
+        ("b", None, tool()),
+    ];
+    assert_eq!(told(opus, &hidden), ["say I install."]);
+    assert_eq!(
+        told(opus, &[("c", None, thinking("Why.")), ("c", None, tool())]),
+        ["thought Why."]
+    );
+    let answered = [
+        ("d", None, thinking("Why.")),
+        ("d", None, thinking("More.")),
+        ("d", None, text()),
+    ];
+    assert_eq!(
+        told(opus, &answered),
+        ["thought Why.", "thought More.", "say Done."]
+    );
+    let apart = [
+        ("e", None, thinking("Why.")),
+        ("f", None, thinking("Else.")),
+        ("f", None, tool()),
+    ];
+    assert_eq!(told(opus, &apart), ["thought Else.", "thought Why."]);
+    let older = [
+        ("g", None, thinking("Why.")),
+        ("g", None, thinking("More.")),
+        ("g", None, tool()),
+    ];
+    for model in [
+        "claude-opus-5",
+        "claude-opus-5-20260101",
+        "claude-opus-4-8",
+        "claude-fake",
+    ] {
+        assert_eq!(
+            told(model, &older),
+            ["thought Why.", "thought More."],
+            "{model}"
+        );
+    }
+    let interleaved = [
+        ("same", None, thinking("Why.")),
+        ("same", None, thinking("My update.")),
+        ("same", Some("child"), tool()),
+        ("same", Some("child"), thinking("Child reasoning.")),
+        ("same", None, tool()),
+    ];
+    assert_eq!(
+        told(opus, &interleaved),
+        ["thought Why.", "say My update.", "thought Child reasoning."]
+    );
 }
 
 #[test]
@@ -785,6 +884,45 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
     let error = initialize(&mut process);
     assert!(matches!(&error, StreamError::Closed(_)), "{error:?}");
     assert!(ended_before_answer(&error));
+}
+
+/// The sandbox an app's session has, which reads its project: the title starts under it too
+/// (22/12/2026: it was refused in the application alone, no test granted the project).
+#[cfg(unix)]
+#[test]
+fn a_title_starts_under_the_sandbox_of_a_session_that_reads_its_project() {
+    use std::os::unix::fs::PermissionsExt;
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+        || orcharness_kernel_sandbox::unwrapped()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "hang") else {
+        return;
+    };
+    let (data, project) = (dir.path().join("data"), dir.path().join("project"));
+    let program = dir.path().join("install").join("claude");
+    for folder in [&data, &project, &dir.path().join("install")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let reply = json!({"type": "result", "subtype": "success", "is_error": false,
+        "result": "API de production", "usage": {}});
+    let script = format!(
+        "#!/bin/sh\nls '{}' >/dev/null 2>&1 && exit 3\nprintf '%s' '{reply}'\n",
+        project.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    engine.config = ClaudeConfig::isolated(&data);
+    engine.config.program = vec![program.into()];
+    let flags = orcharness_kernel_core::flags::Flags::default();
+    engine.config.sandbox =
+        orcharness_kernel_core::engine::engine_sandbox(&data, &flags, Some(&project)).unwrap();
+    assert!(engine.config.sandbox.is_some());
+    engine.set_cwd(project);
+    let reply = engine.session_title_request().unwrap()("Crée une API".into(), &|| false);
+    assert_eq!(reply.title.as_deref(), Ok("API de production"));
 }
 
 /// The search's profile denies the data directory whether its engine ran with no profile

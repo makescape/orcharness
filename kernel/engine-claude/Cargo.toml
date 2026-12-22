@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -28,4 +29,3 @@ libc.workspace = true
 orcharness-kernel-python.workspace = true
 orcharness-kernel-sandbox.workspace = true
 orcharness-kernel-store.workspace = true
-tempfile.workspace = true

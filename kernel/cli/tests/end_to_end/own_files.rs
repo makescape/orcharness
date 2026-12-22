@@ -1026,7 +1026,7 @@ fn a_docker_card_goes_with_the_cell_that_raised_it() {
 /// An engine whose own classifier judges each cell before it asks for it (Claude Code in
 /// its `auto` mode).
 #[cfg(unix)]
-struct Judging(ScriptedEngine);
+pub(crate) struct Judging(pub(crate) ScriptedEngine);
 
 #[cfg(unix)]
 impl orcharness_kernel::engine::Engine for Judging {

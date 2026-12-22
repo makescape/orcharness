@@ -90,6 +90,7 @@ transcript that exists ends it too (`already in use`).
 """
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import threading
@@ -402,6 +403,14 @@ def scripted_steering(message, mode):
 
 
 def run_mode(prompt, mode, web):
+    if mode == "title_test":
+        # The test releases it: the limit only ends a test that failed before.
+        deadline = time.monotonic() + 60
+        while not Path(LOG + ".release").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assistant([{"type": "text", "text": "Main answer"}], api=request(23, 7))
+        result(text="Main answer")
+        return
     if mode == "reported_model":
         result(model_usage={"claude-sonnet-5-5": {"outputTokens": 5}})
         return
@@ -892,6 +901,20 @@ def main():
                           "email": "kevin@example.test" if signed_in else None,
                           "subscriptionType": "max" if signed_in else None,
                           "configDirectory": os.environ.get("CLAUDE_CONFIG_DIR")}))
+        return
+    if "--output-format" in args and args[args.index("--output-format") + 1] == "json":
+        mode = Path(LOG + ".title").read_text()
+        log({"title_prompt": sys.stdin.read(), "empty_cwd": not os.listdir(), "title_mode": mode})
+        if mode == "hang":
+            threading.Event().wait()
+        if mode == "manual":
+            deadline = time.monotonic() + 60
+            while not Path(LOG + ".title_release").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+        print(json.dumps({"type": "result", "subtype": "success",
+                          "is_error": mode == "fail", "result": '“Réparer les titres.”',
+                          "stop_reason": "end_turn", "total_cost_usd": 0.001,
+                          "usage": {"input_tokens": 20, "output_tokens": 5}}))
         return
     # `-p` from orcharness; the Agent SDK (bridge) starts the CLI in stream-json without it.
     if "-p" in args or "--input-format" in args:

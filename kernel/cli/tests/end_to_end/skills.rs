@@ -193,6 +193,27 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
         .contains("<skill name=\"review\" path=\".claude/skills/review\">Reviews a diff.</skill>"));
     assert!(context.contains("<skill name=\"notes\" path=\""));
     assert!(!context.contains("broken") && !context.contains("Run scripts/hello.py"));
+    // Beside the short instructions (`claude.short_prompt`): the same skills and the same
+    // hold of the kernel, for less, and the guides those instructions name can be read.
+    let brief = task
+        .short_context(orcharness_kernel::harness::RulesFor::Codex)
+        .unwrap();
+    assert!(brief.len() < context.len(), "{brief}");
+    let kernel = |text: &str| text.split("\n\n").next().unwrap().to_owned();
+    assert_eq!(kernel(&brief), kernel(&context));
+    let list = |text: &str| text[text.find("<skill name=").unwrap()..].to_owned();
+    assert_eq!(list(&brief), list(&context));
+    assert!(brief.contains("orcharness.fetch("));
+    // Background commands have no Windows backend yet.
+    assert_eq!(brief.contains("orcharness.run("), harness.jobs_enabled());
+    let guide = printed(
+        &harness,
+        &mut task,
+        "print(orcharness.guide('images')[:40])",
+    );
+    assert!(guide.contains("To look at an image"), "{guide}");
+    let unknown = printed(&harness, &mut task, "orcharness.guide('nothing')");
+    assert!(unknown.contains("images, search, mcp, agents"), "{unknown}");
 
     // A Codex and a Claude sub-agent get the very same block, and load the skill too.
     let agents = Arc::new(Agents::default());
@@ -591,4 +612,54 @@ fn a_sub_agent_whose_own_rules_file_does_not_read_is_refused_with_its_error() {
     );
     assert!(!events.iter().any(|e| e.kind == "agent.started"));
     harness.close_task(task).unwrap();
+}
+
+/// An engine that reads the short instructions, or not.
+struct Reading(orcharness_kernel::engine::ScriptedEngine, bool);
+
+impl orcharness_kernel::engine::Engine for Reading {
+    fn name(&self) -> &str {
+        "reading"
+    }
+    fn start_turn(&mut self, consigne: &str) -> Result<(), orcharness_kernel::engine::EngineError> {
+        self.0.start_turn(consigne)
+    }
+    fn next(
+        &mut self,
+        last: Option<orcharness_kernel::engine::ToolResult>,
+    ) -> Result<orcharness_kernel::engine::EngineStep, orcharness_kernel::engine::EngineError> {
+        self.0.next(last)
+    }
+    fn short_instructions(&self) -> bool {
+        self.1
+    }
+}
+
+/// The journal says which instructions a session read, and the model is told nothing of it.
+#[test]
+fn the_journal_tells_the_short_instructions_from_the_full_ones() {
+    if python().is_none() {
+        return;
+    }
+    let dir = tempdir();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let user = dir.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let harness = open(dir.path(), &user, Scripted::new(vec![]));
+    let mut task = harness
+        .create_task_in_folder_with(&folder, "variant", PermissionMode::Auto, None)
+        .unwrap();
+    for short in [false, true, true] {
+        let cells = orcharness_kernel::engine::ScriptedEngine::from_cells(&["1"]);
+        let mut engine = Reading(cells, short);
+        harness.run_turn(&mut task, "Go", &mut engine).unwrap();
+    }
+    let events = harness.journal().task_events("variant").unwrap();
+    let read: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "task.capabilities")
+        .map(|event| event.payload["scope"]["shortInstructions"].clone())
+        .collect();
+    assert_eq!(read, [serde_json::Value::Null, json!(true)]);
 }

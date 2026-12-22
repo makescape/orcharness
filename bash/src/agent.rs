@@ -135,10 +135,10 @@ impl Redactor {
     pub fn new(secrets: &[&str]) -> Self {
         let mut out = Vec::new();
         for secret in secrets.iter().filter(|s| !s.is_empty()) {
-            let escaped = serde_json::to_string(secret).unwrap_or_default();
-            let escaped = escaped.trim_matches('"').to_string();
+            let escaped = json!(secret).to_string();
+            let escaped = &escaped[1..escaped.len() - 1];
             if escaped != *secret {
-                out.push(escaped);
+                out.push(escaped.to_owned());
             }
             out.push(secret.to_string());
         }
@@ -149,6 +149,39 @@ impl Redactor {
         self.0
             .iter()
             .fold(text.to_string(), |acc, s| acc.replace(s, "[REDACTED]"))
+    }
+
+    /// Emit the safe part of a stream, keeping any suffix that can still grow into a secret.
+    pub fn stream(&self, pending: &mut String, text: &str, finished: bool) -> String {
+        pending.push_str(text);
+        let mut clean = String::new();
+        let mut consumed = 0;
+        while consumed < pending.len() {
+            let rest = &pending[consumed..];
+            if !finished
+                && self
+                    .0
+                    .iter()
+                    .any(|secret| secret.len() > rest.len() && secret.starts_with(rest))
+            {
+                break;
+            }
+            if let Some(secret) = self
+                .0
+                .iter()
+                .filter(|secret| rest.starts_with(*secret))
+                .max_by_key(|secret| secret.len())
+            {
+                clean.push_str("[REDACTED]");
+                consumed += secret.len();
+            } else {
+                let ch = rest.chars().next().expect("nonempty remaining text");
+                clean.push(ch);
+                consumed += ch.len_utf8();
+            }
+        }
+        pending.drain(..consumed);
+        clean
     }
 
     /// Redact every string of `value` before it is serialized: JSON escaping
@@ -324,8 +357,6 @@ pub struct Harness<'a> {
     /// Sizes and hash of what the harness sends, added to the `start` line.
     start_facts: Value,
     pub(crate) sandbox: Sandbox,
-    /// The host's Docker of this run, when the sandbox gets it.
-    pub(crate) docker: Option<Arc<crate::docker::Docker>>,
     /// What the user settled for the turn, cleared for `--then`'s next one.
     pub(crate) approvals: Option<proxy::Approvals>,
     /// How far the results told what the cards did (`proxy::TOLD`).
@@ -753,7 +784,7 @@ pub fn note(cfg: &Config, loopback_failed: Option<&str>) -> String {
         note = "Plan mode: inspect the project and propose a plan. The project is read-only and network access is blocked.\n".into();
     } else if cfg.approval_socket.is_some() {
         // The daemon's alone: its registries open without a card, whoever asks.
-        note = "Auto mode: work inside the project. HTTPS hosts other than the npm, PyPI, crates.io and Go registries need the user's approval. If refused, continue without that connection.\n".into();
+        note = "Auto mode: work inside the project. Commands reach the npm, PyPI, crates.io and Go registries; another public HTTPS host may need the user's approval. If refused, continue without that connection.\n".into();
     } else if note.is_empty() && cfg.sandbox.isolated() {
         note = match session {
             true => "The sandbox has no network access beyond localhost.\n",
@@ -969,7 +1000,6 @@ pub fn run(
         environment,
         profile: profile(cfg),
         new_session: false,
-        docker: docker.clone(),
         approvals: Some(approvals),
         told: 0,
         first_request: None,

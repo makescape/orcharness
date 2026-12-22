@@ -4,10 +4,12 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { ASK_USER_QUESTION, createCanUseTool, PLAN_ONLY_MESSAGE, PROPOSE_PLAN, PROPOSE_PLAN_ID, type PermissionMode } from './permissions'
 import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
 import { kernelServer } from './kernel'
+import { CACHE_TTL_ENV, CacheLifetime } from './cache'
 
 const args = argumentsFor(process.argv.slice(2))
 const input = new InputQueue<SDKUserMessage>()
 let session: Query | undefined
+const cache = new CacheLifetime(process.env[CACHE_TTL_ENV], args.values.has('--orcharness-sdk-resume'))
 let permissionMode: PermissionMode = 'default'
 let kernelPlan = false
 let serial = 0
@@ -68,7 +70,7 @@ async function initialize() {
     pathToClaudeCodeExecutable: args.executable,
     cwd: process.cwd(),
     env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
-      ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' },
+      ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', ...cache.env() },
     tools: [ASK_USER_QUESTION],
     allowedTools: names.filter(name => name !== 'run_code').map(name => `mcp__kernel__${name}`),
     permissionMode,
@@ -78,16 +80,18 @@ async function initialize() {
     resume: args.values.get('--orcharness-sdk-resume'),
     sessionId: args.values.get('--orcharness-sdk-session'),
     model: args.values.get('--model'),
-    // A display flag alone preserves Claude Code's configured thinking mode.
-    extraArgs: { 'safe-mode': null, 'disable-slash-commands': null },
-    systemPrompt: { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
+    // Without the display flag Claude Code sends thinking blocks empty, and with them what the
+    // model says between two calls (`events.rs`, thinking_update). It changes what is shown, not
+    // what is thought nor billed, and leaves the configured thinking mode alone.
+    extraArgs: { 'safe-mode': null, 'disable-slash-commands': null, 'thinking-display': 'summarized' },
+    systemPrompt: args.values.get('--system-prompt') ?? { type: 'preset', preset: 'claude_code', excludeDynamicSections: true, append: args.values.get('--append-system-prompt') ?? '' },
     canUseTool: createCanUseTool(kernelTools,
       () => permissionMode, permission => request(() => permission), () => kernelPlan),
     stderr: text => write(process.stderr, text),
   } })
   const current = session
   void (async () => {
-    try { for await (const event of current) send(event) }
+    try { for await (const event of current) { cache.heard(event, performance.now()); send(event) } }
     catch (error) { if (!closing) fatal(error) }
     // Claude Code is gone. Closing, the bridge ends now; otherwise Claude Code stopped on its
     // own, which the host must learn now rather than at its turn limit.
@@ -215,6 +219,12 @@ reader.on('line', line => {
       const uuid = z.custom<NonNullable<SDKUserMessage['uuid']>>(value => z.uuid().safeParse(value).success)
         .optional().parse(frame.uuid)
       const steering = frame.steer === true ? { priority: 'next' as const, client_composed: true as const } : {}
+      // Before the message: the SDK writes a control at once, a prompt a few ticks later.
+      const env = cache.message(performance.now())
+      if (env) session?.applyFlagSettings({ env }).catch(error => {
+        cache.refused()
+        write(process.stderr, `prompt cache lifetime not changed: ${String(error)}\n`)
+      })
       input.push({ type: 'user', message: user, parent_tool_use_id: null, session_id: '', uuid, ...steering })
     } else if (frame.type === 'control_request') {
       const active = control(frame).catch(error => {

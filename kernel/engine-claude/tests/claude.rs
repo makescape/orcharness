@@ -3885,3 +3885,176 @@ fn claude_keeps_the_same_tools_and_restricts_proposals_to_plan_mode() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// `claude.short_prompt`: the reviewer a session starts from itself reads the full
+/// instructions, since its kernel serves no guide.
+#[test]
+fn a_reviewer_of_a_session_with_the_short_instructions_reads_the_full_ones() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1")]) else {
+        return;
+    };
+    fake.config.capabilities.short = true;
+    let repo = repo(fake.dir.path());
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(repo.clone());
+    assert!(engine.short_instructions());
+    let reviewer = engine.auxiliary("Review the change.").unwrap();
+    assert!(!reviewer.short_instructions());
+}
+
+#[test]
+fn first_turn_title_is_independent_and_uses_the_same_claude_login() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "title_test")]) else {
+        return;
+    };
+    let harness = harness(&fake);
+    let release = fake.dir.path().join("fake.log.release");
+    let title_mode = fake.dir.path().join("fake.log.title");
+    let mut requests = 0;
+    for (mode, auto_title, manual) in [
+        ("ok", true, false),
+        ("ok", false, false),
+        ("manual", true, true),
+        ("fail", true, false),
+        ("hang", true, false),
+    ] {
+        let id = format!("desk-title-{mode}-{auto_title}-{manual}");
+        let project = fake.dir.path().join(&id);
+        std::fs::create_dir(&project).unwrap();
+        let _ = std::fs::remove_file(&release);
+        std::fs::write(&title_mode, mode).unwrap();
+        let mut task = harness.create_task_in_folder(&project, &id).unwrap();
+        task.set_auto_title(auto_title);
+        let mut engine =
+            ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+        engine.set_cwd(project);
+        let events = || harness.journal().task_events(&id).unwrap();
+        if auto_title {
+            requests += 1;
+        }
+        let actual_requests = || {
+            fake.log()
+                .iter()
+                .filter(|row| row.get("title_prompt").is_some())
+                .count()
+        };
+        std::thread::scope(|scope| {
+            let finished =
+                scope.spawn(|| harness.run_turn(&mut task, "Réparer les titres", &mut engine));
+            if auto_title {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    let ready = match mode {
+                        "hang" | "manual" => actual_requests() == requests,
+                        "fail" => events()
+                            .iter()
+                            .any(|e| e.kind == "task.title_generation_failed"),
+                        _ => events().iter().any(|e| e.kind == "task.title_set"),
+                    };
+                    if ready {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "title request did not reach {mode}; journal: {:?}; launches: {:?}",
+                        events().iter().map(|event| &event.kind).collect::<Vec<_>>(),
+                        fake.log()
+                            .iter()
+                            .filter_map(|row| row.get("title_mode"))
+                            .collect::<Vec<_>>(),
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(!events().iter().any(|e| e.kind == "turn.finished"));
+            }
+            if manual {
+                harness.set_task_title(&id, "Manual title").unwrap();
+                std::fs::write(fake.dir.path().join("fake.log.title_release"), "").unwrap();
+            }
+            std::fs::write(&release, "").unwrap();
+            finished.join().unwrap().unwrap();
+        });
+        // A hanging title was still alive when the successful main turn returned.
+        assert_eq!(
+            events()
+                .iter()
+                .filter(|e| e.kind == "task.title_generation_failed")
+                .count(),
+            usize::from(mode == "fail")
+        );
+        harness
+            .run_turn(&mut task, "Deuxième message", &mut engine)
+            .unwrap();
+        if manual {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !events()
+                .iter()
+                .any(|e| e.payload["source"] == "session_title")
+            {
+                assert!(std::time::Instant::now() < deadline, "missing title usage");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        harness.close_task(task).unwrap();
+        assert_eq!(actual_requests(), requests);
+        let rows = events();
+        let titles: Vec<_> = rows.iter().filter(|e| e.kind == "task.title_set").collect();
+        assert_eq!(
+            titles.len(),
+            usize::from(manual || (mode == "ok" && auto_title))
+        );
+        let title = titles.first();
+        match (mode, auto_title, manual) {
+            ("ok", true, false) => {
+                assert_eq!(title.unwrap().payload["title"], "Réparer les titres")
+            }
+            (_, _, true) => assert_eq!(title.unwrap().payload["title"], "Manual title"),
+            _ => assert!(title.is_none()),
+        }
+        if auto_title && mode != "hang" {
+            let usage = rows
+                .iter()
+                .find(|e| e.payload["source"] == "session_title")
+                .unwrap();
+            assert_eq!(usage.payload["added"]["usd"], 0.001);
+            assert!(usage.payload["added"]["tokens"].is_null());
+            assert_eq!(usage.payload["models"][0]["model"], "claude-haiku-5-5");
+            let total = rows
+                .iter()
+                .rev()
+                .find(|e| e.kind == "budget.usage")
+                .unwrap();
+            assert_eq!(total.payload["titleUsage"]["tokens"], 25);
+        }
+        if mode == "hang" {
+            assert_eq!(
+                rows.iter()
+                    .filter(|e| e.kind == "task.title_generation_failed")
+                    .count(),
+                1
+            );
+        }
+    }
+    let log = fake.log();
+    let launch = log
+        .iter()
+        .find(|row| {
+            row["argv"]
+                .as_array()
+                .is_some_and(|args| args.contains(&Value::from("claude-haiku-5-5")))
+        })
+        .unwrap();
+    assert_eq!(
+        launch["config_dir"],
+        fake.config.config_dir.to_str().unwrap()
+    );
+    assert!(log
+        .iter()
+        .filter(|row| row.get("title_prompt").is_some())
+        .all(|row| row["empty_cwd"] == true && row["title_prompt"] == "Réparer les titres"));
+}

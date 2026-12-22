@@ -233,7 +233,6 @@ mod tests {
             environment: String::new(),
             profile: serde_json::Value::Null,
             new_session: true,
-            docker: None,
             approvals: None,
             told: 0,
             first_request: None,

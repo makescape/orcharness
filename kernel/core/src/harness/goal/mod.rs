@@ -166,7 +166,9 @@ impl GoalState {
         for event in events {
             let p = &event.payload;
             if event.kind == "budget.usage" {
-                tokens = p["tokens"].as_u64().unwrap_or(tokens);
+                if let Some(total) = p["tokens"].as_u64() {
+                    tokens = total.saturating_sub(p["titleUsage"]["tokens"].as_u64().unwrap_or(0));
+                }
                 if let Some(goal) = goal.as_mut() {
                     goal.tokens_used = tokens.saturating_sub(goal.tokens_at_start);
                 }

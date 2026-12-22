@@ -143,16 +143,20 @@ pub fn parse_status(value: &Value) -> Status {
 /// secrets of its environment.
 fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, AuthError> {
     let secrets = crate::secret_values(command);
+    // A descendant can inherit the handles after Claude itself exits. Read a
+    // snapshot of each file without waiting for the descendant to close it.
+    let stdout = tempfile::NamedTempFile::new().map_err(AuthError::Spawn)?;
+    let stderr = tempfile::NamedTempFile::new().map_err(AuthError::Spawn)?;
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout.reopen().map_err(AuthError::Spawn)?)
+        .stderr(stderr.reopen().map_err(AuthError::Spawn)?)
         .spawn()
         .map_err(AuthError::Spawn)?;
     let deadline = Instant::now() + timeout;
-    loop {
-        if child.try_wait().map_err(AuthError::Spawn)?.is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(AuthError::Spawn)? {
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -163,14 +167,21 @@ fn run(command: &mut Command, name: &str, timeout: Duration) -> Result<String, A
             });
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().map_err(AuthError::Spawn)?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() && stdout.trim().is_empty() {
+    };
+    let snapshot = |file: &std::fs::File| -> Result<Vec<u8>, AuthError> {
+        let size = file.metadata().map_err(AuthError::Spawn)?.len();
+        let mut bytes = Vec::new();
+        file.take(size)
+            .read_to_end(&mut bytes)
+            .map_err(AuthError::Spawn)?;
+        Ok(bytes)
+    };
+    let stdout = String::from_utf8_lossy(&snapshot(stdout.as_file())?).into_owned();
+    if !status.success() && stdout.trim().is_empty() {
         return Err(AuthError::Failed {
             command: name.into(),
             detail: orcharness_kernel_core::engine_exit::masked_tail(
-                &String::from_utf8_lossy(&output.stderr),
+                &String::from_utf8_lossy(&snapshot(stderr.as_file())?),
                 &secrets.iter().map(|s| s.expose()).collect::<Vec<_>>(),
             ),
         });
@@ -378,6 +389,19 @@ pub fn logout(config: &ClaudeConfig) -> Result<(), AuthError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_does_not_wait_for_descendants_to_close_output() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 3 & printf 'status'"]);
+        let started = Instant::now();
+        assert_eq!(
+            run(&mut command, "status", Duration::from_secs(1)).unwrap(),
+            "status"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn a_missing_claude_is_told_apart() {

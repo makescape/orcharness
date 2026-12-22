@@ -24,6 +24,22 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    fn command_finished(id: &str, status: Option<&str>, command: &str) -> String {
+        let how = match status {
+            Some("succeeded") => return format!("Command {id} finished (succeeded)"),
+            Some("timed_out") => "timed out",
+            Some("interrupted") => "interrupted",
+            Some("cpu_limit") => "CPU time exceeded",
+            Some("memory_limit") => "memory exceeded",
+            _ => "failed",
+        };
+        if command.is_empty() {
+            format!("Command {id} finished ({how})")
+        } else {
+            format!("Command {id} finished ({how}): {command}")
+        }
+    }
+
     fn pending(&mut self, id: &str) -> Option<&mut Pending> {
         self.pending
             .iter_mut()
@@ -63,9 +79,7 @@ impl Turn {
             ],
             "goal.status" => vec![emit.notice(goal_status(p))],
             "problem.reported" => vec![emit.notice(format!("Environment problem reported by the model ({}): {}", str_of(p, "kind"), str_of(p, "detail")))],
-            "kernel.job_finished" => vec![emit.notice(format!("Command {} finished ({})", str_of(p, "id"), match p["status"].as_str() {
-                Some("succeeded") => "succeeded", Some("timed_out") => "timed out", Some("interrupted") => "interrupted", Some("cpu_limit") => "CPU time exceeded", Some("memory_limit") => "memory exceeded", _ => "failed",
-            }))],
+            "kernel.job_finished" => vec![emit.notice(Self::command_finished(str_of(p, "id"), p["status"].as_str(), str_of(p, "command")))],
             "kernel.state_unavailable" => vec![emit.notice("The saved Python data is unavailable.".into())],
             "kernel.started" if p["state"].is_object() => vec![emit.notice(kernel_state(&p["state"]))],
             "mail.wake" if p["rlmJobs"].is_array() => vec![emit.notice("Wake-up: background commands finished.".into())],

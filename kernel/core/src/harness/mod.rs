@@ -102,6 +102,7 @@ mod secret_broker;
 mod secret_watch;
 mod secrets;
 mod session_metadata;
+mod session_title;
 mod side_question;
 pub use side_question::side_question_identity;
 mod shown;
@@ -236,6 +237,8 @@ pub struct HarnessState {
     /// Serializes wake decisions and their ceiling (`mail.wake`).
     mail: Mutex<()>,
     session_metadata: Mutex<()>,
+    session_titles: session_title::SessionTitles,
+    budget_usage: Mutex<()>,
     /// The prompt cache of each task's conversations, for `cache.miss`.
     cache_watch: Mutex<usage_summary::cache::CacheWatch>,
     /// The MCP connections of open tasks and the logins under way ([`mcp_servers`]).
@@ -281,6 +284,8 @@ impl Harness {
             python_env_rebuild: AtomicBool::new(false),
             mail: Mutex::default(),
             session_metadata: Mutex::default(),
+            session_titles: Default::default(),
+            budget_usage: Mutex::default(),
             cache_watch: Mutex::default(),
             mcp: mcp_servers::McpRuntime::default(),
         })))

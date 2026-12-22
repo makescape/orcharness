@@ -479,6 +479,15 @@ impl TurnHandler<'_> {
                     journal: Some(summary),
                 })
             }
+            "guide.read" => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let text = crate::engine::guide(name)
+                    .ok_or_else(|| format!("no guide {name:?}: {}", crate::engine::GUIDES))?;
+                Ok(Reply {
+                    value: json!({ "text": text }),
+                    journal: Some(json!({ "name": name })),
+                })
+            }
             "skill.load" => load_skill(self.skills, params),
             "image.show" => self.show_image(params).map(Reply::from),
             "mcp.tools" => {

@@ -7,11 +7,13 @@
 //! stdin stops the running turns, then the daemon. Each turn runs in a child
 //! `run` process in the platform's sandbox (`sandbox::Backend::native`).
 
+mod title;
+
 use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
 use crate::proxy::{self, APPROVAL_TIMEOUT, Decision};
 use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::AnswerCard};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -94,6 +96,7 @@ struct Session {
     /// The permission mode of the last turn.
     mode: Option<String>,
     login: Login,
+    title: Option<String>,
     entries: Vec<Value>,
     usage: Vec<Value>,
     turns: usize,
@@ -174,7 +177,7 @@ impl Session {
     fn view(&self, id: &str) -> Value {
         let mut view = json!({
             "taskId": id, "repo": self.origin, "engine": self.engine,
-            "instance": self.engine, "state": self.state,
+            "instance": self.engine, "state": self.state, "title": self.title,
         });
         if self.code_mode {
             view["codeMode"] = json!(true);
@@ -191,7 +194,7 @@ impl Session {
             "engine": self.engine, "nativeId": self.native_id, "handoff": self.active_handoff,
             "model": self.model, "effort": self.effort, "fast": self.fast, "mode": self.mode,
             "account": self.login.account, "accountHome": self.login.home,
-            "entries": self.entries, "usage": self.usage, "turns": self.turns,
+            "title": self.title, "entries": self.entries, "usage": self.usage, "turns": self.turns,
             "created": self.created, "createdMs": self.created_ms, "turnEvents": self.turn_events,
             "resumable": self.resumable, "takenPorts": self.taken_ports,
             "running": self.state == "running",
@@ -211,10 +214,16 @@ impl Session {
         let limit = if engine == "opencode" { 20 } else { 96 } * 1024;
         let mut history: Vec<String> = Vec::new();
         for entry in &self.entries {
-            if entry["content"][0]["type"] == "notice" {
+            if ["notice", "reasoning"]
+                .map(Value::from)
+                .contains(&entry["content"][0]["type"])
+            {
                 continue;
             }
             let mut entry = entry.clone();
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("tsMs");
+            }
             if entry["role"] == "user" && entry["content"][0]["type"] == "text" {
                 let turn = entry["turn"].as_u64().unwrap_or_default();
                 let mut input = None;
@@ -257,7 +266,102 @@ impl Session {
             event["seq"] = json!(*seq);
             event["tsMs"] = json!(at);
         }
-        self.usage.extend(events);
+        for mut event in events {
+            if self.engine == ENGINE
+                && event["kind"] == "budget.usage"
+                && let Some(usd) = event["payload"]["usd"].as_f64()
+            {
+                event["payload"]["providerCost"] = json!({
+                    "nativeId": self.native_id, "sessionId": summary["providerSessionId"], "usd": usd,
+                });
+            }
+            self.add_usage(event);
+        }
+    }
+
+    /// Keep a cumulative task cost and an increment per report. Claude's receipt
+    /// is cumulative within its native session. Titles have their own receipts.
+    fn add_usage(&mut self, mut event: Value) {
+        if event["kind"] == "budget.usage" {
+            let payload = &mut event["payload"];
+            let previous = self
+                .usage
+                .iter()
+                .rev()
+                .find(|event| event["kind"] == "budget.usage")
+                .and_then(|event| event["payload"]["usd"].as_f64());
+            let provider = &payload["providerCost"];
+            let delta = if let Some(total) = provider["usd"].as_f64() {
+                let prior = self
+                    .usage
+                    .iter()
+                    .rev()
+                    .map(|event| &event["payload"]["providerCost"])
+                    .find(|cost| cost.is_object() && cost["nativeId"] == provider["nativeId"]);
+                let before = prior
+                    .filter(|cost| {
+                        cost["sessionId"].is_null()
+                            || provider["sessionId"].is_null()
+                            || cost["sessionId"] == provider["sessionId"]
+                    })
+                    .and_then(|cost| cost["usd"].as_f64());
+                Some(total - before.filter(|before| *before <= total).unwrap_or(0.0))
+            } else if let Some(added) = payload.get("added") {
+                added["usd"].as_f64()
+            } else {
+                payload["usd"].as_f64()
+            };
+            payload["added"] = json!({"usd": delta});
+            payload["usd"] = json!(match (previous, delta) {
+                (Some(a), Some(b)) => Some(a + b),
+                _ => previous.or(delta),
+            });
+        }
+        self.usage.push(event);
+    }
+
+    fn load_usage(&mut self, rows: &Value) {
+        let changes: Vec<_> = self
+            .turn_events
+            .iter()
+            .filter(|event| event["kind"] == "task.engine_changed")
+            .collect();
+        let mut usage = Vec::new();
+        for event in rows.as_array().into_iter().flatten() {
+            let mut event = event.clone();
+            let seq = event["seq"].as_u64();
+            let is_usage = event["kind"] == "budget.usage";
+            let payload = &mut event["payload"];
+            if is_usage
+                && payload["providerCost"].is_null()
+                && payload["source"] != "session_title"
+                && let Some(usd) = payload
+                    .get("added")
+                    .map_or(&payload["usd"], |added| &added["usd"])
+                    .as_f64()
+            {
+                // Older Claude rows kept the raw provider total as the charge. Engine and
+                // account changes identify the native-session boundaries in those journals.
+                let next_change = changes
+                    .iter()
+                    .copied()
+                    .find(|change| change["seq"].as_u64() > seq);
+                let engine = next_change
+                    .and_then(|change| change["payload"]["from"].as_str())
+                    .unwrap_or(&self.engine);
+                if engine == ENGINE {
+                    let native_id = next_change.map_or_else(
+                        || self.native_id.clone(),
+                        |change| format!("legacy-before-{}", change["seq"]),
+                    );
+                    payload["providerCost"] = json!({"nativeId": native_id, "usd": usd});
+                }
+            }
+            usage.push(event);
+        }
+        for event in usage {
+            self.add_usage(event);
+        }
     }
 
     fn stop_file(&self) -> PathBuf {
@@ -287,6 +391,7 @@ struct State {
     subscribers: Vec<Weak<Writer>>,
     shutdown: bool,
     sequence: u64,
+    titles: HashMap<String, title::Job>,
 }
 
 struct PendingApproval {
@@ -422,6 +527,7 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
         });
         let writer = Arc::new(Mutex::new(Output::Stdio(output)));
         let served = Arc::clone(&daemon).connection(std::io::stdin().lock(), &writer);
+        daemon.stop_titles();
         daemon.stop_turns();
         return served.map_err(|error| error.to_string());
     }
@@ -431,14 +537,13 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
     os::set_private_file(&socket).map_err(|error| error.to_string())?;
     let state = read_sessions(&data)?;
-    let outcome = listen(
-        listener,
-        Arc::new(Daemon {
-            data,
-            state: Mutex::new(state),
-            settled: Condvar::new(),
-        }),
-    );
+    let daemon = Arc::new(Daemon {
+        data,
+        state: Mutex::new(state),
+        settled: Condvar::new(),
+    });
+    let outcome = listen(listener, Arc::clone(&daemon));
+    daemon.stop_titles();
     let _ = fs::remove_file(socket);
     outcome
 }
@@ -497,44 +602,51 @@ fn read_sessions(data: &Path) -> Result<State, String> {
                 recovered.push((id.clone(), finished));
             }
         }
-        state.sessions.insert(
-            id,
-            Session {
-                code_mode: false,
-                folder: folder.into(),
-                origin: record["origin"].as_str().unwrap_or(folder).into(),
-                base: record["base"].as_str().map(str::to_owned),
-                engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
-                native_id: record["nativeId"].as_str().map_or_else(
-                    || entry.file_name().to_string_lossy().into_owned(),
-                    str::to_owned,
-                ),
-                runs,
-                active_handoff: record["handoff"].as_str().map(str::to_owned),
-                model: record["model"].as_str().map(str::to_owned),
-                effort: record["effort"].as_str().map(str::to_owned),
-                fast: record["fast"].as_str().map(str::to_owned),
-                mode: record["mode"].as_str().map(str::to_owned),
-                login: Login {
-                    account: record["account"].as_str().map(str::to_owned),
-                    home: record["accountHome"].as_str().map(PathBuf::from),
-                },
-                entries: record["entries"].as_array().cloned().unwrap_or_default(),
-                usage: record["usage"].as_array().cloned().unwrap_or_default(),
-                turns,
-                created,
-                created_ms: record["createdMs"].as_u64().unwrap_or(0),
-                turn_events,
-                resumable: record["resumable"] == true,
-                state: "closed",
-                mcp_grants: Vec::new(),
-                stopping: Default::default(),
-                taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
+        let mut session = Session {
+            code_mode: false,
+            folder: folder.into(),
+            origin: record["origin"].as_str().unwrap_or(folder).into(),
+            base: record["base"].as_str().map(str::to_owned),
+            engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
+            native_id: record["nativeId"].as_str().map_or_else(
+                || entry.file_name().to_string_lossy().into_owned(),
+                str::to_owned,
+            ),
+            runs,
+            active_handoff: record["handoff"].as_str().map(str::to_owned),
+            model: record["model"].as_str().map(str::to_owned),
+            effort: record["effort"].as_str().map(str::to_owned),
+            fast: record["fast"].as_str().map(str::to_owned),
+            mode: record["mode"].as_str().map(str::to_owned),
+            login: Login {
+                account: record["account"].as_str().map(str::to_owned),
+                home: record["accountHome"].as_str().map(PathBuf::from),
             },
-        );
+            title: record["title"].as_str().map(str::to_owned),
+            entries: record["entries"].as_array().cloned().unwrap_or_default(),
+            usage: Vec::new(),
+            turns,
+            created,
+            created_ms: record["createdMs"].as_u64().unwrap_or(0),
+            turn_events,
+            resumable: record["resumable"] == true,
+            state: "closed",
+            mcp_grants: Vec::new(),
+            stopping: Default::default(),
+            taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
+        };
+        session.load_usage(&record["usage"]);
+        state.sessions.insert(id, session);
     }
     for (id, finished) in recovered {
         let session = state.sessions.get_mut(&id).expect("recovered Bash session");
+        // A title receipt can have saved live progress during this turn. The journal
+        // is the source for it on recovery; keep the prompt and any switch notice.
+        session.entries.retain(|entry| {
+            entry["turn"].as_u64() != Some(session.turns as u64)
+                || entry["role"] == "system"
+                || (entry["role"] == "user" && entry["content"][0]["type"] == "text")
+        });
         session.resumable |= finished.started;
         // Recovered at start-up: the turn ended when its journal was last written.
         let ended = fs::metadata(session.runs.join(format!("{}.jsonl", session.turns)))
@@ -553,7 +665,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             },
         )
         .map_err(|error| error.to_string())?;
-        session.entries.extend(finished.entry(session.turns));
+        session.entries.extend(finished.entry(session.turns, ended));
         session.save(&id).map_err(|error| error.to_string())?;
     }
     Ok(state)
@@ -759,6 +871,9 @@ impl Daemon {
                     session.stop().map_err(|error| error.to_string())?;
                     let task = task_id(params)?;
                     let turn = session.turns;
+                    if let Some(title) = state.titles.get(task) {
+                        title.cancel();
+                    }
                     let (_state, wait) = self
                         .settled
                         .wait_timeout_while(state, Duration::from_secs(35), |state| {
@@ -782,6 +897,9 @@ impl Daemon {
                 }
                 session.state = "closed";
                 let _ = fs::remove_dir_all(session.runs.join(CACHE));
+                if let Some(title) = state.titles.get(task) {
+                    title.cancel();
+                }
                 let event = status(task, "closed", None);
                 emit(&state, event);
                 // Its MCP servers stop with it: nobody waits for the answer.
@@ -901,6 +1019,7 @@ impl Daemon {
                     fast: None,
                     mode: None,
                     login: Login::default(),
+                    title: None,
                     entries: Vec::new(),
                     usage: Vec::new(),
                     turns: 0,
@@ -1004,6 +1123,9 @@ impl Daemon {
         } else if params["attended"] == true {
             run.command.arg("--attended");
         }
+        if engine == ENGINE && paused(&session.runs, &session.turn_events, now_millis()) {
+            run.command.args(["--cache-ttl", "1h"]);
+        }
         let previous = (
             std::mem::replace(&mut session.engine, engine),
             std::mem::replace(&mut session.native_id, native_id),
@@ -1026,7 +1148,7 @@ impl Daemon {
                 "payload": {"from": previous.0, "to": session.engine, "inSession": true,
                     "fromAccount": previous.7.id(), "toAccount": session.login.id()},
             }));
-            json!({"role":"system", "turn":turn, "content":[
+            json!({"role":"system", "turn":turn, "tsMs": now_millis(), "content":[
                 {"type":"notice", "kind":"task.engine_changed",
                  "text":format!("{}>{}", side(&previous.0, &previous.7), side(&session.engine, &session.login))}
             ]})
@@ -1039,7 +1161,9 @@ impl Daemon {
             "taskId": id, "kind": "turn.started", "seq": sequence, "turn": turn, "tsMs": now_millis(),
             "payload": {"repo": session.folder, "consigne": prompt},
         }));
-        session.entries.push(message("user", turn, prompt));
+        let mut sent = message("user", turn, prompt);
+        sent["tsMs"] = json!(now_millis());
+        session.entries.push(sent);
         if let Err(error) = session.save(&id) {
             (
                 session.engine,
@@ -1070,6 +1194,14 @@ impl Daemon {
             );
         }
         emit(&state, status(&id, "running", None));
+        if turn == 1
+            && params["attended"] == true
+            && params["unattended"] != true
+            && state.sessions[&id].engine == ENGINE
+            && state.sessions[&id].title.is_none()
+        {
+            self.start_title(&mut state, &id, text);
+        }
         drop(state);
         let response = json!({"taskId": id});
         let daemon = Arc::clone(self);
@@ -1101,11 +1233,16 @@ impl Daemon {
         loop {
             let completed = done.load(Ordering::Acquire);
             let read = read_progress(journal, &mut offset, |row| {
-                if row["role"] == "text_delta" && row["text"].is_string() {
+                let kind = match row["role"].as_str() {
+                    Some("text_delta") => Some("progress"),
+                    Some("thinking_delta") => Some("reasoning"),
+                    _ => None,
+                };
+                if let Some(kind) = kind.filter(|_| row["text"].is_string()) {
                     let state = self.state.lock().unwrap();
                     emit(
                         &state,
-                        json!({"type": "delta", "kind": "progress", "taskId": id, "text": row["text"]}),
+                        json!({"type": "delta", "kind": kind, "taskId": id, "text": row["text"]}),
                     );
                 }
                 if let Some(entry) = progress_entry(turn, &row) {
@@ -1630,7 +1767,7 @@ impl Daemon {
                 session.resumable |= finished.started;
                 session.record_usage(id, &finished.summary, &mut sequence, now_millis());
                 refusal = finished.refusal.clone();
-                (finished.entry(turn), finished.error)
+                (finished.entry(turn, now_millis()), finished.error)
             }
             Err(error) => (None, Some(error)),
         };
@@ -1688,7 +1825,26 @@ fn read_progress(
     Ok(())
 }
 
+/// The thread's entry of a journal row, at the time of the row: the app measures a turn on them.
 fn progress_entry(turn: usize, row: &Value) -> Option<Value> {
+    let mut entry = untimed_progress_entry(turn, row)?;
+    if row["ts_ms"].is_u64() {
+        entry["tsMs"] = row["ts_ms"].clone();
+    }
+    Some(entry)
+}
+
+fn untimed_progress_entry(turn: usize, row: &Value) -> Option<Value> {
+    // What the model tells between two commands (`claude::Told`).
+    let told = match row["role"].as_str()? {
+        "said" => Some("text"),
+        "reasoning" => Some("reasoning"),
+        _ => None,
+    };
+    if let Some(kind) = told {
+        let content = json!([{"type": kind, "text": row["text"].as_str()?}]);
+        return Some(json!({"role": "assistant", "turn": turn, "content": content}));
+    }
     let call = row["call"].as_u64()?;
     let id = format!("bash-{turn}-{call}");
     let (role, content) = match row["role"].as_str()? {
@@ -1910,13 +2066,16 @@ fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
             "taskId": id, "kind": "task.created", "seq": task.created, "tsMs": task.created_ms,
             "payload": {"engine": initial_engine(task), "instance": initial_engine(task), "repo": task.origin,
                 "inPlace": task.base.is_none() && !task.origin.as_os_str().is_empty(), "worktree": task.base.as_ref().map(|_| &task.folder),
-                "base": task.base, "permissionMode": task.mode,
+                "base": task.base, "permissionMode": task.mode, "title": task.title,
                 "account": has_logins(&task.engine).then(|| task.login.id())},
         }));
         events.extend(task.turn_events.iter().cloned());
         if selected.is_some() {
             if let Some(model) = &task.model {
-                let last = task.turn_events.last();
+                let last = task
+                    .turn_events
+                    .iter()
+                    .rfind(|event| event["kind"] == "turn.started");
                 events.push(json!({
                     "taskId": id, "kind": "task.model_selected",
                     "seq": last.map_or(&Value::Null, |event| &event["seq"]),
@@ -1960,6 +2119,31 @@ fn side(engine: &str, login: &Login) -> String {
         None => engine.to_owned(),
     }
 }
+
+/// Whether a message of this session came more than five minutes after the previous turn ended,
+/// `now` being the one that leaves. Claude's cache then lives an hour from there on instead of five
+/// minutes: what a pause loses is written again anyway, and a user who paused once does it again.
+/// Never sooner, since a change of lifetime writes the whole context again. Replayed on 586 real
+/// sessions (22/12/2026): 3,231 $, against 4,284 $ at five minutes and 3,283 $ at one hour.
+fn paused(runs: &Path, events: &[Value], now: u64) -> bool {
+    let started = events
+        .iter()
+        .filter(|event| event["kind"] == "turn.started");
+    let started =
+        started.filter_map(|event| Some((event["turn"].as_u64()?, event["tsMs"].as_u64()?)));
+    let mut turns = started.collect::<Vec<_>>();
+    turns.push((turns.last().map_or(1, |(turn, _)| turn + 1), now));
+    turns.into_iter().any(|(turn, at)| {
+        // A turn ended when its journal was last written.
+        let journal = runs.join(format!("{}.jsonl", turn.saturating_sub(1)));
+        let ended = fs::metadata(journal).and_then(|info| info.modified()).ok();
+        let ended = ended.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        ended.is_some_and(|time| at > time.as_millis() as u64 + CACHE_LIFE_MS)
+    })
+}
+
+/// The life of Claude's default prompt cache (`paused`).
+const CACHE_LIFE_MS: u64 = 5 * 60 * 1000;
 
 pub fn now_millis() -> u64 {
     SystemTime::now()
@@ -2019,7 +2203,7 @@ fn usage(id: &str, turn: usize, engine: &str, summary: &Value) -> Vec<Value> {
         }
     }
     let mut result = Vec::new();
-    if !models.is_empty() {
+    if !models.is_empty() || summary["providerCostUsd"].is_number() {
         result.push(json!({
             "taskId": id, "kind": "budget.usage", "seq": 2, "turn": turn,
             "payload": {"models": models, "usd": summary["providerCostUsd"]},
@@ -2133,6 +2317,7 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         fast: None,
         mode: None,
         login: Login::default(),
+        title: None,
         entries: Vec::new(),
         usage: Vec::new(),
         turns: 0,
@@ -2146,6 +2331,128 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         taken_ports: None,
     };
     (session, cleanup)
+}
+
+#[test]
+fn claude_cost_counts_only_the_native_session_increment_after_reopening() {
+    let (mut session, _guard) = fixture_session("claude-cost");
+    let id = "cost";
+    // Both legacy formats billed the whole cumulative total.
+    session.usage.extend([
+        json!({"kind":"budget.usage", "seq":1, "payload":{"usd":0.01}}),
+        json!({"kind":"budget.usage", "seq":2, "payload":{"usd":0.03, "added":{"usd":0.02}}}),
+    ]);
+    let folder = tempfile::tempdir().unwrap();
+    session.runs = folder.path().join(id);
+    fs::create_dir(&session.runs).unwrap();
+    session.save(id).unwrap();
+    let mut state = read_sessions(folder.path()).unwrap();
+    let mut seq = state.sequence;
+    let session = state.sessions.get_mut(id).unwrap();
+    session.add_usage(json!({"kind":"budget.usage", "seq":3,
+        "payload":{"source":"session_title", "usd":0.001}}));
+    seq += 1;
+    let receipt = |usd, native| json!({"providerCostUsd":usd,"providerSessionId":native});
+    session.record_usage(id, &receipt(0.05, "provider-a"), &mut seq, 2);
+    let cost = |session: &Session| {
+        session.usage.last().unwrap()["payload"]["usd"]
+            .as_f64()
+            .unwrap()
+    };
+    let close_to =
+        |cost: f64, expected: f64| assert!((cost - expected).abs() < 1e-12, "{cost} != {expected}");
+    close_to(cost(session), 0.051);
+    session.save(id).unwrap();
+    let mut reopened = read_sessions(folder.path()).unwrap();
+    let session = reopened.sessions.get_mut(id).unwrap();
+    session.record_usage(id, &receipt(0.06, "provider-a"), &mut seq, 3);
+    close_to(cost(session), 0.061);
+    session.record_usage(id, &receipt(0.01, "provider-a"), &mut seq, 4);
+    close_to(cost(session), 0.071);
+    session.native_id = "new-native-id".into();
+    session.record_usage(id, &receipt(0.03, "provider-b"), &mut seq, 5);
+    close_to(cost(session), 0.101);
+}
+
+#[test]
+fn recovery_replays_live_entries_saved_by_a_title_exactly_once() {
+    let (mut session, _guard) = fixture_session("title-recovery");
+    let data = tempfile::tempdir().unwrap();
+    session.runs = data.path().join("recover");
+    fs::create_dir(&session.runs).unwrap();
+    session.turns = 2;
+    session.state = "running";
+    let rows = [
+        json!({"role":"start"}),
+        json!({"role":"reasoning","text":"Thinking"}),
+        json!({"role":"said","text":"I'll check"}),
+        json!({"role":"tool_start","call":1,"command":"bun test"}),
+        json!({"role":"tool","call":1,"preview":"OK"}),
+    ];
+    let previous = message("assistant", 1, "Earlier");
+    let prompt = message("user", 2, "Check");
+    session.entries = vec![previous.clone(), prompt.clone()];
+    let live: Vec<_> = rows
+        .iter()
+        .filter_map(|row| progress_entry(2, row))
+        .collect();
+    session.entries.extend(live.iter().cloned());
+    session.title = Some("A title received during the turn".into());
+    session.save("recover").unwrap();
+    write_test_journal(&session.runs.join("2.jsonl"), &rows);
+    for expected in [
+        read_sessions(data.path()).unwrap(),
+        read_sessions(data.path()).unwrap(),
+    ] {
+        let session = &expected.sessions["recover"];
+        assert_eq!(&session.entries[..2], &[previous.clone(), prompt.clone()]);
+        assert_eq!(&session.entries[2..6], &live);
+        assert_eq!(session.entries.len(), 7);
+        assert_eq!(session.entries[6]["content"][0]["kind"], "turn.interrupted");
+    }
+}
+
+#[cfg(test)]
+fn write_test_journal(path: &Path, rows: &[Value]) {
+    let mut file = File::create(path).unwrap();
+    for row in rows {
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+#[test]
+fn text_already_said_before_a_tool_is_neither_partial_nor_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.jsonl");
+    let before = [
+        json!({"role":"start"}),
+        json!({"role":"text_delta","message_id":"first","text":"I'll check."}),
+        json!({"role":"assistant","message_id":"first","text":"I'll check."}),
+        json!({"role":"said","message_id":"first","text":"I'll check."}),
+        json!({"role":"assistant","message_id":"first","text":"I'll check."}),
+    ];
+    for (end, expected) in [
+        (json!({"role":"summary","stop":"stopped"}), None),
+        (json!({"role":"result","text":""}), None),
+        (
+            json!({"role":"text_delta","message_id":"next","text":"New preview"}),
+            Some("New preview"),
+        ),
+    ] {
+        let rows: Vec<_> = before.iter().cloned().chain([end]).collect();
+        write_test_journal(&path, &rows);
+        let mut finished = Finished::default();
+        finished.read_journal(&path).unwrap();
+        assert_eq!(finished.partial.as_deref(), expected);
+        assert!(finished.answer.is_none());
+        assert!(
+            !finished
+                .untimed_entry(1)
+                .unwrap()
+                .to_string()
+                .contains("I'll check.")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2216,6 +2523,24 @@ fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
 /// per-trial paths, model and container; bench/test_bench.py pins the same list.
 #[cfg(test)]
 const BENCH_FLAGS: [&str; 4] = ["--backend", "claude", "--max-tool-calls", "300"];
+
+/// The app measures how long a turn worked on the times of its entries.
+#[test]
+fn every_entry_of_a_turn_says_when_it_was() {
+    let row = |role: &str| json!({"role": role, "call": 1, "text": "I look.", "ts_ms": 7});
+    for role in ["said", "reasoning", "tool_start", "tool"] {
+        assert_eq!(progress_entry(1, &row(role)).unwrap()["tsMs"], 7, "{role}");
+    }
+    // An older journal without a time: the app falls back on the start of the turn.
+    let old = json!({"role": "said", "text": "I look."});
+    assert!(progress_entry(1, &old).unwrap().get("tsMs").is_none());
+    let finished = Finished {
+        started: true,
+        answer: Some("Done.".into()),
+        ..Finished::default()
+    };
+    assert_eq!(finished.entry(1, 9).unwrap()["tsMs"], 9);
+}
 
 /// The command that waits hears of the card before the card shows, not at the first heartbeat.
 #[test]
@@ -2562,7 +2887,14 @@ impl Turn {
 }
 
 impl Finished {
-    fn entry(&self, turn: usize) -> Option<Value> {
+    /// What the turn that ended at `at` leaves last in the thread.
+    fn entry(&self, turn: usize, at: u64) -> Option<Value> {
+        let mut entry = self.untimed_entry(turn)?;
+        entry["tsMs"] = json!(at);
+        Some(entry)
+    }
+
+    fn untimed_entry(&self, turn: usize) -> Option<Value> {
         if self.summary["stop"] != "stopped"
             && let Some(text) = &self.answer
         {
@@ -2589,7 +2921,9 @@ impl Finished {
         let mut requests = HashMap::new();
         let mut latest = Value::Null;
         let mut calls = 0;
-        let mut streamed = String::new();
+        let mut streamed: Vec<(Option<String>, String)> = Vec::new();
+        let mut partial_id = None;
+        let mut told = HashSet::new();
         for line in BufReader::new(journal).lines() {
             let line = line.map_err(|error| error.to_string())?;
             let entry: Value = match serde_json::from_str(&line) {
@@ -2598,13 +2932,36 @@ impl Finished {
                 Err(error) if error.is_eof() => break,
                 Err(error) => return Err(error.to_string()),
             };
+            let response = entry["message_id"].as_str();
             match entry["role"].as_str() {
                 Some("start") => self.started = true,
-                Some("text_delta") => streamed.push_str(entry["text"].as_str().unwrap_or_default()),
+                Some("text_delta") if response.is_none_or(|id| !told.contains(id)) => {
+                    let text = entry["text"].as_str().unwrap_or_default();
+                    if let Some((_, tail)) = streamed
+                        .last_mut()
+                        .filter(|(id, _)| id.as_deref() == response)
+                    {
+                        tail.push_str(text);
+                    } else {
+                        streamed.push((response.map(str::to_owned), text.to_owned()));
+                    }
+                }
+                Some("said") => {
+                    if let Some(id) = response {
+                        told.insert(id.to_owned());
+                        streamed.retain(|(response, _)| response.as_deref() != Some(id));
+                        if partial_id.as_deref() == Some(id) {
+                            self.partial = None;
+                            partial_id = None;
+                        }
+                    }
+                }
                 Some("summary") => {
                     let cost = self.summary["providerCostUsd"].clone();
+                    let session = self.summary["providerSessionId"].clone();
                     self.summary = entry;
                     self.summary["providerCostUsd"] = cost;
+                    self.summary["providerSessionId"] = session;
                 }
                 Some("assistant") => {
                     let tokens = entry["request_tokens"].as_u64().or_else(|| {
@@ -2614,10 +2971,13 @@ impl Finished {
                     });
                     latest = json!({"model":entry["model"],"totalTokens":tokens,
                         "contextWindow":entry["context_window"].as_u64().filter(|n| *n>0)});
-                    if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty()) {
+                    if let Some(text) = entry["text"].as_str().filter(|text| !text.is_empty())
+                        && response.is_none_or(|id| !told.contains(id))
+                    {
                         self.partial = Some(text.to_owned());
+                        partial_id = response.map(str::to_owned);
                     }
-                    if let Some(message) = entry["message_id"].as_str() {
+                    if let Some(message) = response {
                         requests.insert(message.to_owned(), entry);
                     }
                 }
@@ -2640,6 +3000,7 @@ impl Finished {
                     }
                     if entry["total_cost_usd"].is_number() {
                         self.summary["providerCostUsd"] = entry["total_cost_usd"].clone();
+                        self.summary["providerSessionId"] = entry["session_id"].clone();
                     }
                 }
                 _ => {}
@@ -2677,8 +3038,11 @@ impl Finished {
         if self.summary["stop"] == "stopped" {
             self.answer = None;
         }
-        if self.partial.is_none() && !streamed.is_empty() {
-            self.partial = Some(streamed);
+        if self.partial.is_none() {
+            let streamed: String = streamed.into_iter().map(|(_, text)| text).collect();
+            if !streamed.is_empty() {
+                self.partial = Some(streamed);
+            }
         }
         Ok(())
     }

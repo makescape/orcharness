@@ -1062,10 +1062,16 @@ pub(crate) fn connect_side_question(
 }
 
 /// Lifetime of Claude Code's prompt-cache writes on this machine, as the CLI's
-/// `--claude-cache-ttl` sets it: `5m` or `1h`. Unset, Claude Code keeps its own choice (one
-/// hour on a subscription). One hour pays a write twice the input price instead of 1.25
+/// `--claude-cache-ttl` sets it: `5m` or `1h`. Unset, the SDK bridge starts at five minutes
+/// and goes to one hour after a longer pause (`claude-sdk/src/cache.ts`); without the bridge,
+/// Claude Code keeps its own choice (one hour on a subscription). One hour pays a write twice the input price instead of 1.25
 /// times, and keeps the cache across a pause of up to an hour (a card left waiting).
 pub const CLAUDE_CACHE_TTL_ENV: &str = "ORCHARNESS_KERNEL_CLAUDE_CACHE_TTL";
+
+/// Whether Claude's sessions read orcharness's short instructions (`claude.short_prompt`).
+pub(crate) fn short_prompt(flags: &Flags) -> bool {
+    flags.on(orcharness_kernel_core::flags::Flag::ClaudeShortPrompt)
+}
 
 /// The Claude Code configuration of a session, before its engine connects.
 fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
@@ -1097,6 +1103,8 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     // Never in the machine's `~/.claude`, the CLI login's own folder.
     config.persist_session = at.sessions;
     config.capabilities = at.capabilities.clone();
+    // A session of the user's: a sub-agent keeps the full instructions.
+    config.capabilities.short = at.sessions && short_prompt(at.flags);
     config.sandbox = at.sandbox.clone();
     config.extra_instructions = at.notes.clone();
     config.rules = at.rules.clone();

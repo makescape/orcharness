@@ -313,9 +313,18 @@ the first visible prompt line until a title is set. Journal events are `task.tit
 or `{"type":"sessionMetadataChanged","taskId":"desk-example","seq":124,"archived":true}`.
 Clients can refresh their listings on either update.
 
-The experimental `session.auto_title` flag defaults to off. After the first successful turn it
-uses the existing read-only auxiliary path, when the engine and build support it. It reads the
-masked user prompt from the journal and commits a title only while no explicit title exists.
+The experimental `session.auto_title` flag defaults on for sessions served to an app and off
+for standalone CLI, bench, and unattended sessions. Explicit settings still apply. In Claude Code
+sessions it starts a tool-free `claude-haiku-5-5` request after the first `turn.started`, using that
+session's Claude Code login. The masked first message is truncated to 4,000 characters. The request
+runs independently of the turn, with a 30-second limit. A user-set title takes precedence.
+Other engines generate titles through the read-only auxiliary path after the first successful turn
+only when the flag was explicitly enabled and the engine and build support that path.
+
+A failed request keeps the current title and records `task.title_generation_failed` in the turn
+journal. Reported tokens and cost are included in session usage as `budget.usage` with
+`source: "session_title"`. They do not consume the turn's budget or update its context gauge.
+
 ## Caller-defined final replies
 
 `harness_status` announces `outputSchemaProtocol: 1`. A client checks this before

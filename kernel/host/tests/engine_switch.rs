@@ -316,11 +316,13 @@ impl Setup {
             .collect()
     }
 
-    /// argv of every `claude -p` process, in order.
+    /// argv of every `claude -p` process of a session, in order: the request for its title
+    /// (`shared/claude_title.rs`) runs beside it and is none.
     fn claude_launches(&self) -> Vec<Vec<String>> {
         self.log("claude.log")
             .iter()
             .filter_map(|e| e["argv"].as_array())
+            .filter(|argv| !argv.contains(&json!("claude-haiku-5-5")))
             .map(|a| a.iter().map(|s| s.as_str().unwrap().to_owned()).collect())
             .filter(|a: &Vec<String>| a.first().map(String::as_str) == Some("-p"))
             .collect()
@@ -670,7 +672,7 @@ fn default_claude_takes_a_large_last_turn_and_the_new_message_once() {
     assert!(recap.contains(&history));
     let launches = setup.claude_launches();
     assert_eq!(launches.len(), 1);
-    let system = flag(&launches[0], "--append-system-prompt").unwrap();
+    let system = flag(&launches[0], "--system-prompt").unwrap();
     assert!(system.contains(recap));
     assert_eq!(setup.claude_prompts(), ["yo"]);
     daemon.close();
@@ -724,7 +726,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     // Claude Code got that recap in its instructions, and the message as is.
     let launches = setup.claude_launches();
     assert_eq!(launches.len(), 1, "{launches:?}");
-    let system = flag(&launches[0], "--append-system-prompt").unwrap();
+    let system = flag(&launches[0], "--system-prompt").unwrap();
     assert!(
         system.contains(SWITCHED) && system.contains(&prompt),
         "{system}"
@@ -798,7 +800,7 @@ fn a_session_switches_engine_in_place_and_keeps_it_across_a_daemon_restart() {
     third.call("harness_resume", resume);
     third.finished(7);
     let launches = setup.claude_launches();
-    let system = flag(&launches[1], "--append-system-prompt").unwrap();
+    let system = flag(&launches[1], "--system-prompt").unwrap();
     assert!(
         system.contains(&long),
         "reopening lost part of the long message"

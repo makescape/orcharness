@@ -90,7 +90,7 @@ impl Harness {
         }
         self.collect_rlm_jobs(task)?;
         let jobs_before = task.rlm.jobs.launch_sequence();
-        let job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
+        let mut job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
         let host_command = task.host_command_available(task.mode) && engine.is_some();
         // Judged by the engine's own classifier, which read `docker` in it (D3').
         // ... in a session someone answers: its classifier may ask them (D3'). Whatever the
@@ -99,6 +99,14 @@ impl Harness {
         let judged = engine.is_some_and(|engine| engine.judges_cells())
             && task.attended
             && user_turn.is_none();
+        // Its connections too, and those of the commands it starts.
+        if let Some(proxy) = &task.proxy {
+            let door = proxy.judged(judged);
+            let network = job_config.as_mut().and_then(|job| job.network.as_mut());
+            if let Some(network) = network {
+                *network = network.through(door);
+            }
+        }
         let view = task.secret_view();
         let mut handler = TurnHandler {
             view,

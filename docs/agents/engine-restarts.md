@@ -311,8 +311,9 @@ the model under test refused alone and the turn fails as before. Tests:
 
 The host also sets the lifetime of Claude Code's prompt-cache writes (since 01/12/2026) from
 `ORCHARNESS_KERNEL_CLAUDE_CACHE_TTL` (`5m` or `1h`, read at each connection, `engines.rs`), as the CLI does from
-`--claude-cache-ttl`. Unset, Claude Code keeps its own choice (one hour on a subscription), as before; another value
-refuses the connection. It reaches Claude Code as `CLAUDE_CODE_PROMPT_CACHE_TTL` (test
+`--claude-cache-ttl`. Unset, the SDK bridge chooses (22/12/2026, `claude-sdk/src/cache.ts`): five minutes, then one hour from the first
+message that comes more than five minutes after Claude Code's last answer, changed in the running session with
+`applyFlagSettings`, and one hour at once for a resumed session. Another value refuses the connection. It reaches Claude Code as `CLAUDE_CODE_PROMPT_CACHE_TTL` (test
 `the_claude_cache_ttl_of_the_machine_reaches_claude_code`). One hour pays each write 2 times the input price instead of
 1.25, and keeps the cache across a pause of up to an hour. No cache warming is done: nothing measured asks for it.
 

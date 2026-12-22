@@ -24,6 +24,8 @@ pub enum Flag {
     ClaudeSdk,
     /// Claude Code's Auto classifier for kernel tools in orcharness mode.
     ClaudeAutoClassifier,
+    /// Orcharness's own short instructions in place of Claude Code's.
+    ClaudeShortPrompt,
     /// Claude Code's own refusal fallback: a refused answer is retried on another model.
     ClaudeRefusalFallback,
     /// Enable harness-managed context, resume and compaction.
@@ -145,10 +147,25 @@ pub const FLAGS: &[FlagSpec] = &[
         // On by default in a session served to an app (`Flags::attended`, owner decision of
         // 21/12/2026: Docker in Auto as in T3 Code); off in the CLI, the bench and `orcli -p`.
         summary: "In Auto mode with the SDK bridge and an isolated kernel, Claude Code's classifier \
-                  checks each run_code call: it may ask you or refuse a cell, and a Docker command \
-                  it lets through runs without a card, with your account's rights. On by default \
+                  checks each run_code call: it may ask you or refuse a cell, and what it lets \
+                  through uses Docker, with your account's rights, and reaches any public HTTPS \
+                  host without a card. On by default \
                   in the app; off, the harness and the sandbox alone check these calls. Without \
                   kernel isolation, Claude Code always checks them.",
+    },
+    // On by default in a session served to an app (`Flags::attended`, owner request of
+    // 22/12/2026: Claude Code's result for less); off in the CLI and the bench, whose frozen
+    // prompt their scores were measured with.
+    FlagSpec {
+        flag: Flag::ClaudeShortPrompt,
+        name: "claude.short_prompt",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Engines and accounts",
+        summary: "Claude reads orcharness's own short instructions in place of Claude Code's system \
+                  prompt; rare rules (images, MCP, sub-agents) are read when they come up \
+                  (`orcharness.guide`). On by default in the app; off, Claude Code's prompt \
+                  followed by the full instructions.",
     },
     // Off by default so that a run is answered by the model under test and a refusal stays
     // visible. On, Claude Code retries a refused answer on another model and keeps it for the
@@ -188,7 +205,7 @@ pub const FLAGS: &[FlagSpec] = &[
     FlagSpec { flag: Flag::RuntimeContext, name: "runtime.context", default: false, stage: Stage::Experimental,
         block: "Task loop", summary: "Durable context, resume and compaction driven by the harness." },
     FlagSpec { flag: Flag::SessionAutoTitle, name: "session.auto_title", default: false, stage: Stage::Experimental,
-        block: "Task loop", summary: "Suggests a title after the first finished turn, without replacing a title already chosen." },
+        block: "Task loop", summary: "Suggests a title for the first turn. Claude Code uses Haiku in the background, on by default for app sessions." },
     FlagSpec { flag: Flag::RuntimeVerify, name: "runtime.verify", default: false, stage: Stage::Experimental,
         block: "Task loop", summary: "Independent verification and at most two fixes per turn." },
     // Designed on 21/11/2026 from Unharnessed's goal mode (`docs/agents/goal-loop.md`). Off: a
@@ -487,6 +504,13 @@ impl Default for Flags {
     }
 }
 
+/// On by default in a session served to an app, off elsewhere ([`Flags::attended`]).
+const ATTENDED: [Flag; 3] = [
+    Flag::ClaudeAutoClassifier,
+    Flag::ClaudeShortPrompt,
+    Flag::SessionAutoTitle,
+];
+
 impl Flags {
     /// These flags with `flag` off: what a part of a session that may not use it sees
     /// (a sub-agent never calls a service, `secrets.broker`).
@@ -499,14 +523,16 @@ impl Flags {
 
     /// The settings of an interactive session served to an app (D3', owner decision of
     /// 21/12/2026): Claude Code's classifier judges its cells (`claude.auto_classifier`), and
-    /// Docker goes without a card when it allows it, as in T3 Code. A value a layer chose
-    /// (file, variable, command line, session) holds, an explicit off included.
+    /// Docker goes without a card when it allows it, as in T3 Code; Claude reads the short
+    /// instructions (`claude.short_prompt`) and generates a session title (`session.auto_title`).
+    /// A value a layer chose (file, variable, command
+    /// line, session) holds, an explicit off included.
     pub fn attended(&self) -> Self {
         let mut flags = self.clone();
-        if flags.source(Flag::ClaudeAutoClassifier) == Source::Default {
-            flags
-                .0
-                .insert(Flag::ClaudeAutoClassifier, (true, Source::Default));
+        for flag in ATTENDED {
+            if flags.source(flag) == Source::Default {
+                flags.0.insert(flag, (true, Source::Default));
+            }
         }
         flags
     }
@@ -515,9 +541,10 @@ impl Flags {
     /// no layer chose, whatever [`Self::attended`] made of them.
     pub fn unattended(&self) -> Self {
         let mut flags = self.clone();
-        let flag = Flag::ClaudeAutoClassifier;
-        if flags.source(flag) == Source::Default {
-            flags.0.insert(flag, (flag.spec().default, Source::Default));
+        for flag in ATTENDED {
+            if flags.source(flag) == Source::Default {
+                flags.0.insert(flag, (flag.spec().default, Source::Default));
+            }
         }
         flags
     }
@@ -743,6 +770,7 @@ mod tests {
                 "kernel.python_env": { "on": true, "source": "default" },
                 "claude.sdk": { "on": true, "source": "default" },
                 "claude.auto_classifier": { "on": false, "source": "default" },
+                "claude.short_prompt": { "on": false, "source": "default" },
                 "claude.refusal_fallback": { "on": false, "source": "default" },
                 "runtime.context": { "on": false, "source": "default" },
                 "session.auto_title": { "on": false, "source": "default" },
@@ -819,10 +847,20 @@ mod tests {
         // And an explicit on holds in an unattended session.
         let on = Flags::load(dir.path(), Some("claude.auto_classifier=on"), &[]).unwrap();
         assert!(on.unattended().on(flag));
+        // Claude's short instructions go by the same rule.
+        let short = Flag::ClaudeShortPrompt;
+        assert!(!machine.on(short) && app.on(short) && !app.unattended().on(short));
+        let off = Flags::load(dir.path(), Some("claude.short_prompt=off"), &[]).unwrap();
+        assert!(!off.attended().on(short));
+        let title = Flag::SessionAutoTitle;
+        assert!(!machine.on(title) && app.on(title) && !app.unattended().on(title));
+        assert_eq!(app.source(title), Source::Default);
+        let off = Flags::load(dir.path(), Some("session.auto_title=off"), &[]).unwrap();
+        assert!(!off.attended().on(title));
         // Nothing else changes.
         let others = |flags: &Flags| {
             let mut snapshot = flags.0.clone();
-            snapshot.remove(&flag);
+            snapshot.retain(|flag, _| !ATTENDED.contains(flag));
             snapshot
         };
         assert_eq!(others(&machine), others(&app));

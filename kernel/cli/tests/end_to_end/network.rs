@@ -2,13 +2,14 @@
 //! connection, through a double of the host's proxy that answers for the hosts it allows.
 //! The proxy itself is tested in `orcharness-kernel-host` (`web/proxy.rs`), the sandbox in
 //! `orcharness-kernel-sandbox` (`tests/seatbelt.rs`).
+use crate::own_files::Judging;
 use crate::support::{allow, cell, python, tempdir, Collect, Scripted};
 use orcharness_kernel::engine::ScriptedEngine;
 use orcharness_kernel::harness::{ProxyGate, RunningProxy};
 use orcharness_kernel::permissions::{
     Answer, Approver, Card, CardPayload, Decision, PermissionMode, Rule, Scope, Unanswered,
 };
-use orcharness_kernel::{Harness, HarnessConfig, Task};
+use orcharness_kernel::{analysis, Harness, HarnessConfig, Task};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1593,4 +1594,75 @@ fn npm_installs_through_the_real_proxy() {
     assert_eq!(results[0]["value"], "(0, 'ms\\n')", "{results:?}");
     assert_eq!(results[1]["value"], "'200'", "{results:?}");
     assert_eq!(cards.1.lock().unwrap().len(), 1);
+}
+
+/// D3': what the engine's classifier let through connects without a card of the harness, as
+/// T3 Code's commands do, its background commands included. A secret file of the user met, a
+/// rule that says to ask, a session nobody answers and a cell nobody judged keep the card.
+#[test]
+fn a_cell_the_engines_classifier_judged_reaches_public_hosts_without_a_card() {
+    let dir = tempdir();
+    let cards = Scripted::new(vec![allow(Scope::Once); 4]);
+    let Some((h, folder)) = open(dir.path(), "judged", cards.clone()) else {
+        return;
+    };
+    std::fs::write(folder.join(".env"), "KEY=Zx9the-key-of-the-user\n").unwrap();
+    let asked = |n: usize| assert_eq!(cards.1.lock().unwrap().len(), n);
+    let judged = |h: &Harness, task: &mut Task, cells: &[&str]| {
+        let mut engine = Judging(ScriptedEngine::from_cells(cells));
+        h.run_turn(task, "Cherche", &mut engine).unwrap();
+        let events = h.journal().task_events(&task.id).unwrap();
+        let results = events.iter().filter(|e| e.kind == "kernel.result");
+        let results: Vec<_> = results.map(|e| e.payload["outcome"].clone()).collect();
+        results[results.len() - cells.len()..].to_vec()
+    };
+    let mut t = task(&h, &folder, "judged", PermissionMode::Auto);
+    t.set_attended(true);
+    let command = format!(
+        "open('ask.py', 'w').write({ASK:?} + \"\\nprint(ask('docs.example'))\")\n\
+         job = orcharness.run('python3 ask.py'); job.wait(); job.output().strip()"
+    );
+    let results = judged(
+        &h,
+        &mut t,
+        &[
+            &format!("{ASK}\nask('docs.example'), ask('docs.example', 8443)"),
+            &command,
+        ],
+    );
+    assert_eq!(results[0]["value"], "(200, 403)", "{results:?}");
+    assert_eq!(results[1]["value"], "'200'", "{results:?}");
+    asked(0);
+    let events = h.journal().task_events("judged").unwrap();
+    let decided = events
+        .iter()
+        .filter(|e| e.kind == "permission.decided" && e.payload["connection"] == "docs.example");
+    let by: Vec<_> = decided.map(|e| e.payload["by"].clone()).collect();
+    assert_eq!(by, ["engine", "engine"]);
+    assert_eq!(analysis::analyze(&events).findings, Vec::new());
+    // The same task, its next cell judged by nobody.
+    assert_eq!(cell(&h, &mut t, "ask('docs.example')")["value"], "200");
+    asked(1);
+    // A secret file of the user met.
+    let results = judged(
+        &h,
+        &mut t,
+        &["len(open('.env').read())", "ask('docs.example')"],
+    );
+    assert_eq!(results[1]["value"], "200", "{results:?}");
+    asked(2);
+    assert!(cards.1.lock().unwrap()[1].taint.is_some());
+    // Nobody said someone answers this session.
+    let mut alone = task(&h, &folder, "alone", PermissionMode::Auto);
+    judged(&h, &mut alone, &[&format!("{ASK}\nask('docs.example')")]);
+    asked(3);
+    let rule = |config: &mut HarnessConfig| {
+        let rules = &mut config.policy.rules;
+        rules.insert("host:net.connect".into(), Rule::Ask);
+    };
+    let (h, folder) = open_with(dir.path(), "rule", cards.clone(), rule).unwrap();
+    let mut t = task(&h, &folder, "rule", PermissionMode::Auto);
+    t.set_attended(true);
+    judged(&h, &mut t, &[&format!("{ASK}\nask('docs.example')")]);
+    asked(4);
 }

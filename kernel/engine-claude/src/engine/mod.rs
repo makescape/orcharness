@@ -35,8 +35,8 @@ use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use orcharness_kernel_core::engine::AutoCompact;
 use orcharness_kernel_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, SteeringPoll, SteeringResult,
-    StoppedUsage, TokenUsage, ToolResult,
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, SessionTitleReply,
+    SessionTitleRequest, SteeringPoll, SteeringResult, StoppedUsage, TokenUsage, ToolResult,
 };
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
@@ -241,6 +241,9 @@ pub struct ClaudeEngine {
     request_usage: BTreeMap<String, TokenUsage>,
     streaming_request: Option<String>,
     plan_preview: Option<(u64, plan_preview::PlanPreview)>,
+    /// The last thinking block of the response being read, until the next block says what it
+    /// was ([`Self::thinking_update`]).
+    pending_thinking: Vec<events::LastThinking>,
     /// When each streamed request's `message_start` came (Unix ms), and its model: the
     /// request is journaled once its stream ends, with its output (`end_streamed_request`).
     streamed_requests: BTreeMap<String, (i64, Value)>,
@@ -637,6 +640,7 @@ impl ClaudeEngine {
         self.foreground_model = None;
         self.request_usage.clear();
         self.streaming_request = None;
+        self.pending_thinking.clear();
         self.plan_preview = None;
         self.streamed_requests.clear();
         self.handled_permissions.clear();
@@ -755,6 +759,7 @@ impl ClaudeEngine {
             request_usage: BTreeMap::new(),
             streaming_request: None,
             plan_preview: None,
+            pending_thinking: Vec::new(),
             streamed_requests: BTreeMap::new(),
             handled_permissions: HashSet::new(),
             tool_errors: BTreeMap::new(),
@@ -1369,6 +1374,56 @@ impl ClaudeEngine {
 }
 
 impl Engine for ClaudeEngine {
+    fn session_title_request(&self) -> Option<SessionTitleRequest> {
+        let mut config = self.config.clone();
+        Some(Box::new(move |prompt, cancelled| {
+            use crate::claude_title;
+            let reply = claude_title::request(
+                &prompt,
+                cancelled,
+                |cwd| {
+                    if let Some(sandbox) = &mut config.sandbox {
+                        // Nothing of the session's folders: it has no tool to read them.
+                        sandbox.readable.clear();
+                        sandbox.writable = vec![orcharness_kernel_platform::canonicalize(cwd)?];
+                    }
+                    // Use the CLI itself with the same login and containment, even if the
+                    // main turn uses the SDK transport.
+                    config.program = crate::sdk::claude_program(&config.program);
+                    config.request_timeout = config.request_timeout.min(Duration::from_secs(2));
+                    let mut command = config.base_command_for(None, true)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        command.process_group(0);
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    crate::process_watch::watch_process_group(&mut command);
+                    Ok(command)
+                },
+                |child| {
+                    #[cfg(unix)]
+                    crate::stream::kill_process_tree(child);
+                    #[cfg(windows)]
+                    // The launcher owns a kill-on-close job for the CLI and its descendants.
+                    let _ = child.kill();
+                },
+            );
+            SessionTitleReply {
+                title: reply.title,
+                usage: reply.usage.map(|usage| TokenUsage {
+                    model: Some(claude_title::MODEL.into()),
+                    input: usage.input,
+                    output: usage.output,
+                    cache_read: usage.cache_read,
+                    cache_write: usage.cache_write,
+                    cache_write_long: usage.cache_write_long,
+                    cost_usd: usage.usd,
+                }),
+            }
+        }))
+    }
+
     fn cli_version(&self) -> Option<&str> {
         self.web_search_version.as_deref()
     }
@@ -1377,6 +1432,8 @@ impl Engine for ClaudeEngine {
         let mut config = self.config.clone();
         config.capabilities.agents = false;
         config.capabilities.workers = false;
+        // Its kernel serves no guide.
+        config.capabilities.short = false;
         config.extra_instructions = Some(instructions.to_owned());
         config.resume_session = None;
         config.requested_session = None;
@@ -1618,6 +1675,10 @@ impl Engine for ClaudeEngine {
             return Ok(());
         }
         self.ensure_process().map(drop)
+    }
+
+    fn short_instructions(&self) -> bool {
+        self.config.mode == Mode::Orcharness && self.config.capabilities.is_short()
     }
 
     /// Claude Code's `auto` mode judges each call before it reaches the harness: allowed, it

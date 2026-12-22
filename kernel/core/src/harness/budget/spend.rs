@@ -113,6 +113,8 @@ pub(super) struct RequestLimit {
 pub struct Spend {
     budget: Budget,
     pub(super) request: RequestLimit,
+    // These sessions serialize their usage reports with a concurrent title receipt.
+    pub(in crate::harness) title_possible: bool,
     tokens: u64,
     /// The cost of the tokens that have a price.
     usd: f64,
@@ -351,6 +353,7 @@ impl Spend {
     pub fn journal(&self, added: &Added) -> Value {
         json!({
             "tokens": self.tokens, "usd": self.usd, "priced": self.unpriced.is_empty(),
+            "chargeable": { "tokens": self.tokens, "usd": self.usd },
             "unpriced": self.unpriced, "estimated": self.estimated,
             "added": { "tokens": added.tokens, "usd": added.usd, "estimated": added.estimated },
             "budget": self.budget,
@@ -369,8 +372,21 @@ impl Spend {
                     spend.set_budget(serde_json::from_value(p.clone()).unwrap_or_default())
                 }
                 "budget.usage" => {
-                    spend.tokens = p["tokens"].as_u64().unwrap_or(spend.tokens);
-                    spend.usd = p["usd"].as_f64().unwrap_or(spend.usd);
+                    spend.title_possible |= p["titleUsage"].is_object();
+                    if p["source"] == "session_title" {
+                        continue;
+                    }
+                    if let Some(tokens) = p["chargeable"]["tokens"].as_u64() {
+                        spend.tokens = tokens;
+                    } else if let Some(tokens) = p["tokens"].as_u64() {
+                        spend.tokens =
+                            tokens.saturating_sub(p["titleUsage"]["tokens"].as_u64().unwrap_or(0));
+                    }
+                    if let Some(usd) = p["chargeable"]["usd"].as_f64() {
+                        spend.usd = usd;
+                    } else if let Some(usd) = p["usd"].as_f64() {
+                        spend.usd = (usd - p["titleUsage"]["usd"].as_f64().unwrap_or(0.0)).max(0.0);
+                    }
                     spend.estimated = p["estimated"].as_bool().unwrap_or(spend.estimated);
                     if let Some(models) = p["unpriced"].as_array() {
                         spend.unpriced = models

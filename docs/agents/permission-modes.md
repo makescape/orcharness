@@ -96,7 +96,7 @@ card (05/12/2026). A tainted web call keeps its own card ([taint](taint.md)), an
 refuses. The `.env` and `.github` the project had when the task opened, the skill folders and `secret.call` keep their card; `.git` stays refused. An `mcp.call`
 follows the MCP rules below ([MCP tools](#mcp-tools)).
 On macOS the kernel of an Auto task also has a network of its own: servers it starts on this machine, package registries
-without a card, any other public HTTPS host behind one ([connections of the
+without a card, any other public HTTPS host behind one unless Claude Code's classifier judged the cell ([connections of the
 kernel](web-access.md#connections-of-the-kernel-macos), [local servers](kernel-python.md#what-the-macos-profile-allows-besides-files)).
 The former Ask mode and its separate rule for clean web searches are retired (DEV-TOAUTH-32).
 In Auto a clean search from a cell needs neither a cell card nor a web card. Web requests affected by
@@ -194,7 +194,7 @@ operator permission-mode note describes the current kernel:
 
 | Mode | Sandbox | `host` |
 | --- | --- | --- |
-| Auto | On macOS (`KernelReach::Proxied`) the kernel reaches package registries, and any other public HTTPS host once the user approves its card; SSH, the Docker socket and the local ports other programs already use are closed to it, and the home directory is hidden. With `web.access` off (`KernelReach::Local`), the same without any connection off the machine. On Linux and Windows the sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
+| Auto | On macOS (`KernelReach::Proxied`) the kernel reaches package registries, and any other public HTTPS host, once the user approves its card or without one when Claude Code's classifier judged the cell in an attended session ([connections of the kernel](web-access.md#connections-of-the-kernel-macos)); SSH, the Docker socket and the local ports other programs already use are closed to it, and the home directory is hidden. The model is also told that a server it starts, or a port that a container it starts publishes, answers on 127.0.0.1 (22/12/2026: told only what was closed, it ran its tests inside containers). With `web.access` off (`KernelReach::Local`), the same without any connection off the machine. On Linux and Windows the sandbox blocks direct network connections from `run_code`, including SSH and Docker, remote or through the local daemon's socket. On Linux the kernel reads the user's home directory, except the secret stores, and writes only to the working directory and `$TMPDIR`; on Windows the sandbox hides the home directory. | The kernel uses the account's rights and the harness imposes no direct network restriction. |
 | Plan | No connection on any platform, and the same home rules. The sandbox also prevents writes to the working directory: the kernel writes only to `$TMPDIR`. | The server refuses Plan under `host` because it cannot enforce a read-only working directory. |
 | Full access | The kernel runs outside the sandbox with the account's rights and the harness imposes no direct network restriction. | Same as Auto under `host`. |
 

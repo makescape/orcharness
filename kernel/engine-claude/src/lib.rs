@@ -23,8 +23,13 @@
 
 pub mod accounts;
 pub mod auth;
+#[path = "../../../shared/claude_title.rs"]
+mod claude_title;
 mod context;
 pub mod engine;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../../../shared/process_watch.rs"]
+mod process_watch;
 pub mod sdk;
 pub mod stream;
 
@@ -83,6 +88,13 @@ pub static CONTRACT: orcharness_kernel_core::compat::validation::Contract =
             orcharness_kernel_core::contract_source!("tests/sdk_contract.rs"),
             orcharness_kernel_core::contract_source!("tests/contract.rs"),
             orcharness_kernel_core::contract_source!("Cargo.toml"),
+            (
+                "bridge/cache.ts",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../claude-sdk/src/cache.ts"
+                )),
+            ),
             (
                 "bridge/kernel.ts",
                 include_bytes!(concat!(
@@ -557,6 +569,14 @@ impl ClaudeConfig {
     }
 
     fn base_command_excluding(&self, excluded: Option<&Path>) -> std::io::Result<Command> {
+        self.base_command_for(excluded, false)
+    }
+
+    fn base_command_for(
+        &self,
+        excluded: Option<&Path>,
+        background_title: bool,
+    ) -> std::io::Result<Command> {
         let cli = self.account.is_cli();
         // Claude Code keeps its own files in a folder of orcharness's: every account's,
         // and the CLI's login when only its token reaches the sandbox.
@@ -601,6 +621,14 @@ impl ClaudeConfig {
                 }
                 sandbox_tmp = Some(tmp);
                 command
+            }
+            #[cfg(windows)]
+            _ if background_title => {
+                let binary = orcharness_kernel_sandbox::resolve_program(program)
+                    .ok_or_else(|| std::io::Error::other("Claude Code not found"))?;
+                // The Windows launcher keeps its entire job tied to the daemon.
+                orcharness_kernel_sandbox::unconfined_command(&binary, leading)
+                    .map_err(std::io::Error::other)?
             }
             _ => {
                 let mut command = Command::new(program);
@@ -669,9 +697,19 @@ impl ClaudeConfig {
         } else if token_only {
             // The CLI's access token alone, read now: renewed by the CLI itself, on the
             // host, when it is about to expire. Never its refresh token, never logged.
-            let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
-                auth::renew_cli_login(self).map_err(|e| e.to_string())
-            })
+            let file = accounts::cli_credentials_file();
+            let login = if !background_title {
+                accounts::cli_access_token(&file, || {
+                    auth::renew_cli_login(self).map_err(|e| e.to_string())
+                })
+            } else {
+                // A background request must not race the main launch to renew a single-use token.
+                accounts::cli_current_token(&file).and_then(|(login, fresh)| {
+                    fresh
+                        .then_some(login)
+                        .ok_or_else(|| "Claude Code login needs renewal".into())
+                })
+            }
             .map_err(std::io::Error::other)?;
             if let Some(expected) = &self.cli_session_identity {
                 // A sign-in while the host is preparing this command must not launch an
@@ -805,6 +843,9 @@ impl ClaudeConfig {
         {
             command.arg(session).arg(id);
         }
+        if self.sdk_bridge.is_none() {
+            command.args(["--thinking-display", "summarized"]);
+        }
         if self.sdk_bridge.is_some() && self.harness_compaction {
             command.arg("--orcharness-sdk-harness-compaction");
         }
@@ -835,7 +876,12 @@ impl ClaudeConfig {
         };
         let note = self.extra_instructions.as_deref();
         let instructions = orcharness_kernel_core::engine::compose_instructions(&base, rules, note);
-        command.arg("--append-system-prompt").arg(instructions);
+        // The short instructions stand alone; the others follow Claude Code's own prompt.
+        let prompt = match self.mode == Mode::Orcharness && self.capabilities.is_short() {
+            true => "--system-prompt",
+            false => "--append-system-prompt",
+        };
+        command.arg(prompt).arg(instructions);
         match self.mode {
             Mode::Orcharness => {
                 let server = json!({ "mcpServers": { MCP_SERVER: {
@@ -1200,6 +1246,20 @@ mod tests {
         assert!(envs.contains(&("ANTHROPIC_API_KEY_ORCHARNESS_KERNEL_TEST".into(), None)));
     }
 
+    #[test]
+    fn direct_claude_requests_thinking_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        config.program = vec!["claude".into()];
+        let command = config
+            .agent_command(dir.path(), Duration::from_secs(1))
+            .unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--thinking-display", "summarized"]));
+    }
+
     /// The CLI account never keeps a session in the user's `~/.claude`, whatever asks for
     /// it: the host, or `runtime.context` through the SDK bridge (`enable_runtime`).
     #[test]
@@ -1266,6 +1326,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `claude.short_prompt`: orcharness's instructions stand in place of Claude Code's own
+    /// prompt, the rules after them.
+    #[test]
+    fn the_short_instructions_replace_claude_codes_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClaudeConfig::isolated(dir.path());
+        config.program = vec!["claude".into()];
+        config.mode = Mode::Orcharness;
+        config.capabilities.short = true;
+        config.rules = Some("# Project rules\n\nUse tabs.".into());
+        let command = config
+            .agent_command(dir.path(), Duration::from_secs(1))
+            .unwrap();
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert!(!args.iter().any(|a| a == "--append-system-prompt"));
+        let at = args.iter().position(|a| a == "--system-prompt").unwrap();
+        let expected = config.capabilities.instructions();
+        assert_eq!(
+            args[at + 1],
+            format!("{expected}\n\n# Project rules\n\nUse tabs.")
+        );
     }
 
     /// The rules block reaches `--append-system-prompt` as orcharness gave it, in orcharness

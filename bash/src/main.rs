@@ -13,6 +13,8 @@ mod attachments;
 mod bash;
 mod changes;
 mod claude;
+#[path = "../../shared/claude_title.rs"]
+mod claude_title;
 mod context;
 mod daemon;
 mod docker;
@@ -1441,11 +1443,20 @@ mod tests {
         let few = " Use as few bash calls as possible: group inspection in one call, and edit \
             then run the tests in the same call.";
         let prefer = "Prefer short, non-interactive commands";
+        // What each answers at the end differs too (`context::SESSION_ANSWER`).
+        let until_answer = |prompt: &str| {
+            let end = prompt
+                .find("nor to say so. ")
+                .expect("the end of the shared words");
+            prompt[..end].to_owned()
+        };
         assert_eq!(
-            bench
-                .replacen(few, "", 1)
-                .replacen(prefer, "Prefer non-interactive commands", 1),
-            session
+            until_answer(&bench).replacen(few, "", 1).replacen(
+                prefer,
+                "Prefer non-interactive commands",
+                1
+            ),
+            until_answer(&session)
         );
         for kept in [
             "long outputs are truncated.",

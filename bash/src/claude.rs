@@ -14,7 +14,7 @@
 //! journaled: the bench tells it from a failure of the model (`model_error`,
 //! an output limit for instance), which stays a judged trial.
 
-use crate::agent::{Backend, Config, Harness};
+use crate::agent::{Backend, Config, Harness, Redactor};
 use crate::sandbox;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -115,11 +115,187 @@ pub fn args(
         let flag = if resume { "--resume" } else { "--session-id" };
         // In place of --no-session-persistence (index 7 of the fixed flags).
         args.splice(7..8, [flag, id].map(String::from));
+        // Without it the thinking blocks come empty, and with them what the model says between
+        // two commands (`Told`). It changes what is shown, not what is thought nor billed.
+        args.extend(["--thinking-display", "summarized"].map(String::from));
     }
     if let Some(level) = effort {
         args.extend(["--effort".to_string(), level.to_string()]);
     }
     args
+}
+
+/// What the model tells between two commands, for a session's thread: `said`, what it writes to
+/// the user before a command, and `reasoning`. The turn's last text is its answer, not one of
+/// them. Claude 5.1 and later write the first in a second thinking block of their response (as
+/// the Kernel's engine reads it, `thinking_update`, and T3 Code).
+#[derive(Default)]
+struct Told {
+    /// The response being read.
+    response: String,
+    text: String,
+    /// The last thinking block, and whether it directly follows another one.
+    thinking: Option<(String, bool)>,
+}
+
+impl Told {
+    /// The rows that `block` of `response`, by `model`, settles.
+    fn block(&mut self, response: &str, model: &str, block: &Value) -> Vec<Value> {
+        let mut rows = Vec::new();
+        if self.response != response {
+            rows.extend(self.settle(false));
+            self.text.clear();
+            self.response = response.into();
+        }
+        match block["type"].as_str() {
+            Some("thinking") => {
+                let follows = self.thinking.is_some() && updates_as_thinking(model);
+                rows.extend(self.settle(false));
+                let text = block["thinking"].as_str().unwrap_or_default();
+                self.thinking = Some((text.into(), follows));
+            }
+            Some("text") => {
+                rows.extend(self.settle(false));
+                self.text
+                    .push_str(block["text"].as_str().unwrap_or_default());
+            }
+            Some("tool_use") => {
+                rows.extend(self.settle(true));
+                let text = std::mem::take(&mut self.text);
+                if !text.trim().is_empty() {
+                    rows.push(json!({"role": "said", "text": text, "message_id": response}));
+                }
+            }
+            _ => {}
+        }
+        rows
+    }
+
+    /// The last thinking block, once what follows it is known.
+    fn settle(&mut self, before_command: bool) -> Option<Value> {
+        let (text, follows) = self.thinking.take()?;
+        let role = if before_command && follows {
+            "said"
+        } else {
+            "reasoning"
+        };
+        (!text.trim().is_empty()).then(|| json!({"role": role, "text": text}))
+    }
+}
+
+/// Live previews can interleave by parent and block. Each keeps its own raw suffix until
+/// it can be redacted or released, before any part of it is written to the journal.
+#[derive(Default)]
+struct LiveDeltas {
+    responses: std::collections::BTreeMap<Option<String>, String>,
+    blocks: Vec<LiveBlock>,
+}
+
+struct LiveBlock {
+    parent: Option<String>,
+    index: Option<u64>,
+    role: &'static str,
+    response: Option<String>,
+    pending: String,
+}
+
+impl LiveBlock {
+    fn row(&mut self, redactor: &Redactor, text: &str, finished: bool) -> Option<Value> {
+        let text = redactor.stream(&mut self.pending, text, finished);
+        (!text.is_empty()).then(|| {
+            json!({
+                "role": self.role, "text": text, "message_id": self.response,
+            })
+        })
+    }
+}
+
+impl LiveDeltas {
+    fn read(&mut self, redactor: &Redactor, event: &Value, parent: Option<&str>) -> Vec<Value> {
+        let index = event["index"].as_u64();
+        let parent = parent.map(str::to_owned);
+        match event["type"].as_str() {
+            Some("message_start" | "message_stop") => {
+                let rows = self.drain(redactor, |block| block.parent == parent);
+                self.responses.remove(&parent);
+                if let Some(id) = event["message"]["id"].as_str() {
+                    self.responses.insert(parent, id.to_owned());
+                }
+                rows
+            }
+            Some("content_block_stop") => self.drain(redactor, |block| {
+                block.parent == parent && block.index == index
+            }),
+            Some("content_block_delta") => {
+                let delta = &event["delta"];
+                let (role, text) = match delta["type"].as_str() {
+                    Some("text_delta") => ("text_delta", &delta["text"]),
+                    Some("thinking_delta") => ("thinking_delta", &delta["thinking"]),
+                    _ => return Vec::new(),
+                };
+                let Some(text) = text.as_str().filter(|text| !text.is_empty()) else {
+                    return Vec::new();
+                };
+                let response = self.responses.get(&parent).cloned();
+                let index_in_blocks = self
+                    .blocks
+                    .iter()
+                    .position(|block| {
+                        block.parent == parent && block.index == index && block.role == role
+                    })
+                    .unwrap_or_else(|| {
+                        self.blocks.push(LiveBlock {
+                            parent,
+                            index,
+                            role,
+                            response,
+                            pending: String::new(),
+                        });
+                        self.blocks.len() - 1
+                    });
+                self.blocks[index_in_blocks]
+                    .row(redactor, text, false)
+                    .into_iter()
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn drain(
+        &mut self,
+        redactor: &Redactor,
+        mut ended: impl FnMut(&LiveBlock) -> bool,
+    ) -> Vec<Value> {
+        let mut rows = Vec::new();
+        self.blocks.retain_mut(|block| {
+            if ended(block) {
+                rows.extend(block.row(redactor, "", true));
+                false
+            } else {
+                true
+            }
+        });
+        rows
+    }
+
+    fn finish(&mut self, redactor: &Redactor, told: &mut Told) -> Vec<Value> {
+        self.responses.clear();
+        let mut rows = self.drain(redactor, |_| true);
+        rows.extend(std::mem::take(told).settle(false));
+        rows
+    }
+}
+
+/// Claude 5.1 and later (`claude-opus-5-6`), a date being no minor version.
+fn updates_as_thinking(model: &str) -> bool {
+    let name = model.split_once("claude-").map_or("", |(_, name)| name);
+    let mut parts = name
+        .split('-')
+        .skip(1)
+        .map_while(|part| part.parse::<u32>().ok());
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    major > 5 || (major == 5 && (1..100).contains(&minor))
 }
 
 /// Field by field maximum: Claude Code repeats one request's usage on each of
@@ -275,7 +451,8 @@ impl Drop for Session {
 
 /// Whether Claude Code's `auto` mode judges the commands (D3'): in Auto, where T3 Code has it
 /// judge its own Bash, for a client that says a person answers the cards (`--attended`). Docker
-/// then needs no card of ours; other engines, and clients that say nothing, keep it.
+/// and a public HTTPS host then need no card of ours; other engines, and clients that say
+/// nothing, keep it.
 pub fn classified(cfg: &Config) -> bool {
     cfg.approval_socket.is_some() && !cfg.read_only && cfg.attended && !cfg.unattended
 }
@@ -410,6 +587,22 @@ pub(crate) fn program() -> std::io::Result<PathBuf> {
     }
 }
 
+/// The same executable and login for a turn or its background title.
+pub(crate) fn base_command(account_home: Option<&Path>) -> std::io::Result<Command> {
+    let mut cmd = Command::new(program()?);
+    cmd.env_clear();
+    for key in ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("DISABLE_AUTOUPDATER", "1");
+    if let Some(home) = account_home {
+        cmd.env("CLAUDE_CONFIG_DIR", home);
+    }
+    Ok(cmd)
+}
+
 impl Claude {
     /// `restarted`: a new session after a refusal (`REFUSAL_RESTARTS`), never the
     /// `--session-id` or `--resume` one, with the requests the run has left.
@@ -419,7 +612,8 @@ impl Claude {
         system_file: &Path,
         restarted: bool,
     ) -> std::io::Result<Command> {
-        let mut cmd = Command::new(program()?);
+        let cfg = h.cfg;
+        let mut cmd = base_command(cfg.account_home.as_deref())?;
         // A session of its own either way: Stop kills its group, and nothing it
         // signals reaches the runner's terminal, group or session.
         if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
@@ -427,7 +621,6 @@ impl Claude {
         } else {
             crate::os::new_session(&mut cmd);
         }
-        let cfg = h.cfg;
         let session = cfg.session.as_deref().filter(|_| !restarted);
         let args = args(
             &cfg.model,
@@ -439,19 +632,10 @@ impl Claude {
             cfg.view_media,
             classified(cfg),
         );
-        cmd.args(args).env_clear();
+        cmd.args(args);
         if cfg.fast.is_some() {
             // The flag's settings hold without any settings file (`--setting-sources=`).
             cmd.args(["--settings", r#"{"fastMode":true}"#]);
-        }
-        for key in ENV_ALLOWLIST {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        cmd.env("DISABLE_AUTOUPDATER", "1");
-        if let Some(home) = &cfg.account_home {
-            cmd.env("CLAUDE_CONFIG_DIR", home);
         }
         // Freehand's loop has no automatic compaction: neither has Claude Code's here
         // (its `DISABLE_AUTO_COMPACT`; one that happens anyway is journaled).
@@ -649,6 +833,7 @@ fn reconcile(h: &mut Harness, result: &Value, done: &[Request]) -> Result<(), St
         "errors": result["errors"],
         "num_turns": result["num_turns"],
         "total_cost_usd": result["total_cost_usd"],
+        "session_id": result["session_id"],
         "usage": usage,
         "model_usage": result["modelUsage"],
         "permission_denials": result["permission_denials"],
@@ -736,6 +921,8 @@ impl Claude {
         let mut last_sent = Instant::now();
         let mut progress = Instant::now();
         let mut assistant_error: Option<String> = None;
+        let mut told = Told::default();
+        let mut live = LiveDeltas::default();
         // The turn's last `rate_limit_info` that refused it.
         let mut rejected: Option<Value> = None;
         // The model of the last request, the last switch and refusal journaled.
@@ -865,10 +1052,8 @@ impl Claude {
                             h.write(json!({"role": "permission_mode", "requested": "auto",
                                 "effective": msg["permissionMode"]}))?;
                         }
-                        if let Some(docker) = &h.docker {
-                            docker
-                                .judged
-                                .store(judging, std::sync::atomic::Ordering::SeqCst);
+                        if let Some(approvals) = &h.approvals {
+                            approvals.judged(judging);
                         }
                     }
                 }
@@ -927,14 +1112,15 @@ impl Claude {
                     // cache usage), its `assistant` messages, then `message_delta`
                     // (final usage, stop reason), all merged in one request.
                     let event = &msg["event"];
-                    if checked
+                    let followed = checked
                         && cfg.stop_file.is_some()
                         && cfg.policy.secrets.is_empty()
-                        && self.token.is_empty()
-                        && event["type"] == "content_block_delta"
-                        && event["delta"]["type"] == "text_delta"
-                    {
-                        h.write(json!({"role": "text_delta", "text": event["delta"]["text"]}))?;
+                        && self.token.is_empty();
+                    if followed && kind == "stream_event" {
+                        for row in live.read(&h.redactor, event, msg["parent_tool_use_id"].as_str())
+                        {
+                            h.write(row)?;
+                        }
                     }
                     let m = match (kind, event["type"].as_str()) {
                         ("assistant", _) => msg["message"].clone(),
@@ -985,6 +1171,12 @@ impl Claude {
                         for block in m["content"].as_array().into_iter().flatten() {
                             if let Some(t) = block["text"].as_str() {
                                 r.text.push_str(t);
+                            }
+                            if followed && msg["parent_tool_use_id"].is_null() {
+                                let model = r.model.as_str().unwrap_or_default();
+                                for row in told.block(&r.id, model, block) {
+                                    h.write(row)?;
+                                }
                             }
                         }
                         if !m["stop_reason"].is_null() {
@@ -1166,6 +1358,9 @@ impl Claude {
                     rejected = Some(msg["rate_limit_info"].clone());
                 }
                 "result" => {
+                    for row in live.finish(&h.redactor, &mut told) {
+                        h.write(row)?;
+                    }
                     flush(h, &mut current, &mut done)?;
                     reconcile(h, &msg, &done)?;
                     if msg["is_error"] == true
@@ -1208,6 +1403,9 @@ impl Claude {
                 _ => {}
             }
         }
+        for row in live.finish(&h.redactor, &mut told) {
+            h.write(row)?;
+        }
         flush(h, &mut current, &mut done)?;
         Ok(stop.unwrap_or_else(|| "claude_error".into()))
     }
@@ -1216,6 +1414,98 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_live_delta_kinds_mask_split_secrets_and_flush_unmatched_suffixes() {
+        let redactor = Redactor::new(&["proxy-credential", "proxy"]);
+        let mut live = LiveDeltas::default();
+        for (index, role, key) in [(0, "text_delta", "text"), (1, "thinking_delta", "thinking")] {
+            let delta = |text| {
+                json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": role, (key): text}})
+            };
+            let first = live.read(&redactor, &delta("é proxy"), None);
+            assert_eq!(first[0]["text"], "é ");
+            let second = live.read(&redactor, &delta("-credential! pro"), None);
+            assert_eq!(second[0]["text"], "[REDACTED]! ");
+            assert_eq!(second[0]["role"], role);
+            if index == 0 {
+                let end = live.read(
+                    &redactor,
+                    &json!({"type":"content_block_stop", "index":index}),
+                    None,
+                );
+                assert_eq!(end[0]["text"], "pro");
+            }
+        }
+        let end = live.finish(&redactor, &mut Told::default());
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["text"], "pro");
+        assert_eq!(end[0]["role"], "thinking_delta");
+        let first = json!({"type": "content_block_delta", "index":0,
+            "delta":{"type":"text_delta", "text":"pro"}});
+        assert!(live.read(&redactor, &first, None).is_empty());
+        let next = json!({"type": "content_block_delta", "index":0,
+            "delta":{"type":"text_delta", "text":"se"}});
+        assert_eq!(live.read(&redactor, &next, None)[0]["text"], "prose");
+    }
+
+    #[test]
+    fn finishing_a_cut_response_commits_its_pending_reasoning_once() {
+        let mut told = Told::default();
+        let mut live = LiveDeltas::default();
+        let redactor = Redactor::new(&[]);
+        assert!(
+            told.block(
+                "response",
+                "claude-opus-5-6",
+                &json!({"type": "thinking", "thinking": "Last thought."})
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            live.finish(&redactor, &mut told),
+            [json!({"role": "reasoning", "text": "Last thought."})]
+        );
+        assert!(live.finish(&redactor, &mut told).is_empty());
+    }
+
+    /// What is written before a command is said to the user, a last text is the answer; the
+    /// second thinking block of a recent model counts as such a text.
+    #[test]
+    fn what_the_model_says_before_a_command_is_told_apart_from_its_reasoning_and_answer() {
+        let thinking = |text: &str| json!({"type": "thinking", "thinking": text});
+        let text = |text: &str| json!({"type": "text", "text": text});
+        let tool = json!({"type": "tool_use", "id": "t", "name": TOOL, "input": {}});
+        let told = |model: &str, blocks: &[(&str, &Value)]| {
+            let mut told = Told::default();
+            let mut rows: Vec<Value> = Vec::new();
+            for (response, block) in blocks {
+                rows.extend(told.block(response, model, block));
+            }
+            rows.extend(told.settle(false));
+            let row = |row: &Value| format!("{} {}", row["role"], row["text"]).replace('"', "");
+            rows.iter().map(row).collect::<Vec<_>>()
+        };
+        let (why, then) = (thinking("Why."), thinking("29 of 30 pass."));
+        let update = [("a", &why), ("a", &then), ("a", &tool)];
+        let expected = ["reasoning Why.", "said 29 of 30 pass."];
+        assert_eq!(told("claude-opus-5-6", &update), expected);
+        let expected = ["reasoning Why.", "reasoning 29 of 30 pass."];
+        assert_eq!(told("claude-opus-5", &update), expected);
+        let (hidden, look) = (thinking(""), text("I look."));
+        let spoken = [
+            ("a", &hidden),
+            ("a", &look),
+            ("a", &tool),
+            ("b", &why),
+            ("b", &look),
+        ];
+        assert_eq!(
+            told("claude-opus-5-6", &spoken),
+            ["said I look.", "reasoning Why."]
+        );
+    }
 
     #[test]
     fn usage_of_repeated_frames_is_merged_field_by_field() {

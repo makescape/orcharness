@@ -311,6 +311,7 @@ impl Start {
 #[derive(Clone, Default)]
 pub struct TurnControl {
     interrupted: Arc<AtomicBool>,
+    pub(super) title_stop: Arc<AtomicBool>,
     /// How many interruptions were ever raised: a request taken between turns counts
     /// those after it was accepted ([`Self::interruptions`]), whatever reset came since.
     interruptions: Arc<std::sync::atomic::AtomicU64>,
@@ -373,6 +374,8 @@ impl TurnControl {
         if !admitted.open {
             return false;
         }
+        self.title_stop
+            .store(true, std::sync::atomic::Ordering::Release);
         if admitted.stop.is_none() {
             admitted.stop = Some(reason.to_owned());
         }
@@ -387,6 +390,8 @@ impl TurnControl {
     /// next), but its workers were stopped with it: for the rest of this turn no worker
     /// starts, and a `wait` answers at once that the user interrupted.
     pub fn interrupt(&self) {
+        self.title_stop
+            .store(true, std::sync::atomic::Ordering::Release);
         self.interrupted
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.interruptions
@@ -407,6 +412,8 @@ impl TurnControl {
     /// stopped right after its spawn) ends before it asks anything of its engine. The
     /// host closes the session; resumed later, it is a new task with a new control.
     pub fn stop(&self, reason: &str) {
+        self.title_stop
+            .store(true, std::sync::atomic::Ordering::Release);
         *self.stop.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason.to_owned());
     }
 
@@ -463,6 +470,7 @@ pub(super) enum ModelSelection {
 /// A live task with its checkout, permission mode, runtime and kernel state.
 pub struct Task {
     pub(super) runtime: super::RuntimeOptions,
+    pub(super) auto_title: bool,
     /// Someone can answer this turn's cards: a client said so with its message
     /// ([`Task::set_attended`]). Never assumed: a client that says nothing (`orcli -p`, an
     /// older one) leaves it false, and Docker then keeps its card whatever the engine's
@@ -587,6 +595,9 @@ next tool result or at the next turn, which starts by itself when the session is
 each up to `timeout` seconds (`None`: 24 h) with CPU time in proportion to that timeout, as a cell's is to the cell time limit, \
 and this kernel's memory cap; a command stopped by a cap says which one in its `status`. Each command has its own scratch directory in `ORCHARNESS_KERNEL_JOB_SCRATCH`.";
 
+/// [`JOBS_NOTE`] beside the short instructions.
+const SHORT_JOBS_NOTE: &str = "Installs, builds, tests, servers: `job = orcharness.run(\"shell line\", timeout=600)`, `job.wait()`, `job.output()`. Waiting for a job does not count in the time of the cell. A job goes on after its cell: `job.tail()`, `job.cancel()`, and you are told when it ends.";
+
 /// Only for tasks that enabled diagnostic selection on their existing job handles.
 const CODE_MODE_NOTE: &str = "Code Mode: use one persistent Python cell to combine authorized actions and return only relevant results. \
 For build logs, use `job = orcharness.run(command)`, `job.wait()`, then `job.diagnostics(limit=20)` (1 to 200). \
@@ -601,6 +612,9 @@ pub(super) const GOAL_NOTE: &str = "The user may give this session a goal that p
 const REPORT_NOTE: &str = "When the environment gets in the way (a missing file, a credential that does not work, a \
 tool that fails without an error), `orcharness.report(kind, detail)` records it for the operator, `kind` being one \
 word such as `file`, `credential` or `tool`: it returns at once and your turn goes on.";
+
+/// [`REPORT_NOTE`] beside the short instructions.
+const SHORT_REPORT_NOTE: &str = "`orcharness.report(kind, detail)` records for the operator what gets in the way (a missing file, a credential that does not work).";
 
 impl Task {
     /// The next turn is not the goal's after all (a human turn went first).
@@ -689,6 +703,17 @@ impl Task {
     /// the rules it reads natively ([`rules::RulesFor`], [`crate::engine::compose_instructions`]);
     /// always some, since `REPORT_NOTE` is in every task's.
     pub fn project_context(&self, engine: rules::RulesFor) -> Option<String> {
+        self.context_of(engine, false)
+    }
+
+    /// The same beside the short instructions (`claude.short_prompt`): each helper in a
+    /// line or two, what holds the kernel, the rules and the skills unchanged.
+    pub fn short_context(&self, engine: rules::RulesFor) -> Option<String> {
+        self.context_of(engine, true)
+    }
+
+    fn context_of(&self, engine: rules::RulesFor, short: bool) -> Option<String> {
+        let note = |full: &'static str, brief: &'static str| if short { brief } else { full };
         let agents = self.declared_agents.block();
         let git_read_only = (Confinement::current() == Some(Confinement::Sandbox)
             && self.mode.sandboxed()
@@ -700,7 +725,7 @@ impl Task {
         Self::context(&[
             self.kernel_note(),
             directories.as_deref(),
-            self.host_command_available(self.mode).then_some(super::host_command::INSTRUCTIONS),
+            self.host_command_available(self.mode).then_some(note(super::host_command::INSTRUCTIONS, super::host_command::SHORT_INSTRUCTIONS)),
             (self.coordinator.is_some() && self.mode.sandboxed()).then_some(
                 "If the sandbox refuses a required host command, tell your coordinator its exact argv and purpose in your report so the coordinator can request orcharness.host_command(argv, reason) from the operator."
             ),
@@ -711,10 +736,12 @@ impl Task {
                 .iter()
                 .any(|helper| helper == "say")
                 .then_some(super::messages::INSTRUCTIONS),
+            (short && helpers.iter().any(|helper| helper == "say"))
+                .then_some("End every turn with that call, whatever the instructions above say of the end."),
             helpers
                 .iter()
                 .any(|helper| helper == "rlm_jobs")
-                .then_some(JOBS_NOTE),
+                .then_some(note(JOBS_NOTE, SHORT_JOBS_NOTE)),
             helpers
                 .iter()
                 .any(|helper| helper == "code_mode")
@@ -722,8 +749,8 @@ impl Task {
             helpers
                 .iter()
                 .any(|helper| helper == "web")
-                .then_some(super::web::INSTRUCTIONS),
-            Some(REPORT_NOTE),
+                .then_some(note(super::web::INSTRUCTIONS, super::web::SHORT_INSTRUCTIONS)),
+            Some(note(REPORT_NOTE, SHORT_REPORT_NOTE)),
             helpers
                 .iter()
                 .any(|helper| helper == "goal")
@@ -737,7 +764,7 @@ impl Task {
                 .filter(|_| self.system_ready)
                 .and_then(BoundSystem::rules),
             self.rules.block(engine),
-            self.skills.block(),
+            if short { self.skills.short_block() } else { self.skills.block().map(Into::into) }.as_deref(),
             agents,
         ])
     }
@@ -936,6 +963,11 @@ impl Task {
     /// Whether someone can answer the cards of the turns from now on ([`Task::attended`]).
     pub fn set_attended(&mut self, attended: bool) {
         self.attended = attended;
+    }
+
+    /// Applies the effective automatic-title setting for this session and its first turn.
+    pub fn set_auto_title(&mut self, enabled: bool) {
+        self.auto_title = enabled;
     }
 
     /// For the host, to act on the running turn from another thread.
@@ -1940,6 +1972,7 @@ impl Harness {
         let mut task = Task {
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
             attended: false,
+            auto_title: self.config.flags.on(Flag::SessionAutoTitle),
             baseline: self.config.baseline,
             id: task_id.into(),
             worktree,
@@ -2066,6 +2099,7 @@ impl Harness {
 
     /// Stops jobs and the kernel, saves eligible state, and records the task as closed.
     pub fn close_task(&self, mut task: Task) -> Result<(), HarnessError> {
+        self.stop_session_title(&task);
         #[cfg(feature = "orchestration")]
         let paused = self.pause_mission_on_close(&task.id);
         let jobs = self.stop_rlm_jobs(&mut task);

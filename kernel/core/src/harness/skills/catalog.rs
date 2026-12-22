@@ -25,6 +25,9 @@ its files. Then follow it. Run its scripts from the kernel like any other comman
 `path` (relative to the working directory, or absolute); a skill's folder is read-only. Load a skill only when \
 it applies.";
 
+/// [`HEADER`] beside the short instructions.
+const SHORT_HEADER: &str = "# Skills\n\nLoad a skill with `orcharness.skill(\"<name>\")` when the task matches its description, then follow it.";
+
 const CHANGED: &str =
     "The skills available changed since your instructions were written. From now on \
 they are as follows, and replace the earlier list:";
@@ -260,6 +263,15 @@ impl Skills {
     /// For the engine's instructions; `None` without any skill.
     pub fn block(&self) -> Option<&str> {
         self.block.as_deref()
+    }
+
+    /// The list under a shorter introduction, for the short instructions.
+    pub fn short_block(&self) -> Option<String> {
+        let list = self.block.as_deref()?;
+        Some(format!(
+            "{SHORT_HEADER}{}",
+            list.strip_prefix(HEADER).unwrap_or(list)
+        ))
     }
 
     /// Whether no skills or discovery warnings are present.

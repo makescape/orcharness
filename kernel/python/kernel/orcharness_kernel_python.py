@@ -528,6 +528,10 @@ class Host:
             params["path"] = _worktree_relative(path)
         return GrepResult(self.call("search.grep", **params))
 
+    def guide(self, name):
+        """The instructions of a kind of work your instructions name, read when it comes up."""
+        return self.call("guide.read", name=str(name))["text"]
+
     def skill(self, name):
         """The skill `name` listed in your instructions: a SkillResult that prints its
         SKILL.md, then its files. `.content` is the SKILL.md, `.path` the skill's folder

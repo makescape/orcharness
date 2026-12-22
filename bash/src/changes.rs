@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MAX_PATCH: usize = 1 << 20;
+/// Lines kept for the whole diff, as the Kernel's `MAX_LINES`.
+const MAX_LINES: usize = 20_000;
 
 fn git(folder: &Path) -> Command {
     let mut command = crate::native::command("git");
@@ -105,7 +107,7 @@ pub fn read(folder: &Path) -> Result<Value, String> {
         false,
     )?;
     result.truncated = truncated;
-    let mut remaining = 4000;
+    let mut remaining = MAX_LINES;
     for row in listed
         .split_inclusive(|&byte| byte == 0)
         .filter(|row| row.last() == Some(&0))

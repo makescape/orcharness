@@ -79,7 +79,55 @@ pub(super) fn was_interrupted(message: &Value) -> bool {
         && message["errors"].as_array().is_some_and(Vec::is_empty))
 }
 
+/// A thinking block read and not told yet.
+#[derive(Debug)]
+pub(super) struct LastThinking {
+    /// The response it belongs to.
+    response: String,
+    parent: Option<String>,
+    text: String,
+    /// It directly follows another thinking block of its response, by a model that writes there
+    /// what it says to the user before a tool call.
+    update: bool,
+}
+
+/// Claude 5.1 and later: what the model says before a tool call comes as a second thinking
+/// block, not as text (T3 Code's `claudeWritesUpdatesAsThinking`).
+fn updates_as_thinking(model: &str) -> bool {
+    let mut parts = model
+        .split_once("claude-")
+        .map_or("", |(_, name)| name)
+        .split('-')
+        .skip(1)
+        .map_while(|part| part.parse::<u32>().ok());
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    // `claude-opus-5-20260101`: a date is no minor version.
+    major > 5 || (major == 5 && (1..100).contains(&minor))
+}
+
 impl ClaudeEngine {
+    /// Take the pending block for one response, leaving interleaved responses alone.
+    fn take_thinking(&mut self, response: &str, parent: Option<&str>) -> Option<LastThinking> {
+        let index = self
+            .pending_thinking
+            .iter()
+            .position(|last| last.response == response && last.parent.as_deref() == parent)?;
+        Some(self.pending_thinking.remove(index))
+    }
+
+    fn settle_thinking(&mut self, last: LastThinking, before_tool: bool) {
+        if last.text.trim().is_empty() {
+            return;
+        }
+        self.steps.push_back(match before_tool && last.update {
+            true => EngineStep::Say { text: last.text },
+            false => EngineStep::Event {
+                kind: "claude.reasoning".into(),
+                payload: json!({ "text": last.text }),
+            },
+        });
+    }
+
     fn record_model_ran(&mut self, result: &Value) {
         let reported = self.foreground_model.take().map(|model| (model, "message"));
         let Some((model, source)) = reported.or_else(|| {
@@ -145,6 +193,9 @@ impl ClaudeEngine {
         let Some(id) = self.streaming_request.take() else {
             return;
         };
+        if let Some(last) = self.take_thinking(&id, None) {
+            self.settle_thinking(last, false);
+        }
         let (Some((started_ms, model)), Some(usage)) =
             (self.streamed_requests.get(&id), self.request_usage.get(&id))
         else {
@@ -325,22 +376,27 @@ impl ClaudeEngine {
                         payload: json!({ "id": message["message"]["id"].as_str(), "parent": parent.as_str() }),
                     });
                 }
+                let response = message["message"]["id"].as_str().unwrap_or_default();
                 let mut text = String::new();
                 for block in message["message"]["content"]
                     .as_array()
                     .into_iter()
                     .flatten()
                 {
+                    let previous = self.take_thinking(response, parent.as_str());
+                    let follows = !response.is_empty() && previous.is_some();
+                    if let Some(last) = previous {
+                        self.settle_thinking(last, block["type"] == "tool_use");
+                    }
                     match block["type"].as_str() {
                         Some("text") => text += block["text"].as_str().unwrap_or_default(),
                         Some("thinking") => {
-                            let thinking = block["thinking"].as_str().unwrap_or_default();
-                            if !thinking.trim().is_empty() {
-                                self.steps.push_back(EngineStep::Event {
-                                    kind: "claude.reasoning".into(),
-                                    payload: json!({ "text": thinking }),
-                                });
-                            }
+                            self.pending_thinking.push(LastThinking {
+                                response: response.to_owned(),
+                                parent: parent.as_str().map(str::to_owned),
+                                text: block["thinking"].as_str().unwrap_or_default().to_owned(),
+                                update: follows && parent.is_null() && updates_as_thinking(model),
+                            });
                         }
                         Some("tool_use" | "server_tool_use") if self.web_search.is_some() => {
                             if block["name"] != "WebSearch" && block["name"] != "web_search" {
@@ -572,6 +628,9 @@ impl ClaudeEngine {
                 self.record_model_ran(&message);
                 // A stream the turn's end cut: its request is still journaled.
                 self.end_streamed_request();
+                for last in std::mem::take(&mut self.pending_thinking) {
+                    self.settle_thinking(last, false);
+                }
                 let permission_denials = message["permission_denials"].as_array();
                 // The advisory frame includes the classifier's message. The result
                 // also books denials whose advisory frame can be lost.

@@ -101,3 +101,29 @@ fn the_cli_login_runs_a_plan_turn_under_the_engine_sandbox() {
     );
     harness.close_task(task).unwrap();
 }
+
+/// The title of a session, on the CLI's login and under the engine sandbox, as an app asks it.
+#[test]
+#[ignore = "a Haiku request on the CLI login (~/.claude)"]
+fn the_cli_login_titles_a_session_under_the_engine_sandbox() {
+    use orcharness_kernel_core::engine::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("worktrees")).unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut config = ClaudeConfig::for_account(&data, &AccountId::cli());
+    config.sandbox = Some(EngineSandbox {
+        writable: Vec::new(),
+        readable: vec![data.join("worktrees")],
+        denied: vec![data.clone()],
+    });
+    let mut engine = ClaudeEngine::connect(config, Duration::from_secs(60)).unwrap();
+    engine.set_cwd(project);
+    let request = engine.session_title_request().unwrap();
+    let reply = request("crée moi une api ecommerce de production".into(), &|| {
+        false
+    });
+    println!("{:?}", reply.title);
+    assert!(reply.title.is_ok());
+}

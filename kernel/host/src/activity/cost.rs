@@ -33,7 +33,8 @@ pub(super) fn summarize(
                 .or(turn.provider);
         } else if event.kind == "budget.usage" {
             let report = report_cost(&event.payload);
-            if event.payload["source"] == "engine" {
+            let main_engine = event.payload["source"] == "engine";
+            if main_engine || event.payload["source"] == "session_title" {
                 // A turn started before the window can report just its budget
                 // increment here, e.g. when interrupted before emitting an event.
                 turn.provider = turn.provider.or_else(|| {
@@ -42,7 +43,7 @@ pub(super) fn summarize(
                         .and_then(|engine| super::owner(engines, engine))
                         .map(|entry| entry.provider)
                 });
-                turn.engine_priced |= report.usd.is_some();
+                turn.engine_priced |= main_engine && report.usd.is_some();
             }
             if let Some(usd) = report.usd {
                 *turn.usd.get_or_insert(0.0) += usd;

@@ -182,10 +182,9 @@ impl Daemon {
         let out = Outbox::spawn(output, STDIO_QUEUE, || std::process::exit(1));
         self.read(input, &out, &Arc::new(client));
         // EOF stops this dedicated daemon, including the Python installer.
-        self.host
-            .ready_ref()?
-            .reset
-            .stop_python(Instant::now() + PYTHON_STOP_WAIT)
+        let ready = self.host.ready_ref()?;
+        ready.harness.shutdown_session_titles();
+        ready.reset.stop_python(Instant::now() + PYTHON_STOP_WAIT)
     }
 
     /// Serves every client until the process ends.
@@ -323,6 +322,7 @@ impl Daemon {
                         "reset done but answer not sent: restart orcharness to go on".into(),
                     );
                 }
+                self.host.ready_ref()?.harness.shutdown_session_titles();
                 self.remove_socket();
                 exit_after_cleanups();
             });
@@ -353,6 +353,7 @@ impl Daemon {
         if !out.send(&Response::of(id, Ok(Value::Null))) || !out.flush(FLUSH_TIMEOUT) {
             return Err(UNANSWERED.into());
         }
+        self.host.ready_ref()?.harness.shutdown_session_titles();
         self.remove_socket();
         // Exit without joining background threads. Kernels see their pipe close
         // and end their process group; engines and stdio MCP servers see the end of

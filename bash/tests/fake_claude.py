@@ -68,6 +68,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -105,7 +106,8 @@ def process_number():
     return n
 
 
-PROCESS = process_number()
+TITLE = "--output-format" in ARGV and ARGV[ARGV.index("--output-format") + 1] == "json"
+PROCESS = 0 if TITLE else process_number()
 
 
 if ARGV[:2] == ["auth", "status"]:
@@ -276,6 +278,11 @@ def play(prompt):
         send({"type": "system", "subtype": "init", "session_id": SESSION, "model": MODEL,
               "tools": SCRIPT.get("tools", SERVED), "apiKeySource": "none", "permissionMode": MODE,
               "mcp_servers": [{"name": "lean", "status": "connected"}], "claude_code_version": "9.9.9"})
+    if SCRIPT.get("gate_main"):
+        deadline = time.monotonic() + 8
+        while not os.path.exists(os.path.join(HERE, "release")) and time.monotonic() < deadline:
+            if interrupted.wait(0.02):
+                break
     for step in steps:
         if step.get("wait_interrupt"):
             interrupted.wait(10)
@@ -412,4 +419,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if TITLE:
+        log({"title_prompt": sys.stdin.read(), "argv": ARGV, "pid": os.getpid(),
+             "empty_cwd": not os.listdir(), "account_home": os.environ.get("CLAUDE_CONFIG_DIR")})
+        if SCRIPT["title"] == "hang":
+            threading.Event().wait()
+        print(json.dumps({"type": "result", "subtype": "success",
+                          "is_error": SCRIPT["title"] == "fail", "result": '“Réparer les titres.”',
+                          "stop_reason": "end_turn", "total_cost_usd": 0.001,
+                          "usage": {"input_tokens": 20, "output_tokens": 5}}))
+    else:
+        main()

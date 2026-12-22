@@ -640,6 +640,24 @@ impl Journal {
         FULL_TASK_READS.with(std::cell::Cell::get)
     }
 
+    /// The latest event of one exact kind for a task.
+    pub fn latest_task_kind(
+        &self,
+        task_id: &str,
+        kind: &str,
+    ) -> Result<Option<Event>, JournalError> {
+        let connection = self.task_connection(Some(task_id))?;
+        let row = connection
+            .query_row(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE task_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
+                params![task_id, kind],
+                Self::row,
+            )
+            .optional()?;
+        row.map(Self::decode).transpose()
+    }
+
     /// A task's events whose kind matches a SQLite glob, in journal order.
     pub fn task_events_matching(
         &self,

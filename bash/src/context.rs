@@ -59,9 +59,16 @@ Connectors: one path 5 px thick in the color of what flows, right angles, no \
 arrowhead, drawn under the boxes. A remark (a risk, a cause) is never in the box: on \
 its right, 20 px, on short lines, after a line of 30 px dashed `6 6`, 2 px thick, \
 with 10 px of space at both ends; the box, its remark and that line all take the \
-remark's color, amber for a risk. No need to preview the file nor to say so. When \
-the task is done, reply in 2 or 3 sentences and \
+remark's color, amber for a risk. No need to preview the file nor to say so. ";
+/// The bench reads files, not the answer.
+const BENCH_ANSWER: &str = "When the task is done, reply in 2 or 3 sentences and \
 no tool call.";
+/// A user reads it (22/12/2026: asked for 2 or 3 sentences, the report of a whole project came
+/// as one block of text, where T3 Code and the Kernel give a laid out one).
+const SESSION_ANSWER: &str = "When the user's own instructions name another format for a \
+diagram, theirs wins. When the task is done, end without a tool call on what you did, what \
+you verified, how to run it and what is left, failures included, in a few sentences or \
+short lists, in the user's language and without em dashes.";
 
 /// Where the context files are read: on the host, or where bash runs (the
 /// `docker` executor reads them in the container).
@@ -122,6 +129,11 @@ pub fn base_prompt(python_rule: bool, session: bool) -> String {
         out.push(' ');
     }
     out.push_str(SYSTEM_END);
+    out.push_str(if session {
+        SESSION_ANSWER
+    } else {
+        BENCH_ANSWER
+    });
     out.push('\n');
     out
 }
@@ -364,6 +376,16 @@ mod tests {
         assert!(SYSTEM_START.contains("Do not narrate routine work"));
         assert!(SYSTEM_END.contains("in your reply as `![what it shows](relative/path.png)`"));
         assert!(!SYSTEM_START.contains("Do not narrate nor"));
+    }
+
+    /// A user reads the answer of a session, laid out as they like; the bench's prompt stays.
+    #[test]
+    fn a_session_reports_its_work_and_the_bench_answers_in_a_few_words() {
+        let (session, bench) = (base_prompt(false, true), base_prompt(false, false));
+        assert!(session.contains("how to run it and what is left"));
+        assert!(session.contains("another format for a diagram, theirs wins"));
+        assert!(!session.contains("2 or 3 sentences"));
+        assert!(bench.ends_with("reply in 2 or 3 sentences and no tool call.\n"));
     }
 
     #[test]

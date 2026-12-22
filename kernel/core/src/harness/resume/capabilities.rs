@@ -93,7 +93,7 @@ impl Harness {
                         .unwrap_or("Kernel instructions are provided by the container."),
                 )
             });
-        let snapshot = json!({
+        let mut snapshot = json!({
             "engine": engine_id,
             "scope": {
                 "instructions": fingerprint(&instructions),
@@ -107,6 +107,11 @@ impl Harness {
                 "mcp": task.has_mcp().then_some(AVAILABLE),
             },
         });
+        // For the journal alone, without a label: an engine reads its own variant when it
+        // starts, and a switch from one to the other is no news for it.
+        if engine.short_instructions() {
+            snapshot["scope"]["shortInstructions"] = json!(true);
+        }
         if previous == Some(&snapshot) {
             return None;
         }

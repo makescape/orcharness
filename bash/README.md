@@ -137,7 +137,8 @@ In Auto, seven public package registries need no card: `registry.npmjs.org`, `py
 host resolved and checked, every connection in the journal. No credential goes there, but a command can send
 them data without a question, as it can through npm in YOLO.
 
-Any other public host raises a `bash.https` card, with `input.allowForTurn: true`: the user denies it, or
+Any other public host raises a `bash.https` card, unless Claude Code's auto mode judged the command in a turn a
+person attends (then none, as in T3 Code). The card comes with `input.allowForTurn: true`: the user denies it, or
 allows it with scope `once` (one connection) or `turn`. No HTTPS card accepts a session-wide grant. One card at
 a time is open for a host, and the requests made meanwhile wait for it. A refusal holds for the rest
 of the turn. A card waits 15 minutes and goes away with its command; that time counts in neither
@@ -276,7 +277,9 @@ orcli --harness bash doctor
 
 - **Plan** mounts the project read-only and blocks network access.
 - **Auto** is the default. Bash can write in the project and reach the public package registries.
-  Any other public HTTPS host on port 443 requires an approval. An unattended `-p` run denies the request.
+  Any other public HTTPS host on port 443 requires an approval, except when Claude Code's auto mode judged the
+  command in a turn a person attends: it then connects without a card, as in T3 Code. An unattended `-p` run denies
+  the request.
 - **YOLO** allows project writes with the default network block and no approval cards.
   `--mode full` is the equivalent spelling.
 
@@ -383,6 +386,14 @@ is not mentioned: it works, and only a Seatbelt session where it does not says s
 approvals says it has no network beyond localhost. Seatbelt also says that `/tmp` is not writable and that `ps` sees no
 process. Without
 it, the bench's prompt is a161c85's to the byte, on every sandbox (test `a_bench_prompt_is_a161c85_s_to_the_byte`).
+
+For an attended session whose first turn uses Claude Code, the daemon asks that CLI and login for a
+short title with `claude-haiku-5-5` in parallel with the turn. The title is optional in `session.json`
+and appears as `title` in `subscribe` task views. Once saved, the daemon journals `task.title_set` and
+sends `sessionMetadataChanged` with `taskId`, `seq`, and `title`. Failures journal
+`task.title_generation_failed` without changing the displayed title or the turn's status. Reported
+usage contributes to the session total without updating the last-request context. The title request
+has a 30-second limit and is cancelled on Stop or daemon shutdown.
 
 A daemon session may have no project (`repo` empty or absent, `noProjectProtocol: 1` in `harness_status`): it works in
 its own folder, `<data>/scratch/<id>`. With its package cache (`<data>/<id>/cache`, except in Plan), that is all of the
@@ -539,7 +550,9 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   which stops before the request over the limit (code 3), and orcharness-bash also interrupts the turn if it sees more requests
   (distinct message identifiers) than the limit; `--max-turns 0` does not start `claude`. `--max-tokens` becomes
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, `--no-cache` `DISABLE_PROMPT_CACHING=1`, `--cache-ttl` `CLAUDE_CODE_PROMPT_CACHE_TTL` (always set,
-  default `5m`), `--effort` `claude --effort`. Authentication: the host's login, or
+  default `5m`; `1h` for a daemon session from the first message that comes more than five minutes after its last turn: that pause
+  lost the cache whatever its life, a write costs 8 $/M instead of 5, and the next pauses no longer write the whole context
+  again; on 586 real sessions, 3,231 $ against 4,284 $ at `5m` and 3,283 $ at `1h`), `--effort` `claude --effort`. Authentication: the host's login, or
   the token of `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`, passed to `claude` only (never in argv nor in the
   journal, masked everywhere). The environment of `claude` is emptied, then limited to `PATH HOME LANG TERM TMPDIR`,
   `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_PROMPT_CACHE_TTL` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` (no fallback to another model after a

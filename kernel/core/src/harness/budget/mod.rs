@@ -192,6 +192,64 @@ impl Harness {
         Ok(())
     }
 
+    /// Serialize publication of the background title receipt with the turn's own
+    /// usage. Only the displayed session totals include the title; its spending
+    /// cannot consume the turn's allowance or change its result.
+    fn record_budget_usage(
+        &self,
+        task: &str,
+        turn: u32,
+        mut payload: Value,
+        title_usage: Option<(u64, f64)>,
+    ) -> Result<(), HarnessError> {
+        let _guard = self.budget_usage.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = self.journal.latest_task_kind(task, "budget.usage")?;
+        let previous = previous
+            .as_ref()
+            .map_or(&Value::Null, |event| &event.payload);
+        if let Some((tokens, usd)) = title_usage {
+            payload["titleUsage"] = json!({ "tokens": tokens, "usd": usd });
+            payload["tokens"] = json!(previous["tokens"].as_u64().unwrap_or(0) + tokens);
+            payload["usd"] = json!(previous["usd"].as_f64().unwrap_or(0.0) + usd);
+        } else if let Some(title) = previous["titleUsage"].as_object() {
+            payload["titleUsage"] = previous["titleUsage"].clone();
+            payload["tokens"] = json!(
+                payload["tokens"].as_u64().unwrap_or(0)
+                    + title.get("tokens").and_then(Value::as_u64).unwrap_or(0)
+            );
+            payload["usd"] = json!(
+                payload["usd"].as_f64().unwrap_or(0.0)
+                    + title.get("usd").and_then(Value::as_f64).unwrap_or(0.0)
+            );
+        }
+        self.record(task, Some(turn), "budget.usage", payload)?;
+        Ok(())
+    }
+
+    pub(super) fn record_title_usage(
+        &self,
+        task: &str,
+        turn: u32,
+        engine: &str,
+        usage: TokenUsage,
+    ) -> Result<(), HarnessError> {
+        let mut spend = Spend::default();
+        let added = spend.add(std::slice::from_ref(&usage));
+        let mut model = json!(usage);
+        model["usd"] = json!(added.usd);
+        model["estimated"] = json!(added.estimated);
+        // Keep the usage on the model, with no last-request token sample for the context gauge.
+        self.record_budget_usage(
+            task,
+            turn,
+            json!({
+                "source": "session_title", "engine": engine, "models": [model],
+                "added": {"usd": added.usd, "estimated": added.estimated},
+            }),
+            Some((added.tokens, added.known_usd)),
+        )
+    }
+
     fn count(
         &self,
         task: &str,
@@ -230,7 +288,11 @@ impl Harness {
             }
         }
         payload["models"] = models;
-        self.record(task, Some(turn), "budget.usage", payload)?;
+        if spend.title_possible {
+            self.record_budget_usage(task, turn, payload, None)?;
+        } else {
+            self.record(task, Some(turn), "budget.usage", payload)?;
+        }
         let (warnings, exceeded) = spend.crossings();
         for warning in warnings {
             let mut payload = warning.journal();
@@ -339,5 +401,56 @@ mod tests {
         assert_eq!(reopened.unpriced(), spend.unpriced());
         let models: Vec<TokenUsage> = serde_json::from_value(written[1]["models"].clone()).unwrap();
         assert_eq!(models, mixed);
+    }
+    #[test]
+    fn title_usage_increases_session_totals_without_charging_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = Harness::open(
+            HarnessConfig::new(dir.path()),
+            Arc::new(StaticApprover(Decision::Allow)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let budget = Budget {
+            tokens: Some(50),
+            usd: Some(0.01),
+        };
+        let mut spend = Spend::new(budget.clone());
+        harness
+            .record("t", None, "budget.set", json!(budget))
+            .unwrap();
+        let source = json!({"source": "engine", "engine": "orcharness-claude"});
+        let mut main = usage("claude-opus-5-5", 10, 5);
+        main.cost_usd = Some(0.005);
+        let mut title = usage("claude-haiku-5-5", 80, 5);
+        title.cost_usd = Some(0.001);
+        assert!(harness
+            .count(
+                "t",
+                &mut spend,
+                1,
+                source.clone(),
+                std::slice::from_ref(&main)
+            )
+            .unwrap()
+            .is_none());
+        spend.title_possible = true;
+        harness
+            .record_title_usage("t", 1, "orcharness-claude", title)
+            .unwrap();
+        assert!(harness
+            .count("t", &mut spend, 1, source, &[main])
+            .unwrap()
+            .is_some());
+        let rows = usages(&harness, "t");
+        assert_eq!(rows[1]["tokens"], 100);
+        assert!(rows[1]["added"]["tokens"].is_null());
+        assert_eq!(rows[2]["tokens"], 115);
+        assert_eq!(rows[2]["added"]["tokens"], 15);
+        assert!((rows[2]["usd"].as_f64().unwrap() - spend.usd().unwrap() - 0.001).abs() < 1e-9);
+        let reopened = Spend::journaled(&harness.journal().task_events("t").unwrap());
+        assert_eq!(reopened.tokens(), 30);
+        assert_eq!(reopened.usd(), Some(0.01));
+        assert!(reopened.exceeded().is_some());
     }
 }

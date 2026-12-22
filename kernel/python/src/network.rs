@@ -81,6 +81,14 @@ impl KernelNetwork {
         }
     }
 
+    /// The same network, its closed ports included, through another door of the proxy.
+    pub fn through(&self, proxy: Arc<dyn Proxy>) -> Self {
+        Self {
+            proxy: Some(proxy),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+
     /// The network of the kernel about to start under `profile`, which gets it.
     pub(crate) fn open(&self, kernel: &str, python: &Path, profile: &mut SandboxProfile) -> Access {
         let mut refused = Vec::new();

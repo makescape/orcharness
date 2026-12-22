@@ -556,6 +556,42 @@ mod tests {
     }
 
     #[test]
+    fn a_background_command_that_failed_is_named_in_its_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let add = |kind: &str, payload| {
+            journal.append("jobs", Some(1), kind, payload).unwrap();
+        };
+        add(
+            "kernel.job_started",
+            json!({ "id": "1-4", "command": "legacy test" }),
+        );
+        for (id, status, command) in [
+            ("1-1", "succeeded", Some("bun install")),
+            ("1-2", "failed", Some("bun test")),
+            ("1-3", "timed_out", Some("bun run long…")),
+            ("1-4", "failed", None),
+        ] {
+            let mut payload = json!({ "id": id, "status": status });
+            if let Some(command) = command {
+                payload["command"] = json!(command);
+            }
+            add("kernel.job_finished", payload);
+        }
+        let told: Vec<String> = project(&journal.task_events("jobs").unwrap())
+            .iter()
+            .filter_map(|entry| match &entry.content[0] {
+                Block::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told[0], "Command 1-1 finished (succeeded)");
+        assert_eq!(told[1], "Command 1-2 finished (failed): bun test");
+        assert_eq!(told[2], "Command 1-3 finished (timed out): bun run long…");
+        assert_eq!(told[3], "Command 1-4 finished (failed)");
+    }
+
+    #[test]
     fn mail_wakes_and_holds_are_neutral_notices_without_an_empty_user_message() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());

@@ -276,11 +276,13 @@ impl Setup {
             .collect()
     }
 
-    /// argv of every `claude -p` process, in order.
+    /// argv of every `claude -p` process of a session, in order: the request for its title
+    /// (`shared/claude_title.rs`) runs beside it and is none.
     fn launches(&self) -> Vec<Vec<String>> {
         self.log()
             .iter()
             .filter_map(|e| e["argv"].as_array())
+            .filter(|argv| !argv.contains(&json!("claude-haiku-5-5")))
             .map(|a| a.iter().map(|s| s.as_str().unwrap().to_owned()).collect())
             .filter(|a: &Vec<String>| a.first().map(String::as_str) == Some("-p"))
             .collect()
@@ -502,7 +504,7 @@ fn a_closed_claude_task_resumes_in_its_own_session_through_the_daemon() {
     assert!(!launches[0].iter().any(|a| a == "--no-session-persistence"));
     assert_eq!(flag(&launches[1], "--resume"), Some(session.clone()));
     // The same system prompt as the session's first process: its cache still holds.
-    let system = |argv: &[String]| flag(argv, "--append-system-prompt").unwrap();
+    let system = |argv: &[String]| flag(argv, "--system-prompt").unwrap();
     assert_eq!(system(&launches[1]), system(&launches[0]));
     assert!(!system(&launches[1]).contains(RECAP));
     let prompts = setup.prompts();
@@ -576,7 +578,7 @@ fn started_from_the_recap(setup: &Setup, refused: Option<&str>, intro: &str) {
     assert_eq!(flag(last, "--resume"), None, "{launches:?}");
     let fresh = flag(last, "--session-id").unwrap();
     assert_ne!(Some(fresh.as_str()), refused);
-    let system = flag(last, "--append-system-prompt").unwrap();
+    let system = flag(last, "--system-prompt").unwrap();
     assert!(
         system.contains(intro) && system.contains("Write hello.txt"),
         "{system}"
@@ -663,7 +665,7 @@ fn a_claude_task_that_changed_engine_resumes_from_its_recap() {
         None,
         "switched this task from Codex to you (Claude Code)",
     );
-    let system = flag(setup.launches().last().unwrap(), "--append-system-prompt").unwrap();
+    let system = flag(setup.launches().last().unwrap(), "--system-prompt").unwrap();
     assert!(system.contains("Turn on Codex"));
     assert!(system.contains("The Python kernel is new."));
     assert!(second.kinds("engine.claude.resume").is_empty());
@@ -715,7 +717,7 @@ fn a_hot_restore_ends_the_session_and_the_reopened_task_never_loads_it() {
     let renewed = flag(&launches[1], "--session-id").unwrap();
     assert_ne!(renewed, old);
     assert_eq!(flag(&launches[1], "--resume"), None);
-    let system = flag(&launches[1], "--append-system-prompt").unwrap();
+    let system = flag(&launches[1], "--system-prompt").unwrap();
     assert!(
         system.contains("restored to a checkpoint or rebased"),
         "{system}"
@@ -743,7 +745,7 @@ fn a_resume_in_another_mode_starts_from_the_recap() {
     first.close();
     let full = "Nobody approves your commands";
     let launches = setup.launches();
-    assert!(flag(&launches[0], "--append-system-prompt")
+    assert!(flag(&launches[0], "--system-prompt")
         .unwrap()
         .contains(full));
     setup.switch("text_turns");
@@ -756,7 +758,7 @@ fn a_resume_in_another_mode_starts_from_the_recap() {
     let launches = setup.launches();
     assert_eq!(launches.len(), 2, "{launches:?}");
     started_from_the_recap(&setup, None, RECAP);
-    let system = flag(&launches[1], "--append-system-prompt").unwrap();
+    let system = flag(&launches[1], "--system-prompt").unwrap();
     assert!(!system.contains(full), "{system}");
     let renewed = flag(&launches[1], "--session-id").unwrap();
     second.close();
@@ -935,7 +937,7 @@ fn a_recovered_turn_never_loads_the_session_of_a_mode_the_resume_changes() {
         assert_ne!(flag(argv, "--session-id"), Some(plan.clone()));
     }
     assert!(
-        !flag(&reopened[0], "--append-system-prompt")
+        !flag(&reopened[0], "--system-prompt")
             .unwrap()
             .contains(FULL_NOTE),
         "the recovered Plan turn cannot read Full instructions"
@@ -992,9 +994,7 @@ fn a_keyed_full_resume_replayed_after_a_second_crash_runs_no_wider_than_plan() {
     for argv in reopened {
         assert_ne!(flag(argv, "--resume").as_ref(), Some(&plan), "{launches:?}");
         assert!(
-            !flag(argv, "--append-system-prompt")
-                .unwrap()
-                .contains(FULL_NOTE),
+            !flag(argv, "--system-prompt").unwrap().contains(FULL_NOTE),
             "a Plan resume cannot load Full instructions"
         );
         if let Some(resumed) = flag(argv, "--resume") {

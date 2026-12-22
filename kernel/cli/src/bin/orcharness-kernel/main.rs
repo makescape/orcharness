@@ -164,8 +164,8 @@ Options
   --claude-model <id>   Claude model (default: Claude Code's)
   --opencode-model <id> OpenCode model, provider/model (default: OpenCode's)
   --claude-cache-ttl <5m|1h>
-                        Cache duration of claude@orcharness (default: 5m with --yes, otherwise Claude
-                        Code's, 1 h with a subscription). 5m writes at 1.25x instead of 2x: cheaper if
+                        Cache duration of claude@orcharness (default: 5m with --yes, otherwise 5m
+                        then 1h after a longer pause). 5m writes at 1.25x instead of 2x: cheaper if
                         requests follow each other within 5 min, dearer after a longer pause.
                         Native Claude Code always keeps its own setting
   --claude-refusal-fallback

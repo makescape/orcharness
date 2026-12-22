@@ -122,6 +122,9 @@ struct Run {
     kernel: String,
     /// A cell or a command runs in it now.
     live: bool,
+    /// The engine's own classifier let that cell through, or the one that started that
+    /// command ([`TaskProxy::judged`]).
+    judged: bool,
     /// Hosts a person or a grant allowed for this cell or command, how many sources tainted
     /// the task then (a new one asks again), and the turn an answer for the turn holds in
     /// (a command that goes on past it asks again).
@@ -185,6 +188,9 @@ pub(super) struct TaskProxy {
     epoch: AtomicU64,
     /// The turn of `turn` is not over yet.
     turn_open: AtomicBool,
+    /// The cell about to run was judged by the engine's own classifier, in a session
+    /// someone answers (`TurnHandler::judged`): its connections need no card.
+    judged: AtomicBool,
 }
 
 impl std::fmt::Debug for TaskProxy {
@@ -195,15 +201,20 @@ impl std::fmt::Debug for TaskProxy {
     }
 }
 
-/// What the kernels hold of it.
+/// What the kernels hold of it. `command`: for the background commands of one cell, whether
+/// that cell was judged, whichever cell runs once they do.
 #[derive(Debug)]
-struct Door(Arc<TaskProxy>);
+struct Door {
+    proxy: Arc<TaskProxy>,
+    command: Option<bool>,
+}
 
 /// What the proxy's thread holds of it: never what keeps it alive.
 struct Gate(Weak<TaskProxy>);
 
 struct TaskPass {
     proxy: Arc<TaskProxy>,
+    command: Option<bool>,
     credential: String,
     port: u16,
 }
@@ -239,6 +250,7 @@ impl Harness {
                     epoch: AtomicU64::new(0),
                     // No turn runs until one starts ([`TaskProxy::turn`]).
                     turn_open: AtomicBool::new(false),
+                    judged: AtomicBool::new(false),
                 })
             });
         if let Some(proxy) = &proxy {
@@ -247,7 +259,11 @@ impl Harness {
         }
         let door = proxy
             .clone()
-            .map(|proxy| Arc::new(Door(proxy)) as Arc<dyn Proxy>);
+            .map(|proxy| Door {
+                proxy,
+                command: None,
+            })
+            .map(|door| Arc::new(door) as Arc<dyn Proxy>);
         (Some(KernelNetwork::new(door)), proxy)
     }
 }
@@ -273,6 +289,16 @@ impl TaskProxy {
     pub fn turn(&self, turn: u32) {
         self.turn.store(turn, Ordering::SeqCst);
         self.turn_open.store(true, Ordering::SeqCst);
+    }
+
+    /// The next cell was judged by the engine's own classifier, or not. Returns the door of
+    /// the background commands it starts, which may outlive it.
+    pub fn judged(self: &Arc<Self>, judged: bool) -> Arc<dyn Proxy> {
+        self.judged.store(judged, Ordering::SeqCst);
+        Arc::new(Door {
+            proxy: Arc::clone(self),
+            command: Some(judged),
+        })
     }
 
     /// The turn ended: what was allowed for it closes.
@@ -511,8 +537,10 @@ impl TaskProxy {
                 Err((by, reason)) => refuse(by, reason),
             };
         }
+        let mut judged = false;
         if let Some(run) = runs.open.get_mut(credential) {
             run.wait();
+            judged = run.judged;
         }
         drop(runs);
         let gone = || self.over(&self.runs(), credential, generation).is_some();
@@ -522,6 +550,7 @@ impl TaskProxy {
             PermissionMode::Auto,
             tainted.sources(),
             request,
+            judged,
             &turn_open,
             &gone,
         );
@@ -564,17 +593,18 @@ impl TaskProxy {
 
 impl Proxy for Door {
     fn admit(&self, kernel: &str) -> Result<Box<dyn Pass>, String> {
-        let port = self.0.listening()?;
+        let port = self.proxy.listening()?;
         let mut random = [0u8; 16];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut source| source.read_exact(&mut random))
             .map_err(|error| format!("no credential could be made for it ({error})"))?;
         let credential: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.0.runs().open.insert(
+        self.proxy.runs().open.insert(
             credential.clone(),
             Run {
                 kernel: kernel.into(),
                 live: false,
+                judged: false,
                 allowed: HashMap::new(),
                 refused: HashMap::new(),
                 generation: 0,
@@ -585,7 +615,8 @@ impl Proxy for Door {
             },
         );
         Ok(Box::new(TaskPass {
-            proxy: Arc::clone(&self.0),
+            proxy: Arc::clone(&self.proxy),
+            command: self.command,
             credential,
             port,
         }))
@@ -620,6 +651,10 @@ impl Pass for TaskPass {
             });
         if let Some(run) = self.proxy.runs().open.get_mut(&self.credential) {
             run.live = running;
+            run.judged = running
+                && self
+                    .command
+                    .unwrap_or_else(|| self.proxy.judged.load(Ordering::SeqCst));
             run.generation += 1;
             // « Once » covers the cell or command that asked, not the next one.
             run.allowed.clear();
