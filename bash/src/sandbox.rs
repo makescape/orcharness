@@ -39,6 +39,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -490,6 +491,8 @@ pub struct Sandbox {
     groups: bash::Groups,
     /// `--stop-file`: once it exists, a running bwrap command is killed (the Stop).
     pub stop_file: Option<PathBuf>,
+    /// A sub-agent's sandbox: set once the run is over, with the same effect.
+    pub closing: Option<Arc<AtomicBool>>,
     pub outputs: Option<PathBuf>,
     docker_outputs: Option<DockerOutputs>,
     pub context_file: Option<PathBuf>,
@@ -960,6 +963,7 @@ impl Sandbox {
             session: None,
             groups: bash::Groups::default(),
             stop_file: None,
+            closing: None,
             outputs: None,
             docker_outputs: None,
             context_file: None,
@@ -969,6 +973,40 @@ impl Sandbox {
             private,
             last_group: None,
         })
+    }
+
+    /// The same sandbox with a session and jobs of its own, for a sub-agent (native backends).
+    pub fn sibling(&self) -> Self {
+        Sandbox {
+            read_only: self.read_only,
+            mcp: self.mcp,
+            loopback: self.loopback.clone(),
+            cache: self.cache.clone(),
+            loopback_by_proxy: self.loopback_by_proxy,
+            docker: self.docker,
+            guards: self.guards.shared(),
+            repository: self.repository.clone(),
+            backend: self.backend.clone(),
+            workdir: self.workdir.clone(),
+            skills_dir: self.skills_dir.clone(),
+            socket: self.socket.clone(),
+            credential: self.credential.clone(),
+            names: self.names.clone(),
+            env: self.env.clone(),
+            sockets: self.sockets.clone(),
+            session: None,
+            groups: bash::Groups::default(),
+            stop_file: self.stop_file.clone(),
+            closing: self.closing.clone(),
+            outputs: self.outputs.clone(),
+            docker_outputs: None,
+            context_file: self.context_file.clone(),
+            jobs: Vec::new(),
+            logs: Vec::new(),
+            relay: self.relay,
+            private: self.private.clone(),
+            last_group: None,
+        }
     }
 
     /// Closes a port that the run itself listens on since: the next command gets a new session.
@@ -1381,7 +1419,7 @@ exit "$status""#;
         let (done, wait) = mpsc::channel::<()>();
         let child = Arc::clone(&s.child);
         let groups = s.groups;
-        let stop_file = self.stop_file.clone();
+        let (stop_file, closing) = (self.stop_file.clone(), self.closing.clone());
         let started = Instant::now();
         // Some(true): out of time; Some(false): stopped by the stop file. Both kill the session.
         let watchdog = std::thread::spawn(move || {
@@ -1399,7 +1437,8 @@ exit "$status""#;
                         break Some(true);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout)
-                        if stop_file.as_ref().is_some_and(|f| f.exists()) =>
+                        if stop_file.as_ref().is_some_and(|f| f.exists())
+                            || closing.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) =>
                     {
                         break Some(false);
                     }

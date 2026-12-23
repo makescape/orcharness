@@ -1,6 +1,7 @@
 //! `delegate`: sub-agents of a task. Each one is a new engine with its own
 //! read-only kernel on the task's worktree, so it can audit or review what the
-//! task did and change nothing: no card, no checkpoint, no task of its own.
+//! task did and change nothing: no card, no checkpoint, no task of its own. It reads the web
+//! where its task may without a card.
 //! Everything it does is journaled under the task, as `agent.*`.
 //!
 //! A sub-agent is a declared agent by its name (`agent`, [`super::declared_agents`]), which
@@ -8,12 +9,13 @@
 use super::budget::AgentUsage;
 use super::cell::engine_output;
 use super::declared_agents::DeclaredAgents;
-use super::host::load_skill;
+use super::host::{load_skill, result_taint};
+use super::runtime::Auxiliary;
 use super::search::grep;
 use super::{Harness, HarnessError, Skills, Task};
 use crate::engine::{
-    Engine, EngineError, EngineStep, ModelChoice, ModelInfo, ToolResult, AGENT_NOTE, DELEGATE_TOOL,
-    MAX_AGENTS,
+    Engine, EngineError, EngineStep, ModelChoice, ModelInfo, ToolResult, AGENT_NOTE,
+    AGENT_WEB_NOTE, DELEGATE_TOOL, MAX_AGENTS,
 };
 use crate::secret_values::SecretValues;
 use crate::taint::TaintSource;
@@ -55,6 +57,18 @@ pub trait AgentSource: Send + Sync {
         notes: &str,
         rules: Option<&str>,
     ) -> Result<Box<dyn Engine>, String>;
+
+    /// [`Self::connect`] for a sub-agent that may also search with its provider's own tool, where
+    /// its engine has one: a search then takes the time of a request, not of a whole session.
+    fn connect_searching(
+        &self,
+        engine: &str,
+        worktree: &Path,
+        notes: &str,
+        rules: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        self.connect(engine, worktree, notes, rules)
+    }
 
     /// The registry id of the task's own engine: a declared agent without one runs on it.
     fn home_engine(&self) -> &str;
@@ -182,6 +196,12 @@ struct Run<'a> {
     control: super::TurnControl,
     /// The values of the task's secret files, masked in what the sub-agents' engines get.
     values: &'a SecretValues,
+    /// The task's mode, and what contaminated it before this call: they decide its
+    /// sub-agents' web calls ([`Run::web`]) as they do its own.
+    mode: crate::permissions::PermissionMode,
+    contaminated: Vec<TaintSource>,
+    /// What tells a contamination from a secret file of the task's own ([`Task::contaminated_by`]).
+    judge: super::task::Judge<'a>,
     /// What the sub-agents' cells held: their reports reach the task's model.
     taint: Mutex<Vec<TaintSource>>,
     /// The task's secret files, and its folder: what a sub-agent's kernel reads of them
@@ -297,6 +317,9 @@ impl Harness {
             shared_stop: Arc::clone(&task.agents_stop),
             control: task.turn_control.clone(),
             values: &values,
+            mode: task.mode,
+            contaminated: task.taint.sources().to_vec(),
+            judge: task.judge(),
             taint: Mutex::default(),
             view: task.secret_view(),
             worktree: &task.worktree.path,
@@ -436,6 +459,14 @@ const DECLARED_NOTE: &str =
     "The user declared you as the agent `{name}`. Your instructions follow; where \
 they differ from the above, they win, except that your kernel stays read-only.";
 
+/// What every sub-agent of `task` is told first.
+fn agent_note(task: &Task) -> String {
+    match reads_web(&task.kernel.config) {
+        true => format!("{AGENT_NOTE}\n\n{}", AGENT_WEB_NOTE),
+        false => AGENT_NOTE.to_owned(),
+    }
+}
+
 /// What the sub-agent of `spec` runs on and with: a declared agent's engine, model,
 /// instructions and skills, or a bare engine with the task's skills. A model the call
 /// names replaces the declared one, on the same engine.
@@ -477,7 +508,7 @@ fn launch(
             engine,
             choice,
             inherited,
-            notes: AGENT_NOTE.to_owned(),
+            notes: agent_note(task),
             skills,
             profile: None,
         });
@@ -501,7 +532,8 @@ fn launch(
         ),
     };
     let mut notes = format!(
-        "{AGENT_NOTE}\n\n{}",
+        "{}\n\n{}",
+        agent_note(task),
         DECLARED_NOTE.replace("{name}", &agent.name)
     );
     if !agent.instructions.is_empty() {
@@ -549,6 +581,17 @@ impl Run<'_> {
         if !sources.contains(&source) {
             sources.push(source);
         }
+    }
+
+    /// [`Self::tainted`], in the context of the one sub-agent `met` is of too.
+    fn meets(&self, met: &Met, source: TaintSource) {
+        if self.judge.contaminated_by(&source) {
+            let mut held = met.lock().unwrap_or_else(|p| p.into_inner());
+            if !held.contains(&source) {
+                held.push(source.clone());
+            }
+        }
+        self.tainted(source);
     }
 
     fn record(&self, kind: &str, payload: Value) -> Result<(), HarnessError> {
@@ -599,11 +642,7 @@ impl Run<'_> {
             kernel.shutdown();
         }
         // Failed or not, what it used counts.
-        self.usage.lock().unwrap_or_else(|p| p.into_inner()).push((
-            id.clone(),
-            launch.engine.clone(),
-            usage,
-        ));
+        self.used(&id, &launch.engine, usage);
         let mut limited = false;
         let report = match outcome {
             Ok(text) => Report { ok: true, text },
@@ -627,7 +666,196 @@ impl Run<'_> {
     }
 
     fn kernel_config(&self, id: &str) -> KernelConfig {
-        sub_agent_kernel(self.kernel, self.scratch, id)
+        sub_agent_kernel(self.kernel, self.scratch, id, self.web_access())
+    }
+
+    fn web_access(&self) -> bool {
+        reads_web(self.kernel)
+    }
+
+    /// What decides a web request of a sub-agent, who decided, and what contaminates it: the
+    /// secrets its own words hold count first.
+    fn decide_web(
+        &self,
+        method: &str,
+        params: &Value,
+        met: &Met,
+        read: &[String],
+    ) -> (crate::permissions::Decision, &'static str, Vec<TaintSource>) {
+        let baseline = self.harness.config.baseline;
+        if crate::taint::value_tells(params, baseline) {
+            self.meets(met, TaintSource::redacted("agent.host_call", Some(method)));
+        }
+        for hit in self.values.find_in_value(params) {
+            self.meets(
+                met,
+                TaintSource::masked("agent.host_call", Some(method), &hit),
+            );
+        }
+        let mut taint = self.contaminated.clone();
+        taint.extend(
+            read.iter()
+                .map(|path| TaintSource::File { path: path.clone() }),
+        );
+        taint.extend(
+            met.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned(),
+        );
+        let request = crate::permissions::PermissionRequest {
+            kind: crate::permissions::RequestKind::HostCall,
+            name: method.to_owned(),
+            input: params.clone(),
+        };
+        let (decision, by) = self.harness.decide_unasked(
+            self.task_id,
+            self.turn,
+            self.mode,
+            &taint,
+            &request,
+            super::web::GRANT_KEY,
+        );
+        (decision, by, taint)
+    }
+
+    /// Whether a sub-agent starting now may search without a card: its engine then keeps its
+    /// provider's own search.
+    fn may_search(&self, met: &Met) -> bool {
+        let probe = json!({ "query": "" });
+        self.web_access()
+            && matches!(
+                self.decide_web(super::web::SEARCH, &probe, met, &[]).0,
+                crate::permissions::Decision::Allow
+            )
+    }
+
+    /// The engine of a sub-agent, ready for its prompt. `search`: with its provider's own search,
+    /// if it has one ([`Engine::searches_natively`]).
+    fn open(
+        &self,
+        launch: &Launch,
+        search: bool,
+        stop: &crate::engine::StopProbe,
+    ) -> Result<Box<dyn Engine>, Failure> {
+        let (name, notes) = (&launch.engine, &launch.notes);
+        let (worktree, context) = (&self.kernel.worktree, launch.context.as_deref());
+        let mut engine = match search {
+            true => self
+                .source
+                .connect_searching(name, worktree, notes, context),
+            false => self.source.connect(name, worktree, notes, context),
+        }
+        .map_err(Failure::Engine)?;
+        engine.set_model(&launch.choice)?;
+        if engine.uses_native_tools() {
+            engine.set_mode(crate::permissions::PermissionMode::Plan)?;
+        }
+        engine.watch_stop(stop.clone());
+        Ok(engine)
+    }
+
+    /// Counts what an engine of `id` used, once: a sub-agent may go through two. Empty: no
+    /// prompt was sent since the last count.
+    fn used(&self, id: &str, engine: &str, usage: Option<Vec<TokenUsage>>) {
+        if usage.as_ref().is_some_and(Vec::is_empty) {
+            return;
+        }
+        self.usage.lock().unwrap_or_else(|p| p.into_inner()).push((
+            id.to_owned(),
+            engine.to_owned(),
+            usage,
+        ));
+    }
+
+    /// A search the engine of `id` made itself, told once it is made, and journaled. No secret the
+    /// harness knows of reached that engine ([`Self::drive`]): one in the query was in its prompt,
+    /// or is a format it wrote, and ends the sub-agent. Returns why it stops.
+    fn searched(
+        &self,
+        id: &str,
+        payload: &Value,
+        met: &Met,
+    ) -> Result<Option<String>, HarnessError> {
+        let (decision, _, taint) = self.decide_web(super::web::SEARCH, payload, met, &[]);
+        let query = payload["query"].as_str().unwrap_or_default();
+        let mut journaled = json!({
+            "toolId": self.tool_id, "agentId": id, "query": self.values.sanitize(query).text,
+        });
+        if !taint.is_empty() {
+            journaled["taint"] = json!(crate::taint::card_label(&taint));
+        }
+        self.record("agent.web_search", journaled)?;
+        Ok(match decision {
+            crate::permissions::Decision::Allow => None,
+            crate::permissions::Decision::Deny { reason } => Some(format!(
+                "[Stopped after a web search: {}]",
+                self.values.sanitize(&reason).text
+            )),
+        })
+    }
+
+    /// A web call of the sub-agent `id`, whose engine is `engine`: decided by the task's mode,
+    /// rules, grants and contamination, that of its sub-agents included, and refused where the
+    /// task's own call would raise a card. It is journaled before it leaves, then with its result.
+    fn web(
+        &self,
+        id: &str,
+        engine: &dyn Engine,
+        call: (&str, &Value),
+        (met, read): (&Met, &[String]),
+        (stopped, probe): (&dyn Fn() -> bool, crate::engine::StopProbe),
+    ) -> Result<Result<Value, String>, HarnessError> {
+        let (method, params) = call;
+        let baseline = self.harness.config.baseline;
+        let (decision, by, taint) = self.decide_web(method, params, met, read);
+        let mut seen = params.clone();
+        self.values.sanitize_value(&mut seen);
+        let mut journaled = json!({
+            "toolId": self.tool_id, "agentId": id, "method": method,
+            "params": super::authorize::journal_preview(&seen), "by": by, "decision": decision,
+        });
+        if !taint.is_empty() {
+            journaled["taint"] = json!(crate::taint::card_label(&taint));
+        }
+        self.record("agent.host_call", journaled)?;
+        if let crate::permissions::Decision::Deny { reason } = decision {
+            return Ok(Err(self.values.sanitize(&reason).text));
+        }
+        let mut search = AgentSearch {
+            run: self,
+            id,
+            failure: None,
+        };
+        let result = super::web::sub_agent_web(
+            self.harness,
+            &mut search,
+            engine,
+            self.worktree,
+            &self.control,
+            call,
+            (stopped, probe),
+        );
+        if let Some(error) = search.failure {
+            return Err(error);
+        }
+        let held = match &result {
+            Ok(reply) => reply.value.clone(),
+            Err(error) => json!(error),
+        };
+        for source in result_taint(method, &held, self.values, baseline) {
+            self.meets(met, source);
+        }
+        let result = super::web::deliver(result, self.values);
+        let mut finished = json!({
+            "toolId": self.tool_id, "agentId": id, "method": method, "ok": result.is_ok(),
+        });
+        match &result {
+            Ok(reply) => finished["summary"] = json!(reply.journal),
+            Err(error) => finished["error"] = json!(error),
+        }
+        self.record("agent.host_result", finished)?;
+        Ok(result.map(|reply| reply.value))
     }
 
     /// A separate watermark per engine deduplicates intermediate and final reports.
@@ -640,26 +868,13 @@ impl Run<'_> {
         usage: &mut Option<Vec<TokenUsage>>,
         personal: &Arc<AtomicBool>,
     ) -> Result<String, Failure> {
-        let context = launch.context.as_deref();
         // Stopped already: no engine is started, no prompt sent.
         if let Some(reason) = self.stopped(personal) {
             return Err(stopped_report(Vec::new(), &reason));
         }
-        let mut engine = self
-            .source
-            .connect(
-                &launch.engine,
-                &self.kernel.worktree,
-                &launch.notes,
-                context,
-            )
-            .map_err(Failure::Engine)?;
-        engine.set_model(&launch.choice)?;
-        if engine.uses_native_tools() {
-            engine.set_mode(crate::permissions::PermissionMode::Plan)?;
-        }
+        let (met, mut done) = (Met::default(), Done::default());
         let stop_probe = self.stop_probe(personal);
-        engine.watch_stop(stop_probe.clone());
+        let mut engine = self.open(launch, self.may_search(&met), &stop_probe)?;
         // Stopped while its engine connected: its prompt is not sent.
         if let Some(reason) = self.stopped(personal) {
             return Err(stopped_report(Vec::new(), &reason));
@@ -676,13 +891,7 @@ impl Run<'_> {
                 // Every action counts, whatever its kind: past the bound, the engine is let go
                 // and the coordinator gets what was said.
                 if cells > MAX_CELLS + MAX_DENIED_AFTER_LIMIT {
-                    let stop = format!(
-                    "[Stopped: the sub-agent kept acting after its limit of {MAX_CELLS} cells.]"
-                );
-                    return Err(Failure::Limit(match said.pop() {
-                        Some(text) => format!("{text}\n\n{stop}"),
-                        None => stop,
-                    }));
+                    return Err(past_limit(said.pop()));
                 }
                 let step = engine.next(last.take());
                 if let Some(reason) = stop_probe.take_seen() {
@@ -696,6 +905,7 @@ impl Run<'_> {
                             "agent.message",
                             json!({ "toolId": self.tool_id, "agentId": id, "text": text }),
                         )?;
+                        done.said(&text);
                         said.push(text);
                     }
                     EngineStep::Question { id, .. }
@@ -708,6 +918,18 @@ impl Run<'_> {
                         });
                     }
                     EngineStep::Plan { tool_id: None, .. } => {}
+                    EngineStep::Event { kind, payload } if kind == "web.search_performed" => {
+                        cells += 1;
+                        done.searched(payload["query"].as_str().unwrap_or_default());
+                        if let Some(stop) = self.searched(id, &payload, &met)? {
+                            let said = said.pop().map(|text| format!("{text}\n\n"));
+                            return Err(Failure::Engine(said.unwrap_or_default() + &stop));
+                        }
+                        // Made already, unlike a cell: it cannot be refused past the limit.
+                        if cells > MAX_CELLS {
+                            return Err(past_limit(said.pop()));
+                        }
+                    }
                     EngineStep::Delta { .. }
                     | EngineStep::Event { .. }
                     | EngineStep::ToolRefused { .. } => {}
@@ -718,10 +940,11 @@ impl Run<'_> {
                             self.harness
                                 .native_tool_sources(self.task_id, &payload, &tool)
                         {
-                            self.tainted(source);
+                            self.meets(&met, source);
                         }
                     }
-                    EngineStep::Usage(report) => *usage = Some(report),
+                    EngineStep::Usage(report) if !report.is_empty() => *usage = Some(report),
+                    EngineStep::Usage(_) => {}
                     EngineStep::NativePermission { id: call, .. }
                     | EngineStep::ToolPermission { id: call, .. } => {
                         cells += 1;
@@ -746,8 +969,48 @@ impl Run<'_> {
                                 ),
                             },
                             Some(code) if name == "run_code" => {
-                                let output =
-                                    self.cell(id, &launch.skills, kernel, code, personal)?;
+                                let skills = &launch.skills;
+                                let output = self.cell(
+                                    id,
+                                    skills,
+                                    kernel,
+                                    code,
+                                    personal,
+                                    engine.as_ref(),
+                                    &met,
+                                )?;
+                                done.ran(code, &output);
+                                // A search of its provider's cannot be held back: what this cell
+                                // met never reaches that engine. Another takes over without it.
+                                if engine.searches_natively() && !self.may_search(&met) {
+                                    let receipt = engine.stop_with_usage("it met a secret");
+                                    if !receipt.report.is_empty() {
+                                        *usage = Some(receipt.report);
+                                    }
+                                    self.used(id, &launch.engine, usage.replace(Vec::new()));
+                                    let why = crate::taint::card_label(
+                                        &met.lock().unwrap_or_else(|p| p.into_inner()),
+                                    );
+                                    self.record(
+                                        "agent.web_withdrawn",
+                                        json!({ "toolId": self.tool_id, "agentId": id, "taint": why }),
+                                    )?;
+                                    if let Some(reason) = self.stopped(personal) {
+                                        let said = std::mem::take(&mut said);
+                                        return Err(stopped_report(said, &reason));
+                                    }
+                                    engine = self.open(launch, false, &stop_probe)?;
+                                    // Stopped meanwhile: the resumed prompt is not sent.
+                                    if let Some(reason) = self.stopped(personal) {
+                                        let said = std::mem::take(&mut said);
+                                        return Err(stopped_report(said, &reason));
+                                    }
+                                    engine
+                                        .start_turn(&done.resume(&spec.prompt, &why))
+                                        .map_err(|error| ended(engine.as_mut(), error))?;
+                                    *usage = None;
+                                    continue;
+                                }
                                 ToolResult::Completed {
                                     id: call,
                                     output,
@@ -769,13 +1032,16 @@ impl Run<'_> {
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
         id: &str,
         skills: &Skills,
         kernel: &mut KernelSupervisor,
         code: &str,
-        personal: &AtomicBool,
+        personal: &Arc<AtomicBool>,
+        engine: &dyn Engine,
+        met: &Met,
     ) -> Result<Value, Failure> {
         let state_lost = kernel
             .ensure_started()
@@ -786,9 +1052,25 @@ impl Run<'_> {
             json!({ "toolId": self.tool_id, "agentId": id, "code": code }),
         )?;
         for path in self.harness.cell_names(code) {
-            self.tainted(TaintSource::File { path });
+            self.meets(met, TaintSource::File { path });
         }
+        let failure = std::cell::RefCell::new(None);
+        let web = |method: &str, params: &Value, read: &[String], cut: &dyn Fn() -> bool| {
+            let stopped = || cut() || self.stopped(personal).is_some();
+            self.web(
+                id,
+                engine,
+                (method, params),
+                (met, read),
+                (&stopped, self.stop_probe(personal)),
+            )
+            .unwrap_or_else(|error| {
+                failure.borrow_mut().get_or_insert(error);
+                Err("the task stopped during this web call".into())
+            })
+        };
         let mut handler = AgentHandler {
+            web: self.web_access().then_some(&web as &WebCall<'_>),
             search: self.search,
             skills,
             output: String::new(),
@@ -804,10 +1086,17 @@ impl Run<'_> {
             let mut observed = self.observed.lock().unwrap_or_else(|p| p.into_inner());
             for path in std::mem::take(&mut handler.read) {
                 let source = TaintSource::File { path };
+                let mut met = met.lock().unwrap_or_else(|p| p.into_inner());
+                if !met.contains(&source) {
+                    met.push(source.clone());
+                }
                 if !observed.contains(&source) {
                     observed.push(source);
                 }
             }
+        }
+        if let Some(error) = failure.take() {
+            return Err(Failure::Journal(error));
         }
         let (output, held) = engine_output(
             &outcome,
@@ -817,17 +1106,11 @@ impl Run<'_> {
             self.harness.config.baseline,
         );
         for source in held.sources("agent") {
-            self.tainted(source);
+            self.meets(met, source);
         }
-        let shown = [&output["stdout"], &output["value"], &output["error"]]
-            .into_iter()
-            .filter_map(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
         self.record(
             "agent.output",
-            json!({ "toolId": self.tool_id, "agentId": id, "status": output["status"], "text": shown }),
+            json!({ "toolId": self.tool_id, "agentId": id, "status": output["status"], "text": shown(&output) }),
         )?;
         Ok(output)
     }
@@ -881,9 +1164,83 @@ impl From<HarnessError> for Failure {
     }
 }
 
-/// A cell of a sub-agent: it reads, searches and loads skills, every other host call
-/// is refused.
+/// What contaminated one sub-agent's own context since it started: it decides that sub-agent's
+/// web access alone, as nothing of a sibling's context reaches it.
+type Met = Mutex<Vec<TaintSource>>;
+
+/// Longest account of its own work a sub-agent goes on from in a new session.
+const RECAP_LIMIT: usize = 60_000;
+
+/// What a sub-agent did so far, for the session that takes its task over.
+#[derive(Default)]
+struct Done(Vec<String>);
+
+impl Done {
+    fn said(&mut self, text: &str) {
+        self.0.push(format!("You said:\n{text}"));
+    }
+
+    fn searched(&mut self, query: &str) {
+        self.0.push(format!("You searched the web for: {query}"));
+    }
+
+    fn ran(&mut self, code: &str, output: &Value) {
+        self.0.push(format!(
+            "You ran:\n```python\n{code}\n```\nIt gave:\n```\n{}\n```",
+            shown(output)
+        ));
+    }
+
+    /// The prompt of the session that goes on with `prompt`; `why`: what the first one met.
+    fn resume(&self, prompt: &str, why: &str) -> String {
+        let (mut kept, mut length) = (Vec::new(), 0);
+        for step in self.0.iter().rev() {
+            length += step.len();
+            if length > RECAP_LIMIT && !kept.is_empty() {
+                kept.push("[Earlier steps are left out.]");
+                break;
+            }
+            kept.push(step);
+        }
+        kept.reverse();
+        format!(
+            "{prompt}\n\n---\nYou began this task in another session, which had a web search of its own. You \
+             go on here without any web access, since {why}. The kernel kept its variables. Do not repeat \
+             what is done. So far:\n\n{}",
+            kept.join("\n\n")
+        )
+    }
+}
+
+/// The end of a sub-agent that went on past its limit, with the last thing it `said`.
+fn past_limit(said: Option<String>) -> Failure {
+    let stop =
+        format!("[Stopped: the sub-agent kept acting after its limit of {MAX_CELLS} cells.]");
+    Failure::Limit(match said {
+        Some(text) => format!("{text}\n\n{stop}"),
+        None => stop,
+    })
+}
+
+/// The text a cell's output shows.
+fn shown(output: &Value) -> String {
+    [&output["stdout"], &output["value"], &output["error"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a sub-agent's web call is given: the method, its parameters, the secret files its cell
+/// opened so far, and whether the cell was interrupted.
+type WebCall<'a> = dyn Fn(&str, &Value, &[String], &dyn Fn() -> bool) -> Result<Value, String> + 'a;
+
+/// A cell of a sub-agent: it reads, searches, loads skills and, as its task may without a card,
+/// reads the web; every other host call is refused.
 struct AgentHandler<'a> {
+    /// `None`: the task has no web access.
+    web: Option<&'a WebCall<'a>>,
     search: Option<&'a WorktreeSearch>,
     skills: &'a Skills,
     output: String,
@@ -911,14 +1268,40 @@ impl ExecHandler for AgentHandler<'_> {
         }
     }
 
+    fn on_interruptible_host_call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Option<Result<Value, String>> {
+        match self.web.filter(|_| super::is_web_method(method)) {
+            // Cut by the interruption, it gets no reply, as in a cell of the task.
+            Some(web) => {
+                let reply = web(method, params, &self.read, interrupted);
+                (!interrupted()).then_some(reply)
+            }
+            None => Some(self.on_host_call(method, params)),
+        }
+    }
+
     fn on_host_call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "env.info" => Ok(json!({ "subAgent": true, "readOnly": true })),
+            "web.fetch" | "web.search" => {
+                Err(format!("{method} is refused: this session has no web access"))
+            }
             "search.grep" => {
                 let search = self
                     .search
                     .ok_or("orcharness.grep is off: it needs the flag search.grep")?;
-                grep(search, params).map(|(value, _summary)| value)
+                let (value, _summary) = grep(search, params)?;
+                let hits = value["matches"].as_array().into_iter().flatten();
+                for path in hits.filter_map(|hit| hit["path"].as_str()) {
+                    if crate::taint::is_secret_path(path) && !self.read.iter().any(|r| r == path) {
+                        self.read.push(path.to_owned());
+                    }
+                }
+                Ok(value)
             }
             "skill.load" => load_skill(self.skills, params).map(|reply| reply.value),
             // Its report is text: the model that called it reads no image of its cells.
@@ -973,9 +1356,45 @@ fn home_segment(id: &str) -> String {
     format!("{}-{digest}", kept.trim_start_matches('.'))
 }
 
+/// A search of the sub-agent `id`: counted with what it uses, at the end of its call.
+struct AgentSearch<'a> {
+    run: &'a Run<'a>,
+    id: &'a str,
+    failure: Option<HarnessError>,
+}
+
+impl Auxiliary for AgentSearch<'_> {
+    fn note(&mut self, kind: &str, mut payload: Value) -> bool {
+        payload["agentId"] = json!(self.id);
+        match self.run.record(kind, payload) {
+            Ok(()) => true,
+            Err(error) => {
+                self.failure.get_or_insert(error);
+                false
+            }
+        }
+    }
+
+    fn count(&mut self, engine: &str, usage: Option<Vec<TokenUsage>>) -> Result<(), HarnessError> {
+        let mut used = self.run.usage.lock().unwrap_or_else(|p| p.into_inner());
+        used.push((self.id.to_owned(), engine.to_owned(), usage));
+        Ok(())
+    }
+
+    fn fail(&mut self, error: HarnessError) {
+        self.failure.get_or_insert(error);
+    }
+}
+
+/// Whether the sub-agents of a task on `kernel` have its web helpers.
+fn reads_web(kernel: &KernelConfig) -> bool {
+    kernel.helpers.iter().any(|helper| helper == "web")
+}
+
 /// A sub-agent's kernel from the task's: whatever the mode of the task, inside the
-/// sandbox and read-only, in the bench's container too.
-fn sub_agent_kernel(kernel: &KernelConfig, scratch: &Path, id: &str) -> KernelConfig {
+/// sandbox and read-only, in the bench's container too. `web`: it has the web helpers, the
+/// only way out, answered by the harness ([`Run::web`]).
+fn sub_agent_kernel(kernel: &KernelConfig, scratch: &Path, id: &str, web: bool) -> KernelConfig {
     let mut config = kernel.clone();
     config.task_id = id.to_owned();
     config.scratch_dir = scratch.join("agents").join(home_segment(id)).join("home");
@@ -985,8 +1404,11 @@ fn sub_agent_kernel(kernel: &KernelConfig, scratch: &Path, id: &str) -> KernelCo
     config.confined_in_container = true;
     // Only the task's own cells keep a long output (`kernel-python.md`).
     config.retained_outputs = None;
-    // A sub-agent sends nothing out: no service call.
+    // No service call, no command of the host, no job: at most the web.
     config.helpers.clear();
+    if web {
+        config.helpers.push("web".into());
+    }
     config
 }
 
@@ -1031,8 +1453,18 @@ mod tests {
             git_identity: None,
             audit: None,
         };
-        let config = sub_agent_kernel(&kernel, Path::new("/scratch"), "a1");
+        let config = sub_agent_kernel(&kernel, Path::new("/scratch"), "a1", false);
         assert!(config.sandboxed && config.read_only && config.confined_in_container);
+        assert!(config.helpers.is_empty());
+        // Of the task's helpers, the web at most.
+        let mut kernel = kernel;
+        kernel.helpers = ["service", "host_command", "web", "say", "rlm_jobs"]
+            .map(str::to_owned)
+            .to_vec();
+        assert!(reads_web(&kernel));
+        let config = sub_agent_kernel(&kernel, Path::new("/scratch"), "a1", true);
+        assert_eq!(config.helpers, ["web"]);
+        assert!(config.sandboxed && config.read_only && config.network.is_none());
     }
 
     #[test]
@@ -1107,7 +1539,9 @@ mod tests {
         assert_eq!(parse(&chosen).unwrap()[0].model.as_deref(), Some("haiku"));
         assert_eq!(parse(&json!({ "agents": [agent] })).unwrap()[0].model, None);
         assert!(parse(&json!({ "agents": [] })).is_err());
-        assert!(parse(&json!({ "agents": [agent, agent, agent, agent, agent] })).is_err());
+        let many = |count: usize| json!({ "agents": vec![agent.clone(); count] });
+        assert_eq!(parse(&many(MAX_AGENTS)).unwrap().len(), 10);
+        assert!(parse(&many(MAX_AGENTS + 1)).is_err());
         assert!(parse(&json!({ "agents": [{ "engine": "codex" }] })).is_err());
         assert!(parse(&json!({})).is_err());
         let bare = json!({ "agents": [{ "title": "T", "prompt": "P" }] });

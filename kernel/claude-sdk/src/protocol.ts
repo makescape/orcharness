@@ -3,7 +3,8 @@ import { z } from 'zod'
 import packageJson from '../package.json'
 
 // 4: Orcharness bridge options use the --orcharness-sdk- prefix.
-export const VERSION = 6
+// 7: `--tools WebSearch`, for a sub-agent.
+export const VERSION = 7
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 
@@ -31,6 +32,8 @@ export const userMessage = z.object({
   content: z.union([z.string(), z.array(z.discriminatedUnion('type', [textBlock, imageBlock])).min(1)]),
 })
 
+export const WEB_SEARCH = 'WebSearch'
+
 /** The bridge accepts only the flags emitted by the Rust adapter. */
 export function argumentsFor(args: string[]) {
   const values = new Map<string, string>()
@@ -50,9 +53,11 @@ export function argumentsFor(args: string[]) {
   if (!executable || !executable.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(executable)) {
     throw new Error('An absolute Claude Code executable is required')
   }
-  if (values.get('--tools') !== '') throw new Error('Built-in tools must be disabled')
+  // Claude Code's own search, for a sub-agent whose task may search without a card; nothing else.
+  const tools = values.get('--tools')
+  if (tools !== '' && tools !== WEB_SEARCH) throw new Error('Built-in tools must be disabled')
   // A kept session is not one orcharness compacts: only the harness's compaction turns Claude Code's off.
-  return { executable, values, persistent: !args.includes('--no-session-persistence'),
+  return { executable, values, search: tools === WEB_SEARCH, persistent: !args.includes('--no-session-persistence'),
     harnessCompaction: args.includes('--orcharness-sdk-harness-compaction') }
 }
 

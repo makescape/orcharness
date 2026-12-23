@@ -1,5 +1,6 @@
 //! Native OAuth CLI transports. Only the harness executes model-supplied Bash.
 
+use crate::agent::children::{self, Children, MOST};
 use crate::agent::{self, Backend, Config, Harness};
 use crate::os;
 use serde_json::{Value, json};
@@ -7,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const STARTUP: Duration = Duration::from_secs(30);
@@ -154,9 +156,22 @@ pub fn command(program: &str) -> Command {
 
 struct Wire {
     child: Child,
-    input: ChildStdin,
+    input: Input,
     output: Receiver<Value>,
     id: u64,
+    /// Set for a turn with sub-agents: their frames stop here (`codex_child`), read even while
+    /// the turn runs a command of its own.
+    children: Arc<Mutex<Option<(String, Children)>>>,
+}
+
+/// The engine's input, shared with the lanes of its sub-agents.
+type Input = Arc<Mutex<ChildStdin>>;
+
+fn send(input: &Input, message: Value) -> Result<(), String> {
+    let mut input = input.lock().unwrap();
+    writeln!(input, "{message}")
+        .and_then(|_| input.flush())
+        .map_err(|error| error.to_string())
 }
 
 impl Wire {
@@ -166,28 +181,37 @@ impl Wire {
             .map_err(|error| error.to_string())?;
         let input = child.stdin.take().expect("piped input");
         let stdout = child.stdout.take().expect("piped output");
-        let (send, output) = mpsc::sync_channel(64);
+        let (send, output) = mpsc::channel();
+        let children = Arc::new(Mutex::new(None::<(String, Children)>));
+        let family = Arc::clone(&children);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Ok(value) = serde_json::from_str(&line)
-                    && send.send(value).is_err()
+                let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some((root, children)) = family.lock().unwrap().as_mut()
+                    && codex_child(root, children, &value)
                 {
+                    // Its work is no silence of the turn.
+                    let _ = send.send(json!({"method": "child"}));
+                    continue;
+                }
+                if send.send(value).is_err() {
                     break;
                 }
             }
         });
         Ok(Self {
             child,
-            input,
+            input: Arc::new(Mutex::new(input)),
             output,
             id: 0,
+            children,
         })
     }
 
     fn send(&mut self, message: Value) -> Result<(), String> {
-        writeln!(self.input, "{message}")
-            .and_then(|_| self.input.flush())
-            .map_err(|error| error.to_string())
+        send(&self.input, message)
     }
 
     fn start_call(&mut self, method: &str, params: Value) -> Result<u64, String> {
@@ -225,12 +249,23 @@ impl Drop for Wire {
     }
 }
 
-fn codex(home: Option<&Path>, catalog: Option<&Path>) -> Result<Wire, String> {
+/// What a turn asks of Codex beyond our tools (`--subagents`, `--web-search`).
+#[derive(Clone, Copy, Default)]
+struct Native {
+    subagents: bool,
+    web_search: bool,
+}
+
+fn codex(home: Option<&Path>, catalog: Option<&Path>, native: Native) -> Result<Wire, String> {
     let mut program = command("codex");
     program.args([
         "app-server",
         "-c",
-        "web_search=\"disabled\"",
+        if native.web_search {
+            "web_search=\"live\""
+        } else {
+            "web_search=\"disabled\""
+        },
         "-c",
         "project_doc_max_bytes=0",
         "-c",
@@ -251,7 +286,6 @@ fn codex(home: Option<&Path>, catalog: Option<&Path>) -> Result<Wire, String> {
         "in_app_browser",
         "computer_use",
         "image_generation",
-        "multi_agent",
         "hooks",
         "tool_suggest",
         "view_image",
@@ -262,6 +296,13 @@ fn codex(home: Option<&Path>, catalog: Option<&Path>) -> Result<Wire, String> {
         "send_message_to_user_async",
     ] {
         program.args(["--disable", feature]);
+    }
+    if native.subagents {
+        // The root counts among the threads.
+        let most = format!("agents.max_concurrent_threads_per_session={}", MOST + 1);
+        program.args(["--enable", CODEX_CHILD_TOOLS, "-c", &most]);
+    } else {
+        program.args(["--disable", "multi_agent"]);
     }
     if let Some(home) = home {
         program
@@ -300,11 +341,11 @@ pub fn codex_account() -> Result<bool, String> {
     if !credentials("codex").is_some_and(|path| path.is_file()) {
         return Ok(false);
     }
-    codex_connected(&mut codex(None, None)?)
+    codex_connected(&mut codex(None, None, Native::default())?)
 }
 
 pub fn codex_models() -> Result<Vec<Value>, String> {
-    let result = codex(None, None)?.call("model/list", json!({"limit": 100}))?;
+    let result = codex(None, None, Native::default())?.call("model/list", json!({"limit": 100}))?;
     Ok(result["data"]
         .as_array()
         .into_iter()
@@ -374,7 +415,10 @@ fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
 
 /// The catalog with only our tool modes, and the size of each model's own base
 /// instructions, which Codex sends around the harness's prompt.
-fn codex_bash_catalog(home: &Path) -> Result<(std::path::PathBuf, Value), String> {
+fn codex_bash_catalog(
+    home: &Path,
+    subagents: bool,
+) -> Result<(std::path::PathBuf, Value, Vec<String>), String> {
     let raw = command("codex")
         .env("CODEX_HOME", home)
         .args(["debug", "models"])
@@ -386,6 +430,7 @@ fn codex_bash_catalog(home: &Path) -> Result<(std::path::PathBuf, Value), String
         .as_array_mut()
         .ok_or("Codex native model catalog is empty")?;
     let mut instructions = serde_json::Map::new();
+    let mut parents = Vec::new();
     for model in models {
         if let (Some(slug), Some(text)) =
             (model["slug"].as_str(), model["base_instructions"].as_str())
@@ -393,7 +438,12 @@ fn codex_bash_catalog(home: &Path) -> Result<(std::path::PathBuf, Value), String
             instructions.insert(slug.to_owned(), json!(text.len()));
         }
         model["tool_mode"] = json!("direct");
-        model["multi_agent_version"] = json!("disabled");
+        // Only these versions hand our tools down to a child.
+        if subagents && matches!(model["multi_agent_version"].as_str(), Some("v2" | "v3")) {
+            parents.extend(model["slug"].as_str().map(str::to_owned));
+        } else {
+            model["multi_agent_version"] = json!("disabled");
+        }
         model["use_responses_lite"] = json!(false);
         model["experimental_supported_tools"] = json!([]);
         if let Some(model) = model.as_object_mut() {
@@ -402,7 +452,7 @@ fn codex_bash_catalog(home: &Path) -> Result<(std::path::PathBuf, Value), String
     }
     let path = home.join("orcharness-bash-models.json");
     std::fs::write(&path, catalog.to_string()).map_err(|error| error.to_string())?;
-    Ok((path, Value::Object(instructions)))
+    Ok((path, Value::Object(instructions), parents))
 }
 
 fn codex_tools(cfg: &Config) -> Value {
@@ -455,6 +505,149 @@ fn codex_delta(total: &Value, before: &Value) -> Value {
     )
 }
 
+/// Codex's feature that gives a sub-agent the tools of its parent: without it, a child has none.
+const CODEX_CHILD_TOOLS: &str = "multi_agent_v2_dynamic_tools";
+
+/// Whether the installed Codex knows `CODEX_CHILD_TOOLS`.
+fn codex_has_children(home: &Path) -> bool {
+    let output = command("codex")
+        .env("CODEX_HOME", home)
+        .args(["features", "list"])
+        .output();
+    output.is_ok_and(|output| {
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(CODEX_CHILD_TOOLS))
+    })
+}
+
+/// A frame of the thread `root` or of its sub-agents. `true`: a sub-agent's, dealt with here.
+fn codex_child(root: &str, children: &mut Children, frame: &Value) -> bool {
+    let (method, p) = (
+        frame["method"].as_str().unwrap_or_default(),
+        &frame["params"],
+    );
+    let item = &p["item"];
+    let kind = item["type"].as_str().unwrap_or_default();
+    if method == "item/started" && kind == "subAgentActivity" {
+        let agent = item["agentThreadId"].as_str().unwrap_or_default();
+        let path = item["agentPath"].as_str().unwrap_or_default();
+        match item["kind"].as_str() {
+            Some("started") => {
+                let title = path.strip_prefix("/root/").unwrap_or(path);
+                children.start(agent, title, &item["model"], &item["reasoningEffort"]);
+            }
+            Some("interrupted") => {
+                children.cut(agent);
+                children.finish(agent, false, Some("Stopped by its parent."));
+            }
+            _ => {}
+        }
+    }
+    let Some(thread) = p["threadId"].as_str().filter(|thread| *thread != root) else {
+        // The parent acts or speaks: its next child belongs to another batch.
+        if method == "item/tool/call" || (method == "item/started" && kind == "agentMessage") {
+            children.seal();
+        }
+        return false;
+    };
+    // A tool outside ours stops the run, whoever starts it (`tool_check`).
+    if !children.has(thread) || (method == "item/started" && codex_native(kind)) {
+        return false;
+    }
+    match method {
+        "item/tool/call" => children.call(thread, frame.clone()),
+        "item/completed" if kind == "agentMessage" => {
+            let last = item["phase"] != "commentary";
+            children.said(thread, item["text"].as_str().unwrap_or_default(), last);
+        }
+        "item/completed" if kind == "webSearch" => {
+            children.searched(thread, &item["id"], &codex_query(item))
+        }
+        "thread/tokenUsage/updated" => {
+            let total = &p["tokenUsage"]["total"];
+            let before = children.counters(thread, total.clone());
+            let delta = codex_delta(total, &before);
+            if delta["totalTokens"] != 0 {
+                children.request(thread, None, &Value::Null, &codex_counts(&delta));
+            }
+        }
+        // A message of its parent sets a child to work again.
+        "turn/started" if !children.running(thread) => {
+            children.start(thread, "", &Value::Null, &Value::Null);
+        }
+        "turn/completed" => {
+            let turn = &p["turn"];
+            let why = turn["error"]["message"].as_str();
+            children.finish(thread, turn["status"] == "completed", why);
+        }
+        _ => {}
+    }
+    true
+}
+
+fn codex_native(item: &str) -> bool {
+    CODEX_NATIVE_ITEMS.contains(&item)
+}
+
+fn codex_query(item: &Value) -> String {
+    let action = &item["action"];
+    [&item["query"], &action["query"], &action["url"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Codex includes both cache categories in input and reasoning in output.
+fn codex_counts(delta: &Value) -> Value {
+    let n = |key: &str| delta[key].as_u64().unwrap_or(0);
+    let (read, written) = (n("cachedInputTokens"), n("cacheWriteInputTokens"));
+    json!({
+        "input_tokens": n("inputTokens").saturating_sub(read).saturating_sub(written),
+        "cache_read_input_tokens": read, "cache_creation_input_tokens": written,
+        "output_tokens": n("outputTokens")
+    })
+}
+
+/// One `bash` or `view_media` call, answered as Codex expects; `None`: `--max-tool-calls`.
+fn codex_call(h: &mut Harness, p: &Value) -> Result<Option<Value>, String> {
+    if p["tool"] == "bash" {
+        let Some((mut output, error)) = h.bash(&p["arguments"], None)? else {
+            return Ok(None);
+        };
+        h.append_meter(&mut output)?;
+        return Ok(Some(json!({"success": !error,
+            "contentItems": [{"type": "inputText", "text": output}]})));
+    }
+    let Some(viewed) = h.view_media(&p["arguments"])? else {
+        return Ok(None);
+    };
+    let (mut items, success) = match viewed {
+        Ok(image) => (
+            json!([{"type": "inputImage",
+                "imageUrl": format!("data:{};base64,{}", image.media_type, image.data)}]),
+            true,
+        ),
+        Err(error) => (
+            json!([{"type": "inputText", "text": format!("error: {error}")}]),
+            false,
+        ),
+    };
+    let mut meter = String::new();
+    h.append_meter(&mut meter)?;
+    if !meter.is_empty() {
+        let items = items.as_array_mut().unwrap();
+        items.push(json!({"type": "inputText", "text": meter}));
+    }
+    Ok(Some(json!({"success": success, "contentItems": items})))
+}
+
+fn codex_offers(cfg: &Config, tool: &Value) -> bool {
+    tool == "bash" || (tool == "view_media" && cfg.view_media)
+}
+
 /// The stall timeout of an engine's turn: `ORCHARNESS_BASH_ENGINE_STALL_S`, else `default`.
 fn stall(default: Duration) -> Duration {
     std::env::var("ORCHARNESS_BASH_ENGINE_STALL_S")
@@ -469,10 +662,16 @@ impl Backend for Codex {
             return Ok("max_turns".into());
         }
         let home = isolated_codex_home(h)?;
-        let (catalog, instructions) = codex_bash_catalog(&home)?;
+        let mut native = Native {
+            subagents: h.cfg.subagents && codex_has_children(&home),
+            web_search: h.cfg.web_search,
+        };
+        let (catalog, instructions, parents) = codex_bash_catalog(&home, native.subagents)?;
+        // The default model is Codex's choice, among its recent ones.
+        native.subagents &= h.cfg.model.is_empty() || parents.contains(&h.cfg.model);
         let cwd = home.join("workspace");
         std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
-        let mut wire = codex(Some(&home), Some(&catalog))?;
+        let mut wire = codex(Some(&home), Some(&catalog), native)?;
         if !active_mcp(&mut wire)?.is_empty() {
             return Err("Codex could not disable the native MCP servers".into());
         }
@@ -492,7 +691,7 @@ impl Backend for Codex {
             "dynamicTools": codex_tools(h.cfg), "developerInstructions": format!("{system}\n\
                 Call the dynamic Bash tool named bash for project work. Its commands run in the actual work folder \
                 under the harness permission mode, regardless of the engine host's read-only policy. \
-                Use only that tool and never run native shell, edit or MCP tools.")});
+                {}", codex_native_tools(native))});
         if !h.cfg.model.is_empty() {
             args["model"] = json!(h.cfg.model);
         }
@@ -519,7 +718,7 @@ impl Backend for Codex {
         // The thread's counters when this run starts: zero for a new thread, the last
         // ones a run of this session saw otherwise (`None`: unknown, older session).
         let counters = saved.as_ref().map(|path| path.with_extension("usage"));
-        let mut before = if method == "thread/start" {
+        let before = if method == "thread/start" {
             Some(Value::Null)
         } else {
             counters
@@ -543,6 +742,84 @@ impl Backend for Codex {
         }
         // A thread keeps its last tier: said each time, `null` for the standard one.
         params["serviceTier"] = tier;
+        let turn = Turn {
+            id,
+            params,
+            model,
+            native,
+            counters,
+        };
+        if !native.subagents {
+            return turn.run(h, &mut wire, before);
+        }
+        let (family, input) = (Arc::clone(&wire.children), Arc::clone(&wire.input));
+        let set = |children| *family.lock().unwrap() = Some((id.to_owned(), children));
+        let take = || family.lock().unwrap().take().map(|(_, children)| children);
+        let answer = |h: &mut Harness, frame: Value| {
+            let p = &frame["params"];
+            let result = match codex_offers(h.cfg, &p["tool"]) {
+                true => codex_call(h, p).ok().flatten(),
+                false => None,
+            };
+            let reply = match result {
+                Some(result) => json!({"id": frame["id"], "result": result}),
+                None => json!({"id": frame["id"], "error":
+                    {"code": -32601, "message": "Only Bash is available"}}),
+            };
+            let _ = send(&input, reply);
+        };
+        children::during(h, "codex", set, take, answer, |h| {
+            turn.run(h, &mut wire, before)
+        })?
+    }
+}
+
+/// What the model may use besides `bash`.
+fn codex_native_tools(native: Native) -> String {
+    let mut text = String::from("Use only that tool");
+    if native.web_search {
+        text.push_str(", web search");
+    }
+    if native.subagents {
+        text.push_str(" and your sub-agents: each has the same tools in the same work folder, and stops with your turn, so wait for them before you answer.");
+        text.push_str(" Never run native shell, edit or MCP tools.");
+    } else {
+        text.push_str(" and never run native shell, edit or MCP tools.");
+    }
+    text
+}
+
+/// The message held is not the run's last: the thread tells it.
+fn tell(h: &Harness, held: &mut Option<(Value, String)>) -> Result<(), String> {
+    let Some((id, text)) = held.take().filter(|(_, text)| !text.is_empty()) else {
+        return Ok(());
+    };
+    h.write(json!({"role": "said", "turn": h.totals.turns, "text": text, "message_id": id}))
+}
+
+/// One turn of a Codex thread.
+struct Turn<'t> {
+    id: &'t str,
+    params: Value,
+    model: Value,
+    native: Native,
+    counters: Option<PathBuf>,
+}
+
+impl Turn<'_> {
+    fn run(
+        self,
+        h: &mut Harness,
+        wire: &mut Wire,
+        mut before: Option<Value>,
+    ) -> Result<String, String> {
+        let Turn {
+            id,
+            params,
+            model,
+            native,
+            counters,
+        } = self;
         let started = wire.call("turn/start", params)?;
         let turn_id = started["turn"]["id"]
             .as_str()
@@ -552,6 +829,8 @@ impl Backend for Codex {
             let _ = wire.start_call("turn/interrupt", json!({"threadId": id, "turnId": turn_id}));
         };
         let mut answer = String::new();
+        // The last message, held until something follows it: the run's answer if nothing does.
+        let mut held: Option<(Value, String)> = None;
         let mut limits = Value::Null;
         // The request being answered, from its first sign to its usage.
         let mut request: Option<u32> = None;
@@ -582,54 +861,29 @@ impl Backend for Codex {
             };
             if opens && request.is_none() {
                 let Some(turn) = codex_request(h) else {
-                    interrupt(&mut wire);
+                    interrupt(wire);
                     return Ok("max_turns".into());
                 };
                 request = Some(turn);
             }
             match method {
-                "item/tool/call" if p["tool"] == "bash" => {
-                    let Some((mut output, error)) = h.bash(&p["arguments"], None)? else {
-                        interrupt(&mut wire);
+                "item/tool/call" if codex_offers(h.cfg, &p["tool"]) => {
+                    tell(h, &mut held)?;
+                    let Some(result) = codex_call(h, p)? else {
+                        interrupt(wire);
                         return Ok("max_tool_calls".into());
                     };
-                    h.append_meter(&mut output)?;
-                    wire.send(json!({"id": frame["id"], "result": {"success": !error,
-                        "contentItems": [{"type": "inputText", "text": output}]}}))?;
+                    wire.send(json!({"id": frame["id"], "result": result}))?;
                     // The command's time is not Codex's silence.
                     progress = Instant::now();
                 }
-                "item/tool/call" if p["tool"] == "view_media" && h.cfg.view_media => {
-                    let Some(viewed) = h.view_media(&p["arguments"])? else {
-                        interrupt(&mut wire);
-                        return Ok("max_tool_calls".into());
-                    };
-                    let (mut items, success) = match viewed {
-                        Ok(image) => (
-                            json!([{"type": "inputImage",
-                            "imageUrl": format!("data:{};base64,{}", image.media_type, image.data)}]),
-                            true,
-                        ),
-                        Err(error) => (
-                            json!([{"type": "inputText", "text": format!("error: {error}")}]),
-                            false,
-                        ),
-                    };
-                    let mut meter = String::new();
-                    h.append_meter(&mut meter)?;
-                    if !meter.is_empty() {
-                        items
-                            .as_array_mut()
-                            .unwrap()
-                            .push(json!({"type": "inputText", "text": meter}));
-                    }
-                    wire.send(json!({"id": frame["id"], "result": {"success": success, "contentItems": items}}))?;
-                    progress = Instant::now();
-                }
                 "item/started"
-                    if CODEX_NATIVE_ITEMS.contains(&item.as_str().unwrap_or_default()) =>
+                    if codex_native(item.as_str().unwrap_or_default())
+                        && !(native.subagents
+                            && (item == "collabAgentToolCall" || item == "subAgentActivity"))
+                        && !(native.web_search && item == "webSearch") =>
                 {
-                    interrupt(&mut wire);
+                    interrupt(wire);
                     h.write(
                         json!({"role": "error", "turn": h.totals.turns, "phase": "tool_check",
                         "error": format!("Codex started a tool of its own: {item}")}),
@@ -639,15 +893,29 @@ impl Backend for Codex {
                 "item/completed" if item == "contextCompaction" => {
                     h.write(json!({"role": "engine_compaction", "turn": h.totals.turns}))?;
                 }
-                "item/completed" if item == "agentMessage" => {
+                "item/completed" if item == "webSearch" => {
+                    tell(h, &mut held)?;
+                    let turn = h.totals.turns;
+                    h.write(
+                        json!({"role": "search", "turn": turn, "id": p["item"]["id"],
+                        "query": codex_query(&p["item"])}),
+                    )?;
+                }
+                // Told as the thread goes, but the last message: it is the run's answer.
+                "item/completed" if item == "agentMessage" && ours => {
                     if let Some(text) = p["item"]["text"].as_str() {
                         answer = text.to_owned();
+                        tell(h, &mut held)?;
+                        held = Some((p["item"]["id"].clone(), answer.clone()));
+                        if p["item"]["phase"] == "commentary" {
+                            tell(h, &mut held)?;
+                        }
                     }
                 }
                 "item/agentMessage/delta"
-                    if h.cfg.stop_file.is_some() && h.cfg.policy.secrets.is_empty() =>
+                    if ours && h.cfg.stop_file.is_some() && h.cfg.policy.secrets.is_empty() =>
                 {
-                    h.write(json!({"role": "text_delta", "text": p["delta"]}))?;
+                    h.write(json!({"role": "text_delta", "text": p["delta"], "message_id": p["itemId"]}))?;
                 }
                 // One per model request: `total` is the thread's running count, so each
                 // request is its difference with the previous one (a repeat adds nothing).
@@ -668,15 +936,7 @@ impl Backend for Codex {
                     }
                     // A request seen only by its usage is billed: journaled, then capped.
                     let turn = request.take().unwrap_or_else(|| h.next_turn());
-                    let n = |key: &str| delta[key].as_u64().unwrap_or(0);
-                    let read = n("cachedInputTokens");
-                    let written = n("cacheWriteInputTokens");
-                    // Codex includes both cache categories in input and reasoning in output.
-                    let counts = json!({
-                        "input_tokens": n("inputTokens").saturating_sub(read).saturating_sub(written),
-                        "cache_read_input_tokens": read, "cache_creation_input_tokens": written,
-                        "output_tokens": n("outputTokens")
-                    });
+                    let counts = codex_counts(&delta);
                     let tier = codex_tier(
                         [p, usage, &usage["total"], &usage["last"]]
                             .into_iter()
@@ -688,12 +948,12 @@ impl Backend for Codex {
                         &Value::Null,
                         json!({"model": model, "message_id": format!("{turn_id}:{turn}"),
                             "service_tier": tier,
-                            "request_tokens": n("totalTokens"),
+                            "request_tokens": delta["totalTokens"],
                             "context_window": usage["modelContextWindow"],
                             "thread_tokens": usage["total"]["totalTokens"]}),
                     )?;
                     if turn > h.cfg.max_turns {
-                        interrupt(&mut wire);
+                        interrupt(wire);
                         return Ok("max_turns".into());
                     }
                 }

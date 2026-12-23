@@ -200,7 +200,7 @@ operator permission-mode note describes the current kernel:
 
 When direct connections are unrestricted by the harness, command availability, destination reachability and
 authentication still depend on the machine and account. When available, the [public web helpers](web-access.md)
-make requests through the harness under its permission policy. Plan refuses both calls.
+make requests through the harness under its permission policy, in Plan too.
 
 A sub-agent (`delegate`, read-only kernel in all modes) reads the Plan sentence (`Task::agent_context`).
 The home directory on Linux (issue #179, owner decision of 09/12/2026, as Codex's `workspace-write` sandbox): a

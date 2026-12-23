@@ -761,7 +761,7 @@ impl CodexEngine {
                         .iter()
                         .map(|tool| tool.name.clone())
                         .collect();
-                    tools.check(&native)
+                    tools.check(&native, self.config.native_search())
                 };
                 checked.map_err(|reason| self.refuse_tools(reason))?;
                 let payload = json!({ "version": self.version, "tools": tools });
@@ -829,6 +829,13 @@ impl CodexEngine {
                             kind: "web.search_performed".into(),
                             payload: Value::Null,
                         }),
+                        // The hosted search of a sub-agent: what it asked.
+                        Some("webSearch") if self.config.native_search() => {
+                            Some(EngineStep::Event {
+                                kind: "web.search_performed".into(),
+                                payload: json!({ "query": searched(&item) }),
+                            })
+                        }
                         Some("reasoning") => {
                             let summary = item.get("summary").cloned().unwrap_or(Value::Null);
                             let empty =
@@ -983,6 +990,21 @@ fn forbidden_search_call(item: &Value, allow_web_search: bool) -> Option<String>
         "web_search_call" if !allow_web_search => Some(kind.to_owned()),
         _ => None,
     }
+}
+
+/// What a completed `webSearch` item looked up: its query, or the page it opened, which Code Mode
+/// does not name (0.179.0).
+fn searched(item: &Value) -> String {
+    let action = &item["action"];
+    let queries = action["queries"].as_array().into_iter().flatten();
+    let texts = [&item["query"], &action["query"], &action["url"]];
+    texts
+        .into_iter()
+        .chain(queries)
+        .filter_map(Value::as_str)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or("a page of the results")
+        .to_owned()
 }
 
 /// The closed list of notifications that show the model of the running turn writing new
@@ -1186,6 +1208,10 @@ impl Engine for CodexEngine {
             engine.set_model(&self.turn_model)?;
             Ok(Box::new(engine) as Box<dyn Engine>)
         })
+    }
+
+    fn searches_natively(&self) -> bool {
+        self.web_search.is_none() && self.config.native_search()
     }
 
     fn supports_runtime(&self) -> bool {
@@ -1755,6 +1781,27 @@ mod tests {
 
     /// A server with `codemode: false`: its tools are dynamic tools of the thread, after
     /// `run_code`, and their calls are served.
+    #[test]
+    fn a_search_is_told_by_its_query_or_its_page() {
+        for (item, told) in [
+            (json!({ "query": "AI news" }), "AI news"),
+            (
+                json!({ "query": "", "action": { "queries": ["", "chips"] } }),
+                "chips",
+            ),
+            (
+                json!({ "query": "", "action": { "url": "https://a.test/" } }),
+                "https://a.test/",
+            ),
+            (
+                json!({ "query": "", "action": { "type": "other" } }),
+                "a page of the results",
+            ),
+        ] {
+            assert_eq!(searched(&item), told, "{item}");
+        }
+    }
+
     #[test]
     fn a_native_mcp_tool_is_a_dynamic_tool_of_the_thread() {
         let capabilities = Capabilities {

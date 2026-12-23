@@ -2,6 +2,7 @@
 //! context, the redacted JSONL journal and the run's totals. A backend talks
 //! to the model and calls `Harness::bash` for each tool call.
 
+pub(crate) mod children;
 mod code_mode;
 
 use crate::context::{self, Files};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -95,6 +97,10 @@ pub struct Config {
     pub background: bool,
     /// PRD 07: the second tool, `view_media`, is offered to the model.
     pub view_media: bool,
+    /// The engine's own sub-agents, each with `bash` as its only way to act (`agent::children`).
+    pub subagents: bool,
+    /// The engine's own web search, run by its provider: nothing connects from this machine.
+    pub web_search: bool,
     pub trace: bool,
     pub python_rule: bool,
 }
@@ -120,6 +126,8 @@ pub struct Totals {
     pub cache_write_tokens: u64,
     pub tool_calls: u32,
     pub tool_errors: u32,
+    /// The requests of its sub-agents, beside its own `turns`.
+    agent_requests: u32,
     proxy_denied: u32,
     /// claude only: tokens per model that answered, from the `result` event.
     pub models: Value,
@@ -127,6 +135,7 @@ pub struct Totals {
 
 /// Replaces every known secret value with a marker before text reaches the
 /// model or the journal.
+#[derive(Clone)]
 pub struct Redactor(Vec<String>);
 
 impl Redactor {
@@ -342,7 +351,8 @@ pub struct Harness<'a> {
     /// Private directory of the run (proxy socket, backend files).
     pub run_dir: PathBuf,
     outputs: Option<File>,
-    saved_bytes: usize,
+    /// Shared with the sub-agents' lanes: one quota for the run.
+    saved_bytes: Arc<AtomicUsize>,
     started: Instant,
     pub meter: Option<Meter>,
     metered_turn: Option<u32>,
@@ -362,10 +372,15 @@ pub struct Harness<'a> {
     /// How far the results told what the cards did (`proxy::TOLD`).
     told: u64,
     journal: Arc<Mutex<Journal>>,
+    /// A sub-agent's harness: what its rows carry (`agent::children`).
+    stamp: Option<Value>,
 }
 
 impl Harness<'_> {
     pub fn write(&self, mut record: Value) -> Result<(), String> {
+        if let Some(stamp) = &self.stamp {
+            record["agent"] = stamp.clone();
+        }
         let written = self.journal.lock().unwrap().write(&mut record);
         written.map_err(|e| format!("journal write failed: {e}"))
     }
@@ -509,7 +524,11 @@ impl Harness<'_> {
 
     fn keep_local_output(&self, text: &str) -> Option<PathBuf> {
         let dir = self.outputs.as_ref()?;
-        let name = format!("{}.txt", self.totals.tool_calls);
+        let calls = self.totals.tool_calls;
+        let name = match &self.stamp {
+            Some(agent) => format!("agent-{}-{}-{calls}.txt", agent["batch"], agent["n"]),
+            None => format!("{calls}.txt"),
+        };
         // Pin the original parent in the unconfined sandbox. Never overwrite an entry.
         crate::os::create_in(dir, &name)
             .and_then(|mut file| file.write_all(text.as_bytes()))
@@ -570,17 +589,25 @@ impl Harness<'_> {
             Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
             None => {
                 // Half of what is left: background logs never overrun the quota.
-                let cap = OUTPUT_QUOTA.saturating_sub(self.saved_bytes) / 2048;
+                let mut cap = 0;
+                let _ = self.saved_bytes.fetch_update(Relaxed, Relaxed, |saved| {
+                    cap = OUTPUT_QUOTA.saturating_sub(saved) / 2048;
+                    Some(saved + cap * 1024)
+                });
                 let ran = run_tool(cfg, &mut self.sandbox, input, &self.redactor, cap);
-                self.saved_bytes += cap * 1024 * (ran.2["backgrounded"] == true) as usize;
+                if ran.2["backgrounded"] != true {
+                    self.saved_bytes.fetch_sub(cap * 1024, Relaxed);
+                }
                 ran
             }
         };
         let captured_size = output.len();
         if let Some(text) = retained {
-            if self.saved_bytes + text.len() <= OUTPUT_QUOTA {
-                // A failed write can still have left a partial file.
-                self.saved_bytes += text.len();
+            // Counted first: a failed write can still have left a partial file.
+            let kept = self.saved_bytes.fetch_update(Relaxed, Relaxed, |saved| {
+                Some(saved + text.len()).filter(|total| *total <= OUTPUT_QUOTA)
+            });
+            if kept.is_ok() {
                 let path = if matches!(cfg.sandbox, sandbox::Backend::Docker(_)) {
                     self.sandbox.keep_docker_output(text)
                 } else {
@@ -993,7 +1020,7 @@ pub fn run(
         totals: Totals::default(),
         run_dir: run_dir.0.clone(),
         outputs,
-        saved_bytes: 0,
+        saved_bytes: Arc::default(),
         started,
         meter: cfg.meter.then(Meter::default),
         metered_turn: None,
@@ -1006,6 +1033,7 @@ pub fn run(
         start_facts: Value::Null,
         sandbox,
         journal,
+        stamp: None,
     };
     if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
         h.write(json!({"role":"input", "text": cfg.task}))?;
@@ -1055,7 +1083,7 @@ pub fn run(
     let mut summary = json!({
             "role": "summary",
             "stop": stop,
-            "turns": totals.turns,
+            "turns": totals.turns + totals.agent_requests,
             "input_tokens": totals.input_tokens,
             "output_tokens": totals.output_tokens,
             "cache_read_tokens": totals.cache_read_tokens,
@@ -1128,6 +1156,8 @@ pub mod tests {
             code_mode: false,
             background: true,
             view_media: true,
+            subagents: false,
+            web_search: false,
             trace: false,
             python_rule: true,
         }

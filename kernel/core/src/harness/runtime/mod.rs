@@ -14,6 +14,7 @@ mod verification;
 mod web;
 pub use review::{ReviewConfig, ReviewTrigger, Reviewer};
 pub use verification::{CompletionStatus, VerificationCheck};
+pub(super) use web::Auxiliary;
 
 use super::{Harness, HarnessError, Task};
 use crate::engine::{Engine, EngineError};

@@ -143,6 +143,60 @@ impl Harness {
         )
     }
 
+    /// What decides an exit whose caller can raise no card (a sub-agent's web call): allowed as
+    /// [`Self::authorize_grouped`] allows it without asking, a grant of the user's included, and
+    /// refused where that would ask. Returns who decided too. The caller journals it, as
+    /// `agent.host_call`: a refusal here is no answer to the call that started the sub-agent.
+    pub(super) fn decide_unasked(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        taint: &[TaintSource],
+        request: &PermissionRequest,
+        grouping: &str,
+    ) -> (Decision, &'static str) {
+        let deny = |reason: String| Decision::Deny { reason };
+        if self.unknown_host_method(request) {
+            return (
+                deny(format!("unknown host method: {}", request.name)),
+                "policy",
+            );
+        }
+        let guarded = crate::taint::guard(true, self.config.policy.evaluate(request), taint);
+        let evaluation = mode.apply(request, guarded);
+        let key = request.key();
+        match evaluation.rule {
+            Rule::Allow => (Decision::Allow, "policy"),
+            Rule::Deny => {
+                let reason = evaluation.reason;
+                let reason = reason.unwrap_or_else(|| format!("refused by policy ({key})"));
+                (deny(reason), "policy")
+            }
+            Rule::Ask
+                if evaluation.groupable
+                    && self.grants().covering(task_id, turn, grouping).is_some() =>
+            {
+                (Decision::Allow, "grant")
+            }
+            Rule::Ask => {
+                let why = match taint.is_empty() {
+                    true => "it needs the user's approval".to_owned(),
+                    false => format!(
+                        "it needs the user's approval, since {}",
+                        crate::taint::card_label(taint)
+                    ),
+                };
+                let reason = format!(
+                    "{} is refused: {why}, which a sub-agent cannot ask for. Say in your report \
+                     what to look up, the task that delegated can ask",
+                    request.name
+                );
+                (deny(reason), "policy")
+            }
+        }
+    }
+
     /// [`Self::authorize`] for a host command (`command.once`, `command.docker`): `grouping`,
     /// what a turn's answer covers (Docker only); `judged`, the engine's own classifier let
     /// the cell through, which then runs Docker without a card, as T3 Code does, unless a

@@ -6,10 +6,11 @@
 use std::path::{Path, PathBuf};
 
 macro_rules! system_start {
-    ($commands:literal) => {
+    ($tool:literal, $commands:literal) => {
         concat!(
-            "You are a coding agent working in a shell. \
-Your only tool is `bash`: use it to inspect files, edit them and run commands. \
+            "You are a coding agent working in a shell. ",
+            $tool,
+            ": use it to inspect files, edit them and run commands. \
 Work in the working directory given in the first message unless told otherwise. Prefer ",
             $commands,
             "Do not reread a file you just wrote unless a check failed. Do not narrate routine \
@@ -21,10 +22,16 @@ work nor restate the task."
 /// 21/12/2026: 2 calls of 70k and 30k characters, a quarter of T3 Code's code for the same
 /// request): a user's session (`SESSION_START`) is not asked for it.
 const SYSTEM_START: &str = system_start!(
+    "Your only tool is `bash`",
     "short, non-interactive commands; long outputs are truncated. Use as few bash calls as \
 possible: group inspection in one call, and edit then run the tests in the same call. "
 );
-const SESSION_START: &str = system_start!("non-interactive commands; long outputs are truncated. ");
+/// Its engine may also have sub-agents and a web search of its own (PRD 08): `bash` is not said
+/// to be the only tool.
+const SESSION_START: &str = system_start!(
+    "You act on this machine with `bash`",
+    "non-interactive commands; long outputs are truncated. "
+);
 const PYTHON_RULE: &str = "Python refuses to convert an integer of more than 4300 \
 digits between text and `int` (`int(text)`, `str(n)`, f-strings): every module of Python \
 code you write that must take numbers of any size calls `sys.set_int_max_str_digits(0)` \

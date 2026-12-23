@@ -616,6 +616,27 @@ word such as `file`, `credential` or `tool`: it returns at once and your turn go
 /// [`REPORT_NOTE`] beside the short instructions.
 const SHORT_REPORT_NOTE: &str = "`orcharness.report(kind, detail)` records for the operator what gets in the way (a missing file, a credential that does not work).";
 
+/// [`Task::contaminated_by`] without the task, for its sub-agents' threads.
+#[derive(Clone, Copy)]
+pub(super) struct Judge<'a> {
+    baseline: bool,
+    secrets: &'a super::secrets::SecretFiles,
+    worktree: &'a Path,
+    wide: bool,
+}
+
+impl Judge<'_> {
+    pub(super) fn contaminated_by(&self, source: &crate::taint::TaintSource) -> bool {
+        if self.baseline {
+            return true;
+        }
+        let crate::taint::TaintSource::File { path: name } = source else {
+            return !source.file().is_some_and(|file| self.secrets.is_own(file));
+        };
+        self.secrets.foreign(self.worktree, name, self.wide)
+    }
+}
+
 impl Task {
     /// The next turn is not the goal's after all (a human turn went first).
     pub fn clear_goal_turn(&mut self) {
@@ -843,14 +864,16 @@ impl Task {
     /// Whether `source`, met by a cell, is a contamination: not a secret file the task made
     /// itself, nor a name no such file answers to ([`super::secrets::SecretFiles::foreign`]).
     pub(super) fn contaminated_by(&self, source: &crate::taint::TaintSource) -> bool {
-        if self.baseline {
-            return true;
+        self.judge().contaminated_by(source)
+    }
+
+    pub(super) fn judge(&self) -> Judge<'_> {
+        Judge {
+            baseline: self.baseline,
+            secrets: &self.secrets,
+            worktree: &self.worktree.path,
+            wide: self.reads_wide(),
         }
-        let crate::taint::TaintSource::File { path: name } = source else {
-            return !source.file().is_some_and(|file| self.secrets.is_own(file));
-        };
-        self.secrets
-            .foreign(&self.worktree.path, name, self.reads_wide())
     }
 
     /// The kernel also reads outside the task's folder: the Linux home, extra folders,

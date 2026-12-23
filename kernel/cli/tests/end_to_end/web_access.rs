@@ -77,7 +77,6 @@ fn web_helpers_follow_the_flag_and_journal_masked_untrusted_results() {
             context.contains("The harness makes public web requests"),
             on
         );
-        assert_eq!(context.contains("Plan mode refuses both calls"), on);
         assert_eq!(
             cell(
                 &harness,
@@ -275,15 +274,11 @@ fn auto_web_calls_only_require_cards_after_taint() {
             let outcome = cell(&harness, &mut task, code);
             assert!(outcome["value"].is_string(), "{outcome}");
         }
+        // Plan keeps both, with the same card for a tainted task.
         harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
         for (_, code) in [first, second] {
             let outcome = cell(&harness, &mut task, code);
-            assert!(
-                outcome["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains("web access is refused in plan mode")),
-                "{outcome}"
-            );
+            assert!(outcome["value"].is_string(), "{outcome}");
         }
 
         let cards = approver.1.lock().unwrap();
@@ -292,7 +287,8 @@ fn auto_web_calls_only_require_cards_after_taint() {
             .filter(|card| card.name.starts_with("web."))
             .map(|card| (card.name.as_str(), card.groupable, card.taint.is_some()))
             .collect();
-        assert_eq!(web_cards, [(first.0, false, true), (second.0, false, true)]);
+        let asked = [(first.0, false, true), (second.0, false, true)];
+        assert_eq!(web_cards, [asked, asked].concat());
         let events = harness.journal().task_events(&task.id).unwrap();
         assert!(events.iter().any(|event| {
             event.kind == "permission.decided"

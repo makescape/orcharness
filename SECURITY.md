@@ -49,8 +49,14 @@ modes](docs/agents/permission-modes.md)):
   network.
 - **Full access**: the kernel runs outside the sandbox (see below).
 
-A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). A mode
-lifts a card of the host policy, never one of its refusals.
+A sub-agent (`delegate`) gets a read-only kernel in every mode, and is refused where that cannot hold (`host`). Its kernel
+has no network. Since 23/12/2026 (owner decision) it reads the web where its task's own call would pass without a card: through
+the harness (`web.fetch`, `web.search`), and with its provider's search, on Codex and Claude Code. Where the task's call would
+raise a card (a contaminated task, or what that sub-agent read itself) the harness refuses, since nobody could answer, and the
+sub-agent starts without its provider's search. One that meets a secret later loses that search before its model sees the
+secret: another session without it takes over ([web access](docs/agents/web-access.md#permissions-and-scope)). So **in Plan and
+Auto, a sub-agent can send what it read of the project, apart from a secret the harness noticed, in a URL or a query**, as the
+task's own cells can. `web.access` off removes it. A mode lifts a card of the host policy, never one of its refusals.
 
 Per platform, for the kernel:
 

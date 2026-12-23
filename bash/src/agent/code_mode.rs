@@ -221,12 +221,13 @@ mod tests {
         let tmp = std::env::temp_dir();
         let redactor = || Redactor::new(&["fixture-value"]);
         Harness {
+            stamp: None,
             cfg,
             redactor: redactor(),
             totals: Totals::default(),
             run_dir: tmp.clone(),
             outputs: None,
-            saved_bytes: 0,
+            saved_bytes: Default::default(),
             started: Instant::now(),
             meter: None,
             metered_turn: None,
@@ -318,7 +319,10 @@ mod tests {
         let mut opt = options();
         opt.background = true;
         let mut h = fixture(&opt);
-        h.saved_bytes = crate::agent::OUTPUT_QUOTA;
+        h.saved_bytes.store(
+            crate::agent::OUTPUT_QUOTA,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let source = "const r = await bash(\"head -c 9000 /dev/zero | tr '\\\\0' x\"); \
             return [r.truncated, r.output.length];";
         let input = json!({"code": source, "description": "Read a long output"});

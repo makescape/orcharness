@@ -1313,6 +1313,53 @@ fn a_stop_file_cuts_the_command_interrupts_the_turn_and_then_continues_in_the_sa
     assert_eq!(journal.last().unwrap()["stop"], "end_turn");
 }
 
+/// The Stop reaches a sub-agent's command at once, though the run itself reads the stop file
+/// first; the next message may start others. A run that ends without Claude Code's own total
+/// still counts what they used.
+#[test]
+fn a_stop_ends_the_command_of_a_sub_agent_and_the_next_message_starts_others() {
+    let t = Trial::new("stop-child", json!({}));
+    let stop = t.work.join("stop");
+    let script = json!({
+        "steps": [
+            {"child": "touch kid-on; sleep 6; touch kid-late"},
+            {"touch": stop},
+            {"wait_interrupt": true}
+        ],
+        "steps2": [
+            {"child": "sleep 1; touch kid-next"},
+            {"command": "sleep 7"},
+            {"text": "Done."}
+        ]
+    });
+    std::fs::write(t.fake.join("script.json"), script.to_string()).unwrap();
+    let out = t.run(
+        &[
+            "--subagents",
+            "--stop-file",
+            stop.to_str().unwrap(),
+            "--then",
+            "continue",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let made = |name: &str| t.work.join(name).exists();
+    assert!(made("kid-on") && !made("kid-late") && made("kid-next"));
+    let journal = t.journal();
+    let cut = journal
+        .iter()
+        .find(|row| row["agent"]["n"] == 1 && row["role"] == "tool")
+        .unwrap();
+    assert!(cut.to_string().contains("[stopped by the user]"), "{cut}");
+    let counted = |row: &&Value| row["role"] == "assistant" && row["model"] == "claude-kid";
+    let used: Vec<_> = journal.iter().filter(counted).collect();
+    assert_eq!(used.len(), 2, "{used:?}");
+    assert_eq!(used[0]["output_tokens"], 7);
+    // The commands of both sub-agents, beside its own.
+    assert_eq!(journal.last().unwrap()["tool_calls"], 3);
+}
+
 #[test]
 fn a_stop_between_two_calls_kills_the_background_jobs() {
     let t = Trial::new("stop-background", json!({}));

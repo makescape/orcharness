@@ -69,10 +69,22 @@ pub fn worktree(folder: &Path, id: &str) -> Result<(PathBuf, String), String> {
     Ok((destination, base))
 }
 
+/// Work that only this worktree holds: files not committed, or commits on no branch. A state Git
+/// cannot tell counts as work.
+fn unfinished(folder: &Path) -> bool {
+    let empty = |args: &[&str]| {
+        let output = git(folder).args(args).output();
+        output.is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+    };
+    let refs = ["--not", "--branches", "--remotes", "--tags"];
+    !empty(&["status", "--porcelain", "--untracked-files=all"])
+        || !empty(&[&["rev-list", "--max-count=1", "HEAD"], &refs[..]].concat())
+}
+
 /// Removes the worktree that `worktree` made for the session `id`, and nothing else: a record
-/// that names another folder is refused. The project, its branches and its commits stay. A
-/// project moved or gone since has nothing to clean: only the folder is removed.
-pub fn remove_worktree(project: &Path, folder: &Path, id: &OsStr) -> Result<(), String> {
+/// that names another folder is refused. The project, its branches and its commits stay. One
+/// that holds unfinished work stays too, for its owner to look at: `false` then.
+pub fn remove_worktree(project: &Path, folder: &Path, id: &OsStr) -> Result<bool, String> {
     let mut name = OsString::from("bash-");
     name.push(id);
     let siblings = folder.parent().filter(|dir| {
@@ -81,6 +93,9 @@ pub fn remove_worktree(project: &Path, folder: &Path, id: &OsStr) -> Result<(), 
             && !project.starts_with(folder)
     });
     let siblings = siblings.ok_or("this folder is not a Bash worktree")?;
+    if folder.is_dir() && unfinished(folder) {
+        return Ok(false);
+    }
     let known = project.is_dir();
     if known {
         // Refused when Git no longer knows the folder: it is removed below.
@@ -95,7 +110,7 @@ pub fn remove_worktree(project: &Path, folder: &Path, id: &OsStr) -> Result<(), 
     }
     // Only once empty.
     let _ = std::fs::remove_dir(siblings);
-    Ok(())
+    Ok(true)
 }
 
 fn empty(folder: &Path) -> Changes {

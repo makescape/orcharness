@@ -579,6 +579,14 @@ impl CodexConfig {
         Ok(command)
     }
 
+    /// Whether the thread keeps the provider's hosted search ([`Capabilities::native_search`]);
+    /// a gateway has none.
+    ///
+    /// [`Capabilities::native_search`]: orcharness_kernel_core::engine::Capabilities::native_search
+    pub(crate) fn native_search(&self) -> bool {
+        self.mode == Mode::Orcharness && self.capabilities.native_search && self.gateway.is_none()
+    }
+
     /// Configuration flags of app-server, shared with `codex debug prompt-input`
     /// in the contract test. Orcharness mode writes the model catalog first.
     pub fn overrides(&self) -> std::io::Result<Vec<OsString>> {
@@ -595,7 +603,11 @@ impl CodexConfig {
         if let Some(store) = &self.credentials_store {
             config(format!("cli_auth_credentials_store=\"{store}\""));
         }
-        let web_search = if allow_web_search { "live" } else { "disabled" };
+        let native_search = search_catalog.is_none() && self.native_search();
+        let web_search = match allow_web_search || native_search {
+            true => "live",
+            false => "disabled",
+        };
         config(format!("web_search=\"{web_search}\""));
         if search_catalog.is_some() {
             config("sandbox_mode=\"read-only\"".into());

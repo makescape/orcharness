@@ -1,6 +1,6 @@
 [
   {
-    "description": "Runs up to 4 read-only sub-agents in parallel on this worktree and returns their reports. Each `prompt` must stand on its own: a sub-agent does not see this conversation.",
+    "description": "Runs up to 10 read-only sub-agents in parallel on this worktree and returns their reports. Each `prompt` must stand on its own: a sub-agent does not see this conversation.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -39,7 +39,7 @@
             ],
             "type": "object"
           },
-          "maxItems": 4,
+          "maxItems": 10,
           "minItems": 1,
           "type": "array"
         }

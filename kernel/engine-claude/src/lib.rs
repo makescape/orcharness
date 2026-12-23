@@ -508,7 +508,16 @@ pub(crate) fn secret_values(
         .collect()
 }
 
+/// Claude Code's own search, kept only for a sub-agent
+/// ([`orcharness_kernel_core::engine::Capabilities::native_search`]).
+pub(crate) const WEB_SEARCH: &str = "WebSearch";
+
 impl ClaudeConfig {
+    /// Whether the session keeps Claude Code's own search; a gateway has none.
+    pub(crate) fn native_search(&self) -> bool {
+        self.mode == Mode::Orcharness && self.capabilities.native_search && self.gateway.is_none()
+    }
+
     /// The default account: `claude-home` in the data directory.
     pub fn isolated(data_dir: &Path) -> Self {
         let config_dir = data_dir.join("claude-home");
@@ -888,7 +897,10 @@ impl ClaudeConfig {
                     "type": "sdk", "name": MCP_SERVER, "timeout": tool_timeout.as_millis() as u64,
                 } } });
                 command
-                    .args(["--tools", ""])
+                    .args([
+                        "--tools",
+                        if self.native_search() { WEB_SEARCH } else { "" },
+                    ])
                     .arg("--mcp-config")
                     .arg(server.to_string())
                     .arg("--strict-mcp-config")
@@ -902,7 +914,14 @@ impl ClaudeConfig {
                     .arg("--safe-mode")
                     .args(["--permission-mode", "default"])
                     .args(["--permission-prompt-tool", "stdio"]);
-                let allowed = engine::allowed_tools(&self.capabilities);
+                let mut allowed = engine::allowed_tools(&self.capabilities);
+                if self.native_search() {
+                    allowed = [allowed.as_str(), WEB_SEARCH]
+                        .into_iter()
+                        .filter(|name| !name.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                }
                 if !allowed.is_empty() {
                     command.args(["--allowedTools", &allowed]);
                 }

@@ -321,10 +321,9 @@ impl PermissionMode {
         if self == Self::Plan
             && evaluation.rule != Rule::Deny
             && request.kind == RequestKind::HostCall
-            && (crate::harness::is_web_method(&request.name)
-                || request.name == crate::harness::CONNECTION)
+            && request.name == crate::harness::CONNECTION
         {
-            return Evaluation::deny("web access is refused in plan mode".into());
+            return Evaluation::deny("the kernel makes no connection in plan mode".into());
         }
         // A worker writes: none starts in a mode that writes nothing, nor any plan of them.
         let worker = matches!(
@@ -366,7 +365,9 @@ impl PermissionMode {
         // A plan's card covers its tasks: they start without one, as their dependencies end.
         let lifted = evaluation.rule == Rule::Ask
             && match self {
-                Self::Plan => confined,
+                // Reading the web changes nothing: Claude Code (2.1.356), Codex (0.179.0) and
+                // OpenCode (2.6.4) keep it in their Plan modes (owner decision of 23/12/2026).
+                Self::Plan => confined || routine,
                 Self::Auto => confined || worker || routine,
                 Self::Full => true,
             };
@@ -1062,7 +1063,8 @@ mod tests {
             host("web.fetch", json!({ "url": "https://example.test/" })),
         ] {
             assert_eq!(rule(&policy, PermissionMode::Auto, &request), Rule::Allow);
-            assert_eq!(rule(&policy, PermissionMode::Plan, &request), Rule::Deny);
+            // Reading the web changes nothing: Plan keeps it, and a refusal of the user's too.
+            assert_eq!(rule(&policy, PermissionMode::Plan, &request), Rule::Allow);
             assert_eq!(rule(&policy, PermissionMode::Full, &request), Rule::Allow);
             let mut closed = Policy::default();
             closed.rules.insert(request.key(), Rule::Deny);

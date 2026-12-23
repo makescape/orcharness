@@ -37,6 +37,7 @@ mod secret_written;
 mod skills;
 mod stop;
 mod sub_agent_limit;
+mod sub_agent_web;
 mod support;
 #[cfg(feature = "orchestration")]
 mod systems;

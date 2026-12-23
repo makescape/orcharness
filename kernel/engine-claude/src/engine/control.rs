@@ -72,6 +72,7 @@ impl ClaudeEngine {
         }
         check_tools(init, |name| {
             is_ours(&self.config.capabilities, name)
+                || (name == crate::WEB_SEARCH && self.config.native_search())
                 || self.question_tool(name)
                 || (self.config.sdk_bridge.is_some() && name == PROPOSE_PLAN_ID)
         })

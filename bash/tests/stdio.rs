@@ -1355,7 +1355,8 @@ fn a_turn_refused_by_a_used_up_window_says_which_one_and_until_when() {
 }
 
 /// A deleted session leaves nothing: its record, its own folder or worktree, and what Claude
-/// Code kept of it. The project and the other sessions stay, and nothing comes back.
+/// Code kept of it. The project and the other sessions stay, and nothing comes back. A worktree
+/// that holds unfinished work is the exception: it stays.
 #[test]
 fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
     let scenario = json!({"steps": [{"command": "echo made > made.txt; \
@@ -1365,7 +1366,8 @@ fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
     let mut rpc = trial.start();
     rpc.call("subscribe", Value::Null);
     let status = rpc.call("harness_status", Value::Null);
-    assert_eq!(status["deleteProtocol"], 1);
+    assert_eq!(status["deleteProtocol"], 2);
+    assert_eq!(status["subagentsProtocol"], 1);
     let git = |args: &[&str]| {
         let out = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1419,11 +1421,21 @@ fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
         "apart",
         json!({"repo": project, "placement": "worktree"}),
     );
+    let clean = play(
+        &mut rpc,
+        "clean",
+        json!({"repo": project, "placement": "worktree"}),
+    );
+    let ahead = play(
+        &mut rpc,
+        "ahead",
+        json!({"repo": project, "placement": "worktree"}),
+    );
     let alone = play(&mut rpc, "alone", json!({}));
 
     let history = trial.0.join("home/.claude/projects/-project");
     fs::create_dir_all(&history).unwrap();
-    for id in [&kept, &in_place, &apart, &alone] {
+    for id in [&kept, &in_place, &apart, &clean, &ahead, &alone] {
         fs::write(history.join(format!("{id}.jsonl")), "{}\n").unwrap();
         fs::create_dir(history.join(id)).unwrap();
     }
@@ -1431,8 +1443,14 @@ fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
     let scratch = data.join("scratch").join(&alone);
     assert!(worktrees.join(format!("bash-{apart}/made.txt")).is_file());
     assert!(scratch.join("made.txt").is_file());
+    fs::remove_file(worktrees.join(format!("bash-{clean}/made.txt"))).unwrap();
+    // Committed by its owner, but on no branch.
+    let detached = worktrees.join(format!("bash-{ahead}"));
+    let detached = detached.to_str().unwrap();
+    git(&["-C", detached, "add", "."]);
+    git(&["-C", detached, "commit", "-qm", "Made"]);
 
-    for task in ["in-place", "apart", "alone"] {
+    for task in ["in-place", "apart", "clean", "ahead", "alone"] {
         assert!(
             rpc.call("harness_delete", json!({"taskId": task}))
                 .is_null()
@@ -1446,8 +1464,11 @@ fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
         assert!(gone.get("error").is_some(), "{gone}");
     }
     assert_eq!(sessions(), std::slice::from_ref(&kept));
-    assert!(!worktrees.exists() && !scratch.exists());
-    assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+    assert!(!scratch.exists());
+    assert!(!worktrees.join(format!("bash-{clean}")).exists());
+    assert!(worktrees.join(format!("bash-{apart}/made.txt")).is_file());
+    assert!(worktrees.join(format!("bash-{ahead}/made.txt")).is_file());
+    assert_eq!(git(&["worktree", "list"]).lines().count(), 3);
     let mut left: Vec<_> = fs::read_dir(&history)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

@@ -77,6 +77,8 @@ options:
   --timeout <s>           default and upper bound of `async_after` in seconds (default 120)
   --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
                           `async_after` (default 600)
+  --subagents             let Claude Code or Codex start its own sub-agents, with bash as their only way to act
+  --web-search            let it search the web through its provider (nothing connects from here)
   --user-rules            also give the model the user's own instructions, those the engine's CLI reads by
                           itself, and for Claude the project's CLAUDE.md (off: AGENTS.md of the workdir only)
   --unattended            nobody answers the cards (orcli -p): Docker is refused at once, even when Claude
@@ -309,6 +311,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         code_mode: false,
         background: true,
         view_media: true,
+        subagents: false,
+        web_search: false,
         trace: false,
         python_rule: true,
     };
@@ -342,6 +346,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--no-view-media" => {
                 cfg.view_media = false;
+                continue;
+            }
+            "--subagents" => {
+                cfg.subagents = true;
+                continue;
+            }
+            "--web-search" => {
+                cfg.web_search = true;
                 continue;
             }
             "--read-only-project" => {
@@ -530,6 +542,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         if cfg.backend != agent::BackendKind::Codex {
             cfg.view_media = false;
         }
+    }
+    let native = matches!(
+        cfg.backend,
+        agent::BackendKind::Codex | agent::BackendKind::Claude
+    );
+    if (cfg.subagents || cfg.web_search) && !(native && cfg.sandbox.isolated()) {
+        return Err(
+            "--subagents and --web-search need --backend claude or codex in the bwrap or seatbelt sandbox"
+                .into(),
+        );
+    }
+    // A child's requests and calls are its own: a cap of the run would not hold them.
+    if cfg.subagents && (cfg.max_turns != agent::NO_LIMIT || cfg.max_tool_calls.is_some()) {
+        return Err("--subagents has no --max-turns nor --max-tool-calls".into());
     }
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
@@ -1451,11 +1477,15 @@ mod tests {
             prompt[..end].to_owned()
         };
         assert_eq!(
-            until_answer(&bench).replacen(few, "", 1).replacen(
-                prefer,
-                "Prefer non-interactive commands",
-                1
-            ),
+            until_answer(&bench)
+                .replacen(few, "", 1)
+                .replacen(prefer, "Prefer non-interactive commands", 1)
+                // Its engine may have sub-agents and a web search too (PRD 08).
+                .replacen(
+                    "Your only tool is `bash`",
+                    "You act on this machine with `bash`",
+                    1
+                ),
             until_answer(&session)
         );
         for kept in [

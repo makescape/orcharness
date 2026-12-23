@@ -24,6 +24,8 @@ script.json:
                                      with "late": a third frame of that id after the call;
                                      with "snapshot": log the harness journal that many
                                      seconds after the call is sent
+                {"child": "..."}     a sub-agent starts and calls `bash`; nothing waits for its answer
+                {"touch": "path"}    creates that file, as a runner does the stop file
                 {"permission": "X"}  can_use_tool for tool X (no request)
                 {"call": "X"}        tools/call of tool X on server `lean` (no request)
                 {"text": "..."}      a final answer; with "slow": that many seconds between
@@ -96,6 +98,7 @@ ALLOWED = ARGV[ARGV.index("--allowedTools") + 1].split(",") if "--allowedTools" 
 SERVED = ["mcp__lean__bash"] + [tool for tool in ALLOWED if tool != "mcp__lean__bash"]
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
+children = []
 
 
 def process_number():
@@ -247,6 +250,22 @@ def call(name, arguments):
     log({"tool_answer": answer["response"]["mcp_response"]})
 
 
+def start_child(command):
+    """As Claude Code 2.1.356: the task told, the child's message, then its call by `tool_use` id."""
+    kid = f"kid{len(children)}"
+    children.append(kid)
+    arguments = {"command": command, "description": "child"}
+    send({"type": "system", "subtype": "task_started", "task_type": "local_agent", "tool_use_id": kid,
+          "description": kid, "session_id": SESSION})
+    send({"type": "assistant", "parent_tool_use_id": kid, "session_id": SESSION, "message": {
+        "id": f"msg-{kid}", "model": "claude-kid", "role": "assistant",
+        "usage": {"input_tokens": 11, "output_tokens": 7},
+        "content": [{"type": "tool_use", "id": f"call-{kid}", "name": "mcp__lean__bash", "input": arguments}]}})
+    request = {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+        "name": "bash", "arguments": arguments, "_meta": {"claudecode/toolUseId": f"call-{kid}"}}}
+    threading.Thread(target=lambda: log({"child_answer": mcp(request)}), daemon=True).start()
+
+
 def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
     send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": SESSION,
@@ -361,6 +380,11 @@ def play(prompt):
             for rid in ("qa", "qb"):
                 waiting[rid][0].wait(30)
                 log({"overlap_answer": rid, "response": waiting.pop(rid)[1]})
+        elif "child" in step:
+            start_child(step["child"])
+        elif "touch" in step:
+            threading.Event().wait(1)
+            open(step["touch"], "w").close()
         elif "permission" in step:
             answer = ask({"subtype": "can_use_tool", "tool_name": step["permission"], "input": {},
                           "tool_use_id": "tx"})

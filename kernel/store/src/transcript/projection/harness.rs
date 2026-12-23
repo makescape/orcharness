@@ -233,10 +233,14 @@ impl Turn {
                 self.take(id);
                 vec![emit.result(id, str_of(p, "status"), str_of(p, "output"), None)]
             }
-            "agent.started" | "agent.cell" | "agent.output" | "agent.message" | "agent.finished" => {
+            "agent.started" | "agent.cell" | "agent.web_search" | "agent.output"
+            | "agent.message" | "agent.finished" => {
+                let search = format!("Web search: {}", str_of(p, "query"));
                 let (step, text) = match emit.event.kind.as_str() {
                     "agent.started" => ("started", str_of(p, "prompt")),
                     "agent.cell" => ("cell", str_of(p, "code")),
+                    // As Bash's transcript tells it.
+                    "agent.web_search" => ("cell", search.as_str()),
                     "agent.output" => ("output", str_of(p, "text")),
                     "agent.message" => ("message", str_of(p, "text")),
                     _ => ("finished", str_of(p, "text")),

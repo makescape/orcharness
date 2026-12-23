@@ -1463,6 +1463,10 @@ impl Engine for ClaudeEngine {
         })
     }
 
+    fn searches_natively(&self) -> bool {
+        self.config.native_search()
+    }
+
     fn supports_runtime(&self) -> bool {
         self.config.sdk_bridge.is_some()
     }

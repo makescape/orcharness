@@ -12,7 +12,7 @@ use std::process::Command;
 /// `--termorch-sdk-resume`, `--termorch-sdk-harness-compaction`); a bridge of protocol 2 is passed over.
 /// 4 (10/12/2026): the protocol options now use the `--orcharness-sdk-` prefix.
 /// 5 (12/12/2026): the MCP tool list contains the Plan tool in every mode.
-pub const PROTOCOL_VERSION: u64 = 6;
+pub const PROTOCOL_VERSION: u64 = 7;
 
 /// Written beside the bridge by its build (`kernel/claude-sdk/scripts/build.ts`) and shipped with
 /// it (`scripts-package.ts`): the protocol it speaks, read without running anything.

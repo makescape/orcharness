@@ -51,6 +51,7 @@ impl Daemon {
             // record says, never another one.
             remove_dir(&self.data.join(SCRATCH).join(name))?;
         } else if session.base.is_some() {
+            // Kept when it holds unfinished work: the session goes, that work does not.
             crate::changes::remove_worktree(&session.origin, &session.folder, name)?;
         }
         let _ = fs::remove_file(approval_socket(&session.runs, session.turns));

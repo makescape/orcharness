@@ -1,12 +1,49 @@
 //! A single auxiliary inference with no kernel, counted as a sub-agent of the turn.
+//! A sub-agent's own search is counted with that sub-agent.
 use crate::engine::{Engine, EngineError, EngineStep, TokenUsage};
 use crate::harness::budget::Spend;
 use crate::harness::host::TurnHandler;
 use crate::harness::web::MAX_SEARCH_RESPONSE;
 use crate::harness::{AgentDeadline, HarnessError};
-use serde_json::json;
+use serde_json::{json, Value};
 
-impl TurnHandler<'_> {
+/// Whom an auxiliary inference is journaled and counted for: a cell of the task, or one of
+/// its sub-agents.
+pub(in crate::harness) trait Auxiliary {
+    /// `false`: the journal is unavailable.
+    fn note(&mut self, kind: &str, payload: Value) -> bool;
+    /// `None`: the engine gave no complete report of what it used.
+    fn count(&mut self, engine: &str, usage: Option<Vec<TokenUsage>>) -> Result<(), HarnessError>;
+    /// What must stop the turn once the call has returned.
+    fn fail(&mut self, error: HarnessError);
+}
+
+impl Auxiliary for TurnHandler<'_> {
+    fn note(&mut self, kind: &str, payload: Value) -> bool {
+        self.record(kind, payload)
+    }
+
+    fn count(&mut self, engine: &str, usage: Option<Vec<TokenUsage>>) -> Result<(), HarnessError> {
+        let measured = usage.is_some();
+        let stop = self.harness.count_agents(
+            &self.task_id,
+            self.spend,
+            self.turn,
+            &self.tool_id,
+            &[(engine.to_owned(), engine.to_owned(), usage)],
+        )?;
+        match stop {
+            Some(stop) if measured => Err(stop),
+            _ => Ok(()),
+        }
+    }
+
+    fn fail(&mut self, error: HarnessError) {
+        self.failure.get_or_insert(error);
+    }
+}
+
+impl dyn Auxiliary + '_ {
     pub(in crate::harness) fn web_inference(
         &mut self,
         engine: &mut dyn Engine,
@@ -15,7 +52,7 @@ impl TurnHandler<'_> {
         interrupted: &dyn Fn() -> bool,
     ) -> Result<String, String> {
         let name = engine.id().to_owned();
-        if !self.record(
+        if !self.note(
             "runtime.auxiliary_started",
             json!({"role": "web_search", "engine": name, "version": engine.cli_version()}),
         ) {
@@ -28,17 +65,11 @@ impl TurnHandler<'_> {
         let mut usage_complete = false;
         let mut report_usage = |report: &[TokenUsage]| -> Result<(), HarnessError> {
             let delta = meter.report(report);
-            let stop = self.harness.count_agents(
-                &self.task_id,
-                self.spend,
-                self.turn,
-                &self.tool_id,
-                &[(name.clone(), name.clone(), Some(delta))],
-            )?;
-            if let Some(stop) = stop {
-                return Err(stop);
+            // The same report twice: nothing more was used, and nothing is missing.
+            match delta.is_empty() {
+                true => Ok(()),
+                false => self.count(&name, Some(delta)),
             }
-            Ok(())
         };
         let result = (|| -> Result<(), HarnessError> {
             deadline.remaining().map_err(EngineError)?;
@@ -92,34 +123,26 @@ impl TurnHandler<'_> {
         };
         let measured = meter.measured() && usage_complete;
         let metering = if started && !measured {
-            self.harness
-                .count_agents(
-                    &self.task_id,
-                    self.spend,
-                    self.turn,
-                    &self.tool_id,
-                    &[(name.clone(), name.clone(), None)],
-                )
-                .map(drop)
+            self.count(&name, None)
         } else {
             Ok(())
         };
         let result = result.and(metering);
         let ok = result.is_ok() && searched && measured && answer.is_some();
-        self.record(
+        self.note(
             "runtime.auxiliary_finished",
             json!({
                 "role":"web_search", "engine":name, "ok":ok, "measured":measured,
             }),
         );
         if let Some(error) = receipt_error {
-            self.failure.get_or_insert(error);
+            self.fail(error);
         }
         if let Err(error) = result {
             if matches!(error, HarnessError::Engine(_)) {
                 return Err(error.to_string());
             }
-            self.failure.get_or_insert(error);
+            self.fail(error);
             return Err("could not update the task budget for web search".into());
         }
         if !measured {

@@ -7,7 +7,9 @@ The repository rules of the root `AGENTS.md` apply here; these add the rules of 
 
 - Goal number one: stay minimal. Every feature added must be justified by the benchmark.
 - Code budget: the core (loop + bash tool + skills loading + journal) stays under about 1,500 lines of Rust.
-- One tool exposed to the model (`bash`). No new typed tool without a PRD. MCP servers are a command in bash (`src/mcp.rs`),
+- One tool of ours exposed to the model (`bash`). No new typed tool without a PRD. PRD 08 is the exception: in a client's
+  sessions, Codex and Claude Code keep their own sub-agents and web search (`--subagents`, `--web-search`). Both are off by
+  default, so the bench still measures `bash` alone, and a sub-agent acts only through our `bash`. MCP servers are a command in bash (`src/mcp.rs`),
   held by the client: this harness starts none and never reads their configuration.
   Docker is one too (`src/docker.rs`): the machine's own, outside the sandbox, with the account's rights. In Auto with
   Claude Code, for a client that says a person answers the cards (`attended: true`), its auto mode judges the call

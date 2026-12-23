@@ -873,7 +873,7 @@ pub fn connect(
 ) -> Result<Box<dyn Engine>, String> {
     connect_ahead(
         choice, identity, data_dir, flags, worktree, notes, rules, delegates, workers, mcp, false,
-        mcp_tools, program, false, false,
+        mcp_tools, program, false, false, false,
     )
 }
 
@@ -894,6 +894,7 @@ pub(crate) fn connect_ahead(
     program: Option<Choice>,
     ahead: bool,
     sessions: bool,
+    native_search: bool,
 ) -> Result<Box<dyn Engine>, String> {
     orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
     let capabilities = Capabilities {
@@ -901,6 +902,7 @@ pub(crate) fn connect_ahead(
         workers,
         mcp,
         host_command,
+        native_search,
         mcp_tools: mcp_tools.into(),
         // A kernel-isolated session is never offered a native engine.
         agent_engines: choice.agent_engines(),
@@ -1284,6 +1286,30 @@ impl AgentSource for Agents {
         notes: &str,
         rules: Option<&str>,
     ) -> Result<Box<dyn Engine>, String> {
+        self.open(engine, worktree, notes, rules, false)
+    }
+
+    fn connect_searching(
+        &self,
+        engine: &str,
+        worktree: &Path,
+        notes: &str,
+        rules: Option<&str>,
+    ) -> Result<Box<dyn Engine>, String> {
+        self.open(engine, worktree, notes, rules, true)
+    }
+}
+
+impl Agents {
+    /// `search`: the engine keeps its provider's web search.
+    fn open(
+        &self,
+        engine: &str,
+        worktree: &Path,
+        notes: &str,
+        rules: Option<&str>,
+        search: bool,
+    ) -> Result<Box<dyn Engine>, String> {
         let choice = EngineChoice::parse_on(engine, &self.data_dir)?;
         // `delegate` refuses it first, saying why; never started all the same.
         if !self.engine.agent_engines().contains(&choice.id()) {
@@ -1296,6 +1322,8 @@ impl AgentSource for Agents {
             notes.replace(orcharness_kernel_core::engine::AGENT_NOTE,
                 "You are a read-only sub-agent. Another agent assigned this task and reads your report. Use native read-only tools, never edit files, run commands that modify state, or request additional permissions.")
                 .replace("except that your kernel stays read-only", "except that your tools stay read-only")
+                // It has no `run_code`, so none of its helpers.
+                .replace(orcharness_kernel_core::engine::AGENT_WEB_NOTE, "")
         } else {
             notes.to_owned()
         });
@@ -1304,7 +1332,7 @@ impl AgentSource for Agents {
         let flags = self
             .flags
             .without(orcharness_kernel_core::flags::Flag::SecretsBroker);
-        connect(
+        connect_ahead(
             choice,
             &identity,
             &self.data_dir,
@@ -1316,8 +1344,12 @@ impl AgentSource for Agents {
             false,
             // A sub-agent has no MCP hub: `tools` belongs to the task's kernel.
             false,
+            false,
             Vec::new(),
             None,
+            false,
+            false,
+            search,
         )
     }
 }

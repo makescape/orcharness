@@ -215,6 +215,8 @@ impl Launch {
             program,
             ahead,
             true,
+            // The task's own searches go through the harness, which may ask.
+            false,
         )?;
         // Where its model acts, checked against the engine itself, then journaled at every
         // start beside its program (`engine.<id>.isolation`): a mismatch refuses the

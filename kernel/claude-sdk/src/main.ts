@@ -2,7 +2,7 @@ import { query, type Query, type SDKUserMessage } from '@anthropic-ai/claude-age
 import { z } from 'zod'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { ASK_USER_QUESTION, createCanUseTool, PLAN_ONLY_MESSAGE, PROPOSE_PLAN, PROPOSE_PLAN_ID, type PermissionMode } from './permissions'
-import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, type Message } from './protocol'
+import { argumentsFor, frameReader, InputQueue, message, SDK_VERSION, toolDefinition, userMessage, VERSION, WEB_SEARCH, type Message } from './protocol'
 import { kernelServer } from './kernel'
 import { CACHE_TTL_ENV, CacheLifetime } from './cache'
 
@@ -66,13 +66,14 @@ async function initialize() {
     ? callTool(PROPOSE_PLAN, arguments_)
     : { isError: true, content: [{ type: 'text', text: PLAN_ONLY_MESSAGE }] })
   kernelTools.add(PROPOSE_PLAN_ID)
+  const search = args.search ? [WEB_SEARCH] : []
   session = query({ prompt: input, options: {
     pathToClaudeCodeExecutable: args.executable,
     cwd: process.cwd(),
     env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
       ENABLE_TOOL_SEARCH: 'false', CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1', ...cache.env() },
-    tools: [ASK_USER_QUESTION],
-    allowedTools: names.filter(name => name !== 'run_code').map(name => `mcp__kernel__${name}`),
+    tools: [ASK_USER_QUESTION, ...search],
+    allowedTools: [...names.filter(name => name !== 'run_code').map(name => `mcp__kernel__${name}`), ...search],
     permissionMode,
     mcpServers: { kernel },
     strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.harnessCompaction ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },

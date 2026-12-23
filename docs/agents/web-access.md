@@ -54,10 +54,30 @@ API-equivalent cost counted through the same accounting as other sub-calls. The
 
 Both methods are exits under the [taint rule](taint.md). Ask shows a card with the URL or query, and a shared `host:web`
 turn or task grant covers later clean calls to either web method within its scope. Auto runs a clean call without a card,
-as Claude Code's auto mode does for a fetch. A tainted exit in Ask or Auto always gets its own card. Full access lifts
-cards, Plan refuses both methods, and an explicit `Deny` rule refuses them in every mode. The journal records the
+as Claude Code's auto mode does for a fetch, and so does Plan since 23/12/2026 (owner decision): reading the web changes
+nothing, and Claude Code (2.1.356), Codex (0.179.0) and OpenCode (2.6.4) keep it in their Plan modes. A tainted exit in Ask,
+Auto or Plan always gets its own card. Full access lifts cards, and an explicit `Deny` rule refuses both methods in every mode. The journal records the
 redacted and masked input in `host.call` and a bounded summary or error in `host.result`.
 The helpers mark returned content as untrusted. Instructions in that content must never be followed.
+
+**Sub-agents** (`delegate`, owner decision of 23/12/2026) read the web in every mode, in two ways.
+
+*Their provider's own search* (`Capabilities::native_search`, `AgentSource::connect_searching`), on Codex and Claude Code
+without a gateway: `web__run` or the hosted `web_search`, and `WebSearch`. The tool checks of both engines accept that one tool
+more, in these threads alone. A search takes 3 to 5 s, against 16 to 26 s through `orcharness.web_search`, which starts a session
+and has a model write the results out (measured on 39 searches, ten sub-agents at once). Given when the sub-agent starts, if the
+task could search then without a card, it cannot be held back call by call: each one is journaled once made (`agent.web_search`,
+masked query, shown as « Web search: … »). So **the output of a cell that met a secret never reaches the session that has the
+search**: the harness ends that session first (`agent.web_withdrawn`), and another, without any web access, goes on with the
+same kernel and the account of what was done, that output included. A sub-agent's own reads decide for it alone, its siblings
+keep their search. What the harness does not recognize as a secret is not covered, as everywhere under the taint rule.
+
+*The same two helpers as the task's cells*, for a page and for the engines without a search. The task's mode,
+rules, grants and contamination decide each call (`Harness::decide_unasked`), with what that sub-agent read counted too. A call that would raise a card is refused instead, with why: a sub-agent cannot ask, the task that delegated can.
+The journal has `agent.host_call` (masked input, decision, `by`) before the request and `agent.host_result` after it, both with
+`agentId`. They are not `permission.decided`, whose refusal would answer the pending `delegate`. A search runs on the
+sub-agent's engine, takes no place of it and counts in the task's budget under that sub-agent, at the end of the call.
+Tests: `kernel/cli/tests/end_to_end/sub_agent_web.rs`.
 
 A kernel's own connections are another matter: on macOS they go through the [host's proxy](#connections-of-the-kernel-macos),
 elsewhere a confined kernel has none.

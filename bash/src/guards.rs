@@ -31,6 +31,15 @@ pub struct Guards {
 }
 
 impl Guards {
+    /// What a sub-agent's sandbox keeps from it: the run alone notes what the task made.
+    pub fn shared(&self) -> Self {
+        Self {
+            list: self.list.clone(),
+            root: self.root.clone(),
+            ..Self::default()
+        }
+    }
+
     /// The guards of the project `root` (canonical) for a run that starts now.
     pub fn open(root: &Path, kept: Option<&Path>) -> Self {
         let before: Value = kept

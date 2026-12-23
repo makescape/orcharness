@@ -100,7 +100,7 @@ impl Harness {
                 "permissionMode": permission_mode,
                 "kernel": kernel,
                 "host": task.host_command_available(mode).then(|| fingerprint(super::super::host_command::INSTRUCTIONS)),
-                "web": (has("web") && mode != PermissionMode::Plan).then(|| fingerprint(super::super::web::INSTRUCTIONS)),
+                "web": has("web").then(|| fingerprint(super::super::web::INSTRUCTIONS)),
                 "messages": has("say").then(|| fingerprint(super::super::messages::INSTRUCTIONS)),
                 "jobs": has("rlm_jobs").then(|| fingerprint(super::super::task::JOBS_NOTE)),
                 "goal": has("goal").then(|| fingerprint(super::super::task::GOAL_NOTE)),

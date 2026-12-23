@@ -2167,11 +2167,7 @@ mod tests {
             )
             .rule
         };
-        assert_eq!(
-            asked(PermissionMode::Plan),
-            Rule::Deny,
-            "Plan refuses the web"
-        );
+        assert_eq!(asked(PermissionMode::Plan), Rule::Ask);
         assert_eq!(asked(PermissionMode::Auto), Rule::Ask);
         assert_eq!(asked(PermissionMode::Full), Rule::Allow);
     }

@@ -3,7 +3,8 @@
 A **minimal** agent harness prototype, in the style of Philipp Schmid (Google DeepMind, "I deleted 90% of my harness"),
 built to be compared **on equal terms** with `orcharness-kernel` on Terminal-Bench.
 
-- One tool exposed to the model: `bash`.
+- One tool exposed to the model: `bash`. A client's sessions (inser, orcli) add the engine's own sub-agents and web
+  search with Codex and Claude Code ([PRD 08](docs/prd/08-native-subagents-and-web-search.md)); the bench never does.
 - Behavior lives in files: `AGENTS.md` + `skills/<name>/SKILL.md` (loaded on demand).
 - Thin loop, JSONL journal, secrets never inside the sandbox (egress proxy).
 - Native sign-in through Claude Code, Codex, Grok or OpenCode. Claude also has a direct API fallback.
@@ -67,6 +68,9 @@ line), `--max-turns` (requests to the model, default: no limit),
 `--sandbox bwrap|seatbelt|none|docker:<container>` (default: `bwrap` on Linux, `seatbelt` on macOS), `--secret NAME=host1,host2`, `--allow-host host1,host2` (see below).
 Native sessions: `--session-id <uuid>` opens a session and `--resume <uuid>` continues it in a new process,
 using the same session journal directory for Codex and Grok.
+`--subagents` (Claude and Codex: the engine starts sub-agents of its own, 10 at most at once, each with our `bash` only;
+refused with `--max-turns` and `--max-tool-calls`), `--web-search` (Claude and Codex: the provider's own search). Both need an
+isolated sandbox and are off by default.
 `--stop-file <path>` (the Stop: when the file appears, the running bash command is stopped with bwrap
 or Docker, the turn
 interrupted, background commands killed, a `stop` line with its delay journaled and the file removed;
@@ -275,7 +279,7 @@ orcli --harness bash --engine grok --mode auto
 orcli --harness bash doctor
 ```
 
-- **Plan** mounts the project read-only and blocks network access.
+- **Plan** mounts the project read-only and blocks the network of commands.
 - **Auto** is the default. Bash can write in the project and reach the public package registries.
   Any other public HTTPS host on port 443 requires an approval, except when Claude Code's auto mode judged the
   command in a turn a person attends: it then connects without a card, as in T3 Code. An unattended `-p` run denies
@@ -286,11 +290,15 @@ orcli --harness bash doctor
 Orcli uses a dedicated Bash data directory. It receives command starts and bounded output previews
 when they are journaled and can read them again through the transcript after reconnecting. `--placement
 worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
+With Codex and Claude Code, a session may start sub-agents (`--subagents`, `subagentsProtocol` 1): the transcript tells
+each one in `agent` blocks (`started`, `message`, `cell`, `output`, `finished`) under a `delegate` call, as the Kernel does.
+Each has the session's rights, in a sandbox of its own, and asks its cards in the session; all of them end with the turn, on its Stop too, and
+their requests and commands count in it. The provider's web search needs no card, unlike a host reached by a command, and works in every mode, Plan included.
 Its commands read the repository that the worktree belongs to, so `git status`, `diff` and `log` work there. That
 repository stays read-only, as `.git` is in folder mode, and is opened only if it names the worktree back.
 `harness_delete` (`deleteProtocol`) stops a session's turn, then removes its record, the folder or worktree made for
-it and what Claude Code kept of its conversation. The project is never touched. OpenCode keeps its own sessions, which
-stay.
+it and what Claude Code kept of its conversation. Since `deleteProtocol` 2, a worktree with uncommitted files or with
+commits on no branch stays. The project is never touched. OpenCode keeps its own sessions, which stay.
 In folder mode a directory outside Git has an empty diff. A missing folder and a repository
 with unreadable or damaged Git metadata still report their respective errors.
 Bubblewrap masks existing `.env` files and mounts existing Git metadata read-only. Where the Linux user
@@ -546,7 +554,9 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   with orcharness-bash's system prompt (`--system-prompt-file`, a file in the run's private folder: an
   `AGENTS.md` over 128 KiB would not fit in an argument). Never `--bare`, which forbids OAuth. The model sees one
   tool, `bash` (`mcp__lean__bash`), served by orcharness-bash as an MCP server of type `sdk` on the same stdio:
-  each `tools/call` goes through the same `bash` as the other backend. Closed by default: if `system/init` lists another
+  each `tools/call` goes through the same `bash` as the other backend. `--subagents` and `--web-search` open `Agent` and
+  `WebSearch` alone (`--tools`): a line with a `parent_tool_use_id` belongs to a sub-agent, whose `bash` calls run beside the
+  others, and `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` keeps them in the turn. Closed by default: if `system/init` lists another
   tool, the session stops before any call (code 1, stop `tool_check`), and a success without `system/init` is also
   `tool_check`; any other permission is refused
   (`denied` line), and any other control request too (`refused` line). `--max-tool-calls` counts the
@@ -589,7 +599,9 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   turns; a thread resumed without it falls back to Codex's `last`). `--max-turns` counts these requests and
   interrupts the turn past it. The turn has no overall deadline: Codex silent for 30 min ends it (the delay restarts
   at each message and after each tool call). Codex starting one of its own tools (`commandExecution`, `fileChange`,
-  MCP, web search, sub-agents and the like) interrupts the turn and stops the run (`tool_check`).
+  MCP, web search, sub-agents and the like) interrupts the turn and stops the run (`tool_check`). `--web-search` lets
+  its search through, and `--subagents` its sub-agents: they need `multi_agent_v2_dynamic_tools` in `codex features list`
+  (0.179 has it) and a model that runs them, which hands our `bash` to each. A sub-agent's native tool still stops the run.
 - `grok` uses the installed Grok CLI's OAuth sign-in and a structured response that selects either one
   Bash action or a final answer. The harness keeps the conversation in its session directory. Each
   inference uses a profile with no native tools, so an engine resume cannot rediscover them.

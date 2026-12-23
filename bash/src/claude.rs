@@ -14,6 +14,7 @@
 //! journaled: the bench tells it from a failure of the model (`model_error`,
 //! an output limit for instance), which stays a judged trial.
 
+use crate::agent::children::{self, Children};
 use crate::agent::{Backend, Config, Harness, Redactor};
 use crate::sandbox;
 use serde_json::{Value, json};
@@ -28,6 +29,9 @@ pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SERVER: &str = "lean";
 const TOOL: &str = "mcp__lean__bash";
 const MEDIA_TOOL: &str = "mcp__lean__view_media";
+/// Claude Code's own: `system/init` still lists the first by its former name, `Task`.
+const AGENT: &str = "Agent";
+const WEB_SEARCH: &str = "WebSearch";
 /// The only host variables `claude` gets (plus `DISABLE_AUTOUPDATER` and the
 /// settings below): an inherited `CLAUDE*` or `ANTHROPIC*` never reaches it.
 /// On macOS `USER` too: Claude Code finds its keychain login under that account.
@@ -347,6 +351,8 @@ struct Session {
     withdrawn: std::collections::HashSet<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u32,
+    /// Set for a session with sub-agents, read even while the session runs a command.
+    family: Arc<Mutex<Option<Family>>>,
 }
 
 impl Session {
@@ -358,11 +364,18 @@ impl Session {
             .spawn()?;
         let (tx, lines) = mpsc::channel();
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let family = Arc::new(Mutex::new(None::<Family>));
+        let known = Arc::clone(&family);
         std::thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str(&line)
-                    && tx.send(v).is_err()
-                {
+                let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if known.lock().unwrap().as_mut().is_some_and(|f| f.take(&v)) {
+                    // Only that the session goes on.
+                    v = json!({"type": "user"});
+                }
+                if tx.send(v).is_err() {
                     break;
                 }
             }
@@ -398,6 +411,7 @@ impl Session {
             withdrawn: Default::default(),
             stderr,
             next_id: 0,
+            family,
         })
     }
 
@@ -495,6 +509,180 @@ fn ask_user(h: &Harness, request: &Value, left: &mut dyn FnMut() -> bool) -> Val
             "Nobody answered the approval card for this command: it did not run. Ask again \
              later, or continue without it.",
         ),
+    }
+}
+
+/// Claude Code's own tools the run offers besides ours (`--subagents`, `--web-search`).
+fn native(cfg: &Config) -> Vec<&'static str> {
+    let offered = [(cfg.subagents, AGENT), (cfg.web_search, WEB_SEARCH)];
+    offered
+        .into_iter()
+        .filter_map(|(on, tool)| on.then_some(tool))
+        .collect()
+}
+
+/// `args`, with `native` among the tools: offered, and never asked about.
+fn offer(args: &mut Vec<String>, native: &[&str]) {
+    if native.is_empty() {
+        return;
+    }
+    let list = native.join(",");
+    if let Some(at) = args.iter().position(|arg| arg == "--tools") {
+        args[at + 1].clone_from(&list);
+    }
+    match args.iter().position(|arg| arg == "--allowedTools") {
+        Some(at) => args[at + 1].push_str(&format!(",{list}")),
+        None => args.extend(["--allowedTools".to_string(), list]),
+    }
+}
+
+/// The sub-agents of a session, read from Claude Code's lines.
+struct Family {
+    children: Children,
+    /// The `bash` calls of the children, by the id of their `tool_use`.
+    calls: std::collections::HashMap<String, String>,
+    /// A child's last text: a word of its work if a tool follows, its report otherwise.
+    texts: std::collections::HashMap<String, String>,
+    /// The message each child is receiving: its id and model.
+    writing: std::collections::HashMap<String, (String, Value)>,
+}
+
+impl Family {
+    /// What a request of `child` used so far, as Claude Code tells it: on the message, then at
+    /// its end. Kept as it comes, for a run that ends without its `result`.
+    fn spent(&mut self, child: &str, message: &Value) {
+        if let Some(id) = message["id"].as_str() {
+            let now = (id.to_owned(), message["model"].clone());
+            self.writing.insert(child.to_owned(), now);
+        }
+        if let Some((id, model)) = self.writing.get(child)
+            && message["usage"].is_object()
+        {
+            self.children
+                .request(child, Some(id), model, &message["usage"]);
+        }
+    }
+
+    /// `true`: the line is a sub-agent's, dealt with here. A child is known by the `tool_use`
+    /// that started it, which its lines name as their parent.
+    fn take(&mut self, msg: &Value) -> bool {
+        let of = |key: &str| msg[key].as_str().unwrap_or_default();
+        let parent = of("parent_tool_use_id").to_owned();
+        match (of("type"), of("subtype")) {
+            ("system", "task_started") if msg["task_type"] == "local_agent" => {
+                let (key, title) = (of("tool_use_id"), of("description"));
+                self.children.start(key, title, &Value::Null, &Value::Null);
+                false
+            }
+            ("system", "task_notification") => {
+                let summary = Some(of("summary")).filter(|text| !text.is_empty());
+                let done = msg["status"] == "completed";
+                // Stopped, its summary is only its title: that is no report.
+                let said = match done || msg["status"] == "failed" {
+                    true => summary,
+                    false => {
+                        self.children.cut(of("tool_use_id"));
+                        Some(children::CUT_SHORT)
+                    }
+                };
+                self.children.finish(of("tool_use_id"), done, said);
+                false
+            }
+            ("assistant", _) => {
+                let child = self.children.has(&parent);
+                for block in msg["message"]["content"].as_array().into_iter().flatten() {
+                    self.block(child.then_some(&parent), block);
+                }
+                if child {
+                    self.spent(&parent, &msg["message"]);
+                }
+                child
+            }
+            ("stream_event", _) if self.children.has(&parent) => {
+                let event = &msg["event"];
+                match event["type"].as_str() {
+                    Some("message_start") => self.spent(&parent, &event["message"]),
+                    Some("message_delta") => self.spent(&parent, &json!({"usage": event["usage"]})),
+                    _ => {}
+                }
+                true
+            }
+            ("user", _) => self.children.has(&parent),
+            // Its `modelUsage` holds the children's requests (`reconcile`).
+            ("result", _) => {
+                self.children.counted();
+                false
+            }
+            ("control_request", _) => {
+                let call = &msg["request"]["message"];
+                let id = &call["params"]["_meta"]["claudecode/toolUseId"];
+                let child = id.as_str().and_then(|id| self.calls.remove(id));
+                let Some(child) = child.filter(|_| call["method"] == "tools/call") else {
+                    return false;
+                };
+                self.children.call(&child, msg.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A block of `child`, or of the session itself.
+    fn block(&mut self, child: Option<&String>, block: &Value) {
+        let (name, id) = (&block["name"], block["id"].as_str().unwrap_or_default());
+        match (block["type"].as_str(), child) {
+            // Its next sub-agent belongs to another batch.
+            (Some("text"), None) => self.children.seal(),
+            (Some("tool_use"), None) if name != AGENT => self.children.seal(),
+            (Some("text"), Some(child)) => {
+                let text = block["text"].as_str().unwrap_or_default();
+                self.children.said(child, text, true);
+                self.texts.insert(child.clone(), text.to_owned());
+            }
+            (Some("tool_use"), Some(child)) => {
+                if let Some(text) = self.texts.remove(child) {
+                    self.children.said(child, &text, false);
+                }
+                if name == TOOL || name == MEDIA_TOOL {
+                    self.calls.insert(id.to_owned(), child.clone());
+                } else if name == WEB_SEARCH {
+                    let query = block["input"]["query"].as_str().unwrap_or_default();
+                    self.children.searched(child, &block["id"], query);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// One call of our tools: its content and whether it is an error; `None`: `--max-tool-calls`.
+fn call(
+    h: &mut Harness,
+    name: &str,
+    input: &Value,
+    refuse: Option<&str>,
+) -> Result<Option<(Value, bool)>, String> {
+    if name != "view_media" || refuse.is_some() {
+        let ran = h.bash(input, refuse)?;
+        return Ok(ran.map(|(text, e)| (json!([{"type": "text", "text": text}]), e)));
+    }
+    Ok(h.view_media(input)?.map(|viewed| match viewed {
+        Ok(image) => (
+            json!([{"type": "image", "data": image.data, "mimeType": image.media_type}]),
+            false,
+        ),
+        Err(e) => (
+            json!([{"type": "text", "text": format!("error: {e}")}]),
+            true,
+        ),
+    }))
+}
+
+/// The arguments of a `tools/call`, which Claude Code may send as text.
+fn arguments(call: &Value) -> Value {
+    match &call["params"]["arguments"] {
+        Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        input => input.clone(),
     }
 }
 
@@ -622,7 +810,7 @@ impl Claude {
             crate::os::new_session(&mut cmd);
         }
         let session = cfg.session.as_deref().filter(|_| !restarted);
-        let args = args(
+        let mut args = args(
             &cfg.model,
             system_file,
             (cfg.max_turns != crate::agent::NO_LIMIT)
@@ -632,7 +820,12 @@ impl Claude {
             cfg.view_media,
             classified(cfg),
         );
+        offer(&mut args, &native(cfg));
         cmd.args(args);
+        if cfg.subagents {
+            // A child lives and reports in its parent's turn, which is this run.
+            cmd.env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        }
         if cfg.fast.is_some() {
             // The flag's settings hold without any settings file (`--setting-sources=`).
             cmd.args(["--settings", r#"{"fastMode":true}"#]);
@@ -906,6 +1099,46 @@ impl Claude {
                 return Ok("claude_error".into());
             }
         };
+        if !h.cfg.subagents {
+            return self.converse(h, &mut s, system_file, restarted, then);
+        }
+        let (family, stdin) = (Arc::clone(&s.family), s.stdin.clone().map(Mutex::new));
+        let set = |children| {
+            let (calls, texts, writing) = Default::default();
+            *family.lock().unwrap() = Some(Family {
+                children,
+                calls,
+                texts,
+                writing,
+            });
+        };
+        let take = || family.lock().unwrap().take().map(|family| family.children);
+        let answer = |h: &mut Harness, msg: Value| {
+            let message = &msg["request"]["message"];
+            let name = message["params"]["name"].as_str().unwrap_or_default();
+            let ran = call(h, name, &arguments(message), None).ok().flatten();
+            let (content, is_error) =
+                ran.unwrap_or_else(|| (json!([{"type": "text", "text": "error: not run"}]), true));
+            let reply = tool_content(&message["id"], content, is_error);
+            let line = json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": msg["request_id"], "response": {"mcp_response": reply}}});
+            if let Some(stdin) = &stdin {
+                let _ = stdin.lock().unwrap().send(line.to_string());
+            }
+        };
+        children::during(h, "claude", set, take, answer, |h| {
+            self.converse(h, &mut s, system_file, restarted, then)
+        })?
+    }
+
+    fn converse(
+        &mut self,
+        h: &mut Harness,
+        s: &mut Session,
+        system_file: &Path,
+        restarted: bool,
+        then: &mut Option<String>,
+    ) -> Result<String, String> {
         let stall = std::env::var("ORCHARNESS_BASH_CLAUDE_STALL_S")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -949,8 +1182,11 @@ impl Claude {
                 let _ = std::fs::remove_file(file);
                 // Between two calls, jobs left in the background stop with the turn.
                 h.sandbox.end_background(false);
+                if let Some(family) = s.family.lock().unwrap().as_mut() {
+                    family.children.stop();
+                }
                 h.write(json!({"role": "stop", "turn": h.totals.turns, "lag_ms": lag as u64}))?;
-                interrupt(&mut s, &mut stop, &mut interrupted, "stopped");
+                interrupt(s, &mut stop, &mut interrupted, "stopped");
             }
             let silence = stall.unwrap_or(if checked { TURN_STALL } else { INIT_STALL });
             let deadline = interrupted.map_or(progress + silence, |t| t + INTERRUPT_GRACE);
@@ -1036,8 +1272,17 @@ impl Claude {
                         }),
                         &crate::agent::tools(cfg),
                     )?;
-                    let expected = allowed(cfg.view_media);
-                    if !same_tools(tools, &expected) {
+                    let mut expected = allowed(cfg.view_media);
+                    expected.extend(native(cfg));
+                    let listed = tools
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|tool| match tool {
+                            tool if tool == "Task" => json!(AGENT),
+                            tool => tool.clone(),
+                        });
+                    if !same_tools(&listed.collect(), &expected) {
                         let error = format!("system/init lists {tools}, expected {expected:?}");
                         h.write(json!({"role": "error", "error": error}))?;
                         stop = Some("tool_check".into());
@@ -1163,7 +1408,7 @@ impl Claude {
                         });
                         // Counted over the run's sessions.
                         if turn > h.cfg.max_turns {
-                            interrupt(&mut s, &mut stop, &mut interrupted, "max_turns");
+                            interrupt(s, &mut stop, &mut interrupted, "max_turns");
                         }
                     }
                     if let Some(r) = current.as_mut().filter(|r| r.id == m["id"]) {
@@ -1171,6 +1416,12 @@ impl Claude {
                         for block in m["content"].as_array().into_iter().flatten() {
                             if let Some(t) = block["text"].as_str() {
                                 r.text.push_str(t);
+                            }
+                            if block["name"] == WEB_SEARCH && msg["parent_tool_use_id"].is_null() {
+                                h.write(
+                                    json!({"role": "search", "turn": r.turn, "id": block["id"],
+                                    "query": block["input"]["query"]}),
+                                )?;
                             }
                             if followed && msg["parent_tool_use_id"].is_null() {
                                 let model = r.model.as_str().unwrap_or_default();
@@ -1200,17 +1451,14 @@ impl Claude {
                     let req = &msg["request"];
                     match req["subtype"].as_str().unwrap_or_default() {
                         "mcp_message" if req["message"]["method"] == "tools/call" => {
-                            let call = &req["message"];
-                            let rpc_id = call.get("id").cloned().unwrap_or(json!(0));
+                            let message = &req["message"];
+                            let rpc_id = message.get("id").cloned().unwrap_or(json!(0));
                             if stop.is_some() {
                                 s.mcp_reply(&id, tool_result(&rpc_id, "Operation aborted", true));
                                 continue;
                             }
-                            let name = call["params"]["name"].as_str().unwrap_or_default();
-                            let mut input = call["params"]["arguments"].clone();
-                            if let Value::String(raw) = &input {
-                                input = serde_json::from_str(raw).unwrap_or(Value::Null);
-                            }
+                            let name = message["params"]["name"].as_str().unwrap_or_default();
+                            let input = arguments(message);
                             let media = name == "view_media" && cfg.view_media;
                             let unknown = format!(
                                 "unknown tool {name}; only {:?} exist",
@@ -1229,22 +1477,7 @@ impl Claude {
                             if let Some(r) = current.as_mut() {
                                 log(h, r)?;
                             }
-                            let answer = if media && refuse.is_none() {
-                                h.view_media(&input)?.map(|viewed| match viewed {
-                                    Ok(image) => (
-                                        json!([{"type": "image", "data": image.data,
-                                        "mimeType": image.media_type}]),
-                                        false,
-                                    ),
-                                    Err(e) => (
-                                        json!([{"type": "text", "text": format!("error: {e}")}]),
-                                        true,
-                                    ),
-                                })
-                            } else {
-                                h.bash(&input, refuse)?
-                                    .map(|(text, e)| (json!([{"type": "text", "text": text}]), e))
-                            };
+                            let answer = call(h, name, &input, refuse)?;
                             match answer {
                                 Some((mut content, is_error)) => {
                                     let mut meter = String::new();
@@ -1278,12 +1511,7 @@ impl Claude {
                                 None => {
                                     let text = "error: not run, the tool-call limit is reached";
                                     s.mcp_reply(&id, tool_result(&rpc_id, text, true));
-                                    interrupt(
-                                        &mut s,
-                                        &mut stop,
-                                        &mut interrupted,
-                                        "max_tool_calls",
-                                    );
+                                    interrupt(s, &mut stop, &mut interrupted, "max_tool_calls");
                                 }
                             }
                             // The command's time is not Claude Code's silence.
@@ -1325,7 +1553,8 @@ impl Claude {
                             progress = last_sent;
                         }
                         "can_use_tool"
-                            if allowed(cfg.view_media)
+                            if [allowed(cfg.view_media), native(cfg)]
+                                .concat()
                                 .contains(&req["tool_name"].as_str().unwrap_or_default())
                                 && checked
                                 && stop.is_none() =>
@@ -1390,6 +1619,9 @@ impl Claude {
                         // A turn of its own: what the user allowed for the last one asks again.
                         if let Some(approvals) = &h.approvals {
                             approvals.new_turn();
+                        }
+                        if let Some(family) = s.family.lock().unwrap().as_mut() {
+                            family.children.resume();
                         }
                         s.send(&json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
                             "message": {"role": "user", "content": [{"type": "text", "text": text}]}}));
@@ -1618,6 +1850,162 @@ mod tests {
             serde_json::from_str::<Value>(&at("--mcp-config")).unwrap(),
             json!({"mcpServers": {"lean": {"type": "sdk", "name": "lean"}}})
         );
+    }
+
+    #[test]
+    fn native_tools_are_offered_and_never_asked_about() {
+        let at =
+            |a: &[String], flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
+        let mut plain = args("m", Path::new("/s"), None, None, None, false, false);
+        offer(&mut plain, &[]);
+        assert_eq!(
+            (at(&plain, "--tools"), at(&plain, "--allowedTools")),
+            (String::new(), TOOL.into())
+        );
+        // Judged, `bash` is not allowed beforehand: they are.
+        let mut judged = args("m", Path::new("/s"), None, None, None, false, true);
+        offer(&mut judged, &[AGENT, WEB_SEARCH]);
+        assert_eq!(at(&judged, "--tools"), "Agent,WebSearch");
+        assert_eq!(at(&judged, "--allowedTools"), "Agent,WebSearch");
+    }
+
+    /// Lines as Claude Code 2.1.356 writes them, cut to what is read.
+    #[test]
+    fn a_sub_agent_s_lines_are_told_apart_from_its_parent_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.jsonl");
+        let (children, calls) = Children::recorded(std::fs::File::create(&path).unwrap());
+        let (ids, texts, writing) = Default::default();
+        let mut family = Family {
+            children,
+            calls: ids,
+            texts,
+            writing,
+        };
+        let said = |parent: Value, content: Value| json!({"type": "assistant", "parent_tool_use_id": parent, "message": {"content": content}});
+        let start = |id: &str| {
+            json!({"type": "system", "subtype": "task_started",
+            "task_type": "local_agent", "tool_use_id": id, "description": format!("Task {id}")})
+        };
+        let call = |id: &str| {
+            json!({"type": "control_request", "request_id": "r", "request": {
+            "subtype": "mcp_message", "message": {"method": "tools/call", "id": 2,
+                "params": {"name": "bash", "_meta": {"claudecode/toolUseId": id}}}}})
+        };
+        let bash = |id: &str| json!([{"type": "tool_use", "id": id, "name": TOOL, "input": {}}]);
+        for (line, child) in [
+            (
+                said(
+                    Value::Null,
+                    json!([{"type": "tool_use", "id": "a", "name": "Agent"}]),
+                ),
+                false,
+            ),
+            (start("a"), false),
+            (start("b"), false),
+            (
+                said(json!("a"), json!([{"type": "text", "text": "First."}])),
+                true,
+            ),
+            (said(json!("a"), bash("t1")), true),
+            (call("t1"), true),
+            (
+                json!({"type": "stream_event", "parent_tool_use_id": "b"}),
+                true,
+            ),
+            (
+                said(json!("a"), json!([{"type": "text", "text": "The report."}])),
+                true,
+            ),
+            // The parent's own command is not a child's, and closes the batch.
+            (said(Value::Null, bash("t2")), false),
+            (call("t2"), false),
+            (
+                json!({"type": "system", "subtype": "task_notification", "tool_use_id": "a",
+                "status": "completed", "summary": "The report."}),
+                false,
+            ),
+            (start("c"), false),
+            (
+                json!({"type": "system", "subtype": "task_notification", "tool_use_id": "c",
+                "status": "stopped", "summary": "Task c"}),
+                false,
+            ),
+        ] {
+            assert_eq!(family.take(&line), child, "{line}");
+        }
+        assert_eq!(calls.try_recv().unwrap().0, json!({"batch": 1, "n": 1}));
+        // The one stopped is cut: what its lane still runs ends.
+        let (stamp, cut, frame) = calls.try_recv().unwrap();
+        assert_eq!((stamp, frame), (json!({"batch": 2, "n": 1}), Value::Null));
+        assert!(cut.load(std::sync::atomic::Ordering::Acquire));
+        assert!(calls.try_recv().is_err());
+        family.children.end();
+        let rows: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let brief: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                json!([
+                    r["agent"]["batch"],
+                    r["agent"]["n"],
+                    r["step"],
+                    r["ok"],
+                    r["text"]
+                ])
+            })
+            .collect();
+        let cut = "Stopped: the turn ended before this sub-agent.";
+        assert_eq!(
+            json!(brief),
+            json!([
+                [1, 1, "started", null, null],
+                [1, 2, "started", null, null],
+                [1, 1, null, null, "First."],
+                [1, 1, "finished", true, "The report."],
+                [2, 1, "started", null, null],
+                [2, 1, "finished", false, cut],
+                [1, 2, "finished", false, cut],
+                // The calls that started them end once none of their sub-agents works.
+                [1, null, "closed", null, null],
+                [2, null, "closed", null, null],
+            ])
+        );
+    }
+
+    /// Told as they come, a request several times: once in the count. Claude Code's own total
+    /// holds them, and without it theirs remains.
+    #[test]
+    fn the_requests_of_a_sub_agent_are_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.jsonl");
+        let (children, _calls) = Children::recorded(std::fs::File::create(&path).unwrap());
+        let (calls, texts, writing) = Default::default();
+        let mut family = Family {
+            children,
+            calls,
+            texts,
+            writing,
+        };
+        let message = |id: &str, output: u64| {
+            json!({"type": "assistant", "parent_tool_use_id": "a", "message": {
+            "id": id, "model": "m", "content": [], "usage": {"input_tokens": 5, "output_tokens": output}}})
+        };
+        family.take(&json!({"type": "system", "subtype": "task_started",
+            "task_type": "local_agent", "tool_use_id": "a", "description": "A"}));
+        family.take(&message("one", 1));
+        family.take(&json!({"type": "stream_event", "parent_tool_use_id": "a",
+            "event": {"type": "message_delta", "usage": {"output_tokens": 9}}}));
+        family.take(&message("one", 9));
+        assert!(!family.take(&json!({"type": "result"})));
+        family.take(&message("two", 3));
+        assert_eq!(family.children.end(), (2, [5, 3, 0, 0]));
+        let rows = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(rows.matches("agent-1-1-one").count(), 2, "{rows}");
+        assert_eq!(rows.matches("agent-1-1-two").count(), 1, "{rows}");
     }
 
     #[test]

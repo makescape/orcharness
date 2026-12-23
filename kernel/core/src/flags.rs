@@ -193,8 +193,8 @@ pub const FLAGS: &[FlagSpec] = &[
         stage: Stage::Beta,
         block: "Kernel",
         summary: "Public web access, on by default, through orcharness.fetch and orcharness.web_search. \
-                  In Auto, a tainted web call requires an approval card. Plan refuses web calls. \
-                  Routine web calls in Auto follow the policy.",
+                  In Auto and Plan, a tainted web call requires an approval card. \
+                  Routine web calls follow the policy.",
     },
     FlagSpec { flag: Flag::RuntimeEditableContext, name: "runtime.editable_context", default: false, stage: Stage::Experimental,
         block: "Runtime", summary: "Lets a compatible engine shorten tool outputs in the context rebuilt for the next turn." },

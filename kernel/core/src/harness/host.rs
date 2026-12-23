@@ -743,7 +743,7 @@ fn lenient_base64(text: &str) -> Option<Vec<u8>> {
 /// What a host call handed to the kernel that taints its task: lines of a file
 /// marked secret from `orcharness.grep`, a value the redaction would remove, or a
 /// value of the task's secret files.
-fn result_taint(
+pub(super) fn result_taint(
     method: &str,
     value: &Value,
     values: &SecretValues,
@@ -1324,31 +1324,14 @@ impl TurnHandler<'_> {
             }
         }
         if super::is_web_method(method) {
-            match &mut result {
-                Ok(reply) => {
-                    self.secrets.values().sanitize_value(&mut reply.value);
-                    reply.value["note"] = json!(super::web::UNTRUSTED);
-                    // JSON escaping or masking can expand a body past the
-                    // kernel's frame limit even when the HTTP bytes fit.
-                    if serde_json::to_vec(&reply.value).is_ok_and(|bytes| {
-                        bytes.len() > orcharness_kernel_frames::MAX_FRAME_BYTES - 1024
-                    }) {
-                        result = Err("web response exceeds the kernel frame limit".into());
-                    }
-                }
-                Err(error) => {
-                    let value = json!(error);
-                    let baseline = self.harness.config.baseline;
-                    for source in result_taint(method, &value, self.secrets.values(), baseline) {
-                        self.taint(source);
-                    }
-                    *error = self.secrets.values().sanitize(error).text;
-                    if error.len() > 2000 {
-                        error.truncate(error.floor_char_boundary(2000));
-                        error.push('…');
-                    }
+            if let Err(error) = &result {
+                let value = json!(error);
+                let baseline = self.harness.config.baseline;
+                for source in result_taint(method, &value, self.secrets.values(), baseline) {
+                    self.taint(source);
                 }
             }
+            result = super::web::deliver(result, self.secrets.values());
         }
         let mut payload = match &result {
             Ok(Reply {

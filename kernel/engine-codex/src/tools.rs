@@ -41,6 +41,10 @@ pub const ALLOWED_CODE_MODE_TOOLS: &[&str] = &[
     "clock__curr_time",
 ];
 
+/// The provider's web search as Code Mode reaches it (measured with 0.179.0): it searches and
+/// opens public pages on the provider's side, never from this machine.
+const CODE_MODE_SEARCH: &str = "web__run";
+
 pub(crate) const INERT_WEB_SEARCH_TOOLS: &[&str] = &[
     "clock.curr_time",
     // There cannot be a running Code Mode cell without exec.
@@ -93,22 +97,24 @@ impl ToolSet {
 
     /// Tools outside the allowlists; empty when the set is acceptable.
     pub fn unexpected(&self) -> Vec<String> {
-        self.unexpected_beside(&[])
+        self.unexpected_beside(&[], false)
     }
 
     /// [`Self::unexpected`], `native` being accepted in Code Mode too: the native MCP
     /// tools the harness itself gave the thread (`codemode: false`,
-    /// `Capabilities::mcp_tools`), by the names it gave them.
-    fn unexpected_beside(&self, native: &[String]) -> Vec<String> {
+    /// `Capabilities::mcp_tools`), by the names it gave them. `search`: the thread keeps the
+    /// provider's search (`Capabilities::native_search`), hosted or through Code Mode.
+    fn unexpected_beside(&self, native: &[String], search: bool) -> Vec<String> {
         let top = self
             .tools
             .iter()
-            .filter(|t| !ALLOWED_TOOLS.contains(&t.as_str()))
+            .filter(|t| !ALLOWED_TOOLS.contains(&t.as_str()) && !(search && *t == "web_search"))
             .cloned();
         let nested = self
             .code_mode
             .iter()
             .filter(|t| !ALLOWED_CODE_MODE_TOOLS.contains(&t.as_str()) && !native.contains(t))
+            .filter(|t| !(search && *t == CODE_MODE_SEARCH))
             .map(|t| format!("exec:{t}"));
         top.chain(nested).collect()
     }
@@ -162,8 +168,8 @@ impl ToolSet {
     /// Accepts the set of a thread that must reach `run_code` and nothing else but the
     /// `native` MCP tools the harness gave it. A name Codex would change is not one of
     /// them: the thread stops, as for any tool outside the harness.
-    pub fn check(&self, native: &[String]) -> Result<(), String> {
-        let unexpected = self.unexpected_beside(native);
+    pub fn check(&self, native: &[String], search: bool) -> Result<(), String> {
+        let unexpected = self.unexpected_beside(native, search);
         if !unexpected.is_empty() {
             return Err(format!(
                 "Codex exposes tools outside the harness: {}",
@@ -236,13 +242,37 @@ mod tests {
         ]})
     }
 
+    /// The provider's search, hosted or through Code Mode, passes only in a thread that was
+    /// given it, and brings no other tool with it.
+    #[test]
+    fn the_provider_s_search_passes_only_where_it_was_given() {
+        let nested = ToolSet::from_item(&item(json!([functions(&["run_code", "web__run"])])));
+        let hosted = json!([functions(&["run_code"]), { "type": "web_search" }]);
+        for set in [nested.unwrap(), ToolSet::from_item(&item(hosted)).unwrap()] {
+            assert_eq!(set.check(&[], true), Ok(()), "{set:?}");
+            assert!(set.check(&[], false).is_err(), "{set:?}");
+        }
+        let more = ToolSet::from_item(&item(json!([functions(&[
+            "run_code", "web__run", "shell"
+        ])])));
+        assert!(more
+            .unwrap()
+            .check(&[], true)
+            .unwrap_err()
+            .contains("exec:shell"));
+        let posing =
+            json!([functions(&["run_code"]), { "type": "function", "name": "web_search" }]);
+        let posing = ToolSet::from_item(&item(posing)).unwrap();
+        assert!(posing.check(&[], true).is_err(), "{posing:?}");
+    }
+
     #[test]
     fn a_orcharness_kernel_thread_reaching_only_run_code_passes() {
         let set =
             ToolSet::from_item(&item(json!([functions(&["apply_patch", "run_code"])]))).unwrap();
         assert_eq!(set.tools, ["functions.exec", "functions.wait"]);
         assert_eq!(set.code_mode, ["apply_patch", "run_code"]);
-        assert_eq!(set.check(&[]), Ok(()));
+        assert_eq!(set.check(&[], false), Ok(()));
     }
 
     #[test]
@@ -270,7 +300,7 @@ mod tests {
             "result"
         ])])))
         .unwrap();
-        assert_eq!(set.check(&[]), Ok(()));
+        assert_eq!(set.check(&[], false), Ok(()));
         for removed in [
             "send_task",
             "ask_coordinator",
@@ -279,7 +309,7 @@ mod tests {
         ] {
             let set =
                 ToolSet::from_item(&item(json!([functions(&["run_code", removed])]))).unwrap();
-            assert!(set.check(&[]).is_err(), "{removed}");
+            assert!(set.check(&[], false).is_err(), "{removed}");
         }
     }
 
@@ -291,7 +321,7 @@ mod tests {
         let set =
             ToolSet::from_item(&item(json!([functions(&["run_code"]), collaboration]))).unwrap();
         assert_eq!(set.unexpected(), ["collaboration.spawn_agent"]);
-        assert!(set.check(&[]).unwrap_err().contains("spawn_agent"));
+        assert!(set.check(&[], false).unwrap_err().contains("spawn_agent"));
 
         let set = ToolSet::from_item(&item(json!([functions(&["run_code", "fetch"])]))).unwrap();
         assert_eq!(set.unexpected(), ["exec:fetch"]);
@@ -303,15 +333,18 @@ mod tests {
     fn a_native_mcp_tool_the_harness_gave_is_accepted_by_its_name_only() {
         let set =
             ToolSet::from_item(&item(json!([functions(&["run_code", "gh_get-issue"])]))).unwrap();
-        assert!(set.check(&[]).unwrap_err().contains("exec:gh_get-issue"));
-        assert_eq!(set.check(&["gh_get-issue".to_owned()]), Ok(()));
-        assert!(set.check(&["gh_get_issue".to_owned()]).is_err());
+        assert!(set
+            .check(&[], false)
+            .unwrap_err()
+            .contains("exec:gh_get-issue"));
+        assert_eq!(set.check(&["gh_get-issue".to_owned()], false), Ok(()));
+        assert!(set.check(&["gh_get_issue".to_owned()], false).is_err());
     }
 
     #[test]
     fn a_thread_without_run_code_or_another_item_is_not_accepted() {
         let set = ToolSet::from_item(&item(json!([functions(&["apply_patch"])]))).unwrap();
-        assert!(set.check(&[]).unwrap_err().contains("run_code"));
+        assert!(set.check(&[], false).unwrap_err().contains("run_code"));
         assert!(ToolSet::from_item(&json!({ "type": "message", "role": "developer" })).is_none());
     }
 }

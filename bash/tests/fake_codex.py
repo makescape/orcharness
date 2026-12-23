@@ -10,7 +10,10 @@ harness makes and, on `turn/start`, plays the steps of `scenario.json` next to i
   {"native": "<item type>"}  `item/started` of a Codex tool of its own;
   {"ticks": n, "every": s}  n `item/agentMessage/delta` notifications, s seconds apart;
   {"sleep": s}  silence;
+  {"frames": [..]}  these notifications and calls as they are, one after the other;
+  {"await": n}  waits for the answers of n of those calls;
   {"answer": "<text>"}  the final message, then `turn/completed`.
+`features list` names the feature that hands our tools to a sub-agent.
 Everything it receives or sends to the model is appended to `codex.log` (JSON lines).
 """
 import json
@@ -29,7 +32,11 @@ def log(record):
 
 if args[:2] == ["debug", "models"]:
     print(json.dumps({"models": [{"slug": "gpt-fake", "base_instructions": "B" * 1234,
-                                  "tool_mode": "native", "apply_patch_tool_type": "freeform"}]}))
+                                  "tool_mode": "native", "apply_patch_tool_type": "freeform",
+                                  "multi_agent_version": "v2"}]}))
+    sys.exit(0)
+if args[:2] == ["features", "list"]:
+    print("multi_agent_v2_dynamic_tools   under development  false")
     sys.exit(0)
 assert args[:1] == ["app-server"], args
 log({"argv": args})
@@ -86,6 +93,13 @@ def play():
                 send({"method": "item/agentMessage/delta",
                       "params": {"threadId": thread, "turnId": turn, "delta": "."}})
                 time.sleep(step["every"])
+        elif "frames" in step:
+            for frame in step["frames"]:
+                send(frame)
+        elif "await" in step:
+            for _ in range(step["await"]):
+                reply = read()
+                log({"child_result": reply["id"], "result": reply.get("result")})
         elif "sleep" in step:
             time.sleep(step["sleep"])
         elif "answer" in step:

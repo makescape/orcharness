@@ -659,7 +659,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         // is the source for it on recovery; keep the prompt and any switch notice.
         session.entries.retain(|entry| {
             entry["turn"].as_u64() != Some(session.turns as u64)
-                || entry["role"] == "system"
+                || (entry["role"] == "system" && entry["content"][0]["type"] != "agent")
                 || (entry["role"] == "user" && entry["content"][0]["type"] == "text")
         });
         session.resumable |= finished.started;
@@ -674,13 +674,15 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             &session.runs.join(format!("{}.jsonl", session.turns)),
             &mut 0,
             |row| {
-                if let Some(entry) = progress_entry(session.turns, &row) {
-                    session.entries.push(entry);
-                }
+                session
+                    .entries
+                    .extend(progress_entries(session.turns, &row));
             },
         )
         .map_err(|error| error.to_string())?;
-        session.entries.extend(finished.entry(session.turns, ended));
+        session
+            .entries
+            .extend(finished.entries(session.turns, ended));
         session.save(&id).map_err(|error| error.to_string())?;
     }
     Ok(state)
@@ -806,8 +808,11 @@ impl Daemon {
                 // A card's whole input on demand, and a refusal's note for the model.
                 status["cardPayloadProtocol"] = json!(1);
                 status["denialNoteProtocol"] = json!(1);
-                // `harness_delete` removes a session and what it left.
-                status["deleteProtocol"] = json!(1);
+                // `harness_delete` removes a session and what it left; since 2, a worktree that
+                // holds unfinished work stays.
+                status["deleteProtocol"] = json!(2);
+                // The transcript tells Codex's and Claude Code's own sub-agents, in `agent` blocks.
+                status["subagentsProtocol"] = json!(1);
                 if ready {
                     status["codeModeProtocol"] = json!(1);
                 }
@@ -1276,13 +1281,14 @@ impl Daemon {
                         json!({"type": "delta", "kind": kind, "taskId": id, "text": row["text"]}),
                     );
                 }
-                if let Some(entry) = progress_entry(turn, &row) {
+                let entries = progress_entries(turn, &row);
+                if !entries.is_empty() {
                     let mut state = self.state.lock().unwrap();
                     if let Some(session) = state.sessions.get_mut(id) {
-                        session.entries.push(entry.clone());
+                        session.entries.extend(entries.iter().cloned());
                         emit(
                             &state,
-                            json!({"type": "entries", "taskId": id, "entries": [entry]}),
+                            json!({"type": "entries", "taskId": id, "entries": entries}),
                         );
                     }
                 }
@@ -1793,14 +1799,14 @@ impl Daemon {
         let mut sequence = state.sequence;
         let session = state.sessions.get_mut(id).expect("started session");
         let mut refusal = None;
-        let (entry, mut error) = match result {
+        let (entries, mut error) = match result {
             Ok(finished) => {
                 session.resumable |= finished.started;
                 session.record_usage(id, &finished.summary, &mut sequence, now_millis());
                 refusal = finished.refusal.clone();
-                (finished.entry(turn, now_millis()), finished.error)
+                (finished.entries(turn, now_millis()), finished.error)
             }
-            Err(error) => (None, Some(error)),
+            Err(error) => (Vec::new(), Some(error)),
         };
         if let Some(error) = &error {
             sequence += 1;
@@ -1813,18 +1819,16 @@ impl Daemon {
             }
             session.turn_events.push(failed);
         }
-        if let Some(entry) = &entry {
-            session.entries.push(entry.clone());
-        }
+        session.entries.extend(entries.iter().cloned());
         session.state = "idle";
         if let Err(failure) = session.save(id) {
             error.get_or_insert_with(|| format!("Cannot persist the Bash session: {failure}"));
         }
         state.sequence = sequence;
-        if let Some(entry) = entry {
+        if !entries.is_empty() {
             emit(
                 &state,
-                json!({"type": "entries", "taskId": id, "entries": [entry]}),
+                json!({"type": "entries", "taskId": id, "entries": entries}),
             );
         }
         let _ = fs::remove_file(turn_stop_file(&state.sessions[id].runs, turn));
@@ -1856,13 +1860,71 @@ fn read_progress(
     Ok(())
 }
 
-/// The thread's entry of a journal row, at the time of the row: the app measures a turn on them.
-fn progress_entry(turn: usize, row: &Value) -> Option<Value> {
-    let mut entry = untimed_progress_entry(turn, row)?;
+/// The thread's entries of a journal row, at the time of the row: the app measures a turn on them.
+fn progress_entries(turn: usize, row: &Value) -> Vec<Value> {
+    let mut entries = if row["agent"].is_object() {
+        agent_entries(turn, row)
+    } else if row["role"] == "search" {
+        search_entries(turn, row)
+    } else {
+        Vec::from_iter(untimed_progress_entry(turn, row))
+    };
     if row["ts_ms"].is_u64() {
-        entry["tsMs"] = row["ts_ms"].clone();
+        for entry in &mut entries {
+            entry["tsMs"] = row["ts_ms"].clone();
+        }
     }
-    Some(entry)
+    entries
+}
+
+/// A search the engine's provider ran: a call and its end, as a command's.
+fn search_entries(turn: usize, row: &Value) -> Vec<Value> {
+    let id = format!("web-{turn}-{}", row["id"].as_str().unwrap_or_default());
+    vec![
+        json!({"role": "assistant", "turn": turn, "content": [{"type": "tool_use",
+            "name": "web_search", "id": id, "executor": "engine", "input": {"query": row["query"]}}]}),
+        json!({"role": "user", "turn": turn, "content": [{"type": "tool_result",
+            "toolUseId": id, "status": "ok", "output": ""}]}),
+    ]
+}
+
+/// A step of a sub-agent, in the blocks the Kernel gives its own: those started one after the
+/// other are the children of one `delegate` call.
+fn agent_entries(turn: usize, row: &Value) -> Vec<Value> {
+    let (batch, n) = (&row["agent"]["batch"], &row["agent"]["n"]);
+    let call = format!("agents-{turn}-{batch}");
+    let (step, text) = match row["role"].as_str() {
+        Some("agent") => (row["step"].as_str().unwrap_or_default(), &row["text"]),
+        Some("tool_start") => ("cell", &row["description"]),
+        Some("tool") => ("output", &row["preview"]),
+        Some("search") => ("cell", &row["query"]),
+        Some("said") => ("message", &row["text"]),
+        _ => return Vec::new(),
+    };
+    if step == "closed" {
+        return vec![
+            json!({"role": "user", "turn": turn, "content": [{"type": "tool_result",
+            "toolUseId": call, "status": "ok", "output": ""}]}),
+        ];
+    }
+    let mut block = json!({"type": "agent", "agentId": format!("{call}-{n}"), "step": step});
+    if row["role"] == "search" {
+        block["text"] = json!(format!("Web search: {}", text.as_str().unwrap_or_default()));
+    } else if text.is_string() {
+        block["text"] = text.clone();
+    }
+    for key in ["engine", "title", "ok"] {
+        if !row[key].is_null() {
+            block[key] = row[key].clone();
+        }
+    }
+    let step = json!({"role": "system", "turn": turn, "content": [block]});
+    if row["opens"] != true {
+        return vec![step];
+    }
+    let delegate = json!({"role": "assistant", "turn": turn, "content": [
+        {"type": "tool_use", "name": "delegate", "id": call, "executor": "harness", "input": {}}]});
+    vec![delegate, step]
 }
 
 fn untimed_progress_entry(turn: usize, row: &Value) -> Option<Value> {
@@ -2425,7 +2487,7 @@ fn recovery_replays_live_entries_saved_by_a_title_exactly_once() {
     session.entries = vec![previous.clone(), prompt.clone()];
     let live: Vec<_> = rows
         .iter()
-        .filter_map(|row| progress_entry(2, row))
+        .flat_map(|row| progress_entries(2, row))
         .collect();
     session.entries.extend(live.iter().cloned());
     session.title = Some("A title received during the turn".into());
@@ -2476,14 +2538,86 @@ fn text_already_said_before_a_tool_is_neither_partial_nor_the_answer() {
         finished.read_journal(&path).unwrap();
         assert_eq!(finished.partial.as_deref(), expected);
         assert!(finished.answer.is_none());
-        assert!(
-            !finished
-                .untimed_entry(1)
-                .unwrap()
-                .to_string()
-                .contains("I'll check.")
-        );
+        let entries = finished.untimed_entries(1);
+        assert!(!json!(entries).to_string().contains("I'll check."));
+        // What it was saying is its message; the notice only says that the turn was cut.
+        let said = expected.map(|text| message("assistant", 1, text));
+        assert_eq!(entries.len(), 1 + said.iter().count());
+        assert!(said.is_none_or(|said| entries[0] == said));
+        let cut = &entries[entries.len() - 1]["content"][0];
+        assert_eq!(cut["text"], "Bash turn interrupted.");
     }
+}
+
+/// The app reads a sub-agent of Bash as it reads the Kernel's, and its tokens are the turn's.
+#[test]
+fn a_sub_agent_is_told_in_blocks_and_counted_in_the_turn() {
+    let agent = json!({"batch": 1, "n": 2});
+    let rows = [
+        json!({"role":"start"}),
+        json!({"role":"agent","step":"started","opens":true,"engine":"codex","title":"policy","agent":{"batch":1,"n":1}}),
+        json!({"role":"agent","step":"started","opens":false,"engine":"codex","title":"chips","agent":agent}),
+        json!({"role":"search","id":"ws_1","query":"AI chips","agent":agent}),
+        json!({"role":"tool_start","call":1,"command":"ls","description":"List","agent":agent}),
+        json!({"role":"tool","call":1,"preview":"a.txt","agent":agent}),
+        json!({"role":"said","text":"Almost.","agent":agent}),
+        json!({"role":"assistant","message_id":"agent-1-2-1","model":"m","input_tokens":5,
+            "output_tokens":7,"cache_read_tokens":0,"cache_write_tokens":0,"agent":agent}),
+        json!({"role":"agent","step":"finished","ok":true,"text":"Report","agent":agent}),
+        json!({"role":"agent","step":"closed","agent":{"batch":1}}),
+        json!({"role":"search","id":"ws_2","query":"The parent's own"}),
+        json!({"role":"result","text":"Done."}),
+    ];
+    let entries: Vec<_> = rows
+        .iter()
+        .flat_map(|row| progress_entries(3, row))
+        .collect();
+    let block = |at: usize| entries[at]["content"][0].clone();
+    assert_eq!(block(0)["name"], "delegate");
+    // Older clients read no call without it.
+    assert_eq!(block(0)["executor"], "harness");
+    // The call ends with its sub-agents: without it a client says it never returned.
+    assert_eq!(
+        (&block(8)["toolUseId"], &block(8)["status"]),
+        (&block(0)["id"], &json!("ok"))
+    );
+    assert_eq!(block(9)["executor"], "engine");
+    assert_eq!(
+        (&block(0)["id"], &block(1)["agentId"]),
+        (&json!("agents-3-1"), &json!("agents-3-1-1"))
+    );
+    let steps: Vec<_> = (2..8)
+        .map(|at| (block(at)["step"].clone(), block(at)["text"].clone()))
+        .collect();
+    assert_eq!(
+        json!(steps),
+        json!([
+            ["started", null],
+            ["cell", "Web search: AI chips"],
+            ["cell", "List"],
+            ["output", "a.txt"],
+            ["message", "Almost."],
+            ["finished", "Report"]
+        ])
+    );
+    assert_eq!(
+        (block(9)["name"].as_str(), block(10)["toolUseId"].as_str()),
+        (Some("web_search"), Some("web-3-ws_2"))
+    );
+    assert_eq!(entries.len(), 11);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.jsonl");
+    write_test_journal(&path, &rows);
+    let mut finished = Finished::default();
+    finished.read_journal(&path).unwrap();
+    assert_eq!(finished.answer.as_deref(), Some("Done."));
+    assert_eq!(finished.summary["tool_calls"], 1);
+    assert_eq!(finished.summary["models"]["m"]["output_tokens"], 7);
+    assert!(
+        finished.summary["lastRequest"].is_null(),
+        "the gauge is the parent's"
+    );
 }
 
 #[cfg(test)]
@@ -2560,17 +2694,17 @@ const BENCH_FLAGS: [&str; 4] = ["--backend", "claude", "--max-tool-calls", "300"
 fn every_entry_of_a_turn_says_when_it_was() {
     let row = |role: &str| json!({"role": role, "call": 1, "text": "I look.", "ts_ms": 7});
     for role in ["said", "reasoning", "tool_start", "tool"] {
-        assert_eq!(progress_entry(1, &row(role)).unwrap()["tsMs"], 7, "{role}");
+        assert_eq!(progress_entries(1, &row(role))[0]["tsMs"], 7, "{role}");
     }
     // An older journal without a time: the app falls back on the start of the turn.
     let old = json!({"role": "said", "text": "I look."});
-    assert!(progress_entry(1, &old).unwrap().get("tsMs").is_none());
+    assert!(progress_entries(1, &old)[0].get("tsMs").is_none());
     let finished = Finished {
         started: true,
         answer: Some("Done.".into()),
         ..Finished::default()
     };
-    assert_eq!(finished.entry(1, 9).unwrap()["tsMs"], 9);
+    assert_eq!(finished.entries(1, 9)[0]["tsMs"], 9);
 }
 
 /// The command that waits hears of the card before the card shows, not at the first heartbeat.
@@ -2793,6 +2927,11 @@ impl Turn {
         if engine.code_mode {
             command.arg("--code-mode");
         }
+        if matches!(engine.name, "codex" | ENGINE) {
+            // The provider searches, not this machine: Plan keeps it, as its own CLIs do, and its
+            // commands still have no network.
+            command.args(["--subagents", "--web-search"]);
+        }
         if let Some(ports) = &session.taken_ports {
             command.args(["--taken-ports", &crate::sandbox::port_list(ports)]);
         }
@@ -2919,32 +3058,38 @@ impl Turn {
 
 impl Finished {
     /// What the turn that ended at `at` leaves last in the thread.
-    fn entry(&self, turn: usize, at: u64) -> Option<Value> {
-        let mut entry = self.untimed_entry(turn)?;
-        entry["tsMs"] = json!(at);
-        Some(entry)
+    fn entries(&self, turn: usize, at: u64) -> Vec<Value> {
+        let mut entries = self.untimed_entries(turn);
+        for entry in &mut entries {
+            entry["tsMs"] = json!(at);
+        }
+        entries
     }
 
-    fn untimed_entry(&self, turn: usize) -> Option<Value> {
+    fn untimed_entries(&self, turn: usize) -> Vec<Value> {
         if self.summary["stop"] != "stopped"
             && let Some(text) = &self.answer
         {
-            return Some(message("assistant", turn, text));
+            return vec![message("assistant", turn, text)];
         }
-        if let Some(refusal) = &self.refusal {
-            return Some(json!({"role": "system", "turn": turn, "content": [
-                {"type": "notice", "kind": "turn.failed", "text": refusal["text"]}
-            ]}));
-        }
-        self.started.then(|| {
-            let text = self.partial.as_deref().map_or_else(
-                || "Bash turn interrupted.".to_owned(),
-                |partial| format!("Bash turn interrupted. Partial response:\n{partial}"),
-            );
+        let notice = |kind: &str, text: &Value| {
             json!({"role": "system", "turn": turn, "content": [
-                {"type": "notice", "kind": "turn.interrupted", "text": text}
+                {"type": "notice", "kind": kind, "text": text}
             ]})
-        })
+        };
+        if let Some(refusal) = &self.refusal {
+            return vec![notice("turn.failed", &refusal["text"])];
+        }
+        if !self.started {
+            return Vec::new();
+        }
+        // What the model was saying stays its own words, before what cut it.
+        let partial = self
+            .partial
+            .as_deref()
+            .map(|text| message("assistant", turn, text));
+        let cut = notice("turn.interrupted", &json!("Bash turn interrupted."));
+        partial.into_iter().chain([cut]).collect()
     }
 
     fn read_journal(&mut self, path: &Path) -> Result<(), String> {
@@ -2964,6 +3109,19 @@ impl Finished {
                 Err(error) => return Err(error.to_string()),
             };
             let response = entry["message_id"].as_str();
+            // A sub-agent's rows: its tokens and calls are the turn's, its words are not.
+            if entry["agent"].is_object() {
+                match entry["role"].as_str() {
+                    Some("tool") => calls += 1,
+                    Some("assistant") => {
+                        if let Some(id) = response {
+                            requests.insert(id.to_owned(), entry);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match entry["role"].as_str() {
                 Some("start") => self.started = true,
                 Some("text_delta") if response.is_none_or(|id| !told.contains(id)) => {

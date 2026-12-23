@@ -25,6 +25,13 @@ describe('SDK transport boundaries', () => {
     expect(argumentsFor([...base, '--orcharness-sdk-harness-compaction'])).toMatchObject({ persistent: true, harnessCompaction: true })
   })
 
+  test('offers no built-in tool but the web search of a sub-agent', () => {
+    const base = ['--orcharness-sdk-cli', '/bin/claude', '--tools']
+    expect(argumentsFor([...base, '']).search).toBe(false)
+    expect(argumentsFor([...base, 'WebSearch']).search).toBe(true)
+    for (const tools of ['WebFetch', 'WebSearch,Bash', 'default']) expect(() => argumentsFor([...base, tools])).toThrow()
+  })
+
   test('rejects native tools and unknown flags', () => {
     expect(() => argumentsFor(['--orcharness-sdk-cli', '/bin/claude', '--tools', 'Bash'])).toThrow()
     expect(() => argumentsFor(['--orcharness-sdk-cli', '/bin/claude', '--tools', '', '--settings', 'x'])).toThrow()

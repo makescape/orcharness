@@ -413,6 +413,15 @@ impl ClaudeEngine {
                             if block["name"]
                                 .as_str()
                                 .is_some_and(|name| is_ours(&self.config.capabilities, name) || self.question_tool(name) || name == PROPOSE_PLAN_ID) => {}
+                        // A sub-agent's own search: what it asked.
+                        Some("tool_use")
+                            if block["name"] == crate::WEB_SEARCH && self.config.native_search() =>
+                        {
+                            self.steps.push_back(EngineStep::Event {
+                                kind: "web.search_performed".into(),
+                                payload: json!({ "query": block["input"]["query"] }),
+                            });
+                        }
                         Some("tool_use") => self.steps.push_back(EngineStep::Event {
                             kind: "claude.tool".into(),
                             payload: json!({ "id": block["id"], "name": block["name"], "input": block["input"], "parent": parent }),

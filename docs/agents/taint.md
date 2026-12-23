@@ -32,7 +32,7 @@ an MCP call carries or returns still taints the task (a value masked in its para
 that taint still asks for the other exits.
 The Beta flag `web.access` enables both web HostCalls by default. In Ask, a shared `host:web` grant covers clean calls
 within its scope; Auto runs clean calls without a card. In both, each tainted web call needs its own card: `guard` makes
-it a card no grant covers, which Auto does not lift. Plan refuses both methods.
+it a card no grant covers, which neither Auto nor Plan lifts.
 The sandboxed kernel has no network but its own local servers and the host's proxy (macOS, Auto), where package
 registries pass without a card even for a tainted task and any other host is an exit (`net.connect`); `orcharness.write_file`
 only writes under the task folder. Docker judged by Claude Code's classifier in an attended session is no exit until the

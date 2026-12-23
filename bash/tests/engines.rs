@@ -817,3 +817,182 @@ fn a_classifier_question_withdrawn_meanwhile_gets_no_card() {
         );
     }
 }
+
+/// What Codex says of the sub-agent `n`, whose thread is `child-<n>`.
+fn child(n: u32, method: &str, mut params: Value) -> Value {
+    params["threadId"] = json!(format!("child-{n}"));
+    params["turnId"] = json!(format!("child-turn-{n}"));
+    json!({"method": method, "params": params})
+}
+
+fn starts(n: u32, name: &str) -> Value {
+    json!({"method": "item/started", "params": {"threadId": "thr_fake", "turnId": "turn_fake",
+        "item": {"type": "subAgentActivity", "id": format!("spawn-{n}"), "kind": "started",
+            "agentThreadId": format!("child-{n}"), "agentPath": format!("/root/{name}"),
+            "model": "gpt-fake", "reasoningEffort": "low"}}})
+}
+
+/// Codex's own sub-agents work at the same time, each through our `bash`; what they do and
+/// what they cost is in the run's journal, and one still at work ends with the turn.
+#[test]
+fn codex_sub_agents_run_bash_side_by_side_and_end_with_the_turn() {
+    let trial = Trial::new("codex-agents");
+    let bash = |n: u32| {
+        let mut call = child(
+            n,
+            "item/tool/call",
+            json!({"tool": "bash", "callId": "c",
+            "arguments": {"command": format!("sleep 2; echo from-{n}"), "description": "Wait"}}),
+        );
+        call["id"] = json!(format!("call-{n}"));
+        call
+    };
+    trial.codex_scenario(json!([
+        {"frames": [
+            {"method": "item/completed", "params": {"threadId": "thr_fake", "turnId": "turn_fake",
+                "item": {"type": "agentMessage", "id": "m1", "phase": "commentary", "text": "I start two."}}},
+            starts(1, "alpha"), starts(2, "beta"), bash(1), bash(2)]},
+        {"await": 2},
+        {"frames": [
+            child(1, "item/completed", json!({"item": {"type": "webSearch", "id": "ws", "query": "AI news"}})),
+            child(1, "thread/tokenUsage/updated", json!({"tokenUsage": {"total": {"inputTokens": 30,
+                "cachedInputTokens": 10, "outputTokens": 5, "totalTokens": 35}}})),
+            child(1, "item/completed", json!({"item": {"type": "agentMessage", "id": "m2",
+                "phase": "final_answer", "text": "Report of alpha"}})),
+            child(1, "turn/completed", json!({"turn": {"id": "child-turn-1", "status": "completed"}}))]},
+        {"usage": {"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 10, "totalTokens": 110}},
+        {"answer": "Both are done."}
+    ]));
+    let started = Instant::now();
+    let (out, journal) = trial.run("codex", &["--subagents"], &[]);
+    let took = started.elapsed().as_secs_f64();
+    assert!(out.status.success(), "{out:?}");
+    let of = |n: u32| -> Vec<&Value> {
+        let agent = json!({"batch": 1, "n": n});
+        journal.iter().filter(|row| row["agent"] == agent).collect()
+    };
+    let (one, two) = (of(1), of(2));
+    assert_eq!(
+        (&one[0]["title"], &one[0]["opens"]),
+        (&json!("alpha"), &json!(true))
+    );
+    assert_eq!(
+        (&two[0]["title"], &two[0]["opens"]),
+        (&json!("beta"), &json!(false))
+    );
+    let ended = |rows: &[&Value]| {
+        let tool = rows.iter().find(|row| row["role"] == "tool").unwrap();
+        assert_eq!(tool["exit_code"], 0, "{tool}");
+        tool["ts_ms"].as_u64().unwrap()
+    };
+    let apart = ended(&one).abs_diff(ended(&two));
+    assert!(
+        apart < 1500,
+        "one after the other: {apart} ms apart, {took} s in all"
+    );
+    let last = |rows: &[&Value]| {
+        let row = rows.last().unwrap();
+        (row["step"].clone(), row["ok"].clone(), row["text"].clone())
+    };
+    assert_eq!(
+        last(&one),
+        (json!("finished"), json!(true), json!("Report of alpha"))
+    );
+    assert_eq!(last(&two).1, false);
+    assert!(last(&two).2.as_str().unwrap().contains("the turn ended"));
+    assert!(
+        one.iter()
+            .any(|row| row["role"] == "search" && row["query"] == "AI news")
+    );
+    // The parent's words are told once, and its answer is the last ones only.
+    let said: Vec<_> = journal.iter().filter(|row| row["role"] == "said").collect();
+    assert_eq!((said.len(), &said[0]["text"]), (1, &json!("I start two.")));
+    let result = journal.iter().find(|row| row["role"] == "result").unwrap();
+    assert_eq!(result["text"], "Both are done.");
+    let summary = journal.last().unwrap();
+    assert_eq!(summary["input_tokens"], 100 + 20);
+    assert_eq!(summary["output_tokens"], 10 + 5);
+    // Both commands are the sub-agents'; one request each of the parent and of alpha.
+    assert_eq!(
+        (&summary["tool_calls"], &summary["turns"]),
+        (&json!(2), &json!(2))
+    );
+    let closed: Vec<_> = journal
+        .iter()
+        .filter(|row| row["step"] == "closed")
+        .collect();
+    assert_eq!(
+        (closed.len(), &closed[0]["agent"]),
+        (1, &json!({"batch": 1}))
+    );
+    let log = trial.log("codex.log");
+    let argv = log[0]["argv"].to_string();
+    assert!(
+        argv.contains("multi_agent_v2_dynamic_tools") && argv.contains("web_search=\\\"disabled"),
+        "{argv}"
+    );
+}
+
+/// One that its parent interrupts ends with its command, and its waiting calls never run; the
+/// turn and the other sub-agents go on.
+#[test]
+fn a_codex_sub_agent_interrupted_by_its_parent_ends_its_command() {
+    let trial = Trial::new("codex-agent-interrupted");
+    let bash = |n: u32, id: &str, command: &str| {
+        let arguments = json!({"command": command, "description": "Work"});
+        let params = json!({"tool": "bash", "callId": id, "arguments": arguments});
+        let mut call = child(n, "item/tool/call", params);
+        call["id"] = json!(id);
+        call
+    };
+    let mut interrupted = starts(1, "alpha");
+    interrupted["params"]["item"]["kind"] = json!("interrupted");
+    trial.codex_scenario(json!([
+        {"frames": [starts(1, "alpha"), starts(2, "beta"),
+            bash(1, "a", "touch on; sleep 5; touch late"), bash(1, "b", "touch queued"),
+            bash(2, "c", "sleep 3; touch other")]},
+        {"sleep": 1.5},
+        {"frames": [interrupted]},
+        {"sleep": 6},
+        {"answer": "Done."}
+    ]));
+    let (out, journal) = trial.run("codex", &["--subagents"], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let made = |name: &str| trial.work().join(name).exists();
+    assert!(made("on") && made("other"));
+    assert!(!made("late") && !made("queued"));
+    let ended = journal
+        .iter()
+        .find(|row| row["step"] == "finished" && row["agent"]["n"] == 1)
+        .unwrap();
+    assert_eq!(ended["text"], "Stopped by its parent.");
+}
+
+/// A sub-agent has no more tools than its parent: one of Codex's own stops the run.
+#[test]
+fn a_native_tool_of_a_codex_sub_agent_stops_the_run() {
+    let trial = Trial::new("codex-agent-native");
+    trial.codex_scenario(json!([
+        {"frames": [starts(1, "alpha"),
+            child(1, "item/started", json!({"item": {"type": "commandExecution", "id": "x"}}))]},
+        {"sleep": 5},
+        {"answer": "never"}
+    ]));
+    let (_, journal) = trial.run("codex", &["--subagents"], &[]);
+    assert_eq!(journal.last().unwrap()["stop"], "tool_check");
+}
+
+/// Without the option, which the bench never gives, Codex has neither.
+#[test]
+fn codex_has_no_sub_agent_nor_web_search_unless_asked() {
+    let trial = Trial::new("codex-alone");
+    trial
+        .codex_scenario(json!([{"native": "subAgentActivity"}, {"sleep": 5}, {"answer": "never"}]));
+    let (_, journal) = trial.run("codex", &[], &[]);
+    assert_eq!(journal.last().unwrap()["stop"], "tool_check");
+    let argv = trial.log("codex.log")[0]["argv"].to_string();
+    assert!(
+        !argv.contains("dynamic_tools") && argv.contains("\"multi_agent\""),
+        "{argv}"
+    );
+}
