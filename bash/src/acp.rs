@@ -116,9 +116,7 @@ impl Place {
     fn command(&self, found: &Found, workdir: &Path) -> Result<Command, String> {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut reads = programs(&found.program, std::env::split_paths(&path));
-        // The relay it starts is this binary.
-        let relay = crate::os::self_exe().and_then(|exe| exe.canonicalize());
-        reads.push(relay.map_err(|error| error.to_string())?);
+        reads.push(relay_program()?);
         let (program, leading) = confine(self, &reads, workdir, &found.program)?;
         let mut command = crate::native::command(&program);
         command.args(leading).args(&found.agent.args);
@@ -135,6 +133,13 @@ impl Place {
             .current_dir(self.root.join("workspace"));
         Ok(command)
     }
+}
+
+/// The relay an agent starts is this binary, under its real name: read by the agent, Linux's
+/// `/proc/self/exe` is the agent's own program.
+fn relay_program() -> Result<PathBuf, String> {
+    let exe = crate::os::self_exe().and_then(|exe| exe.canonicalize());
+    exe.map_err(|error| format!("this executable: {error}"))
 }
 
 /// What an agent's program needs of the denied folders: its package, and the programs and
@@ -168,6 +173,21 @@ fn programs(program: &Path, path: impl Iterator<Item = PathBuf>) -> Vec<PathBuf>
 }
 
 /// The program and first arguments that run `program` confined. No way to confine: no agent.
+#[cfg(target_os = "macos")]
+fn confine(
+    place: &Place,
+    reads: &[PathBuf],
+    workdir: &Path,
+    program: &Path,
+) -> Result<(String, Vec<std::ffi::OsString>), String> {
+    let (root, links) = (&place.root, &place.links);
+    let socket = place.socket.as_deref();
+    let profile = crate::seatbelt::agent_profile(root, links, reads, workdir, socket)?;
+    let leading = vec!["-p".into(), profile.into(), program.into()];
+    Ok(("/usr/bin/sandbox-exec".into(), leading))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn confine(
     place: &Place,
     reads: &[PathBuf],
@@ -175,13 +195,6 @@ fn confine(
     program: &Path,
 ) -> Result<(String, Vec<std::ffi::OsString>), String> {
     let program = program.as_os_str().to_owned();
-    if cfg!(target_os = "macos") {
-        let (root, links) = (&place.root, &place.links);
-        let socket = place.socket.as_deref();
-        let profile = crate::seatbelt::agent_profile(root, links, reads, workdir, socket)?;
-        let leading = vec!["-p".into(), profile.into(), program];
-        return Ok(("/usr/bin/sandbox-exec".into(), leading));
-    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut leading = mounts(place, reads, workdir, home.as_deref());
     leading.push(program);
@@ -189,7 +202,9 @@ fn confine(
 }
 
 /// Bubblewrap's arguments: the machine read-only, the homes and the project empty, then what the
-/// agent has of them.
+/// agent has of them. The empty folders end read-only: a file written there would vanish with the
+/// agent, which believed it was kept.
+#[cfg(any(test, not(target_os = "macos")))]
 fn mounts(
     place: &Place,
     reads: &[PathBuf],
@@ -207,13 +222,18 @@ fn mounts(
         .into();
     empty.extend(home);
     empty.push(workdir);
-    for dir in empty.into_iter().filter(|dir| dir.is_dir()) {
-        args.extend(["--tmpfs".into(), dir.into()]);
+    empty.retain(|dir| dir.is_dir());
+    for dir in &empty {
+        args.extend(["--tmpfs".into(), (*dir).into()]);
     }
     let binds = reads.iter().map(|path| ("--ro-bind-try", path));
     let own = place.links.iter().chain([&place.root]).chain(&place.socket);
     for (how, path) in binds.chain(own.map(|path| ("--bind", path))) {
         args.extend([how.into(), path.into(), path.into()]);
+    }
+    // Last, once what is mounted in them has its place there. It stays as it was mounted.
+    for dir in empty {
+        args.extend(["--remount-ro".into(), dir.into()]);
     }
     args.push("--".into());
     args
@@ -243,9 +263,8 @@ impl Tools {
 
     /// The server as `session/new` takes it.
     fn server(&self) -> Result<Value, String> {
-        let exe = crate::os::self_exe().map_err(|error| error.to_string())?;
         Ok(
-            json!({"name": SERVER, "command": exe, "args": [RELAY, self.socket],
+            json!({"name": SERVER, "command": relay_program()?, "args": [RELAY, self.socket],
             "env": [{"name": TOKEN, "value": self.token}]}),
         )
     }
@@ -1192,6 +1211,7 @@ mod tests {
         };
         for hidden in [&work, &home] {
             assert!(at("--tmpfs", hidden) < at("--bind", &place.root));
+            assert!(at("--bind", &home.join(".agent")) < at("--remount-ro", hidden));
         }
         assert!(at("--tmpfs", &home) < at("--ro-bind-try", &home.join("bin")));
         assert!(at("--tmpfs", &home) < at("--bind", &home.join(".agent")));

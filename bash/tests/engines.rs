@@ -735,7 +735,7 @@ fn claude_code_hands_work_to_codex_sub_agents_that_run_side_by_side() {
     fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
     trial.codex_scenario(json!([
         {"ticks": 2, "every": 0.01},
-        {"bash": "sleep 2; echo from-codex; touch made-$$"},
+        {"bash": "sleep 2; echo from-codex; mktemp made-XXXXXX"},
         {"usage": {"inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 5, "totalTokens": 35}},
         {"answer": "Report: all good."}
     ]));
