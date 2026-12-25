@@ -1,13 +1,13 @@
 # Native release checks
 
 The [workflow](../../../.github/workflows/native-release.yml) runs in `makescape/orcharness`
-on a selected internal draft pull request, a manual branch run, or a `v0.0.*` tag.
+on a selected internal draft pull request, a manual branch run, or a `v0.1.*` tag.
 The [release guide](../../../docs/agents/release.md) covers publication of
-verified prereleases under a single workspace tag.
+verified releases under a single workspace tag.
 
 The jobs check out the same full commit for the Rust workspace and its bridge.
 Each one checks the version, builds the host and CLI archives, verifies their hashes,
-installs the named prerelease from a file URL into a temporary directory, and runs
+installs the named release from a file URL into a temporary directory, and runs
 an offline simulated Codex turn. Each host must answer `--version` and `--rpc-protocol` with the workspace
 version and the protocol in the client contract.
 

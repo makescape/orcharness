@@ -179,7 +179,7 @@ export function readPackage(archive: string, build: string, protocol: number): P
   const files = read.files ?? {}
   // macOS and Linux packages ship the Bash harness, but not those of older tags (Linux since 0.4.1, macOS since
   // 0.6.0). The Windows package ships the Kernel only: orcharness-bash has no Windows sandbox.
-  if (!windows && (build.startsWith('0.0.') || Object.hasOwn(files, 'bin/orcharness-bash'))) expectedFiles['bin/orcharness-bash'] = true
+  if (!windows && (/^0\.[01]\./.test(build) || Object.hasOwn(files, 'bin/orcharness-bash'))) expectedFiles['bin/orcharness-bash'] = true
   const paths = Object.keys(expectedFiles)
   const entries = tar('-tzf').toString('utf8').trimEnd().split(/\r?\n/).sort()
   if (Object.keys(files).length !== paths.length || entries.join('\n') !== ['harness.json', ...paths].sort().join('\n')) {
@@ -360,8 +360,10 @@ async function publish(args: string[], dryRun: boolean) {
     } else positional.push(args[at]!)
   }
   if (positional.length > 1) throw new Error('one tag expected')
-  if (positional[0]?.startsWith('v0.0.') || (!positional[0] && workspaceVersion(root).startsWith('0.0.'))) {
-    throw new Error('0.0.X is reserved for local development. Use bump dev or select a public tag explicitly.')
+  // This command uploads neither orcli nor the installers: the series shared with Inser ships from
+  // the verified tag run only.
+  if (/^0\.[01]\./.test(positional[0]?.replace(/^v/, '') ?? workspaceVersion(root))) {
+    throw new Error('0.1.X ships from the verified tag run, see docs/agents/release.md')
   }
   const tags = stableTags()
   const tag = positional[0] ?? tags[0]
@@ -404,14 +406,14 @@ export async function main(argv: string[]) {
   const dryRun = argv.includes('--dry-run')
   const [command, ...rest] = argv.filter(arg => arg !== '--dry-run')
   if (command === 'check') {
-    if (rest.length > 1) throw new Error('usage: bun scripts-release.ts check [v0.0.X]')
+    if (rest.length > 1) throw new Error('usage: bun scripts-release.ts check [v0.1.X]')
     const version = checkWorkspace(root, rest[0])
     console.log('v' + version + ' · Kernel, Bash, orcli and RPC crate · locked workspace')
     return
   }
   if (command === 'bump') return bump(root, rest, dryRun)
   if (command === 'publish') return publish(rest, dryRun)
-  throw new Error('usage: bun scripts-release.ts <check|publish|prepare|bump dev> [options]')
+  throw new Error('usage: bun scripts-release.ts <check|publish|prepare|bump> [options]')
 }
 
 if (import.meta.main) {

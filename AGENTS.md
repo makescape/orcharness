@@ -1,8 +1,8 @@
 # Harness working agreements
 
 Read and follow the [versioning rules](.claude/rules/versioning.md) for every version, package
-and release change. On `main`, use one shared tag `v0.0.X` for Kernel, Bash and orcli, from
-`v0.0.1` to `v0.0.999` without leading zeros. Inser releases separately.
+and release change. On `main`, use one shared tag `v0.1.X` for Kernel, Bash and orcli, from
+`v0.1.5` to `v0.1.999` without leading zeros. Inser always carries the same number, tag and release.
 
 This repository (`makescape/orcharness`) holds the terminal client `clients/orcli/`, two harnesses and their shared contract: `rpc/` (`orcharness-rpc`, the
 wire contract), `kernel/` (orcharness-kernel: the full Rust harness, machine host and Claude bridge) and `bash/`
@@ -20,7 +20,7 @@ permissions, and revocation stops bound execution. See `docs/agents/orchestratio
 Never modify a consumer application to make this workspace compile or pass its tests.
 Once the validation below passes, commit, push and merge each finished change without asking (owner's standing
 request, 05/12/2026: they test right after from orcli). A change orcli runs then gets a version bump, a
-shared `v0.0.X` tag and its package installed in an isolated orcli profile (`docs/agents/release.md`). Keep unrelated changes intact.
+shared `v0.1.X` tag and its package installed in an isolated orcli profile (`docs/agents/release.md`). Keep unrelated changes intact.
 
 Validation: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 then `cargo test --workspace`. For the bridge: `cd kernel/claude-sdk && bun run check && bun test && bun run build`.

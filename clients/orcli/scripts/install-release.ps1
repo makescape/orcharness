@@ -2,9 +2,9 @@
 .SYNOPSIS
   Installs or updates prebuilt orcli and its harness on Windows x64, without Rust.
 .EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.0.1
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.1.5
 .EXAMPLE
-  .\install.cmd -Version v0.0.1 -OrcliHome C:\orcli -NoPath
+  .\install.cmd -Version v0.1.5 -OrcliHome C:\orcli -NoPath
 #>
 param(
     [string]$Version,
@@ -24,14 +24,14 @@ if ($Help) {
     $english = @'
 Install orcli and its harness on Windows x64 without Rust.
   install.cmd -Version <tag> [-OrcliHome <folder>] [-NoPath]
-  -Version <tag>       Preview to install, from v0.0.1 through v0.0.999.
+  -Version <tag>       Version to install, from v0.1.5 through v0.1.999.
   -OrcliHome <folder>  Installation folder (also ORCLI_HOME).
   -NoPath              Keep the user and terminal PATH.
 '@
     $french = @'
 Installe orcli et son harness sous Windows x64 sans Rust.
   install.cmd -Version <tag> [-OrcliHome <dossier>] [-NoPath]
-  -Version <tag>        Préversion à installer, de v0.0.1 à v0.0.999.
+  -Version <tag>        Version à installer, de v0.1.5 à v0.1.999.
   -OrcliHome <dossier>  Dossier d’installation (aussi ORCLI_HOME).
   -NoPath               Conserve le PATH de l’utilisateur et du terminal.
 '@
@@ -47,14 +47,14 @@ $OrcliHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPS
 $binDir = Join-Path $OrcliHome 'bin'
 $repo = 'https://github.com/makescape/orcharness/releases'
 if ($Version) {
-    if ($Version -cnotmatch '^v?(0\.0\.[1-9][0-9]{0,2})$') {
+    if ($Version -cnotmatch '^v?(0\.1\.(?:[5-9]|[1-9][0-9]{1,2}))$') {
         throw (Localized "Invalid shared release tag: $Version" "Tag de release commune invalide : $Version")
     }
     $Version = "v$($Matches[1])"
 }
 $base = if ($env:ORCLI_RELEASE_URL) { $env:ORCLI_RELEASE_URL.TrimEnd('/') }
     elseif ($Version) { "$repo/download/$Version" }
-    else { throw (Localized 'Choose a preview with -Version v0.0.X (for example -Version v0.0.1).' 'Choisis une préversion avec -Version v0.0.X (par exemple -Version v0.0.1).') }
+    else { throw (Localized 'Choose a version with -Version v0.1.X (for example -Version v0.1.5).' 'Choisis une version avec -Version v0.1.X (par exemple -Version v0.1.5).') }
 
 foreach ($tool in @('curl.exe', 'tar.exe')) {
     if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -102,7 +102,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw (Localized 'Cannot run the downloaded orcli.' 'Impossible de lancer le binaire orcli téléchargé.')
     }
-    if ($installed -isnot [string] -or $installed -cnotmatch '^orcli 0\.0\.[1-9][0-9]{0,2}$') {
+    if ($installed -isnot [string] -or $installed -cnotmatch '^orcli 0\.1\.([5-9]|[1-9][0-9]{1,2})$') {
         throw (Localized "Unexpected orcli version: $installed" "Version orcli inattendue : $installed")
     }
     if ($Version -and $installed -cne "orcli $($Version.Substring(1))") {

@@ -8,7 +8,7 @@ import { assemble, targets } from './native-release-assemble'
 
 const temp = mkdtempSync(join(tmpdir(), 'native-matrix-'))
 afterAll(() => rmSync(temp, { recursive: true, force: true }))
-const expected = { version: '0.0.19', commit: 'a'.repeat(40), workflowSha: 'c'.repeat(40), attempt: '2', run: '81' }
+const expected = { version: '0.1.19', commit: 'a'.repeat(40), workflowSha: 'c'.repeat(40), attempt: '2', run: '81' }
 const build = expected.version + '+aaaaaaa'
 const cliVersion = 'orcli ' + expected.version
 const rpcProtocol = PROTOCOL_VERSION
@@ -35,7 +35,7 @@ function matrix() {
     for (const name of windows ? ['install.ps1', 'install.cmd'] : ['install.sh']) add(name, 'fixture')
     writeFileSync(join(release, SUMS), mergeSums('', assets))
     writeFileSync(join(dir, 'provenance.json'), JSON.stringify({
-      target, local: false, tag: 'v0.0.19', run: { id: '81', attempt: '2', workflowSha: expected.workflowSha }, assets,
+      target, local: false, tag: 'v0.1.19', run: { id: '81', attempt: '2', workflowSha: expected.workflowSha }, assets,
       orcli: { ...subject, version: cliVersion, rpcDependencySha: subject.sha, sha256: { [cli]: assets[cli] } },
       orcharness: { ...subject, build, rpcProtocol, sha256: { [archive]: assets[archive], [manifest]: assets[manifest] } },
     }))
@@ -77,7 +77,7 @@ test('incomplete, local, altered or mismatched jobs leave no release directory',
       case 'run': p.run.id = '89'; break
       case 'noWorkflow': delete p.run.workflowSha; break
       case 'otherWorkflow': p.run.workflowSha = expected.commit; break
-      case 'tag': p.tag = 'bash-v0.0.19'; break
+      case 'tag': p.tag = 'bash-v0.1.19'; break
     }
     if (existsSync(dir)) writeFileSync(file, JSON.stringify(p))
     expect(() => assemble(input, output, expected)).toThrow()

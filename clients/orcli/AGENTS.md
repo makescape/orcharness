@@ -1,7 +1,7 @@
 # orcli working agreements
 
 Follow the [workspace versioning rules](../../.claude/rules/versioning.md). orcli inherits the
-same version and `v0.0.X` tag as Kernel and Bash. Keep preview installs in a separate `ORCLI_HOME`.
+same version and `v0.1.X` tag as Kernel and Bash. Keep preview installs in a separate `ORCLI_HOME`.
 
 This directory owns the terminal product, including the command line, the installer and updater of the harness
 package, and its own update. It is a consumer of `makescape/orcharness`, never a fork of it.

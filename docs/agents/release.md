@@ -1,16 +1,17 @@
 # Preparing a release of Orcharness
 
-## Local development series
+## Series shared with Inser
 
 One source revision covers Kernel, Bash, orcli, the Claude bridge and the shared Rust RPC crate.
-The version lives in `[workspace.package]` in `Cargo.toml`. The development range is `0.0.1`
-through `0.0.999`, with no zero padding. A tag such as `v0.0.12` identifies all of those
+The version lives in `[workspace.package]` in `Cargo.toml`. Inser always carries the same number,
+tag and release. The series runs from `0.1.5` through `0.1.999`, with no zero padding: Inser had
+already published `0.1.0` to `0.1.4`. A tag such as `v0.1.12` identifies all of those
 components. Linux and macOS include both hosts. Windows includes Kernel. Never create
 a second tag to identify an individual host.
 
 The build ID adds the source revision. The RPC protocol is a separate integer.
 A patch release can keep the same protocol. Older packages can legitimately report
-different host versions. For example, package `0.6.8+9a6a084` contains Bash `0.5.2`.
+different host versions.
 
 ### Changing the number
 
@@ -18,17 +19,17 @@ From the repository root, run the following checks before validating a change.
 
 ```sh
 bun scripts-release.ts check
-bun scripts-release.ts bump dev --dry-run
+bun scripts-release.ts bump dev --inser ../inser-native --dry-run
 bun test ./scripts-release.test.ts ./.github/scripts/native-release-assemble.test.ts
 cargo test --locked -p orcli
 ```
 
-`bun scripts-release.ts bump dev` updates Cargo and the local members of the lockfile.
-Add `--inser ../inser-native` to include an adjacent Inser checkout at the same starting
-version in the operation. The tool verifies every input before writing. It refuses to overwrite
+`bun scripts-release.ts bump dev --inser ../inser-native` updates Cargo and the local members of
+the lockfile in both repositories. It refuses to run without Inser or from two different numbers.
+In that last case, give the wanted number in place of `dev`: it must be newer than both. The tool verifies every input before writing. It refuses to overwrite
 a concurrent edit, attempts to restore its own changes on error and reports recovery failures.
 After a machine interruption, inspect both diffs and rerun the checks before packaging.
-The standalone Inser build keeps its own lifecycle and its own release channel.
+Inser keeps its own signed distribution channel, under the same number.
 
 ### Shipping and recovery
 
@@ -39,17 +40,17 @@ artifacts, mismatched versions or protocols, and changed files. It produces a si
 `SHA256SUMS` covering the platform archives, manifests and installers.
 Keep the per-platform receipts with the combined artifact.
 
-A signed `v0.0.X` tag starts native validation. The workflow never publishes files.
+A signed `v0.1.X` tag starts native validation. The workflow never publishes files.
 After a successful run on that tag, download the verified aggregate and the three
 per-platform artifacts. Check the peeled tag, commit, run, attempt and workflow SHA.
 Reassemble with the same checks as CI and compare every file with the aggregate.
-Create a GitHub **prerelease** as a draft against the existing tag, upload the aggregate,
-download it again and verify the checksums before publishing. Confirm the release is
-marked as a prerelease and the published downloads match. A release must be complete
-before Inser records its pins. If a tag has been published, correct issues in the next patch.
+Create a GitHub release as a draft against the existing tag, upload the aggregate,
+download it again and verify the checksums before publishing. Confirm the published
+downloads match. A release must be complete before Inser records its pins and ships
+under the same number. If a tag has been published, correct issues in the next patch.
 
 The stable `publish` command refuses this series. The release installer requires an explicit
-version for a preview. Use an empty `ORCLI_HOME` and keep the previous client and data
+version. Use an empty `ORCLI_HOME` and keep the previous client and data
 together for recovery. The orcli source now lives in `clients/orcli` in this workspace.
 Earlier release links are retired. A client with a retired URL needs its existing package,
 a saved copy of the exact archive, or a new client with a verified pin.
@@ -121,10 +122,10 @@ minimum of the Inser package. Every platform uses the same source commit.
 ## Continuous integration
 
 Run the native workflow on `main` to validate a candidate before tagging. Its installation
-test explicitly selects the prerelease tag from an offline mirror, checks the installed
+test explicitly selects the tag from an offline mirror, checks the installed
 versions and exercises a local simulated engine. Only the artifacts of the successful
 tag run are eligible for publication. The local checks in `AGENTS.md` still apply.
-The separate stable publishing procedure below is for versions outside `0.0.X`.
+The separate stable publishing procedure below is for versions outside the shared series.
 
 ## Package smoke test
 
@@ -185,9 +186,9 @@ engine through the candidate package itself, installed for orcli and run on a di
 (`orcli --data "$(mktemp -d)/data" -p ...`). `tools/bench/native-comparison` does not prove a candidate either: it runs the checkout's debug CLI and
 bridge.
 
-## Publishing outside the development series
+## Publishing outside the shared series
 
-For `0.0.X`, follow [Shipping and recovery](#shipping-and-recovery) above. The stable commands below refuse preview versions.
+For `0.1.X`, follow [Shipping and recovery](#shipping-and-recovery) above. The `publish` command below refuses the shared series: it uploads neither orcli nor the installers.
 
 Each version's packages are the assets of its GitHub release `vX.Y.Z` on `makescape/orcharness`, where orcli
 downloads them (`orcli harness update`, and orcli's `install.sh`). Per target:

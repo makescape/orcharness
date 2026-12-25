@@ -1,7 +1,7 @@
 # orcharness-bash working agreements
 
 Follow the [workspace versioning rules](../.claude/rules/versioning.md). Bash inherits the
-same version and `v0.0.X` tag as Kernel and orcli.
+same version and `v0.1.X` tag as Kernel and orcli.
 
 The repository rules of the root `AGENTS.md` apply here; these add the rules of the minimal harness.
 

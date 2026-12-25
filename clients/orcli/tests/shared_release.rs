@@ -120,10 +120,10 @@ fn installer_requires_the_exact_cli_and_host_tag_and_preserves_a_previous_home()
         json!([old, {"tag_name": tag, "assets": assets}]).to_string(),
     )
     .unwrap();
-    let different = if VERSION == "0.0.9" {
-        "v0.0.10"
+    let different = if VERSION == "0.1.9" {
+        "v0.1.10"
     } else {
-        "v0.0.9"
+        "v0.1.9"
     };
     let mismatch = run(&["--version", different]);
     assert!(!mismatch.status.success());
@@ -318,7 +318,14 @@ cp "$HOME/$input" "$output"
         .status
         .success());
     assert!(!install(&[]).status.success());
-    for rejected in ["v0.0.0", "v0.0.01", "v0.0.1000", "v0.6.8", "v0.0.1-beta.1"] {
+    for rejected in [
+        "v0.1.4",
+        "v0.1.05",
+        "v0.1.1000",
+        "v0.0.3",
+        "v0.6.8",
+        "v0.1.5-beta.1",
+    ] {
         assert!(!install(&["--version", rejected]).status.success());
     }
     assert_eq!(fs::read_to_string(&log).unwrap(), requests);

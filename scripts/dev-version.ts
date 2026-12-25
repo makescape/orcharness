@@ -1,4 +1,5 @@
-// One local number for the workspace and, when selected, the adjacent Inser source tree.
+// One number for the workspace and the adjacent Inser source tree: both repositories always
+// carry the same version, tag and release.
 // No git operations, network access, package resolution or release credentials are needed.
 import { readFileSync, renameSync, writeFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -7,8 +8,13 @@ import { randomUUID } from 'node:crypto'
 type Change = { path: string, before: string, after: string }
 const read = (file: string) => readFileSync(file, 'utf8')
 
+/** The series shared with Inser. It starts at 0.1.5: Inser had already published 0.1.0 to 0.1.4. */
+export function sharedVersion(version: string): boolean {
+  return /^0\.1\.([5-9]|[1-9]\d{1,2})$/.test(version)
+}
+
 export function devTag(version: string, requested?: string): string {
-  if (!/^0\.0\.[1-9]\d{0,2}$/.test(version)) throw new Error('Expected 0.0.1 through 0.0.999, got ' + version)
+  if (!sharedVersion(version)) throw new Error('Expected 0.1.5 through 0.1.999, got ' + version)
   const tag = 'v' + version
   if (requested !== undefined && requested !== tag) throw new Error('Expected the single workspace tag ' + tag + ', got ' + requested)
   return tag
@@ -17,8 +23,8 @@ export function devTag(version: string, requested?: string): string {
 export function nextDevVersion(version: string): string {
   devTag(version)
   const patch = Number(version.split('.')[2])
-  if (patch === 999) throw new Error('0.0.999 is the last local version')
-  return '0.0.' + (patch + 1)
+  if (patch === 999) throw new Error('0.1.999 is the last version of this series')
+  return '0.1.' + (patch + 1)
 }
 
 export function workspaceVersion(root: string): string {
@@ -115,14 +121,29 @@ export function checkWorkspace(root: string, requested?: string): string {
   return version
 }
 
+const parts = (version: string) => version.split('.').map(Number)
+const older = (a: string, b: string) => {
+  const [x, y] = [parts(a), parts(b)]
+  const at = x.findIndex((n, i) => n !== y[i])
+  return at >= 0 && x[at]! < y[at]!
+}
+
+/** `dev` takes the next number and needs both trees at the same one. An explicit version brings
+ * two trees that differ to one number, and never backwards. */
 export function bump(root: string, args: string[], dryRun: boolean) {
-  if (args[0] !== 'dev' || !(args.length === 1 || (args.length === 3 && args[1] === '--inser' && args[2]))) {
-    throw new Error('Usage: bump dev [--inser ../inser-native] [--dry-run]')
+  const target = args[0] ?? ''
+  if (!(target === 'dev' || sharedVersion(target)) || args.length !== 3 || args[1] !== '--inser' || !args[2]) {
+    throw new Error('Usage: bump <dev|0.1.X> --inser ../inser-native [--dry-run]')
   }
+  const inser = resolve(args[2])
   const version = workspaceVersion(root)
-  const next = nextDevVersion(version)
-  const changes = plan(root, version, next)
-  if (args[2]) changes.push(...plan(resolve(args[2]), version, next, true))
+  const next = target === 'dev' ? nextDevVersion(version) : target
+  const changes: Change[] = []
+  for (const tree of [root, inser]) {
+    const current = target === 'dev' ? version : workspaceVersion(tree)
+    if (current !== next && !older(current, next)) throw new Error(tree + ' is already at ' + current + ', newer than ' + next)
+    changes.push(...plan(tree, current, next, tree === inser))
+  }
   if (!dryRun) apply(changes)
   console.log(version + ' -> ' + next + (dryRun ? ' (dry run)' : '') + '\n' + changes.map(c => c.path).join('\n'))
 }

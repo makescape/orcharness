@@ -2,8 +2,8 @@
 # Installs or updates orcli and its harness from a published release, without Rust or the
 # sources, on Linux x86_64 or macOS arm64. On Windows x64, use install.ps1 from the release.
 #
-#   curl -fsSL https://github.com/makescape/orcharness/releases/download/v0.0.1/install.sh -o install.sh
-#   bash install.sh --version v0.0.1 [--home <dir>] [--no-link]
+#   curl -fsSL https://github.com/makescape/orcharness/releases/download/v0.1.5/install.sh -o install.sh
+#   bash install.sh --version v0.1.5 [--home <dir>] [--no-link]
 #
 # Downloads orcli-<target>.tar.gz and SHA256SUMS and checks the archive, then has the new
 # orcli verify and stage its harness from the releases of makescape/orcharness before activating
@@ -23,7 +23,7 @@ usage() {
         cat <<'EOF'
 Installe orcli et son harness sur Linux x86_64 ou macOS Apple Silicon, sans Rust.
   bash install.sh --version <tag> [--home <dossier>] [--no-link]
-  --version <tag>   Préversion à installer, de v0.0.1 à v0.0.999.
+  --version <tag>   Version à installer, de v0.1.5 à v0.1.999.
   --home <dossier>  Dossier d’installation (aussi ORCLI_HOME).
   --no-link         Ne crée pas le lien ~/.local/bin/orcli.
 Le script vérifie les empreintes des fichiers avant de remplacer la version installée.
@@ -33,7 +33,7 @@ EOF
         cat <<'EOF'
 Install orcli and its harness on Linux x86_64 or Apple Silicon macOS without Rust.
   bash install.sh --version <tag> [--home <dir>] [--no-link]
-  --version <tag>   Preview to install, from v0.0.1 through v0.0.999.
+  --version <tag>   Version to install, from v0.1.5 through v0.1.999.
   --home <dir>      Installation folder (also ORCLI_HOME).
   --no-link         Do not create the ~/.local/bin/orcli link.
 The installer checks file digests before replacing the installed version.
@@ -55,14 +55,14 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$tag" ]; then
     tag="v${tag#v}"
-    [[ "$tag" =~ ^v0\.0\.[1-9][0-9]{0,2}$ ]] || fail "$(t "invalid shared release tag: $tag" "tag de release commune invalide : $tag")"
+    [[ "$tag" =~ ^v0\.1\.([5-9]|[1-9][0-9]{1,2})$ ]] || fail "$(t "invalid shared release tag: $tag" "tag de release commune invalide : $tag")"
 fi
 if [ -n "${ORCLI_RELEASE_URL:-}" ]; then
     base="$ORCLI_RELEASE_URL"
 elif [ -n "$tag" ]; then
     base="$repo/download/$tag"
 else
-    fail "$(t 'Choose a preview with --version v0.0.X (for example --version v0.0.1).' 'Choisis une préversion avec --version v0.0.X (par exemple --version v0.0.1).')"
+    fail "$(t 'Choose a version with --version v0.1.X (for example --version v0.1.5).' 'Choisis une version avec --version v0.1.X (par exemple --version v0.1.5).')"
 fi
 
 case "$(uname -s)-$(uname -m)" in
@@ -120,7 +120,7 @@ fi
 cli="${programs[0]}"
 
 installed="$("$cli" --version)"
-[[ "$installed" =~ ^orcli\ 0\.0\.[1-9][0-9]{0,2}$ ]] ||
+[[ "$installed" =~ ^orcli\ 0\.1\.([5-9]|[1-9][0-9]{1,2})$ ]] ||
     fail "$(t "unexpected orcli version: $installed" "version orcli inattendue : $installed")"
 if [ -n "$tag" ] && [ "$installed" != "orcli ${tag#v}" ]; then
     fail "$(t "expected $tag, downloaded $installed" "$tag attendu, $installed téléchargé")"

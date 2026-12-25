@@ -16,13 +16,13 @@ The client-only output is incomplete for distribution. A complete target
 also needs the verified host archive, its manifest, the installer and the
 smoke receipt described in the [release guide](../../../docs/agents/release.md).
 
-## Tagged prereleases
+## Tagged releases
 
-Each [Orcharness prerelease](https://github.com/makescape/orcharness/releases)
-uses a single tag from `v0.0.1` through `v0.0.999`. Supply the tag explicitly
+Each [Orcharness release](https://github.com/makescape/orcharness/releases)
+uses a single tag from `v0.1.5` through `v0.1.999`, the same as Inser. Supply the tag explicitly
 to the [installer](../README.md#install). A new installation uses the release
 assets for that tag and reads the matching GitHub release metadata by tag.
-It accepts `prerelease: true` for an explicit tag and always excludes drafts.
+It accepts a prerelease for an explicit tag and always excludes drafts.
 The CLI and harness must come from the requested version and share a compatible
 RPC protocol. Public background checks and automatic upgrades stay disabled.
 
@@ -36,22 +36,22 @@ with rollback if the switch fails. Keep other release series in separate homes.
 
 For an offline rehearsal, set `ORCLI_RELEASE_URL` to a `file://` URL for the
 assembled assets and `ORCLI_HARNESS_RELEASES` to a `file://` URL for a JSON
-release list. Give the candidate its exact `tag_name`, `draft: false` and
-`prerelease: true`. Include `name` and `browser_download_url` entries for the
+release list. Give the candidate its exact `tag_name` and `draft: false`.
+Include `name` and `browser_download_url` entries for the
 target's manifest, archive and `SHA256SUMS`. Use the actual candidate tag in
-place of `v0.0.1` in the commands below. The public installer needs neither
+place of `v0.1.5` in the commands below. The public installer needs neither
 mirror variable.
 
 For `orcli upgrade` and `orcli upgrade --check`, also set `ORCLI_RELEASES_LATEST`
 to the client release metadata on that mirror. A combined release list works for
 both metadata variables when it includes the client assets. Source builds and
-packaged builds in the `0.0.X` series skip public update checks.
+packaged builds in the `0.1.X` series skip public update checks.
 
 Run the following on native macOS arm64 and Linux x86_64 from the assembled assets directory. Use a configured local Codex engine and a fresh working directory for the turn.
 
 ```bash
 export ORCLI_HOME="$(mktemp -d)"
-bash ./install.sh --version v0.0.1 --no-link
+bash ./install.sh --version v0.1.5 --no-link
 cli="$ORCLI_HOME/bin/orcli"
 "$cli" --version
 "$cli" status
@@ -63,7 +63,7 @@ On a clean Windows x64 machine without Rust or the MSVC build tools, run the equ
 
 ```powershell
 $env:ORCLI_HOME = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
-.\install.cmd -Version v0.0.1 -NoPath
+.\install.cmd -Version v0.1.5 -NoPath
 if ($LASTEXITCODE -ne 0) { throw 'Install failed' }
 $cli = Join-Path $env:ORCLI_HOME 'bin\orcli.exe'
 & $cli --version

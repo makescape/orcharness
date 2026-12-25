@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, checkWorkspace, devTag, nextDevVersion, plan, workspaceVersion } from './scripts/dev-version'
+import { apply, bump, checkWorkspace, devTag, nextDevVersion, plan, workspaceVersion } from './scripts/dev-version'
 import { assetNames, compare, cutUtf8, mergeSums, notesOf, remoteTagCommit } from './scripts-release'
 
 const scratch = mkdtempSync(join(tmpdir(), 'orcharness-release-test-'))
@@ -15,10 +15,10 @@ const a = 'a'.repeat(64)
 const b = 'b'.repeat(64)
 const c = 'c'.repeat(64)
 
-describe('local numbering', () => {
-  test('one to three digits, no rollover into the published line', () => {
-    for (const n of [1, 9, 99, 998]) expect(nextDevVersion('0.0.' + n)).toBe('0.0.' + (n + 1))
-    for (const v of ['0.0.0', '0.0.01', '0.0.999', '0.0.1000', '0.0.1+dev', '0.1.1']) {
+describe('numbering shared with Inser', () => {
+  test('one to three digits, from 0.1.5, no rollover into another series', () => {
+    for (const n of [5, 9, 99, 998]) expect(nextDevVersion('0.1.' + n)).toBe('0.1.' + (n + 1))
+    for (const v of ['0.1.0', '0.1.4', '0.1.05', '0.1.999', '0.1.1000', '0.1.5+dev', '0.0.3', '0.2.5']) {
       expect(() => nextDevVersion(v)).toThrow()
     }
   })
@@ -26,21 +26,21 @@ describe('local numbering', () => {
   test('Kernel, Bash and orcli only ship under the complete workspace tag', () => {
     const current = workspaceVersion(import.meta.dir)
     expect(checkWorkspace(import.meta.dir, 'v' + current)).toBe(current)
-    for (const n of [1, 10, 100, 999]) expect(devTag('0.0.' + n)).toBe('v0.0.' + n)
-    for (const tag of ['bash-v0.0.1', 'kernel/v0.0.1', 'v0.0.2', 'v0.0.01', 'v0.0.1+dev', '']) {
-      expect(() => devTag('0.0.1', tag)).toThrow('single workspace tag')
+    for (const n of [5, 10, 100, 999]) expect(devTag('0.1.' + n)).toBe('v0.1.' + n)
+    for (const tag of ['bash-v0.1.5', 'kernel/v0.1.5', 'v0.1.6', 'v0.1.05', 'v0.1.5+dev', '']) {
+      expect(() => devTag('0.1.5', tag)).toThrow('single workspace tag')
     }
-    for (const v of ['0.0.1000', '0.0.000', '0.0.0', '0.6.8']) expect(() => devTag(v)).toThrow()
+    for (const v of ['0.1.1000', '0.1.4', '0.0.3', '0.0.0', '0.6.8']) expect(() => devTag(v)).toThrow()
   })
 
   test('every local crate inherits the workspace version, locked registry versions do not change', () => {
     const current = workspaceVersion(import.meta.dir)
-    const changes = plan(import.meta.dir, current, '0.0.111')
+    const changes = plan(import.meta.dir, current, '0.1.111')
     const lock = changes.find(c => c.path.endsWith('Cargo.lock'))!
     const external = (s: string) => s.split('[[package]]').filter(block => block.includes('source = '))
     expect(external(lock.after)).toEqual(external(lock.before))
-    expect(lock.after).toContain('name = "orcli"\nversion = "0.0.111"')
-    expect(lock.after).toContain('name = "orcharness-bash"\nversion = "0.0.111"')
+    expect(lock.after).toContain('name = "orcli"\nversion = "0.1.111"')
+    expect(lock.after).toContain('name = "orcharness-bash"\nversion = "0.1.111"')
   })
 
   test('an edit to a second file preserves the edit and rolls back the first write', () => {
@@ -52,11 +52,48 @@ describe('local numbering', () => {
     expect(paths.map(file => readFileSync(file, 'utf8'))).toEqual(['old', 'edited'])
   })
 
-  test('local publication fails before looking up a tag', () => {
-    const result = Bun.spawnSync([process.execPath, 'scripts-release.ts', 'publish', 'v0.0.1', '--dry-run'], {cwd: import.meta.dir})
-    expect(result.exitCode).toBe(1)
-    expect(result.stderr.toString()).toContain('reserved for local development')
+  test('the shared series is never published by the stable command, before looking up a tag', () => {
+    for (const tag of [[], ['v0.1.5'], ['v0.0.1']]) {
+      const result = Bun.spawnSync([process.execPath, 'scripts-release.ts', 'publish', ...tag, '--dry-run'], {cwd: import.meta.dir})
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr.toString()).toContain('verified tag run')
+    }
   })
+
+  test('a bump always covers Inser, brings two different numbers to one and never goes back', () => {
+    const tree = (name: string, version: string, crates: string[]) => {
+      const cwd = mkdtempSync(join(scratch, name))
+      writeFileSync(join(cwd, 'Cargo.toml'), '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n\n[workspace.package]\nversion = "' + version + '"\n')
+      for (const crate of crates) {
+        mkdirSync(join(cwd, 'crates', crate, 'src'), { recursive: true })
+        writeFileSync(join(cwd, 'crates', crate, 'src/lib.rs'), '')
+        const rpc = crate === 'orcli' ? '\n[dependencies]\norcharness-rpc = { path = "../orcharness-rpc" }\n' : ''
+        writeFileSync(join(cwd, 'crates', crate, 'Cargo.toml'), '[package]\nname = "' + crate + '"\nversion.workspace = true\n' + rpc)
+      }
+      mkdirSync(join(cwd, 'packaging'))
+      writeFileSync(join(cwd, 'packaging/Packager.toml'), 'name = "inser"\nversion = "' + version + '"\n')
+      expect(Bun.spawnSync(['cargo', 'generate-lockfile', '--offline'], { cwd }).exitCode).toBe(0)
+      return cwd
+    }
+    const harness = tree('harness-', '0.0.3', ['orcli', 'orcharness-rpc', 'orcharness-bash', 'orcharness-kernel-host'])
+    const inser = tree('inser-', '0.0.2', ['inser-app'])
+    const versions = () => [workspaceVersion(harness), workspaceVersion(inser)]
+    const lock = () => [harness, inser].map(cwd => [...readFileSync(join(cwd, 'Cargo.lock'), 'utf8').matchAll(/^version = "(.+)"$/gm)].map(m => m[1]))
+    for (const args of [['dev'], ['0.1.5'], ['0.0.4', '--inser', inser], ['0.1.4', '--inser', inser], ['dev', '--inser', inser]]) {
+      expect(() => bump(harness, args, false)).toThrow()
+      expect(versions()).toEqual(['0.0.3', '0.0.2'])
+    }
+    bump(harness, ['0.1.5', '--inser', inser], true)
+    expect(versions()).toEqual(['0.0.3', '0.0.2'])
+    bump(harness, ['0.1.5', '--inser', inser], false)
+    expect(versions()).toEqual(['0.1.5', '0.1.5'])
+    expect(new Set(lock().flat().slice(1).filter(v => v !== '4'))).toEqual(new Set(['0.1.5']))
+    expect(readFileSync(join(inser, 'packaging/Packager.toml'), 'utf8')).toContain('version = "0.1.5"')
+    bump(harness, ['dev', '--inser', inser], false)
+    expect(versions()).toEqual(['0.1.6', '0.1.6'])
+    expect(() => bump(harness, ['0.1.5', '--inser', inser], false)).toThrow('newer than')
+    expect(versions()).toEqual(['0.1.6', '0.1.6'])
+  }, 60_000)
 })
 
 describe('release rules', () => {

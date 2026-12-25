@@ -233,9 +233,11 @@ impl PartialOrd for Version<'_> {
     }
 }
 
-/// The workspace series restarts below old standalone releases. Never cross it implicitly.
+/// One number for orcli, its harness and Inser: 0.0.X, then 0.1.X from 0.1.5. The series restarted
+/// below old standalone releases. Never cross from one to the other implicitly.
 pub(crate) fn local_build(text: &str) -> bool {
-    Version::parse(text).is_some_and(|version| matches!(version.core, (0, 0, 1..=999)))
+    Version::parse(text)
+        .is_some_and(|version| matches!(version.core, (0, 0, 1..=999) | (0, 1, 5..=999)))
 }
 
 pub(crate) fn release_build() -> bool {
@@ -278,8 +280,8 @@ pub(crate) fn for_channel(home: &Path, channel: Channel) -> Result<String, Strin
 
 pub(crate) fn local_update_notice() -> String {
     tr!(
-        "Public updates are disabled for 0.0.X. Run the installer with an explicit version or rebuild from source.",
-        "Les mises à jour publiques sont désactivées en 0.0.X. Relancez l’installateur avec une version explicite ou recompilez depuis les sources."
+        "Public updates are disabled for 0.1.X. Run the installer with an explicit version or rebuild from source.",
+        "Les mises à jour publiques sont désactivées en 0.1.X. Relancez l’installateur avec une version explicite ou recompilez depuis les sources."
     )
     .to_owned()
 }
@@ -313,11 +315,16 @@ pub(crate) fn active_version(root: &Path, candidate: &str) -> Result<String, Str
 fn the_local_series_is_separate_from_previous_releases() {
     assert!(local_build("v0.0.1"));
     assert!(local_build("0.0.999+aaaaaaa-local"));
+    assert!(local_build("v0.1.5") && local_build("0.1.999+aaaaaaa"));
+    assert!(!crosses_series("0.1.5", "0.0.3+bfab369"));
+    assert!(crosses_series("0.1.5", "0.6.8+9a6a084"));
     assert!(crosses_series("0.6.8+9a6a084", "0.0.1+dev"));
     assert!(crosses_series("0.0.2", "0.2.0"));
     assert!(!crosses_series("0.0.12", "0.0.9"));
     assert!(!crosses_series("0.6.8", ""));
-    for other in ["0.0.0", "0.0.01", "0.0.1000", "0.1.1", "1.0.0"] {
+    for other in [
+        "0.0.0", "0.0.01", "0.0.1000", "0.1.1", "0.1.4", "0.1.1000", "1.0.0",
+    ] {
         assert!(!local_build(other), "{other}");
     }
 }

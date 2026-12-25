@@ -10,7 +10,7 @@ Both support permission cards and changing engines within the same task.
 
 > [!NOTE]
 > orcli, Kernel and Bash share one [Orcharness release](https://github.com/makescape/orcharness/releases)
-> and one version. Choose an explicit preview tag from `v0.0.1` through `v0.0.999`.
+> and one version. Choose an explicit tag from `v0.1.5` through `v0.1.999`.
 > For an existing installation from a different series, set `ORCLI_HOME` to a new
 > directory. The installer preserves other series and refuses an unmarked home
 > with retained sessions or history, including after a normal uninstall.
@@ -46,21 +46,21 @@ Both support permission cards and changing engines within the same task.
 
 ## Quick start
 
-To install [v0.0.1](https://github.com/makescape/orcharness/releases/tag/v0.0.1)
+To install [v0.1.5](https://github.com/makescape/orcharness/releases/tag/v0.1.5)
 on Linux x86_64 or Apple Silicon macOS, download its
-[install.sh](https://github.com/makescape/orcharness/releases/download/v0.0.1/install.sh)
+[install.sh](https://github.com/makescape/orcharness/releases/download/v0.1.5/install.sh)
 and run the following in the download directory.
 
 ```sh
-bash ./install.sh --version v0.0.1
+bash ./install.sh --version v0.1.5
 export PATH="$HOME/.local/bin:$PATH"
 orcli --version
 orcli doctor
 ```
 
-On Windows x64, put [install.cmd](https://github.com/makescape/orcharness/releases/download/v0.0.1/install.cmd)
-and [install.ps1](https://github.com/makescape/orcharness/releases/download/v0.0.1/install.ps1)
-from the same tag in one folder. Run `.\install.cmd -Version v0.0.1` there, then
+On Windows x64, put [install.cmd](https://github.com/makescape/orcharness/releases/download/v0.1.5/install.cmd)
+and [install.ps1](https://github.com/makescape/orcharness/releases/download/v0.1.5/install.ps1)
+from the same tag in one folder. Run `.\install.cmd -Version v0.1.5` there, then
 open a new terminal and run `orcli --version`.
 
 See [installation options](#install) to use another tag or a separate home and
@@ -558,13 +558,13 @@ by the harness when available.
 
 ### Updates
 
-The `0.0.X` series skips public background checks and automatic upgrades, including
+The `0.1.X` series skips public background checks and automatic upgrades, including
 when installed from a GitHub prerelease. Run `orcli update --check` to see your
 installed versions and the public update policy. `orcli status` and `orcli doctor`
 also show local update information.
 
 To change versions, follow [Install](#install) again with the tag you want.
-For example, pass `--version v0.0.1` on Linux or macOS and `-Version v0.0.1`
+For example, pass `--version v0.1.5` on Linux or macOS and `-Version v0.1.5`
 on Windows. The installer checks the candidate CLI and its matching harness
 before switching them together. It preserves your previous installation if a check fails.
 For a source installation, rebuild both components from the same workspace.
@@ -604,7 +604,7 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 
 Choose a published [Orcharness prerelease](https://github.com/makescape/orcharness/releases).
 Use the scripts attached to that tag and pass the same tag to the installer.
-The [quick start](#quick-start) uses `v0.0.1`. A clean machine needs no
+The [quick start](#quick-start) uses `v0.1.5`. A clean machine needs no
 configuration or mirror. GitHub's stable release shortcut is unavailable for previews.
 
 To keep a separate installation and leave PATH unchanged, run the following
@@ -612,7 +612,7 @@ in the folder containing the downloaded scripts.
 
 ```sh
 export ORCLI_HOME="$HOME/.orcli-preview"
-bash ./install.sh --version v0.0.1 --no-link
+bash ./install.sh --version v0.1.5 --no-link
 "$ORCLI_HOME/bin/orcli" --version
 ```
 
@@ -620,7 +620,7 @@ On Windows x64, run the equivalent from PowerShell.
 
 ```powershell
 $env:ORCLI_HOME = Join-Path $env:LOCALAPPDATA 'orcli-preview'
-.\install.cmd -Version v0.0.1 -NoPath
+.\install.cmd -Version v0.1.5 -NoPath
 & "$env:ORCLI_HOME\bin\orcli.exe" --version
 ```
 
@@ -708,7 +708,7 @@ cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
 
 Run these checks locally before merging. Cross-checks compile for other targets.
 The [native workflow](../../.github/workflows/native-release.yml) tests packaged
-binaries on selected draft pull requests, manual runs and `v0.0.*` tags.
+binaries on selected draft pull requests, manual runs and `v0.1.*` tags.
 See [native release checks](docs/native-release-ci.md).
 
 `src/tui` holds the interface: `app` (state and what changes it), `view` (the screen), `transcript`,

@@ -17,8 +17,8 @@
 
 > [!NOTE]
 > The terminal client [orcli](clients/orcli/) lives in this workspace alongside Kernel, Bash and RPC.
-> One tag covers the four components. The [development series](docs/agents/release.md#local-development-series)
-> runs from `0.0.1` to `0.0.999`. Use a separate profile to try it alongside an existing installation.
+> One tag covers the four components, and [Inser](https://github.com/makescape/inser-native) carries the same
+> number. The [shared series](docs/agents/release.md#series-shared-with-inser) runs from `0.1.5` to `0.1.999`. Use a separate profile to try it alongside an existing installation.
 
 ## Contents
 

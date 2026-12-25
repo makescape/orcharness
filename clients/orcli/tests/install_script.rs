@@ -397,10 +397,10 @@ fn local_install_requires_a_matching_checkout_and_never_claims_retained_data() {
     let (root, home, checkout) = fixture(dir.path());
     for version in [
         "0.6.8",
-        if VERSION == "0.0.9" {
-            "0.0.10"
+        if VERSION == "0.1.9" {
+            "0.1.10"
         } else {
-            "0.0.9"
+            "0.1.9"
         },
     ] {
         harness(&checkout, version, 4);
