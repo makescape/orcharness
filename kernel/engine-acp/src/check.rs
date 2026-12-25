@@ -30,6 +30,10 @@ pub fn check_initialize(
             agent.name, answer["protocolVersion"]
         ));
     }
+    // An agent of the machine is confined instead (`AcpConfig::command`).
+    if agent.found.is_some() {
+        return Ok(());
+    }
     let info = &answer["agentInfo"];
     let (name, version) = (info["name"].as_str(), info["version"].as_str());
     let known = version.is_some_and(|version| accepted.iter().any(|v| v == version));
@@ -51,9 +55,45 @@ pub fn check_initialize(
 }
 
 /// The capabilities orcharness declares in `initialize`: files and terminals, both served
-/// through the kernel.
-pub fn client_capabilities() -> Value {
-    json!({ "fs": { "readTextFile": true, "writeTextFile": true }, "terminal": true })
+/// through the kernel. None for an agent of the machine (`found`), whose session opens in an
+/// empty folder: `run_code` alone reaches the project.
+pub fn client_capabilities(found: bool) -> Value {
+    let served = !found;
+    json!({ "fs": { "readTextFile": served, "writeTextFile": served }, "terminal": served })
+}
+
+/// The answer to `session/request_permission` of an agent of the machine, and whether it lets
+/// the call through: orcharness's own tools, and what changes nothing, for it sees neither the
+/// project nor the user's files.
+pub fn permission_of_machine(params: &Value) -> (Value, &'static str, bool) {
+    let call = &params["toolCall"];
+    let ours = [&call["title"], &call["name"], &call["_meta"]]
+        .into_iter()
+        .map(Value::to_string)
+        .any(|said| {
+            ["run_code", "delegate"]
+                .iter()
+                .any(|tool| said.contains(tool))
+        });
+    let harmless = matches!(call["kind"].as_str(), Some("read" | "search" | "think"));
+    let wanted: &[&str] = match ours || harmless {
+        true => &["allow_once", "allow_always"],
+        false => &["reject_once", "reject_always"],
+    };
+    let (answer, chosen) = choose(params, wanted);
+    (answer, chosen, ours || harmless)
+}
+
+/// Whether an agent of the machine tried a tool of its own since its last prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stray {
+    /// It did not.
+    #[default]
+    No,
+    /// One was refused: some agents end their turn on that.
+    Refused,
+    /// One ran, and the prompt was cut: whatever it says it ended on.
+    Cut,
 }
 
 #[derive(Default)]
@@ -136,6 +176,11 @@ pub fn permission_answer(params: &Value) -> (Value, &'static str) {
     } else {
         &["allow_once", "allow_always"]
     };
+    choose(params, wanted)
+}
+
+/// The first of the `wanted` kinds of option that `params` offers.
+fn choose(params: &Value, wanted: &[&'static str]) -> (Value, &'static str) {
     let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
     let chosen = wanted.iter().find_map(|wanted| {
         options
@@ -160,6 +205,7 @@ mod tests {
     use super::*;
 
     static AGENT: AcpAgent = AcpAgent {
+        found: None,
         id: "essai",
         name: "Essai",
         logo: "",

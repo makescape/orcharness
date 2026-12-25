@@ -32,6 +32,7 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/engine/tests.rs"),
         contract_source!("src/engine/turn.rs"),
         contract_source!("src/lib.rs"),
+        contract_source!("src/machine.rs"),
         contract_source!("src/mcp.rs"),
         contract_source!("src/native/agy.rs"),
         contract_source!("src/native/mod.rs"),
@@ -80,6 +81,7 @@ fn profile_env(_: &Path) -> std::io::Result<AgentEnv> {
 
 /// Registry entry for the Antigravity CLI in native ACP mode.
 pub static AGY: AcpAgent = AcpAgent {
+    found: None,
     id: "agy",
     name: "Antigravity",
     logo: "antigravity",

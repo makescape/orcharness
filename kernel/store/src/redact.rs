@@ -41,6 +41,23 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
 }
 
+/// Letters in a row that no word of an address reaches.
+const LONGEST_WORD: usize = 20;
+
+/// Whether the bare `sk-` at `at` ends a word ("task-specific-ai-agents-by-2026-…" in an address)
+/// and only words follow it: lowercase letters or digits, never both in one. Both are needed: a key
+/// glued to a letter mixes them or holds a long run, and stays one. Read as a secret, such an
+/// address taints the whole session.
+fn inside_a_slug(text: &str, at: usize, body: &str) -> bool {
+    let word = |word: &str| {
+        word.len() < LONGEST_WORD
+            && (word.bytes().all(|b| b.is_ascii_lowercase())
+                || word.bytes().all(|b| b.is_ascii_digit()))
+    };
+    text[..at].ends_with(|c: char| c.is_ascii_lowercase())
+        && body.split(|c: char| !c.is_ascii_alphanumeric()).all(word)
+}
+
 /// Returns the input with recognized private keys, token formats and URL passwords masked.
 pub fn redact(text: &str) -> String {
     replace(text, &ranges(text))
@@ -69,7 +86,8 @@ pub fn ranges(text: &str) -> Vec<Range<usize>> {
                 run = body_start..body_start + len;
             }
             // A token glued to a preceding word ("task-sk-…") is still a token.
-            if run.end - body_start >= *min {
+            let slug = *prefix == "sk-" && inside_a_slug(text, at, &text[body_start..run.end]);
+            if run.end - body_start >= *min && !slug {
                 found.push(at..run.end);
             }
             // Every occurrence, even inside a body: `Bearer Bearer <token>` holds two
@@ -363,6 +381,36 @@ mod tests {
         assert!(!out.contains("ghp_abc"));
         assert!(out.contains("sk-learn"));
         assert!(out.starts_with("key [secret expurgé] end"));
+    }
+
+    /// A search result read on 25/12/2026 made a session tainted, and its later searches refused.
+    #[test]
+    fn an_address_with_a_word_that_ends_in_sk_is_no_key() {
+        for address in [
+            "https://example.com/40-percent-of-apps-will-feature-task-specific-ai-agents-by-2026-up-from",
+            "https://example.com/a-risk-based-approach-to-artificial-intelligence-regulation.html",
+        ] {
+            assert_eq!(redact(address), address);
+            assert!(ranges(address).is_empty());
+        }
+        // Built at run time: no literal token in the source.
+        let key = format!("sk-{}", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let routed = format!("sk-or-v1-{}", "0123456789abcdef".repeat(4));
+        // Short runs do not make words of it.
+        let chopped = "sk-Q7h2p-Kx7-Wr1-Ua6-Tail9-b4c-d5e-f6g-h7i".to_owned();
+        for token in [&key, &routed, &chopped] {
+            for before in ["", "key ", "task", "task-", "https://example.com/?k="] {
+                let out = redact(&format!("{before}{token} end"));
+                assert!(out.ends_with(&format!("{REDACTED} end")), "{before}: {out}");
+                assert!(!out.contains(&token[3..]), "{before}: {out}");
+            }
+        }
+        // Words alone are kept only inside another word: on its own, the prefix still counts.
+        let alone = "sk-specific-ai-agents-by-2026-up-from-less-than-5";
+        assert_eq!(redact(alone), REDACTED);
+        // A key further on in the same address is still found.
+        let after = format!("task-specific-ai-agents-by-2026-up-from-less/{key}");
+        assert!(!redact(&after).contains(&key));
     }
 
     /// The formats `orcharness-kernel-mcp` masks in a server's command or URL are masked in a

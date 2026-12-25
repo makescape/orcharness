@@ -41,6 +41,7 @@ impl Trial {
             ("codex", "fake_codex.py"),
             ("grok", "fake_grok.py"),
             ("opencode", "fake_opencode.py"),
+            ("mine", "fake_acp.py"),
         ] {
             let path = trial.bin().join(name);
             fs::copy(
@@ -74,6 +75,25 @@ impl Trial {
 
     fn codex_scenario(&self, steps: Value) {
         fs::write(self.bin().join("scenario.json"), steps.to_string()).unwrap();
+    }
+
+    /// Declares `mine`, a scripted ACP agent, as a user does; `prompts`: its steps for each.
+    fn acp(&self, prompts: Value, options: Value) {
+        let config = self.0.join("home/.config/orcharness");
+        fs::create_dir_all(&config).unwrap();
+        let agents = json!({"agents": {"mine": {"name": "Mine", "command": "mine",
+            "env": {"FROM_ITS_LINE": "1"}, "login": [".mine/key"]}}});
+        fs::write(config.join("acp-agents.json"), agents.to_string()).unwrap();
+        fs::write(self.bin().join("acp-steps.json"), prompts.to_string()).unwrap();
+        fs::write(self.bin().join("acp-options.json"), options.to_string()).unwrap();
+    }
+
+    /// What the ACP agent wrote in its own home, wherever the run put it.
+    fn acp_log(&self, home: &Path) -> Vec<Value> {
+        let text = fs::read_to_string(home.join("acp.log")).unwrap_or_default();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     /// One `run` on `backend` with the task "witness", at most a minute.
@@ -680,6 +700,491 @@ fn in_auto_claude_code_s_classifier_decides_on_docker_and_other_engines_ask_the_
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].contains("\"docker\":\"docker ps\""), "{asked:?}");
     assert_eq!(ran().matches("args <ps>").count(), 4);
+
+    // Handed to Codex by a Claude Code whose classifier judges, the command keeps the card: that
+    // classifier never saw it. The run's own commands are judged again afterwards.
+    let delegate =
+        json!({"agents": [{"engine": "codex", "title": "Containers", "prompt": "List them"}]});
+    let claude = json!({"steps": [{"call": "delegate", "input": delegate},
+        {"command": "docker ps; echo rc=$?"}, {"text": "Done."}]});
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    fs::remove_file(trial.0.join("claude.jsonl")).unwrap();
+    let with: Vec<&str> = attended.iter().copied().chain(["--delegate"]).collect();
+    let (out, journal) = trial.run("claude", &with, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(questions.try_iter().count(), 1, "{journal:?}");
+    assert_eq!(ran().matches("args <ps>").count(), 6);
+}
+
+/// The rows of the sub-agent `n` of the batch `batch`.
+fn rows_of(journal: &[Value], batch: u32, n: u32) -> Vec<&Value> {
+    let agent = json!({"batch": batch, "n": n});
+    journal.iter().filter(|row| row["agent"] == agent).collect()
+}
+
+/// Claude Code hands work to Codex: each sub-agent is an engine of its own with our `bash`, all at
+/// the same time, and the run gets their reports, their rows and their cost.
+#[test]
+fn claude_code_hands_work_to_codex_sub_agents_that_run_side_by_side() {
+    let trial = Trial::new("delegate-codex");
+    let agent = |title: &str| json!({"engine": "codex", "title": title, "prompt": format!("Look at {title}")});
+    let claude = json!({"steps": [
+        {"call": "delegate", "input": {"agents": [agent("alpha"), agent("beta")]}},
+        {"call": "delegate", "input": {"agents": [{"title": "no prompt"}]}},
+        {"text": "Both reports are in."}]});
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    trial.codex_scenario(json!([
+        {"ticks": 2, "every": 0.01},
+        {"bash": "sleep 2; echo from-codex; touch made-$$"},
+        {"usage": {"inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 5, "totalTokens": 35}},
+        {"answer": "Report: all good."}
+    ]));
+    // A Stop file, as the daemon gives one: previews of an engine's words are then journaled.
+    let stop = trial.0.join("stop");
+    let extra = ["--delegate", "--stop-file", stop.to_str().unwrap()];
+    let (out, journal) = trial.run("claude", &extra, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let answers = trial.results("claude");
+    for part in [
+        "## 1. alpha (Codex, gpt-fake)",
+        "## 2. beta",
+        "Report: all good.",
+    ] {
+        assert!(answers[0].contains(part), "{part}: {}", answers[0]);
+    }
+    assert!(answers[1].starts_with("error: sub-agent 1 has no `prompt`"));
+    let (one, two) = (rows_of(&journal, 1, 1), rows_of(&journal, 1, 2));
+    assert_eq!(
+        (&one[0]["title"], &one[0]["opens"]),
+        (&json!("alpha"), &json!(true))
+    );
+    assert_eq!(
+        (&two[0]["engine"], &two[0]["opens"]),
+        (&json!("codex"), &json!(false))
+    );
+    let ran = |rows: &[&Value]| {
+        let tool = rows.iter().find(|row| row["role"] == "tool").unwrap();
+        assert!(tool["preview"].as_str().unwrap().contains("from-codex"));
+        tool["ts_ms"].as_u64().unwrap()
+    };
+    assert!(ran(&one).abs_diff(ran(&two)) < 1500, "one after the other");
+    for rows in [&one, &two] {
+        let last = rows.last().unwrap();
+        assert_eq!(
+            (&last["step"], &last["ok"]),
+            (&json!("finished"), &json!(true))
+        );
+        assert_eq!(last["text"], "Report: all good.");
+        assert!(rows.iter().all(|row| row["role"] != "text_delta"));
+    }
+    let closed = journal.iter().filter(|row| row["step"] == "closed");
+    assert_eq!(
+        closed.map(|row| &row["agent"]).collect::<Vec<_>>(),
+        [&json!({"batch": 1})]
+    );
+    // Both work in the project of the run, and neither may delegate in turn.
+    assert_eq!(fs::read_dir(trial.work()).unwrap().count(), 2);
+    for thread in trial
+        .log("codex.log")
+        .iter()
+        .filter(|line| line["tools"].is_array())
+    {
+        assert_eq!(thread["tools"], json!(["bash", "view_media"]));
+    }
+    let summary = journal.last().unwrap();
+    assert_eq!(summary["models"]["gpt-fake"]["input_tokens"], 40);
+    assert_eq!(summary["models"]["gpt-fake"]["output_tokens"], 10);
+    assert_eq!(summary["tool_calls"], 2);
+    let mine = summary["models"].as_object().unwrap().iter();
+    let mine = mine.filter(|(model, _)| *model != "gpt-fake");
+    let mine: u64 = mine.map(|(_, n)| n["input_tokens"].as_u64().unwrap()).sum();
+    assert_eq!(summary["input_tokens"].as_u64().unwrap(), mine + 40);
+}
+
+/// The other way round; what Codex's own sub-agents ask for stays theirs to do.
+#[test]
+fn codex_hands_work_to_claude_code_and_its_own_sub_agents_cannot() {
+    let trial = Trial::new("delegate-claude");
+    let agents = json!({"agents": [{"engine": "claude", "title": "Read", "prompt": "Read it", "model": "haiku",
+        "effort": "low"}]});
+    let mut call = child(
+        1,
+        "item/tool/call",
+        json!({"tool": "delegate", "callId": "c", "arguments": agents}),
+    );
+    call["id"] = json!("child-delegates");
+    trial.codex_scenario(json!([
+        {"frames": [starts(1, "alpha"), call]},
+        {"await": 1},
+        {"delegate": agents},
+        {"answer": "Done."}
+    ]));
+    let (out, journal) = trial.run("codex", &["--delegate", "--subagents"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let answers = trial.results("codex");
+    assert!(
+        answers[0].starts_with("## 1. Read (Claude Code"),
+        "{answers:?}"
+    );
+    assert!(answers[0].contains("Done."), "{answers:?}");
+    let log = trial.log("codex.log");
+    let refused = log
+        .iter()
+        .find(|line| line["child_result"] == "child-delegates");
+    let refused = refused.unwrap()["result"].to_string();
+    assert!(refused.contains("a sub-agent cannot delegate"), "{refused}");
+    // Codex's own came first: the batches of both kinds share their numbers.
+    assert_eq!(rows_of(&journal, 1, 1)[0]["engine"], "codex");
+    let handed = rows_of(&journal, 2, 1);
+    assert_eq!(handed[0]["engine"], "claude");
+    assert!(
+        handed
+            .iter()
+            .any(|row| row["role"] == "tool" && row["exit_code"] == 0)
+    );
+    let mut closed: Vec<_> = journal
+        .iter()
+        .filter(|row| row["step"] == "closed")
+        .map(|row| row["agent"]["batch"].as_u64().unwrap())
+        .collect();
+    closed.sort_unstable();
+    assert_eq!(closed, [1, 2]);
+    let claude = trial.log("log.jsonl");
+    let argv = claude
+        .iter()
+        .find_map(|line| line.get("argv"))
+        .unwrap()
+        .to_string();
+    assert!(
+        argv.contains("\"haiku\"") && !argv.contains("mcp__lean__delegate"),
+        "{argv}"
+    );
+    let system = claude
+        .iter()
+        .find_map(|line| line["system"].as_str())
+        .unwrap();
+    assert!(system.contains("# Your role"));
+}
+
+const SESSION: &str = "0b9c6f0e-6a3c-4a52-9d0e-3c1f8f6f2a11";
+
+/// Any ACP agent the user declares works, with our `bash` alone: the system hides the project
+/// and the home from its process, which writes in its own home only.
+#[test]
+fn an_acp_agent_of_the_user_s_works_through_our_bash_and_sees_nothing_itself() {
+    let trial = Trial::new("acp");
+    let secret = trial.0.join("home/secret.txt");
+    fs::write(&secret, "the user's").unwrap();
+    fs::create_dir_all(trial.0.join("home/.mine")).unwrap();
+    fs::write(trial.0.join("home/.mine/key"), "k").unwrap();
+    fs::write(trial.work().join("app.py"), "print(1)\n").unwrap();
+    let outside = trial.0.join("outside.txt");
+    trial.acp(
+        json!([[
+            {"read": trial.work().join("app.py")}, {"read": secret},
+            {"write": trial.work().join("own.txt")}, {"write": outside},
+            {"text": "I look."},
+            {"bash": "cat app.py > copy.txt; echo from-mine"},
+            {"text": "All "}, {"text": "done."}
+        ]]),
+        json!({}),
+    );
+    let extra = [
+        "--agent",
+        "mine",
+        "--session-id",
+        SESSION,
+        "--model",
+        "large",
+    ];
+    let (out, journal) = trial.run("acp", &extra, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = trial.acp_log(&trial.0.join("acp-mine/home"));
+    for what in ["read", "write"] {
+        let tried: Vec<_> = log.iter().filter(|line| line.get(what).is_some()).collect();
+        assert_eq!(tried.len(), 2, "{log:?}");
+        assert!(tried.iter().all(|line| line[what].is_null()), "{tried:?}");
+    }
+    assert!(!outside.exists() && !trial.work().join("own.txt").exists());
+    let find = |key: &str| {
+        log.iter()
+            .find(|line| line.get(key).is_some())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find("tools")["tools"], json!(["bash"]));
+    assert_eq!(find("model")["model"], "large");
+    assert!(find("opened")["home"].to_string().contains(".mine"));
+    assert!(find("result")["result"].to_string().contains("from-mine"));
+    assert_eq!(
+        fs::read_to_string(trial.work().join("copy.txt")).unwrap(),
+        "print(1)\n"
+    );
+    let prompt = find("prompt")["prompt"].as_str().unwrap().to_owned();
+    assert!(
+        prompt.contains("<environment>") && prompt.ends_with("witness"),
+        "{prompt}"
+    );
+    let said = journal.iter().find(|row| row["role"] == "said").unwrap();
+    assert_eq!(said["text"], "I look.");
+    let result = journal.iter().find(|row| row["role"] == "result").unwrap();
+    assert_eq!(result["text"], "All done.");
+    let summary = journal.last().unwrap();
+    assert_eq!(
+        (&summary["stop"], &summary["input_tokens"]),
+        (&json!("end_turn"), &json!(10))
+    );
+}
+
+/// It is told to go on with ours when it uses its own tools, and stops when it insists.
+#[test]
+fn an_acp_agent_that_strays_is_told_to_go_on_and_stops_when_it_insists() {
+    let trial = Trial::new("acp-strays");
+    let made = trial.work().join("made");
+    let own = json!({"own": format!("touch {}", made.display())});
+    trial.acp(
+        json!([[own, {"text": "I did it."}], [{"ask": "execute"}, {"text": "never"}],
+            [{"bash": "echo ours"}, {"text": "Done with yours."}]]),
+        json!({}),
+    );
+    let started = Instant::now();
+    let (out, journal) = trial.run("acp", &["--agent", "mine", "--session-id", SESSION], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(started.elapsed().as_secs() < 20);
+    let denied = journal.iter().filter(|row| row["role"] == "denied").count();
+    assert_eq!(denied, 2, "{journal:?}");
+    let result = journal.iter().find(|row| row["role"] == "result").unwrap();
+    assert_eq!(result["text"], "Done with yours.");
+    let log = trial.acp_log(&trial.0.join("acp-mine/home"));
+    let prompts: Vec<_> = log
+        .iter()
+        .filter_map(|line| line["prompt"].as_str())
+        .collect();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].contains("Your own tools are refused here"));
+    assert!(!made.exists(), "the system refused it, not a word of ours");
+    // Each prompt counts.
+    assert_eq!(journal.last().unwrap()["input_tokens"], 30);
+
+    trial.acp(json!([[own]]), json!({}));
+    fs::remove_file(trial.0.join("acp.jsonl")).unwrap();
+    let (out, journal) = trial.run("acp", &["--agent", "mine"], &[]);
+    assert!(!out.status.success());
+    assert_eq!(journal.last().unwrap()["stop"], "tool_check");
+}
+
+/// The next message goes on with the conversation, whether the agent keeps its sessions or not.
+#[test]
+fn an_acp_session_goes_on_whether_the_agent_keeps_it_or_not() {
+    for keeps in [true, false] {
+        let trial = Trial::new(&format!("acp-resumes-{keeps}"));
+        trial.acp(
+            json!([[{"text": "The first answer."}]]),
+            json!({"load": keeps}),
+        );
+        let run = |flag: &str| {
+            let _ = fs::remove_file(trial.0.join("acp.jsonl"));
+            let (out, journal) = trial.run("acp", &["--agent", "mine", flag, SESSION], &[]);
+            assert!(out.status.success(), "{}", stderr(&out));
+            let result = journal.iter().find(|row| row["role"] == "result").unwrap();
+            assert_eq!(
+                result["text"], "The first answer.",
+                "an old answer is not told again"
+            );
+        };
+        run("--session-id");
+        run("--resume");
+        let log = trial.acp_log(&trial.0.join("acp-mine/home"));
+        let last = log
+            .iter()
+            .rfind(|line| line.get("prompt").is_some())
+            .unwrap();
+        let last = last["prompt"].as_str().unwrap();
+        let opened: Vec<_> = log
+            .iter()
+            .filter_map(|line| line["opened"].as_str())
+            .collect();
+        match keeps {
+            true => {
+                assert_eq!(opened, ["session/new", "session/load"]);
+                assert_eq!(last, "witness");
+            }
+            false => {
+                assert_eq!(opened, ["session/new", "session/new"]);
+                assert!(last.contains("You:\nThe first answer."), "{last}");
+            }
+        }
+    }
+}
+
+/// What the user must do is said: an agent that is not there, or not signed in.
+#[test]
+fn an_acp_agent_that_cannot_work_says_why() {
+    let trial = Trial::new("acp-refused");
+    trial.acp(json!([[]]), json!({"signed_out": true}));
+    let (out, _) = trial.run("acp", &["--agent", "mine"], &[]);
+    let said = stderr(&out);
+    assert!(
+        said.contains("Mine: Authentication required. Sign in with"),
+        "{said}"
+    );
+    let (out, _) = trial.run("acp", &["--agent", "nobody"], &[]);
+    assert!(stderr(&out).contains("no such ACP agent on this machine"));
+}
+
+/// `delegate` has every engine of the machine, the user's own agents too, whichever leads; one
+/// call mixes them.
+#[test]
+fn any_engine_hands_work_to_any_other_and_a_call_mixes_them() {
+    let trial = Trial::new("delegate-any");
+    let on = |engine: &str| json!({"engine": engine, "title": engine, "prompt": "Look"});
+    let all =
+        json!({"agents": [on("claude"), on("codex"), on("grok"), on("opencode"), on("mine")]});
+    trial.acp(
+        json!([[{"delegate": all}, {"text": "All are in."}]]),
+        json!({}),
+    );
+    let work = json!([[{"bash": "echo by-mine"}, {"text": "Mine is done."}]]);
+    trial.codex_scenario(json!([{"bash": "echo by-codex"}, {"answer": "Codex is done."}]));
+    // The agent leads, and one of its sub-agents is itself: its steps change once it has begun.
+    let steps = trial.bin().join("acp-steps.json");
+    let watch = std::thread::spawn({
+        let journal = trial.0.join("acp.jsonl");
+        move || {
+            let until = Instant::now() + std::time::Duration::from_secs(20);
+            while !fs::read_to_string(&journal).is_ok_and(|rows| rows.contains("\"start\""))
+                && Instant::now() < until
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            fs::write(steps, work.to_string()).unwrap();
+        }
+    });
+    let extra = ["--agent", "mine", "--session-id", SESSION, "--delegate"];
+    let (out, journal) = trial.run("acp", &extra, &[]);
+    watch.join().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let engines = ["claude", "codex", "grok", "opencode", "mine"];
+    let call = rows_of(&journal, 1, 1)[0]["agents"].clone();
+    let asked = engines.map(|id| json!({"engine": id, "title": id, "model": null}));
+    assert_eq!(call, json!(asked), "the first row holds the whole call");
+    for (n, engine) in (1..).zip(engines) {
+        let rows = rows_of(&journal, 1, n);
+        assert_eq!(rows[0]["engine"], engine);
+        let last = rows.last().unwrap();
+        assert_eq!(last["ok"], true, "{engine}: {last}");
+        assert!(
+            rows.iter().any(|row| row["role"] == "tool"),
+            "{engine} ran no bash"
+        );
+    }
+    let log = trial.acp_log(&trial.0.join("acp-mine/home"));
+    let reports = log
+        .iter()
+        .find(|line| line.get("result").is_some())
+        .unwrap()["result"]
+        .to_string();
+    for part in [
+        "(Codex, gpt-fake)",
+        "Codex is done.",
+        "(Mine, small)",
+        "Mine is done.",
+    ] {
+        assert!(reports.contains(part), "{part}: {reports}");
+    }
+    let result = journal
+        .iter()
+        .rfind(|row| row["role"] == "result" && row["agent"].is_null());
+    assert_eq!(result.unwrap()["text"], "All are in.");
+}
+
+/// The user's Stop ends the sub-agents with their commands, then the turn.
+#[test]
+fn a_stop_ends_the_sub_agents_of_the_other_engine_and_the_turn() {
+    for (parent, sub) in [("claude", "codex"), ("codex", "claude"), ("codex", "mine")] {
+        let trial = Trial::new(&format!("delegate-stop-{parent}-{sub}"));
+        let stop = trial.0.join("stop");
+        let agents = json!({"agents": [{"engine": sub, "title": "Slow", "prompt": "Wait"}]});
+        let slow = "touch started; sleep 40";
+        let steps = match sub {
+            "codex" => {
+                trial.codex_scenario(json!([{"bash": slow}, {"answer": "never"}]));
+                json!([{"call": "delegate", "input": agents}, {"wait_interrupt": true}, {"text": "never"}])
+            }
+            _ => {
+                trial.acp(json!([[{"bash": slow}, {"text": "never"}]]), json!({}));
+                trial.codex_scenario(
+                    json!([{"delegate": agents}, {"sleep": 20}, {"answer": "never"}]),
+                );
+                json!([{"command": slow}, {"wait_interrupt": true}, {"text": "never"}])
+            }
+        };
+        fs::write(
+            trial.bin().join("script.json"),
+            json!({"steps": steps}).to_string(),
+        )
+        .unwrap();
+        let (started, asked) = (trial.work().join("started"), stop.clone());
+        let user = std::thread::spawn(move || {
+            let until = Instant::now() + std::time::Duration::from_secs(30);
+            while !started.exists() && Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            fs::write(asked, "").unwrap();
+            Instant::now()
+        });
+        let extra = ["--delegate", "--stop-file", stop.to_str().unwrap()];
+        let (_, journal) = trial.run(parent, &extra, &[]);
+        let took = user.join().unwrap().elapsed().as_secs();
+        assert!(took < 15, "{parent}: {took} s after the Stop");
+        assert_eq!(journal.last().unwrap()["stop"], "stopped", "{parent}");
+        let ended = rows_of(&journal, 1, 1);
+        let ended = ended.last().unwrap();
+        assert_eq!(
+            (&ended["step"], &ended["ok"]),
+            (&json!("finished"), &json!(false))
+        );
+        assert!(
+            ended["text"].as_str().unwrap().starts_with("Stopped"),
+            "{ended}"
+        );
+    }
+}
+
+/// A sub-agent whose engine fails says why, and the run goes on; without the other engine, no tool.
+#[test]
+fn a_sub_agent_that_fails_says_why_and_the_tool_needs_the_other_engine() {
+    let trial = Trial::new("delegate-fails");
+    let agents = json!({"agents": [{"engine": "claude", "title": "Limited", "prompt": "Try"}]});
+    let limit = "You've hit your weekly limit";
+    let fail =
+        json!({"steps": [{"fail": {"text": limit, "rejected": {"rateLimitType": "seven_day"}}}]});
+    fs::write(trial.bin().join("script.json"), fail.to_string()).unwrap();
+    trial.codex_scenario(json!([{"delegate": agents}, {"answer": "I go on alone."}]));
+    let (out, journal) = trial.run("codex", &["--delegate"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let answers = trial.results("codex");
+    assert!(
+        answers[0].contains(": no report") && answers[0].contains(limit),
+        "{answers:?}"
+    );
+    let result = journal
+        .iter()
+        .find(|row| row["role"] == "result" && row["agent"].is_null());
+    assert_eq!(result.unwrap()["text"], "I go on alone.");
+
+    fs::remove_file(trial.0.join("home/.codex/auth.json")).unwrap();
+    let codex = json!({"agents": [{"engine": "codex", "title": "t", "prompt": "p"}]});
+    let claude = json!({"steps": [{"call": "delegate", "input": codex}, {"text": "Alone."}]});
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    // Not signed in, Codex is not offered; its own engine is not when it has sub-agents.
+    let (out, _) = trial.run("claude", &["--delegate", "--subagents"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let answer = &trial.results("claude")[0];
+    assert!(
+        answer.contains("`engine` is one of grok, opencode"),
+        "{answer}"
+    );
 }
 
 /// What the cards did reaches the model with its next result, never inside the bytes of a

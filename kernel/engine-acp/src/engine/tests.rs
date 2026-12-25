@@ -2,6 +2,7 @@ use super::*;
 use std::process::Command;
 
 static AGENT: crate::AcpAgent = crate::AcpAgent {
+    found: None,
     id: "fake",
     name: "Scripted",
     logo: "",
@@ -68,6 +69,9 @@ fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Opt
         thought: String::new(),
         message_id: None,
         tracker: Tracker::default(),
+        strayed: Default::default(),
+        reminders: 0,
+        cut_tokens: Default::default(),
         terminals: Terminals::default(),
         context: None,
         session_cost: None,

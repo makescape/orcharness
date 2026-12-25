@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static AGENT: AcpAgent = AcpAgent {
+    found: None,
     id: "fake",
     name: "Scripted agent",
     logo: "",
@@ -590,6 +591,65 @@ fn an_agent_that_edits_with_its_own_tool_is_stopped() {
     );
     let again = harness.run_turn(&mut task, "x", &mut engine).err().unwrap();
     assert!(again.to_string().contains("stopped"), "{again}");
+}
+
+/// One that no contract test validated has tools of its own: it runs under the engine sandbox
+/// alone, is told to go on through the kernel, and stops when it insists.
+#[test]
+fn an_agent_of_the_machine_is_confined_reminded_then_stopped() {
+    let Some(mut fake) = Fake::new(&[("FAKE_TURN", "own")]) else {
+        return;
+    };
+    let agent = orcharness_kernel_engine_acp::machine::Agent {
+        id: "mine".into(),
+        name: "Mine".into(),
+        command: "python3".into(),
+        args: vec![SCRIPT.into()],
+        env: Default::default(),
+        inherit: Vec::new(),
+        login: vec![".orcharness-test-absent".into()],
+    };
+    let program = PathBuf::from(&fake.config.program[0]);
+    let found = orcharness_kernel_engine_acp::machine::Found { agent, program };
+    fake.config.agent = Box::leak(Box::new(orcharness_kernel_engine_acp::of_machine(found)));
+    let refused = fake.config.command().err().unwrap().to_string();
+    assert!(refused.contains("engine sandbox only"), "{refused}");
+    if !matches!(
+        orcharness_kernel_sandbox::testing::backend_or_skip(),
+        Some("seatbelt" | orcharness_kernel_sandbox::LANDLOCK)
+    ) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let (harness, _) = fake.harness(Decision::Allow);
+    let mut task = harness.create_task(&repo, "acp-mine", "HEAD").unwrap();
+    let python = std::fs::canonicalize(&fake.config.program[0]).unwrap();
+    fake.config.sandbox = Some(EngineSandbox {
+        writable: Vec::new(),
+        readable: vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"),
+            python.ancestors().nth(2).unwrap().to_path_buf(),
+        ],
+        denied: Vec::new(),
+    });
+    let mut engine = fake.engine(&task.worktree.path);
+    let error = harness.run_turn(&mut task, "x", &mut engine).err().unwrap();
+    assert!(error.to_string().contains("its own tool"), "{error}");
+    assert_eq!(
+        events(&harness, "acp-mine", "engine.mine.own_tool").len(),
+        3
+    );
+    let told = events(&harness, "acp-mine", "engine.mine.own_tool")[0].to_string();
+    assert!(!told.contains("session stopped"), "{told}");
+    let prompts = fake.received("session/prompt");
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    let reminder = prompts[1].to_string();
+    assert!(reminder.contains("only `run_code`"), "{reminder}");
+    let opened = &fake.received("session/new")[0];
+    assert!(opened.to_string().contains("workspace"), "{opened}");
+    // Each cut prompt counts, once.
+    let usages = events(&harness, "acp-mine", "budget.usage");
+    assert_eq!(usages.last().unwrap()["tokens"], 45, "{usages:?}");
 }
 
 #[test]

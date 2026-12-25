@@ -11,7 +11,7 @@
 //! - [`turn`]: what the agent sends during a turn
 use crate::bridge::{Bridge, McpCall};
 use crate::catalog::{self, SessionModel, DEFAULT_MODEL};
-use crate::check::Tracker;
+use crate::check::{Stray, Tracker};
 use crate::client::{self, Terminals};
 use crate::rpc::{self, AgentProcess, Incoming};
 use crate::AcpConfig;
@@ -20,6 +20,7 @@ use orcharness_kernel_core::engine::{
 };
 use orcharness_kernel_core::image::ToolImage;
 use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::usage::TokenUsage;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -110,6 +111,12 @@ pub struct AcpEngine {
     thought: String,
     message_id: Option<String>,
     tracker: Tracker,
+    /// An agent of the machine used a tool of its own: its prompt is cut, and its model told to
+    /// go on through the kernel, this many times in the turn.
+    strayed: Stray,
+    reminders: u32,
+    /// The tokens of the turn's cut prompts: a report tells the turn so far, not a prompt.
+    cut_tokens: TokenUsage,
     terminals: Terminals,
     /// Last `usage_update` of the turn.
     context: Option<Value>,
@@ -191,6 +198,9 @@ impl AcpEngine {
             thought: String::new(),
             message_id: None,
             tracker: Tracker::default(),
+            strayed: Stray::No,
+            reminders: 0,
+            cut_tokens: TokenUsage::default(),
             terminals: Terminals::default(),
             context: None,
             session_cost: None,
@@ -263,6 +273,15 @@ impl AcpEngine {
             .cwd
             .clone()
             .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
+        // One of the machine would read the project with tools of its own.
+        let cwd = match self.config.agent.found {
+            Some(_) => {
+                let empty = self.config.work_dir.join("workspace");
+                std::fs::create_dir_all(&empty).map_err(err)?;
+                empty
+            }
+            None => cwd,
+        };
         Ok(json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] }))
     }
 
@@ -603,6 +622,8 @@ impl Engine for AcpEngine {
         self.thought.clear();
         self.message_id = None;
         self.tracker.clear();
+        (self.strayed, self.reminders) = (Stray::No, 0);
+        self.cut_tokens = TokenUsage::default();
         self.context = None;
         self.turn_cost = None;
         self.turn_cost_from = self.session_cost.unwrap_or(0.0);

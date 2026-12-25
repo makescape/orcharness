@@ -4,7 +4,7 @@
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Scope;
 
@@ -36,11 +36,13 @@ pub(crate) struct Children {
     journal: Arc<Mutex<Journal>>,
     calls: Sender<Call>,
     list: HashMap<String, Child>,
+    /// The last batch, numbered with those of `delegate`.
     batch: u32,
+    batches: Arc<AtomicU32>,
     n: u32,
     open: bool,
-    /// The batches told as over.
-    closed: Vec<u32>,
+    /// The batches not told as over yet.
+    untold: Vec<u32>,
     /// Between the user's Stop and the next message: a child that starts is cut.
     stopped: bool,
     /// The requests of the children, by message, with what each used.
@@ -85,15 +87,12 @@ impl Children {
 
     /// Tells the batches that are over: no child of theirs works, none will join them.
     fn settle(&mut self) {
-        for batch in 1..=self.batch {
+        for batch in std::mem::take(&mut self.untold) {
             let works = |c: &Child| c.running && c.stamp["batch"] == batch;
-            if self.closed.contains(&batch)
-                || (batch == self.batch && self.open)
-                || self.list.values().any(works)
-            {
+            if (batch == self.batch && self.open) || self.list.values().any(works) {
+                self.untold.push(batch);
                 continue;
             }
-            self.closed.push(batch);
             self.write(
                 json!({"role": "agent", "step": "closed"}),
                 &json!({"batch": batch}),
@@ -127,7 +126,9 @@ impl Children {
     pub(crate) fn start(&mut self, key: &str, title: &str, model: &Value, effort: &Value) {
         let opens = !self.has(key) && !self.open;
         if opens {
-            (self.batch, self.n, self.open) = (self.batch + 1, 0, true);
+            let batch = self.batches.fetch_add(1, Ordering::Relaxed) + 1;
+            (self.batch, self.n, self.open) = (batch, 0, true);
+            self.untold.push(batch);
         }
         if !self.has(key) {
             self.n += 1;
@@ -283,9 +284,10 @@ impl Children {
             calls,
             list: HashMap::new(),
             batch: 0,
+            batches: Arc::default(),
             n: 0,
             open: false,
-            closed: Vec::new(),
+            untold: Vec::new(),
             stopped: false,
             requests: HashMap::new(),
             tokens: [0; 4],
@@ -349,9 +351,10 @@ impl<'a> Harness<'a> {
             calls: send,
             list: HashMap::new(),
             batch: 0,
+            batches: Arc::clone(&self.batches),
             n: 0,
             open: false,
-            closed: Vec::new(),
+            untold: Vec::new(),
             stopped: false,
             requests: HashMap::new(),
             tokens: [0; 4],
@@ -362,7 +365,7 @@ impl<'a> Harness<'a> {
     }
 
     /// A harness for a child: the run's rules, journal and proxy, with a session of its own.
-    fn lane(&self, stamp: Value) -> Result<Harness<'a>, String> {
+    pub(super) fn lane(&self, stamp: Value) -> Result<Harness<'a>, String> {
         let outputs = self.outputs.as_ref().map(File::try_clone);
         // The cards of the run so far are not the child's to hear about.
         let told = self.run_dir.join("outputs").join(proxy::TOLD);
@@ -371,6 +374,7 @@ impl<'a> Harness<'a> {
             redactor: self.redactor.clone(),
             totals: Totals::default(),
             run_dir: self.run_dir.clone(),
+            engine_dir: self.engine_dir.clone(),
             outputs: outputs.transpose().map_err(|e| e.to_string())?,
             saved_bytes: Arc::clone(&self.saved_bytes),
             started: self.started,
@@ -386,6 +390,9 @@ impl<'a> Harness<'a> {
             told: std::fs::metadata(told).map_or(0, |info| info.len()),
             journal: Arc::clone(&self.journal),
             stamp: Some(stamp),
+            report: None,
+            batches: Arc::clone(&self.batches),
+            token: self.token.clone(),
         })
     }
 }

@@ -222,10 +222,14 @@ mod tests {
         let redactor = || Redactor::new(&["fixture-value"]);
         Harness {
             stamp: None,
+            report: None,
+            batches: Arc::default(),
+            token: String::new(),
             cfg,
             redactor: redactor(),
             totals: Totals::default(),
             run_dir: tmp.clone(),
+            engine_dir: tmp.clone(),
             outputs: None,
             saved_bytes: Default::default(),
             started: Instant::now(),

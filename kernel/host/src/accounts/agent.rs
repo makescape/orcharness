@@ -100,6 +100,7 @@ mod tests {
             },
         }));
         Box::leak(Box::new(AcpAgent {
+            found: None,
             id: "essai",
             name: "Essai",
             logo: "",

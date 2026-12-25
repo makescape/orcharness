@@ -88,7 +88,9 @@ worktree, same checkpoints, numbered after the previous ones in the same transcr
 
 The Kernel builds the handoff from the redacted journal projection also used by
 `runtime.context`. If it fits, requests and answers are transferred whole, with prior tool calls
-and results tagged as historical observations. The budget uses the incoming model's available
+and results tagged as historical observations. What a cell printed goes with its result: 8,192 bytes of each
+output at most, its two ends, then 2,048, 512 or none when the whole does not fit, so that outputs never cause a refused
+switch or a summary. The output of a cell that met a secret is left out, and known values are masked again. The budget uses the incoming model's available
 catalog limit minus room for the incoming prompt, instructions and output. Claude Code chooses
 its default model at launch. For direct Claude sessions, a missing model or `default` uses the
 smallest usable allowance among the local Anthropic catalog's Claude models. A family alias

@@ -474,6 +474,20 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 ..acp::entry(agent)
             }),
     );
+    // The others of this machine, installed or declared by the user: no name of theirs is here.
+    // Not in this crate's tests, which count the entries.
+    if cfg!(not(test)) {
+        let ids: Vec<&str> = engines.iter().map(|entry| entry.id).collect();
+        let found = orcharness_kernel_engine_acp::on_machine().iter();
+        let found = found.filter(|agent| !ids.contains(&agent.id));
+        let found: Vec<Entry> = found
+            .map(|agent| Entry {
+                trial: false,
+                ..acp::entry(agent)
+            })
+            .collect();
+        engines.extend(found);
+    }
     // Native ACP agents: Antigravity alone, on standby, only in a build with `agy`.
     #[cfg(feature = "agy")]
     engines.extend(acp_native::entries());
@@ -905,7 +919,7 @@ pub(crate) fn connect_ahead(
         native_search,
         mcp_tools: mcp_tools.into(),
         // A kernel-isolated session is never offered a native engine.
-        agent_engines: choice.agent_engines(),
+        agent_engines: choice.ready_engines(data_dir),
         ..Capabilities::from_flags(flags)
     };
     let sandbox = engine_sandbox(data_dir, flags, Some(worktree)).map_err(|e| e.to_string())?;
@@ -1260,7 +1274,7 @@ impl AgentSource for Agents {
     }
 
     fn engines(&self) -> Vec<String> {
-        let offered = self.engine.agent_engines();
+        let offered = self.engine.ready_engines(&self.data_dir);
         offered.iter().map(|id| (*id).to_owned()).collect()
     }
 

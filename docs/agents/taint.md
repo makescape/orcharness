@@ -272,7 +272,9 @@ in `harness/secrets.rs`.
   first (`strip_images`), as in the journal: the base64 of one may look like a known format, and redacting it would
   keep it from being recognised as an image. The redaction itself examines every occurrence
   of every prefix in the original text: `sk-ant-…Bearer Bearer <token>` redacts both tokens, a `ghp_` token glued to a
-  `Bearer ` one goes whole. A test (`secret_values/differential.rs`) keeps the old redaction, the old masking and the
+  `Bearer ` one goes whole. One exception (25/12/2026): the bare `sk-` inside a word followed by words only, lowercase
+  letters or digits, never both in one (`…-task-specific-ai-agents-by-2026-…` in an address), is not a key. Read as one, it
+  tainted a session on its first web search. A test (`secret_values/differential.rs`) keeps the old redaction, the old masking and the
   orders the callers applied them in, and checks over 34,000 texts (the review's, every sequence of up to three
   fragments among prefixes, known values and delimiters, 20,000 longer ones) that no byte the old chains hid shows; it
   also checks the stream against the old one, chunk by chunk, with the number of its hits. The test assembles whole

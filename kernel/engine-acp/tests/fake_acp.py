@@ -272,6 +272,7 @@ def turn(rid, params):
         update(session, dict(edit, sessionUpdate="tool_call"))
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "o1", "status": "completed"})
         text(session, "Edited it myself.")
+        usage = {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
     elif kind == "fetch":
         fetch = {"toolCallId": "f1", "title": "Fetch example.com", "kind": "fetch", "status": "pending"}
         update(session, dict(fetch, sessionUpdate="tool_call"))

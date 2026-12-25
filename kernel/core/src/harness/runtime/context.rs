@@ -1,7 +1,8 @@
 //! Portable context is a projection of redacted events, never a native transcript.
+use crate::secret_values::SecretValues;
 use orcharness_kernel_store::{journal::Event, turn_edits::TurnEdits};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -191,16 +192,70 @@ pub(super) fn load(path: &Path) -> std::io::Result<Option<Saved>> {
     }
 }
 
+/// What a cell printed is journaled apart from its result, in pieces (`kernel.output`). An
+/// engine that takes over a task reads up to `limit` bytes of each output, its two ends.
+#[derive(Clone, Copy)]
+pub(super) struct Printed<'a> {
+    pub limit: usize,
+    /// Masked again over the whole output: a value may have been known at the cell's end only.
+    pub values: &'a SecretValues,
+}
+
+impl Printed<'_> {
+    /// What the call `result` answers printed; `events`: those of the call, in order.
+    fn read<'e>(&self, events: impl Iterator<Item = &'e Event>, result: &Event) -> Option<Value> {
+        if self.limit == 0 || result.kind != "kernel.result" {
+            return None;
+        }
+        // What the journal holds of it may be more than its engine was shown.
+        let mut withheld = result.payload["outputMasked"] == true;
+        let mut text = String::new();
+        for event in events {
+            match event.kind.as_str() {
+                "kernel.output" if event.seq < result.seq => {
+                    text.push_str(event.payload["text"].as_str().unwrap_or_default());
+                }
+                "task.tainted" => withheld = true,
+                _ => {}
+            }
+        }
+        if text.is_empty() {
+            return None;
+        }
+        if withheld {
+            return Some(json!("[left out: this cell met a secret]"));
+        }
+        let mut text = Value::String(text);
+        self.values.sanitize_value(&mut text);
+        let text = text.as_str().unwrap_or_default();
+        if text.len() <= self.limit {
+            return Some(json!(text));
+        }
+        let head = text.floor_char_boundary(self.limit / 2);
+        let tail = text.ceil_char_boundary(text.len() - self.limit / 2);
+        Some(json!(format!(
+            "{}\n[{} bytes left out: read them again if they matter]\n{}",
+            &text[..head],
+            tail - head,
+            &text[tail..]
+        )))
+    }
+}
+
 /// A committed portable checkpoint supersedes older events, including earlier summaries.
 pub(super) fn checkpoint(events: &[Event]) -> String {
+    checkpoint_with(events, None)
+}
+
+pub(super) fn checkpoint_with(events: &[Event], printed: Option<Printed>) -> String {
     match latest_compaction(events) {
         Some(last) => format!(
             "Summary: {}\nRecent exchanges: {}\nLater events: {}",
             last.payload["summary"],
             last.payload["recent"],
-            project_compaction_range(events, Some(last), 0..i64::MAX)
+            project_compaction_rows(events, Some(last), 0..i64::MAX, printed)
         ),
-        None => project(events, 0),
+        None => project_range(events, 0, i64::MAX, printed),
     }
 }
 
@@ -234,7 +289,7 @@ pub(super) fn latest_compaction(events: &[Event]) -> Option<&Event> {
 
 /// Include completed tool pairs together; an unfinished action stays a notice.
 pub(super) fn project(events: &[Event], after: i64) -> String {
-    project_range(events, after, i64::MAX)
+    project_range(events, after, i64::MAX, None)
 }
 
 pub(super) fn output_edits<'a>(
@@ -255,8 +310,13 @@ pub(super) fn output_edits<'a>(
 
 /// Resolve references and tool pairs against the complete journal before selecting
 /// rows for a compaction range. Mail can precede the first retained turn.
-pub(super) fn project_range(events: &[Event], after: i64, before: i64) -> String {
-    project_rows(events, |e| e.seq > after && e.seq < before)
+pub(super) fn project_range(
+    events: &[Event],
+    after: i64,
+    before: i64,
+    printed: Option<Printed>,
+) -> String {
+    project_rows(events, printed, |e| e.seq > after && e.seq < before)
 }
 
 /// A compaction at turn start omits that turn from the summary. Its user request
@@ -266,16 +326,29 @@ pub(super) fn project_compaction_range(
     last: Option<&Event>,
     range: std::ops::Range<i64>,
 ) -> String {
+    project_compaction_rows(events, last, range, None)
+}
+
+fn project_compaction_rows(
+    events: &[Event],
+    last: Option<&Event>,
+    range: std::ops::Range<i64>,
+    printed: Option<Printed>,
+) -> String {
     let after = last.map_or(0, |event| event.seq);
     let carried_turn = last.and_then(|event| event.turn);
-    project_rows(events, |e| {
+    project_rows(events, printed, |e| {
         range.contains(&e.seq)
             && (e.seq > after
                 || (carried_turn.is_some() && e.turn == carried_turn && e.kind == "turn.started"))
     })
 }
 
-fn project_rows(events: &[Event], includes: impl Fn(&Event) -> bool) -> String {
+fn project_rows(
+    events: &[Event],
+    printed: Option<Printed>,
+    includes: impl Fn(&Event) -> bool,
+) -> String {
     let replayable = crate::harness::steering::replayable(events);
     let edits = TurnEdits::read(events);
     let replacements = output_edits(events, &edits);
@@ -327,6 +400,10 @@ fn project_rows(events: &[Event], includes: impl Fn(&Event) -> bool) -> String {
                         if let Some(text) = replacements.get(r.seq.to_string().as_str()) {
                             output.insert("stdout".into(), json!(text));
                         }
+                    }
+                    let calls = events.iter().filter(matches);
+                    if let Some(text) = printed.and_then(|printed| printed.read(calls, r)) {
+                        payload["output"] = json!({"stdout": text});
                     }
                     payload
                 });
@@ -395,7 +472,6 @@ fn context_measurement(kind: &str, p: &serde_json::Value) -> Option<(u64, u64)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     fn e(seq: i64, kind: &str, payload: Value) -> Event {
         Event {
             seq,
@@ -446,6 +522,67 @@ mod tests {
         let text = project(&events, 0);
         assert!(text.contains("recorded"));
         assert!(text.contains("do not replay"));
+    }
+    /// What a cell printed is journaled apart: an engine that takes over reads it too, its two
+    /// ends when it is long, never what its engine was not shown.
+    #[test]
+    fn a_handoff_carries_what_the_cells_printed_but_no_secret() {
+        let values = SecretValues::default();
+        let cell = |seq: i64, id: &str, text: &str, result: Value| {
+            let mut result = result;
+            result["toolId"] = json!(id);
+            let (head, tail) = text.split_at(text.len() / 2);
+            [
+                e(
+                    seq,
+                    "tool.requested",
+                    json!({"toolId":id,"name":"run_code"}),
+                ),
+                e(seq + 1, "kernel.output", json!({"toolId":id,"text":head})),
+                e(seq + 2, "kernel.output", json!({"toolId":id,"text":tail})),
+                e(seq + 3, "kernel.result", result),
+            ]
+        };
+        let long = format!("BEGIN{}é{}END", "x".repeat(600), "y".repeat(600));
+        let mut events = Vec::new();
+        events.extend(cell(
+            1,
+            "a",
+            "lot 7a2255a6",
+            json!({"outcome":{"status":"ok"}}),
+        ));
+        events.extend(cell(5, "b", &long, json!({"outcome":{"status":"ok"}})));
+        events.extend(cell(9, "c", "late-value", json!({"outputMasked":true})));
+        events.extend(cell(13, "d", "old-value", json!({})));
+        events.push(e(17, "task.tainted", json!({"toolId":"d","source":{}})));
+        let with = |limit| {
+            let values = &values;
+            checkpoint_with(&events, Some(Printed { limit, values }))
+        };
+        let text = with(512);
+        assert!(text.contains("lot 7a2255a6"), "{text}");
+        assert!(text.contains("BEGIN") && text.contains("END"), "{text}");
+        assert!(text.contains("bytes left out"), "{text}");
+        assert!(!text.contains(&long) && with(8_192).contains(&long));
+        for secret in ["late-value", "old-value"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert_eq!(text.matches("this cell met a secret").count(), 2);
+        // Without room for any output, what was handed over before still is.
+        assert_eq!(with(0), checkpoint(&events));
+        assert!(!checkpoint(&events).contains("lot 7a2255a6"));
+        // A known format cut between two pieces is masked over the whole.
+        let token = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let events = cell(1, "a", &token, json!({}));
+        let printed = Printed {
+            limit: 512,
+            values: &values,
+        };
+        let text = checkpoint_with(&events, Some(printed));
+        assert!(
+            text.contains("stdout") && !text.contains(&token[..18]),
+            "{text}"
+        );
     }
     #[test]
     fn a_turn_limit_note_of_a_journaled_result_stays_out_of_the_rebuilt_context() {
@@ -574,7 +711,7 @@ mod mail_history_tests {
             ),
             event(7, Some(3), "turn.finished", json!({})),
         ];
-        let older = project_range(&events, 0, 4);
+        let older = project_range(&events, 0, 4, None);
         let recent = project(&events, 3);
         assert!(older.contains("Old request"));
         assert!(!older.contains("Earliest retained mail"));

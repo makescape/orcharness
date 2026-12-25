@@ -346,10 +346,18 @@ fn a_declarative_session_offers_its_own_driver_to_its_agents() {
     let (identity, _) = bound.identity(dir.path()).unwrap();
     let flags = host.ready_ref().unwrap().flags.clone();
     let agents = crate::engines::Agents::new(dir.path().to_path_buf(), flags, identity, engine);
+    let allowed = ["codex", "claude", "openrouter", "grok", "opencode", DRIVER];
     assert_eq!(
-        agents.engines(),
-        ["codex", "claude", "openrouter", "grok", "opencode", DRIVER],
+        engine.agent_engines(),
+        allowed,
         "its own driver, never a native engine"
+    );
+    // Of these, what this machine can start.
+    let offered = agents.engines();
+    assert!(offered.iter().any(|id| id == DRIVER), "{offered:?}");
+    assert!(
+        offered.iter().all(|id| allowed.contains(&id.as_str())),
+        "{offered:?}"
     );
     let withheld: &[&str] = if cfg!(feature = "agy") { &["agy"] } else { &[] };
     assert_eq!(agents.withheld(), withheld);

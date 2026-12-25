@@ -212,6 +212,10 @@ impl Harness {
         if user_turn.is_some() {
             result["userShell"] = json!(true);
         }
+        // The pieces journaled as it ran may tell what the engine was not shown.
+        if held.redacted || !held.masked.is_empty() {
+            result["outputMasked"] = json!(true);
+        }
         if let Some(kept) = captured.and_then(|captured| {
             captured.finish(
                 task.outputs.as_ref(),

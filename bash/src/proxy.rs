@@ -184,12 +184,13 @@ pub struct Approvals(Arc<Shared>);
 
 impl Approvals {
     /// Claude Code's auto mode judges the commands of the run, or not (`claude::classified`):
-    /// what it lets through reaches public hosts and Docker without a card of ours.
-    pub fn judged(&self, judged: bool) {
-        self.0.judged.store(judged, SeqCst);
+    /// what it lets through reaches public hosts and Docker without a card of ours. Returns what
+    /// held until now.
+    pub fn judged(&self, judged: bool) -> bool {
         if let Some(docker) = &self.0.docker {
             docker.judged.store(judged, SeqCst);
         }
+        self.0.judged.swap(judged, SeqCst)
     }
 
     /// Hosts and Docker are asked again; a card still open answers only its own turn.

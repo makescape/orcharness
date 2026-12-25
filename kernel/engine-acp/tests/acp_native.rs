@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 static AGENT: AcpAgent = AcpAgent {
+    found: None,
     id: "fake-native",
     name: "Native agent",
     logo: "",

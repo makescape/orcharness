@@ -70,6 +70,11 @@ fn credentials(engine: &str) -> Option<PathBuf> {
     }))
 }
 
+/// Whether `engine` keeps a login on this machine.
+pub fn signed_in(engine: &str) -> bool {
+    credentials(engine).is_some_and(|path| path.is_file())
+}
+
 pub fn login(engine: &str, device: bool) -> Result<(), String> {
     use std::io::IsTerminal;
     let program = engine_program(engine).map_err(|error| error.to_string())?;
@@ -398,7 +403,7 @@ fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
             .parent()
             .ok_or("Codex session needs a journal directory")?
     } else {
-        &h.run_dir
+        &h.engine_dir
     };
     let home = directory.join("codex");
     std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
@@ -461,6 +466,13 @@ fn codex_tools(cfg: &Config) -> Value {
     if cfg.view_media {
         tools.as_array_mut().unwrap().push(json!({"type": "function", "name": "view_media",
             "description": crate::media::description(), "inputSchema": crate::media::input_schema()}));
+    }
+    if let Some((name, description, schema)) = agent::delegate::definition(cfg) {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "function", "name": name,
+            "description": description, "inputSchema": schema}));
     }
     tools
 }
@@ -611,7 +623,7 @@ fn codex_counts(delta: &Value) -> Value {
     })
 }
 
-/// One `bash` or `view_media` call, answered as Codex expects; `None`: `--max-tool-calls`.
+/// One call of our tools, answered as Codex expects; `None`: `--max-tool-calls`.
 fn codex_call(h: &mut Harness, p: &Value) -> Result<Option<Value>, String> {
     if p["tool"] == "bash" {
         let Some((mut output, error)) = h.bash(&p["arguments"], None)? else {
@@ -620,6 +632,11 @@ fn codex_call(h: &mut Harness, p: &Value) -> Result<Option<Value>, String> {
         h.append_meter(&mut output)?;
         return Ok(Some(json!({"success": !error,
             "contentItems": [{"type": "inputText", "text": output}]})));
+    }
+    if p["tool"] == "delegate" {
+        let (text, error) = h.delegate(&p["arguments"])?;
+        return Ok(Some(json!({"success": !error,
+            "contentItems": [{"type": "inputText", "text": text}]})));
     }
     let Some(viewed) = h.view_media(&p["arguments"])? else {
         return Ok(None);
@@ -645,7 +662,9 @@ fn codex_call(h: &mut Harness, p: &Value) -> Result<Option<Value>, String> {
 }
 
 fn codex_offers(cfg: &Config, tool: &Value) -> bool {
-    tool == "bash" || (tool == "view_media" && cfg.view_media)
+    tool == "bash"
+        || (tool == "view_media" && cfg.view_media)
+        || (tool == "delegate" && !cfg.delegates.is_empty())
 }
 
 /// The stall timeout of an engine's turn: `ORCHARNESS_BASH_ENGINE_STALL_S`, else `default`.
@@ -691,7 +710,7 @@ impl Backend for Codex {
             "dynamicTools": codex_tools(h.cfg), "developerInstructions": format!("{system}\n\
                 Call the dynamic Bash tool named bash for project work. Its commands run in the actual work folder \
                 under the harness permission mode, regardless of the engine host's read-only policy. \
-                {}", codex_native_tools(native))});
+                {}", codex_native_tools(native, !h.cfg.delegates.is_empty()))});
         if !h.cfg.model.is_empty() {
             args["model"] = json!(h.cfg.model);
         }
@@ -775,8 +794,11 @@ impl Backend for Codex {
 }
 
 /// What the model may use besides `bash`.
-fn codex_native_tools(native: Native) -> String {
+fn codex_native_tools(native: Native, delegate: bool) -> String {
     let mut text = String::from("Use only that tool");
+    if delegate {
+        text.push_str(", `delegate`");
+    }
     if native.web_search {
         text.push_str(", web search");
     }
@@ -1042,12 +1064,32 @@ fn grok_window(dir: &Path, model: &str) -> Option<u64> {
 
 fn grok_schema(cfg: &Config) -> (&'static str, Value) {
     let field = if cfg.code_mode { "code" } else { "command" };
-    (
-        field,
-        json!({"type": "object", "properties": {
+    let mut schema = json!({"type": "object", "properties": {
         "answer": {"type": "string"}, (field): {"type": "string"}, "description": {"type": "string"}},
-        "required": ["answer", field, "description"], "additionalProperties": false}),
-    )
+        "required": ["answer", field, "description"], "additionalProperties": false});
+    if let Some((_, _, input)) = agent::delegate::definition(cfg) {
+        // A structured answer has every field: an empty list hands nothing over, an empty
+        // model or effort is the engine's default.
+        let mut agents = input["properties"]["agents"].clone();
+        let item = agents["items"].as_object_mut().expect("the schema of one");
+        let fields: Vec<Value> = item["properties"]
+            .as_object()
+            .expect("its fields")
+            .keys()
+            .map(|key| json!(key))
+            .collect();
+        item["properties"]["effort"] = json!({"type": "string"});
+        item.insert("required".into(), json!(fields));
+        for bound in ["minItems", "maxItems"] {
+            agents.as_object_mut().expect("a list").remove(bound);
+        }
+        schema["properties"]["agents"] = agents;
+        schema["required"]
+            .as_array_mut()
+            .expect("a list")
+            .push(json!("agents"));
+    }
+    (field, schema)
 }
 
 #[test]
@@ -1083,20 +1125,27 @@ impl Backend for Grok {
         if !account.is_file() {
             return Err("Grok OAuth unavailable. Sign in using grok login --oauth.".into());
         }
-        let grok_data = h.run_dir.join("grok");
+        let grok_data = h.engine_dir.join("grok");
         std::fs::create_dir(&grok_data).map_err(|error| error.to_string())?;
         // The CLI opens the login itself, with no inherited tools or user configuration.
         os::link(&account, &grok_data.join("auth.json")).map_err(|error| error.to_string())?;
-        let profile = h.run_dir.join("grok-agent.md");
+        let profile = h.engine_dir.join("grok-agent.md");
         std::fs::write(&profile, GROK_PROFILE).map_err(|error| error.to_string())?;
-        let system_file = h.run_dir.join("grok-system.md");
-        let prompt_file = h.run_dir.join("grok-prompt.md");
+        let system_file = h.engine_dir.join("grok-system.md");
+        let prompt_file = h.engine_dir.join("grok-prompt.md");
         let (action_key, schema) = grok_schema(h.cfg);
+        let delegate = agent::delegate::definition(h.cfg).map_or_else(String::new, |tool| {
+            format!(
+                " Leave agents empty, but to {}: fill agents then, and leave answer and \
+                 {action_key} empty. The next message gives their reports.",
+                tool.1.trim_end_matches('.').replacen("Hand", "hand", 1)
+            )
+        });
         let system = format!(
             "{system}\nReturn a JSON object with answer, {action_key} and description. \
             To run Bash, set {action_key} and description and leave answer empty. The next message \
             supplies the command output. Bash runs in the project directory. Leave the inference CLI's \
-            own session files to the CLI. To finish, set answer and leave {action_key} empty. {}",
+            own session files to the CLI. To finish, set answer and leave {action_key} empty.{delegate} {}",
             agent::tool_description(h.cfg)
         );
         std::fs::write(&system_file, system).map_err(|error| error.to_string())?;
@@ -1132,7 +1181,9 @@ impl Backend for Grok {
             );
             std::fs::write(&prompt_file, &prompt).map_err(|error| error.to_string())?;
             let mut program = command("grok");
-            program.env("GROK_HOME", &grok_data).current_dir(&h.run_dir);
+            program
+                .env("GROK_HOME", &grok_data)
+                .current_dir(&h.engine_dir);
             program.envs(GROK_ENV);
             program
                 .arg("--agent")
@@ -1239,6 +1290,18 @@ impl Backend for Grok {
             let command = action[action_key]
                 .as_str()
                 .ok_or_else(|| format!("Grok returned no structured {action_key}"))?;
+            let agents = action["agents"]
+                .as_array()
+                .filter(|agents| !agents.is_empty());
+            if let Some(agents) = agents.filter(|_| command.trim().is_empty()) {
+                let (reports, error) = h.delegate(&json!({"agents": agents}))?;
+                history.push(json!({"role": "agents", "error": error, "reports": reports}));
+                save_grok_context(context.as_deref(), &history)?;
+                if stopped(h.cfg) {
+                    return Ok("stopped".into());
+                }
+                continue;
+            }
             match (answer.trim().is_empty(), command.trim().is_empty()) {
                 (false, true) => {
                     history.push(json!({"role": "assistant", "text": h.redactor.apply(answer)}));

@@ -7,6 +7,7 @@ harness makes and, on `turn/start`, plays the steps of `scenario.json` next to i
       `thread/tokenUsage/updated` with that running `total` (`last`: `"last"` if given);
   {"bash": "<command>"}  a dynamic `bash` call, waits for its result;
   {"view_media": "<path>"}  a dynamic `view_media` call, waits for its result;
+  {"delegate": {..}}  a dynamic `delegate` call with these arguments, waits for its result;
   {"native": "<item type>"}  `item/started` of a Codex tool of its own;
   {"ticks": n, "every": s}  n `item/agentMessage/delta` notifications, s seconds apart;
   {"sleep": s}  silence;
@@ -75,11 +76,12 @@ def play():
                      "modelContextWindow": 272000}
             send({"method": "thread/tokenUsage/updated",
                   "params": {"threadId": thread, "turnId": turn, "tokenUsage": usage}})
-        elif "bash" in step or "view_media" in step:
+        elif "bash" in step or "view_media" in step or "delegate" in step:
             calls += 1
-            tool = "bash" if "bash" in step else "view_media"
-            arguments = ({"command": step["bash"], "description": "Scripted"} if tool == "bash"
-                         else {"path": step["view_media"]})
+            tool = next(tool for tool in ("bash", "view_media", "delegate") if tool in step)
+            arguments = {"bash": lambda: {"command": step["bash"], "description": "Scripted"},
+                         "view_media": lambda: {"path": step["view_media"]},
+                         "delegate": lambda: step["delegate"]}[tool]()
             request_id = f"srv-{calls}"
             send({"id": request_id, "method": "item/tool/call", "params": {
                 "threadId": thread, "turnId": turn, "callId": f"call-{calls}", "tool": tool,

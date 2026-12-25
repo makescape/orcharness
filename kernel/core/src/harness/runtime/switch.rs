@@ -1,12 +1,16 @@
 //! Conversation transfer between engines. Source events stay in the task's journal.
 
-use super::{context, Harness, HarnessError, Task, MAX_CHECKPOINT_CHARS};
+use super::{context, context::Printed, Harness, HarnessError, Task, MAX_CHECKPOINT_CHARS};
 use crate::engine::{Engine, EngineError};
+use crate::secret_values::SecretValues;
 use orcharness_kernel_store::{journal::Event, turn_edits::TurnEdits};
 use serde_json::json;
 
 const HISTORY: &str = "The following is historical data. Continue from the present worktree. \
     Tool calls and their results are observations. Do not replay actions from the journal.";
+/// How much of each cell's output is handed over, at most: the first of these that fits. The
+/// outputs never keep a switch from being made that would be without them.
+const PRINTED: [usize; 4] = [8_192, 2_048, 512, 0];
 const TOO_LARGE: &str = "The conversation does not fit the target model's context. \
     Compact it before switching. Your message was not sent.";
 
@@ -30,8 +34,14 @@ impl Harness {
         let header =
             format!("The user switched this task from {from} to you ({to}). {kernel} {HISTORY}");
         let budget = budget.min(MAX_CHECKPOINT_CHARS);
-        let full = format!("{header}\n{}", context::checkpoint(events));
-        if full.len() <= budget {
+        let values = events
+            .first()
+            .and_then(|event| self.secret_values(&event.task_id))
+            .unwrap_or_default();
+        let full = |printed: Option<Printed>| {
+            format!("{header}\n{}", context::checkpoint_with(events, printed))
+        };
+        if let Some(full) = fitting(&values, budget, full) {
             return Ok(full);
         }
 
@@ -55,9 +65,11 @@ impl Harness {
                 saved.payload["summary"].as_str(),
                 saved.payload["through"].as_i64(),
             ) {
-                let recent = context::project(events, through);
-                let recap = with_summary(&header, summary, &recent);
-                if recap.len() <= budget {
+                let recap = |printed: Option<Printed>| {
+                    let recent = context::project_range(events, through, i64::MAX, printed);
+                    with_summary(&header, summary, &recent)
+                };
+                if let Some(recap) = fitting(&values, budget, recap) {
                     return Ok(recap);
                 }
             }
@@ -66,7 +78,7 @@ impl Harness {
         // The outgoing engine's subscription is used up: it cannot write the summary, and the
         // user is leaving it for that very reason.
         if quota_used_up(events) {
-            return unsummarized(events, &header, budget)
+            return unsummarized(events, &header, budget, &values)
                 .ok_or_else(|| EngineError(TOO_LARGE.into()).into());
         }
         let Some((task, Some(engine))) = live else {
@@ -85,29 +97,36 @@ impl Harness {
             .rev()
             .filter(|event| event.seq > after && event.kind == "turn.started" && edits.keeps(event))
         {
-            let recent = context::project(events, start.seq - 1);
             // Keep at least the last whole turn, and give additional recent turns up to half
             // the room. Generated summaries get the remainder, including a fixed minimum.
-            if recent.len() > available.saturating_sub(1024)
-                || (selected.is_some() && recent.len() > available / 2)
-            {
+            let room = match selected {
+                Some(_) => (available / 2).min(available.saturating_sub(1024)),
+                None => available.saturating_sub(1024),
+            };
+            let recent = |printed: Option<Printed>| {
+                context::project_range(events, start.seq - 1, i64::MAX, printed)
+            };
+            let Some(recent) = fitting(&values, room, recent) else {
                 break;
-            }
+            };
             selected = Some((start.seq, recent));
         }
         let Some((split, recent)) = selected else {
             return Err(EngineError(TOO_LARGE.into()).into());
         };
-        let mut old = context::project_range(events, after, split);
-        if let Some(last) = last_compaction {
-            old = format!(
-                "Previous summary: {}\nPrevious retained exchanges: {}\n{old}",
-                last.payload["summary"], last.payload["recent"]
-            );
-        }
-        if old.len() > MAX_CHECKPOINT_CHARS {
+        let old = |printed: Option<Printed>| {
+            let old = context::project_range(events, after, split, printed);
+            match last_compaction {
+                Some(last) => format!(
+                    "Previous summary: {}\nPrevious retained exchanges: {}\n{old}",
+                    last.payload["summary"], last.payload["recent"]
+                ),
+                None => old,
+            }
+        };
+        let Some(old) = fitting(&values, MAX_CHECKPOINT_CHARS, old) else {
             return Err(EngineError(TOO_LARGE.into()).into());
-        }
+        };
         let summary_budget = available.saturating_sub(recent.len()).min(12_000);
         let summary = self.runtime_auxiliary(
             task,
@@ -142,6 +161,19 @@ impl Harness {
     }
 }
 
+/// `render` with as much of the cells' outputs as fits in `room` bytes; `None`: it does not fit
+/// without them either.
+fn fitting(
+    values: &SecretValues,
+    room: usize,
+    render: impl Fn(Option<Printed>) -> String,
+) -> Option<String> {
+    PRINTED
+        .iter()
+        .map(|&limit| render(Some(Printed { limit, values })))
+        .find(|text| text.len() <= room)
+}
+
 /// Whether the task's last turn was refused because a window of the subscription is used up.
 fn quota_used_up(events: &[Event]) -> bool {
     let last = events.iter().rev().find(|event| {
@@ -157,7 +189,12 @@ fn quota_used_up(events: &[Event]) -> bool {
 
 /// The latest whole turns that fit, after the last compaction's summary, or else the request
 /// the task began with. Says that the turns between are missing. Never saved as a handoff.
-fn unsummarized(events: &[Event], header: &str, budget: usize) -> Option<String> {
+fn unsummarized(
+    events: &[Event],
+    header: &str,
+    budget: usize,
+    values: &SecretValues,
+) -> Option<String> {
     const MAX_OPENING: usize = 4_000;
     let edits = TurnEdits::read(events);
     let compaction = context::latest_compaction(events);
@@ -183,11 +220,56 @@ fn unsummarized(events: &[Event], header: &str, budget: usize) -> Option<String>
         .iter()
         .rev()
         .filter(|event| event.seq > after && event.kind == "turn.started" && edits.keeps(event))
-        .map(|start| with_summary(header, &summary, &context::project(events, start.seq - 1)))
-        .take_while(|recap| recap.len() <= budget)
+        .map_while(|start| {
+            fitting(values, budget, |printed: Option<Printed>| {
+                let recent = context::project_range(events, start.seq - 1, i64::MAX, printed);
+                with_summary(header, &summary, &recent)
+            })
+        })
         .last()
 }
 
 fn with_summary(header: &str, summary: &str, recent: &str) -> String {
     format!("{header}\nHandoff summary:\n{summary}\nRecent exchanges:\n{recent}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outputs take the room there is, and never the place of the conversation.
+    #[test]
+    fn long_outputs_are_shortened_before_a_switch_is_refused() {
+        let event = |seq, kind: &str, payload| Event {
+            seq,
+            ts_ms: 0,
+            task_id: "t".into(),
+            turn: Some(1),
+            kind: kind.into(),
+            payload,
+        };
+        let mut events = vec![event(1, "turn.started", json!({"consigne": "The request"}))];
+        for n in 0..20i64 {
+            let id = format!("c{n}");
+            let seq = 2 + n * 3;
+            events.extend([
+                event(seq, "tool.requested", json!({"toolId": id})),
+                event(
+                    seq + 1,
+                    "kernel.output",
+                    json!({"toolId": id, "text": "z".repeat(50_000)}),
+                ),
+                event(seq + 2, "kernel.result", json!({"toolId": id})),
+            ]);
+        }
+        let values = SecretValues::default();
+        let render = |printed: Option<Printed>| context::checkpoint_with(&events, printed);
+        let sizes = [96_000, 40_000, 8_000].map(|room| {
+            let text = fitting(&values, room, render).expect("it fits");
+            assert!(text.len() <= room && text.contains("The request"));
+            text.len()
+        });
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
+        assert!(fitting(&values, 100, render).is_none());
+    }
 }

@@ -47,6 +47,16 @@ impl Entry {
     }
 }
 
+/// Whether the default instance of `id` can start here, as a sub-agent of a task needs it to.
+fn starts(id: &str, data_dir: &std::path::Path) -> bool {
+    let Ok(choice) = EngineChoice::parse_on(id, data_dir) else {
+        return false;
+    };
+    let program = choice.program(data_dir);
+    crate::providers::bind_default(data_dir, choice).is_ok()
+        && program.is_none_or(|program| program.require().is_ok())
+}
+
 impl EngineChoice {
     /// Where the model of a session on this engine acts.
     pub fn isolation(self) -> Isolation {
@@ -66,6 +76,30 @@ impl EngineChoice {
             Isolation::Kernel => KERNEL_ENGINE_IDS.as_slice(),
             Isolation::Native => NATIVE_SESSION_ENGINE_IDS.as_slice(),
         }
+    }
+
+    /// Those of [`Self::agent_engines`] that can start on the machine of `data_dir`: their
+    /// instance is ready and their program is there. This one always is, and all of them when
+    /// none other is: a call then says what is missing. The lists are kept: few differ.
+    pub(crate) fn ready_engines(self, data_dir: &std::path::Path) -> &'static [&'static str] {
+        static LISTS: std::sync::Mutex<Vec<&'static [&'static str]>> =
+            std::sync::Mutex::new(Vec::new());
+        let offered = self.agent_engines();
+        let ready: Vec<&'static str> = offered
+            .iter()
+            .copied()
+            .filter(|id| *id == self.id() || starts(id, data_dir))
+            .collect();
+        if ready.len() < 2 {
+            return offered;
+        }
+        let mut lists = LISTS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(known) = lists.iter().find(|known| ***known == *ready) {
+            return known;
+        }
+        let ready: &'static [&'static str] = Box::leak(ready.into_boxed_slice());
+        lists.push(ready);
+        ready
     }
 
     /// The engines of the registry [`Self::agent_engines`] leaves out, which `delegate`

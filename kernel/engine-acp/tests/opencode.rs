@@ -421,6 +421,7 @@ fn opencode_answers_initialize_as_the_validated_version_and_lists_its_models() {
     // Another validated version would be refused at startup: its entry's, or the one
     // the app's manifest would accept instead (DEV-ESC-82).
     static OLDER: AcpAgent = AcpAgent {
+        found: None,
         version: "2.2.5",
         ..OPENCODE
     };

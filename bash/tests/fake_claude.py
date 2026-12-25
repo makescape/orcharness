@@ -27,7 +27,8 @@ script.json:
                 {"child": "..."}     a sub-agent starts and calls `bash`; nothing waits for its answer
                 {"touch": "path"}    creates that file, as a runner does the stop file
                 {"permission": "X"}  can_use_tool for tool X (no request)
-                {"call": "X"}        tools/call of tool X on server `lean` (no request)
+                {"call": "X"}        tools/call of tool X on server `lean` (no request); with
+                                     "input": its arguments
                 {"text": "..."}      a final answer; with "slow": that many seconds between
                                      its two frames
                 {"wait_interrupt": true}  wait (10 s at most) for the host's interrupt
@@ -390,7 +391,7 @@ def play(prompt):
                           "tool_use_id": "tx"})
             log({"permission_answer": answer["response"]})
         elif "call" in step:
-            call(step["call"], {"command": "touch other-tool-ran"})
+            call(step["call"], step.get("input", {"command": "touch other-tool-ran"}))
         elif "text" in step:
             assistant([{"type": "text", "text": step["text"]}], 5, step.get("slow", 0))
     result("error_during_execution" if interrupted.is_set() else "success")

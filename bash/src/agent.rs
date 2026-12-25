@@ -4,6 +4,7 @@
 
 pub(crate) mod children;
 mod code_mode;
+pub(crate) mod delegate;
 
 use crate::context::{self, Files};
 use crate::sandbox::{self, Sandbox};
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,16 +25,21 @@ pub enum BackendKind {
     Grok,
     /// `opencode run` with its own login; `bash` is its only tool, served over MCP.
     OpenCode,
+    /// Any agent of the Agent Client Protocol: `Config::agent` says which (`acp`).
+    Acp,
     /// Direct Messages API calls with `x-api-key` (feature `api`).
     Api,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub task: String,
     pub workdir: PathBuf,
     pub skills_dir: PathBuf,
     pub journal: PathBuf,
     pub backend: BackendKind,
+    /// The ACP agent of [`BackendKind::Acp`].
+    pub agent: Option<Arc<crate::acp_agents::Found>>,
     pub model: String,
     /// Requests to the model at most; `NO_LIMIT` (the default) caps none, as orcharness-kernel.
     pub max_turns: u32,
@@ -99,6 +105,9 @@ pub struct Config {
     pub view_media: bool,
     /// The engine's own sub-agents, each with `bash` as its only way to act (`agent::children`).
     pub subagents: bool,
+    /// The engines the run may start sub-agents on (`agent::delegate`), by a tool of ours;
+    /// none: no such tool.
+    pub delegates: Vec<crate::engines::Engine>,
     /// The engine's own web search, run by its provider: nothing connects from this machine.
     pub web_search: bool,
     pub trace: bool,
@@ -129,6 +138,8 @@ pub struct Totals {
     /// The requests of its sub-agents, beside its own `turns`.
     agent_requests: u32,
     proxy_denied: u32,
+    /// Tokens per model of the sub-agents on other engines, until the end (`delegate`).
+    elsewhere: std::collections::BTreeMap<String, [u64; 4]>,
     /// claude only: tokens per model that answered, from the `result` event.
     pub models: Value,
 }
@@ -277,6 +288,9 @@ pub fn tools(cfg: &Config) -> Vec<&'static str> {
     if cfg.view_media {
         tools.push("view_media");
     }
+    if let Some((name, ..)) = delegate::definition(cfg) {
+        tools.push(name);
+    }
     tools
 }
 
@@ -291,7 +305,8 @@ pub fn fnv1a64(bytes: &[u8]) -> String {
 /// What a comparison pairs runs on (bench/bench_results.py): the harness's prompt and
 /// tool definitions by their hashes, and the flags that change what the model sees or
 /// may do. The same for the daemon's runs and the bench's (P0-3 of the Freehand audit);
-/// the project's AGENTS.md, skills and the run's limits are journaled beside it.
+/// the project's AGENTS.md, skills and the run's limits are journaled beside it, as the
+/// engine's own tools and `delegate` are, which a session alone has (`start`'s `tools`).
 pub fn profile(cfg: &Config) -> Value {
     let mut definitions = json!([{"name": "bash", "description": tool_description(cfg),
         "input_schema": input_schema(cfg)}]);
@@ -350,6 +365,8 @@ pub struct Harness<'a> {
     pub totals: Totals,
     /// Private directory of the run (proxy socket, backend files).
     pub run_dir: PathBuf,
+    /// Where the engine's own files go: `run_dir`, or a sub-agent's folder in it (`delegate`).
+    pub engine_dir: PathBuf,
     outputs: Option<File>,
     /// Shared with the sub-agents' lanes: one quota for the run.
     saved_bytes: Arc<AtomicUsize>,
@@ -374,12 +391,25 @@ pub struct Harness<'a> {
     journal: Arc<Mutex<Journal>>,
     /// A sub-agent's harness: what its rows carry (`agent::children`).
     stamp: Option<Value>,
+    /// The sub-agent of another engine this harness runs: what it ends on (`delegate`).
+    report: Option<Arc<Mutex<delegate::Report>>>,
+    /// The batches of sub-agents of the run, its engine's own and the other's.
+    batches: Arc<AtomicU32>,
+    /// Claude Code's token, empty for the machine's login.
+    token: String,
 }
 
 impl Harness<'_> {
     pub fn write(&self, mut record: Value) -> Result<(), String> {
         if let Some(stamp) = &self.stamp {
             record["agent"] = stamp.clone();
+        }
+        if let Some(report) = &self.report {
+            if !report.lock().unwrap().read(&record) {
+                return Ok(());
+            }
+            // The run's turn: its own count is that of its requests.
+            record["turn"] = json!(self.journal.lock().unwrap().turn);
         }
         let written = self.journal.lock().unwrap().write(&mut record);
         written.map_err(|e| format!("journal write failed: {e}"))
@@ -419,7 +449,9 @@ impl Harness<'_> {
     /// Open the next turn: tool and proxy lines from here carry its number.
     pub fn next_turn(&mut self) -> u32 {
         self.totals.turns += 1;
-        self.journal.lock().unwrap().turn = self.totals.turns;
+        if self.stamp.is_none() {
+            self.journal.lock().unwrap().turn = self.totals.turns;
+        }
         self.totals.turns
     }
 
@@ -842,6 +874,7 @@ fn with_rules(
         BackendKind::Codex => "codex",
         BackendKind::Grok => "grok",
         BackendKind::OpenCode => "opencode",
+        BackendKind::Acp => "acp",
     };
     // AGENTS.md and the skills index are read where bash runs, the user's file here.
     let rules = match cfg.user_rules {
@@ -907,6 +940,7 @@ pub fn run(
         )
     });
     let docker = docker.flatten().map(Arc::new);
+    let token = credential;
     let (credential, approvals) = proxy::start(
         &socket,
         Arc::clone(&cfg.policy),
@@ -1019,6 +1053,7 @@ pub fn run(
         redactor: Redactor::new(&secrets),
         totals: Totals::default(),
         run_dir: run_dir.0.clone(),
+        engine_dir: run_dir.0.clone(),
         outputs,
         saved_bytes: Arc::default(),
         started,
@@ -1034,6 +1069,9 @@ pub fn run(
         sandbox,
         journal,
         stamp: None,
+        report: None,
+        batches: Arc::default(),
+        token: token.to_owned(),
     };
     if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
         h.write(json!({"role":"input", "text": cfg.task}))?;
@@ -1080,6 +1118,7 @@ pub fn run(
     // From here the proxy forwards nothing; every request it let out is already journaled.
     events.lock().unwrap().take();
     totals.proxy_denied = journal.lock().unwrap().proxy_denied;
+    totals.settle();
     let mut summary = json!({
             "role": "summary",
             "stop": stop,
@@ -1118,6 +1157,7 @@ pub mod tests {
             skills_dir: std::env::temp_dir(),
             journal: std::env::temp_dir().join("unused.jsonl"),
             backend: BackendKind::Api,
+            agent: None,
             model: "m".into(),
             max_turns: 1,
             max_tool_calls: None,
@@ -1157,6 +1197,7 @@ pub mod tests {
             background: true,
             view_media: true,
             subagents: false,
+            delegates: Vec::new(),
             web_search: false,
             trace: false,
             python_rule: true,

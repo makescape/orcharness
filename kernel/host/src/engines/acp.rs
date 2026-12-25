@@ -81,7 +81,14 @@ pub(super) fn connect(
 ) -> Result<Box<dyn Engine>, String> {
     let mut config = config(agent, at.data_dir, at.program.as_ref())?;
     config.capabilities = at.capabilities;
-    config.sandbox = at.sandbox;
+    config.sandbox = at.sandbox.map(|mut sandbox| {
+        if agent.found.is_some() {
+            // Its own tools are not known: the project is the kernel's to read.
+            sandbox.readable.retain(|path| path != at.worktree);
+            sandbox.denied.push(at.worktree.to_path_buf());
+        }
+        sandbox
+    });
     config.extra_instructions = at.notes;
     config.rules = at.rules;
     let mut engine = AcpEngine::connect(config, TURN_TIMEOUT).map_err(|e| e.0)?;
@@ -90,7 +97,16 @@ pub(super) fn connect(
 }
 
 pub(super) fn models(agent: &'static AcpAgent, data_dir: &Path) -> Result<Vec<ModelInfo>, String> {
-    models_for(&config(agent, data_dir, program(agent, data_dir).as_ref())?)
+    let mut config = config(agent, data_dir, program(agent, data_dir).as_ref())?;
+    if agent.found.is_some() {
+        // No contract test of ours ran it: confined even for its list.
+        config.sandbox = Some(orcharness_kernel_engine_acp::EngineSandbox {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            denied: vec![data_dir.to_path_buf()],
+        });
+    }
+    models_for(&config)
 }
 
 fn models_for(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
@@ -141,6 +157,7 @@ pub(crate) fn scripted_with(turn: &str, log: &Path, settings: &[&str]) -> super:
     args.extend(settings.iter().map(|setting| leak((*setting).to_owned())));
     let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
     let agent: &'static AcpAgent = Box::leak(Box::new(AcpAgent {
+        found: None,
         id: "scripted",
         name: "Scripted agent",
         logo: "scripted",
@@ -170,6 +187,7 @@ mod tests {
 
     /// The scripted agent of `orcharness-kernel-engine-acp`, told its turn by its arguments.
     static SCRIPTED: AcpAgent = AcpAgent {
+        found: None,
         id: "scripted",
         name: "Scripted agent",
         logo: "scripted",

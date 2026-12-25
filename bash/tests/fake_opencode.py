@@ -105,7 +105,7 @@ init = mcp("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
 assert init["result"]["capabilities"] == {"tools": {}}, init
 mcp("notifications/initialized", notify=True)
 tools = mcp("tools/list")["result"]["tools"]
-assert [tool["name"] for tool in tools] == ["bash"], tools
+assert [tool["name"] for tool in tools] in (["bash"], ["bash", "delegate"]), tools
 
 # "late": the step's events come after its bash call, as OpenCode's buffered output can.
 if scenario != "late":

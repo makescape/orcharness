@@ -29,8 +29,12 @@ pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const SERVER: &str = "lean";
 const TOOL: &str = "mcp__lean__bash";
 const MEDIA_TOOL: &str = "mcp__lean__view_media";
+const DELEGATE_TOOL: &str = "mcp__lean__delegate";
 /// Claude Code's own: `system/init` still lists the first by its former name, `Task`.
 const AGENT: &str = "Agent";
+/// How a sub-agent hands its report over since Claude Code 2.1.357: its notification then only says
+/// that the report went elsewhere.
+const HANDBACK: &str = "SubagentHandback";
 const WEB_SEARCH: &str = "WebSearch";
 /// The only host variables `claude` gets (plus `DISABLE_AUTOUPDATER` and the
 /// settings below): an inherited `CLAUDE*` or `ANTHROPIC*` never reaches it.
@@ -521,14 +525,23 @@ fn native(cfg: &Config) -> Vec<&'static str> {
         .collect()
 }
 
-/// `args`, with `native` among the tools: offered, and never asked about.
-fn offer(args: &mut Vec<String>, native: &[&str]) {
-    if native.is_empty() {
+/// Our tools: those of `allowed`, and `delegate` (`--delegate`).
+fn ours(cfg: &Config) -> Vec<&'static str> {
+    let mut tools = allowed(cfg.view_media);
+    tools.extend((!cfg.delegates.is_empty()).then_some(DELEGATE_TOOL));
+    tools
+}
+
+/// `args`, with `native` among the tools: offered, and never asked about, nor is `delegate`,
+/// whose commands ask for themselves.
+fn offer(args: &mut Vec<String>, native: &[&str], delegate: bool) {
+    let list = [native, if delegate { &[DELEGATE_TOOL] } else { &[] }].concat();
+    if list.is_empty() {
         return;
     }
-    let list = native.join(",");
+    let list = list.join(",");
     if let Some(at) = args.iter().position(|arg| arg == "--tools") {
-        args[at + 1].clone_from(&list);
+        args[at + 1] = native.join(",");
     }
     match args.iter().position(|arg| arg == "--allowedTools") {
         Some(at) => args[at + 1].push_str(&format!(",{list}")),
@@ -545,6 +558,8 @@ struct Family {
     texts: std::collections::HashMap<String, String>,
     /// The message each child is receiving: its id and model.
     writing: std::collections::HashMap<String, (String, Value)>,
+    /// The report each child handed over ([`HANDBACK`]), until it is told as ended.
+    handed: std::collections::HashMap<String, String>,
 }
 
 impl Family {
@@ -575,8 +590,10 @@ impl Family {
                 false
             }
             ("system", "task_notification") => {
-                let summary = Some(of("summary")).filter(|text| !text.is_empty());
+                let handed = self.handed.remove(of("tool_use_id"));
                 let done = msg["status"] == "completed";
+                let summary = (handed.as_deref().filter(|_| done))
+                    .or(Some(of("summary")).filter(|text| !text.is_empty()));
                 // Stopped, its summary is only its title: that is no report.
                 let said = match done || msg["status"] == "failed" {
                     true => summary,
@@ -643,11 +660,17 @@ impl Family {
                 if let Some(text) = self.texts.remove(child) {
                     self.children.said(child, &text, false);
                 }
-                if name == TOOL || name == MEDIA_TOOL {
+                // `delegate` too: its lane refuses it.
+                if name == TOOL || name == MEDIA_TOOL || name == DELEGATE_TOOL {
                     self.calls.insert(id.to_owned(), child.clone());
                 } else if name == WEB_SEARCH {
                     let query = block["input"]["query"].as_str().unwrap_or_default();
                     self.children.searched(child, &block["id"], query);
+                } else if name == HANDBACK
+                    && let Some(report) = block["input"]["message"].as_str()
+                    && !report.trim().is_empty()
+                {
+                    self.handed.insert(child.clone(), report.to_owned());
                 }
             }
             _ => {}
@@ -662,6 +685,13 @@ fn call(
     input: &Value,
     refuse: Option<&str>,
 ) -> Result<Option<(Value, bool)>, String> {
+    if name == "delegate" {
+        let (text, is_error) = match refuse {
+            Some(why) => (format!("error: {why}"), true),
+            None => h.delegate(input)?,
+        };
+        return Ok(Some((json!([{"type": "text", "text": text}]), is_error)));
+    }
     if name != "view_media" || refuse.is_some() {
         let ran = h.bash(input, refuse)?;
         return Ok(ran.map(|(text, e)| (json!([{"type": "text", "text": text}]), e)));
@@ -695,23 +725,6 @@ fn allowed(view_media: bool) -> Vec<&'static str> {
     }
 }
 
-/// The definitions `tools/list` serves.
-fn mcp_tools(cfg: &Config) -> Value {
-    let mut tools = vec![json!({
-        "name": "bash",
-        "description": crate::agent::tool_description(cfg),
-        "inputSchema": crate::agent::input_schema(cfg),
-    })];
-    if cfg.view_media {
-        tools.push(json!({
-            "name": "view_media",
-            "description": crate::media::description(),
-            "inputSchema": crate::media::input_schema(),
-        }));
-    }
-    json!(tools)
-}
-
 /// `tools` lists exactly `expected`, in any order.
 fn same_tools(tools: &Value, expected: &[&str]) -> bool {
     let mut listed: Vec<&str> = tools
@@ -741,7 +754,7 @@ fn mcp_answer(cfg: &Config, message: &Value) -> Value {
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER, "version": env!("CARGO_PKG_VERSION")},
         }),
-        "tools/list" => json!({"tools": mcp_tools(cfg)}),
+        "tools/list" => json!({"tools": crate::tools::definitions(cfg)}),
         "ping" => json!({}),
         _ if id.is_none() => json!({}),
         _ => {
@@ -820,7 +833,7 @@ impl Claude {
             cfg.view_media,
             classified(cfg),
         );
-        offer(&mut args, &native(cfg));
+        offer(&mut args, &native(cfg), !cfg.delegates.is_empty());
         cmd.args(args);
         if cfg.subagents {
             // A child lives and reports in its parent's turn, which is this run.
@@ -830,6 +843,10 @@ impl Claude {
             // The flag's settings hold without any settings file (`--setting-sources=`).
             cmd.args(["--settings", r#"{"fastMode":true}"#]);
         }
+        // Claude Code gives up on a call silent for too long and tells the model that its outcome
+        // is unknown (measured with 2.1.356): a sub-agent works for as long as it needs
+        // (`delegate`), and a card waits for its user.
+        cmd.env("CLAUDE_CODE_SDK_MCP_TOOL_IDLE_TIMEOUT", "86400000");
         // Freehand's loop has no automatic compaction: neither has Claude Code's here
         // (its `DISABLE_AUTO_COMPACT`; one that happens anyway is journaled).
         cmd.env("DISABLE_AUTO_COMPACT", "1");
@@ -1055,7 +1072,7 @@ impl Backend for Claude {
             return Ok("max_turns".into());
         }
         // In the run's private directory, mounted in no sandbox.
-        let system_file = h.run_dir.join("system-prompt.md");
+        let system_file = h.engine_dir.join("system-prompt.md");
         std::fs::write(&system_file, system)
             .map_err(|e| format!("cannot write {}: {e}", system_file.display()))?;
         let mut then = h.cfg.then.clone();
@@ -1104,12 +1121,13 @@ impl Claude {
         }
         let (family, stdin) = (Arc::clone(&s.family), s.stdin.clone().map(Mutex::new));
         let set = |children| {
-            let (calls, texts, writing) = Default::default();
+            let (calls, texts, writing, handed) = Default::default();
             *family.lock().unwrap() = Some(Family {
                 children,
                 calls,
                 texts,
                 writing,
+                handed,
             });
         };
         let take = || family.lock().unwrap().take().map(|family| family.children);
@@ -1267,12 +1285,12 @@ impl Claude {
                             "cache_ttl": h.cfg.cache_ttl,
                             "effort": h.cfg.effort,
                             "system_bytes": system_bytes,
-                            "tools_bytes": mcp_tools(cfg).to_string().len(),
+                            "tools_bytes": crate::tools::definitions(cfg).to_string().len(),
                             "engine_compaction": "off (DISABLE_AUTO_COMPACT)",
                         }),
                         &crate::agent::tools(cfg),
                     )?;
-                    let mut expected = allowed(cfg.view_media);
+                    let mut expected = ours(cfg);
                     expected.extend(native(cfg));
                     let listed = tools
                         .as_array()
@@ -1459,19 +1477,18 @@ impl Claude {
                             }
                             let name = message["params"]["name"].as_str().unwrap_or_default();
                             let input = arguments(message);
-                            let media = name == "view_media" && cfg.view_media;
-                            let unknown = format!(
-                                "unknown tool {name}; only {:?} exist",
-                                allowed(cfg.view_media)
-                            );
-                            let refuse =
-                                if req["server_name"] != SERVER || !(name == "bash" || media) {
-                                    Some(unknown.as_str())
-                                } else if !checked {
-                                    Some("the session's tools are not checked yet")
-                                } else {
-                                    None
-                                };
+                            let known = name == "bash"
+                                || (name == "view_media" && cfg.view_media)
+                                || (name == "delegate" && !cfg.delegates.is_empty());
+                            let unknown =
+                                format!("unknown tool {name}; only {:?} exist", ours(cfg));
+                            let refuse = if req["server_name"] != SERVER || !known {
+                                Some(unknown.as_str())
+                            } else if !checked {
+                                Some("the session's tools are not checked yet")
+                            } else {
+                                None
+                            };
                             // Journaled before the command runs; the request stays
                             // open: later frames of its message journal it again.
                             if let Some(r) = current.as_mut() {
@@ -1553,7 +1570,7 @@ impl Claude {
                             progress = last_sent;
                         }
                         "can_use_tool"
-                            if [allowed(cfg.view_media), native(cfg)]
+                            if [ours(cfg), native(cfg)]
                                 .concat()
                                 .contains(&req["tool_name"].as_str().unwrap_or_default())
                                 && checked
@@ -1857,16 +1874,22 @@ mod tests {
         let at =
             |a: &[String], flag: &str| a[a.iter().position(|x| x == flag).unwrap() + 1].clone();
         let mut plain = args("m", Path::new("/s"), None, None, None, false, false);
-        offer(&mut plain, &[]);
+        offer(&mut plain, &[], false);
         assert_eq!(
             (at(&plain, "--tools"), at(&plain, "--allowedTools")),
             (String::new(), TOOL.into())
         );
         // Judged, `bash` is not allowed beforehand: they are.
         let mut judged = args("m", Path::new("/s"), None, None, None, false, true);
-        offer(&mut judged, &[AGENT, WEB_SEARCH]);
+        offer(&mut judged, &[AGENT, WEB_SEARCH], false);
         assert_eq!(at(&judged, "--tools"), "Agent,WebSearch");
         assert_eq!(at(&judged, "--allowedTools"), "Agent,WebSearch");
+        // `delegate` is ours: never among Claude Code's own.
+        let mut both = args("m", Path::new("/s"), None, None, None, false, false);
+        offer(&mut both, &[AGENT], true);
+        assert_eq!(at(&both, "--tools"), "Agent");
+        let allowed = format!("{TOOL},Agent,{DELEGATE_TOOL}");
+        assert_eq!(at(&both, "--allowedTools"), allowed);
     }
 
     /// Lines as Claude Code 2.1.356 writes them, cut to what is read.
@@ -1875,12 +1898,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.jsonl");
         let (children, calls) = Children::recorded(std::fs::File::create(&path).unwrap());
-        let (ids, texts, writing) = Default::default();
+        let (ids, texts, writing, handed) = Default::default();
         let mut family = Family {
             children,
             calls: ids,
             texts,
             writing,
+            handed,
         };
         let said = |parent: Value, content: Value| json!({"type": "assistant", "parent_tool_use_id": parent, "message": {"content": content}});
         let start = |id: &str| {
@@ -1976,6 +2000,53 @@ mod tests {
         );
     }
 
+    /// Claude Code 2.1.357 sends a report by a call of the sub-agent, and a notice in its place. One
+    /// that failed or was stopped after it keeps the reason.
+    #[test]
+    fn a_report_handed_over_is_told_instead_of_its_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.jsonl");
+        let (children, _calls) = Children::recorded(std::fs::File::create(&path).unwrap());
+        let (calls, texts, writing, handed) = Default::default();
+        let mut family = Family {
+            children,
+            calls,
+            texts,
+            writing,
+            handed,
+        };
+        let notice = "This agent's report was delivered to you as a message.";
+        for (id, message, status) in [
+            ("a", "Three facts, https://example.com", "completed"),
+            ("b", " ", "completed"),
+            ("c", "Half of it", "failed"),
+        ] {
+            family.take(&json!({"type": "system", "subtype": "task_started",
+                "task_type": "local_agent", "tool_use_id": id, "description": id}));
+            assert!(
+                family.take(&json!({"type": "assistant", "parent_tool_use_id": id,
+                "message": {"content": [{"type": "tool_use", "id": "h", "name": HANDBACK,
+                    "input": {"message": message}}]}}))
+            );
+            family.take(
+                &json!({"type": "system", "subtype": "task_notification", "tool_use_id": id,
+                "status": status, "summary": notice}),
+            );
+        }
+        family.children.end();
+        let rows = std::fs::read_to_string(&path).unwrap();
+        let told: Vec<Value> = rows
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["step"] == "finished")
+            .map(|row| row["text"].clone())
+            .collect();
+        assert_eq!(
+            json!(told),
+            json!(["Three facts, https://example.com", notice, notice])
+        );
+    }
+
     /// Told as they come, a request several times: once in the count. Claude Code's own total
     /// holds them, and without it theirs remains.
     #[test]
@@ -1983,12 +2054,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.jsonl");
         let (children, _calls) = Children::recorded(std::fs::File::create(&path).unwrap());
-        let (calls, texts, writing) = Default::default();
+        let (calls, texts, writing, handed) = Default::default();
         let mut family = Family {
             children,
             calls,
             texts,
             writing,
+            handed,
         };
         let message = |id: &str, output: u64| {
             json!({"type": "assistant", "parent_tool_use_id": "a", "message": {
@@ -2012,7 +2084,7 @@ mod tests {
     fn code_mode_changes_the_existing_mcp_bash_tool_only() {
         let mut cfg = crate::agent::tests::code_config();
         cfg.view_media = false;
-        let tools = mcp_tools(&cfg);
+        let tools = crate::tools::definitions(&cfg);
         assert_eq!(tools.as_array().unwrap().len(), 1);
         assert_eq!(tools[0]["name"], "bash");
         assert_eq!(

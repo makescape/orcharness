@@ -15,6 +15,10 @@ pub use crate::engine_tools::{
 };
 
 const MODEL_OUTPUT_LIMIT: usize = 24 * 1024;
+/// Bytes of the reports of one `delegate` call together, at most, as in Bash: ten of them do not
+/// fit in what a cell may print ([`MODEL_OUTPUT_LIMIT`]), and the model then started the lost ones
+/// again. The call cuts each report itself.
+pub(crate) const REPORTS_LIMIT: usize = 60_000;
 
 /// The account of an engine when nothing names one: the only one Codex has, and the
 /// one every Claude task had before there were several. A journal without an
@@ -1467,7 +1471,7 @@ impl Engine for ScriptedEngine {
     }
 }
 
-fn cut(text: &str, limit: usize) -> String {
+pub(crate) fn cut(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
@@ -1569,8 +1573,13 @@ pub fn render_result(result: &ToolResult) -> (bool, String) {
                 .filter(|kept| text.len() > MODEL_OUTPUT_LIMIT && kept.is_object())
                 .map(kept_note)
                 .unwrap_or_default();
+            let limit = match output.get("reports").and_then(Value::as_bool) {
+                // Already within theirs: the rest is the status line and the marks of the cuts.
+                Some(true) => REPORTS_LIMIT + 1024,
+                _ => MODEL_OUTPUT_LIMIT,
+            };
             // The note counts in what the model reads.
-            let mut text = cut(&text, MODEL_OUTPUT_LIMIT.saturating_sub(note.len())) + &note;
+            let mut text = cut(&text, limit.saturating_sub(note.len())) + &note;
             if !images.is_empty() {
                 // After the cut: the model must learn what it is about to see.
                 text += &format!("\n--- images attached ({}) ---", images.len());

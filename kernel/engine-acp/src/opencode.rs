@@ -54,6 +54,7 @@ pub const PROGRAM_ENV: &str = "ORCHARNESS_KERNEL_OPENCODE";
 /// The agent orcharness names `opencode`: never `codex` nor `claude` in its id, which
 /// Activité matches by `contains`.
 pub const OPENCODE: AcpAgent = AcpAgent {
+    found: None,
     id: "opencode",
     name: "OpenCode",
     logo: "opencode",
@@ -237,6 +238,7 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/engine/tests.rs"),
         contract_source!("src/engine/turn.rs"),
         contract_source!("src/lib.rs"),
+        contract_source!("src/machine.rs"),
         contract_source!("src/mcp.rs"),
         #[cfg(feature = "agy")]
         contract_source!("src/native/agy.rs"),

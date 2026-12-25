@@ -36,13 +36,6 @@ const CACHE: &str = "cache";
 const MARKER: &str = "orcharness-bash.data";
 const VERSION: &str = concat!("orcharness-bash ", env!("CARGO_PKG_VERSION"));
 const ENGINE: &str = "claude-bash";
-/// Id, name, provider id and provider name of each engine.
-const ENGINES: [(&str, &str, &str, &str); 4] = [
-    (ENGINE, "Claude Code (Bash)", "claude", "Claude"),
-    ("codex", "Codex (Bash)", "chatgpt", "ChatGPT"),
-    ("grok", "Grok (Bash)", "grok", "Grok"),
-    ("opencode", "OpenCode (Bash)", "opencode", "OpenCode"),
-];
 pub(crate) const HANDOFF_FILE: &str = "ORCHARNESS_BASH_HANDOFF_FILE";
 pub(crate) const WATCH_PARENT: &str = "ORCHARNESS_BASH_WATCH_PARENT";
 
@@ -225,8 +218,9 @@ impl Session {
     /// which says what the session is for, then the latest that fit.
     fn handoff(&self, engine: &str, prompt_bytes: usize) -> Result<String, String> {
         // Bash does not maintain a per-model context catalog: a conservative text allowance,
-        // smaller for OpenCode, whose models may be small.
-        let limit = if engine == "opencode" { 20 } else { 96 } * 1024;
+        // smaller for OpenCode and the ACP agents, whose models may be small.
+        let large = [ENGINE, "claude", "codex", "grok"].contains(&engine);
+        let limit = if large { 96 } else { 20 } * 1024;
         let mut history: Vec<String> = Vec::new();
         for entry in &self.entries {
             if ["notice", "reasoning"]
@@ -819,26 +813,30 @@ impl Daemon {
                 Ok(status)
             }
             "harness_engines" => Ok(json!(
-                ENGINES
+                crate::engines::all()
                     .iter()
                     // `native`: the model acts through Bash's own tool and sandbox, never
                     // the Kernel's isolation (the contract's only other value).
-                    .map(|(id, name, provider, provider_name)| json!({
-                        "id": id, "name": name, "provider": provider, "providerName": provider_name,
-                        "enabled": crate::native::engine_program(id).is_ok(),
-                        "accounts": true, "logo": if *id == ENGINE {"claude"} else {id},
+                    .map(|engine| json!({
+                        "id": wire_id(&engine.id), "name": format!("{} (Bash)", engine.name),
+                        "provider": engine.provider.0, "providerName": engine.provider.1,
+                        "enabled": engine.program().is_ok(),
+                        "accounts": true, "logo": engine.id,
                         "isolation": "native",
                     }))
                     .collect::<Vec<_>>()
             )),
-            "harness_models" => models(engine_name(params["engine"].as_str())?),
-            "harness_account" => account(engine_name(params["provider"].as_str())?),
+            "harness_models" => {
+                let engine = engine(&engine_name(params["engine"].as_str())?)?;
+                Ok(json!(engine.models()?))
+            }
+            "harness_account" => account(&engine_name(params["provider"].as_str())?),
             "harness_provider_instances" | "harness_mcp_servers" => Ok(json!([])),
             "harness_folder_kind" => Ok(json!({"kind": "folder"})),
             "harness_catalog" => {
                 let folder = params["folder"].as_str().filter(|dir| !dir.is_empty());
                 let engine = engine_name(params["engine"].as_str())?;
-                let skills: Vec<_> = crate::skills::find(folder.map(Path::new), engine)
+                let skills: Vec<_> = crate::skills::find(folder.map(Path::new), &engine)
                     .iter()
                     .map(|(name, skill)| {
                         let (title, description) = crate::context::describe(&skill.dir);
@@ -1005,7 +1003,7 @@ impl Daemon {
             }
             // Read by the runner, said here where the client gets the reason; before anything is
             // kept or made, so that a refused start can be tried again.
-            crate::rules::user(requested_engine.unwrap_or(ENGINE))?;
+            crate::rules::user(requested_engine.as_deref().unwrap_or(ENGINE))?;
             let project = match &params["repo"] {
                 Value::Null => None,
                 Value::String(path) if path.trim().is_empty() => None,
@@ -1047,7 +1045,7 @@ impl Daemon {
                     folder,
                     origin,
                     base,
-                    engine: requested_engine.unwrap_or(ENGINE).to_owned(),
+                    engine: requested_engine.clone().unwrap_or_else(|| ENGINE.into()),
                     runs,
                     native_id: claude_id.trim().into(),
                     active_handoff: None,
@@ -1087,7 +1085,7 @@ impl Daemon {
             // Not read: the turn's runner tries again, and has no localhost without them.
             session.taken_ports = crate::sandbox::taken_ports().ok();
         }
-        let engine = requested_engine.unwrap_or(&session.engine).to_owned();
+        let engine = requested_engine.unwrap_or_else(|| session.engine.clone());
         // A first turn's were read before its session was kept; a later one's before anything
         // of its message is written.
         if !first {
@@ -1922,8 +1920,13 @@ fn agent_entries(turn: usize, row: &Value) -> Vec<Value> {
     if row["opens"] != true {
         return vec![step];
     }
+    // An engine's own sub-agents join one after the other: only `delegate` knows them all here.
+    let input = match row["agents"].as_array() {
+        Some(agents) => json!({"agents": agents}),
+        None => json!({}),
+    };
     let delegate = json!({"role": "assistant", "turn": turn, "content": [
-        {"type": "tool_use", "name": "delegate", "id": call, "executor": "harness", "input": {}}]});
+        {"type": "tool_use", "name": "delegate", "id": call, "executor": "harness", "input": input}]});
     vec![delegate, step]
 }
 
@@ -2030,35 +2033,52 @@ fn finish_card(
     result
 }
 
-fn engine_name(name: Option<&str>) -> Result<&'static str, String> {
-    match name {
-        None | Some("claude" | "claude-bash") => Ok(ENGINE),
-        Some("codex" | "chatgpt") => Ok("codex"),
-        Some("grok") => Ok("grok"),
-        Some("opencode") => Ok("opencode"),
-        _ => Err("Bash supports Claude, Codex, Grok and OpenCode".into()),
-    }
+/// The id of an engine of `engines` in sessions and for clients: Claude Code's differs from the
+/// Kernel's.
+fn wire_id(id: &str) -> &str {
+    if id == "claude" { ENGINE } else { id }
+}
+
+/// The engine that clients name `name`, or by its provider's id, as sessions keep it.
+fn engine_name(name: Option<&str>) -> Result<String, String> {
+    let name = match name {
+        None | Some("claude" | ENGINE) => return Ok(ENGINE.into()),
+        Some("chatgpt") => "codex",
+        Some(name) => name,
+    };
+    engine(name).map(|engine| engine.id)
+}
+
+fn engine(name: &str) -> Result<crate::engines::Engine, String> {
+    let id = if name == ENGINE { "claude" } else { name };
+    crate::engines::named(id).ok_or_else(|| {
+        let known: Vec<String> = crate::engines::all().into_iter().map(|e| e.name).collect();
+        format!(
+            "Bash has no engine {name:?} on this machine. It has {}",
+            known.join(", ")
+        )
+    })
 }
 
 /// `runtime`: whether the engine's CLI is there (`ready`, `missing`). Bash checks no
 /// version but OpenCode's (`outdated` below its minimum).
-pub fn account(engine: &str) -> Answer {
-    let provider = ENGINES
-        .iter()
-        .find(|entry| entry.0 == engine)
-        .map_or(engine, |entry| entry.2);
+pub fn account(name: &str) -> Answer {
+    let found = engine(name)?;
+    let provider = found.provider.0.as_str();
     let runtime = |state: &str| json!({"state": state, "expected": ""});
-    let program = match crate::native::engine_program(engine) {
+    let program = match found.program() {
         Ok(program) => program,
         Err(error) => {
             return Ok(json!({"provider": provider, "connected": false,
                 "error": error.to_string(), "runtime": runtime("missing")}));
         }
     };
-    let connected = match engine {
+    let connected = match found.id.as_str() {
         "codex" => crate::native::codex_account(),
         "grok" => crate::native::grok_account(),
         "opencode" => crate::opencode::account(),
+        // The protocol tells no sign-in: an agent that opens a session has one.
+        _ if found.agent.is_some() => found.models().map(|_| true),
         _ => crate::native::command(program.to_str().ok_or("Invalid Claude executable path")?)
             .args(["auth", "status", "--json"])
             .output()
@@ -2081,23 +2101,6 @@ pub fn account(engine: &str) -> Answer {
         Err(error) => json!({"provider": provider, "connected": false, "error": error,
             "runtime": runtime(state)}),
     })
-}
-
-fn models(engine: &str) -> Answer {
-    let models = match engine {
-        "codex" => crate::native::codex_models()?,
-        "grok" => crate::native::grok_models()?,
-        "opencode" => crate::opencode::models()?,
-        _ => [
-            ("opus", "Claude Opus"),
-            ("sonnet", "Claude Sonnet"),
-            ("haiku", "Claude Haiku"),
-        ]
-        .into_iter()
-        .map(|(id, name)| json!({"id": id, "name": name}))
-        .collect(),
-    };
-    Ok(json!(models))
 }
 
 /// The folder a session without a project works in, its own, inside the data directory. The
@@ -2311,6 +2314,10 @@ fn usage(id: &str, turn: usize, engine: &str, summary: &Value) -> Vec<Value> {
             "grok" => ("engine.grok.usage", json!({"usage":request})),
             "opencode" => (
                 "engine.opencode.context",
+                json!({"measured":true, "used":tokens, "size":window}),
+            ),
+            _ if engine != ENGINE && engine != "claude" && engine != "codex" => (
+                "engine.acp.context",
                 json!({"measured":true, "used":tokens, "size":window}),
             ),
             "codex" => (
@@ -2620,6 +2627,21 @@ fn a_sub_agent_is_told_in_blocks_and_counted_in_the_turn() {
     );
 }
 
+/// As in the Kernel's transcript, the call holds what was asked of each sub-agent: a client shows
+/// the model there. An engine's own sub-agents are not known when the first one starts.
+#[cfg(test)]
+#[test]
+fn a_delegate_call_holds_the_model_asked_for_each_sub_agent() {
+    let asked = json!([{"engine":"claude","title":"Read","model":"haiku"},
+        {"engine":"codex","title":"Check","model":null}]);
+    let mut row = json!({"role":"agent","step":"started","opens":true,"engine":"claude",
+        "title":"Read","model":"haiku","agent":{"batch":1,"n":1},"agents":asked});
+    let input = |row: &Value| progress_entries(1, row)[0]["content"][0]["input"].clone();
+    assert_eq!(input(&row), json!({"agents": asked}));
+    row.as_object_mut().unwrap().remove("agents");
+    assert_eq!(input(&row), json!({}));
+}
+
 #[cfg(test)]
 #[test]
 fn a_long_conversation_is_handed_over_with_its_first_message_and_its_latest() {
@@ -2659,7 +2681,7 @@ fn runner_args(session: &Session, engine: TurnEngine<'_>) -> (Turn, Vec<String>)
 #[test]
 fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
     let (session, _cleanup) = fixture_session("code-mode-turn");
-    for (name, _, _, _) in ENGINES {
+    for name in [ENGINE, "codex", "grok", "opencode"] {
         for enabled in [false, true] {
             let engine = TurnEngine {
                 code_mode: enabled,
@@ -2895,10 +2917,10 @@ impl Turn {
             .arg("run")
             .args([
                 "--backend",
-                if engine.name == ENGINE {
-                    "claude"
-                } else {
-                    engine.name
+                match engine.name {
+                    ENGINE => "claude",
+                    "codex" | "grok" | "opencode" => engine.name,
+                    _ => "acp",
                 },
             ])
             .arg("--task-file")
@@ -2927,10 +2949,18 @@ impl Turn {
         if engine.code_mode {
             command.arg("--code-mode");
         }
-        if matches!(engine.name, "codex" | ENGINE) {
+        // Work is handed from any engine to any other of the machine.
+        command.arg("--delegate");
+        match engine.name {
             // The provider searches, not this machine: Plan keeps it, as its own CLIs do, and its
             // commands still have no network.
-            command.args(["--subagents", "--web-search"]);
+            "codex" | ENGINE => {
+                command.args(["--subagents", "--web-search"]);
+            }
+            "grok" | "opencode" => {}
+            agent => {
+                command.args(["--agent", agent]);
+            }
         }
         if let Some(ports) = &session.taken_ports {
             command.args(["--taken-ports", &crate::sandbox::port_list(ports)]);

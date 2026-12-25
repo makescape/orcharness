@@ -221,6 +221,61 @@ fn filter(kind: &str, paths: &[PathBuf]) -> Result<String, String> {
         .map(|rules| rules.join(" "))
 }
 
+/// The profile of an ACP agent's own process (`acp`), whose tools are not ours: it reaches its
+/// provider, reads the system and the programs of `reads`, and has `root`, its folder, and
+/// `links`, its sign-in. Not the project, nor another program's socket (Docker's) but
+/// `socket`, where our tools are.
+pub fn agent_profile(
+    root: &Path,
+    links: &[PathBuf],
+    reads: &[PathBuf],
+    workdir: &Path,
+    socket: Option<&Path>,
+) -> Result<String, String> {
+    let own: Vec<PathBuf> = links.iter().cloned().chain([root.to_path_buf()]).collect();
+    let mut denied = denied_roots();
+    denied.push(resolve(workdir));
+    let mut ancestors: Vec<PathBuf> = own
+        .iter()
+        .chain(reads)
+        .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf))
+        .filter(|ancestor| denied.iter().any(|root| ancestor.starts_with(root)))
+        .collect();
+    ancestors.sort();
+    ancestors.dedup();
+    let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    profile += &format!("(deny file-read* {})\n", filter("subpath", &denied)?);
+    if !ancestors.is_empty() {
+        profile += &format!(
+            "(allow file-read-metadata {})\n",
+            filter("literal", &ancestors)?
+        );
+    }
+    if !reads.is_empty() {
+        profile += &format!("(allow file-read* {})\n", filter("subpath", reads)?);
+    }
+    // A program folder of the project is the project's.
+    if !own.iter().any(|path| resolve(workdir).starts_with(path)) {
+        let project = filter("subpath", &[resolve(workdir)])?;
+        profile += &format!("(deny file-read* {project})\n");
+    }
+    profile += &format!(
+        "(allow file-read* file-write* {})\n",
+        filter("subpath", &own)?
+    );
+    profile += "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") \
+                (literal \"/dev/tty\") (subpath \"/dev/fd\"))\n\
+                (deny network-outbound (remote unix-socket))\n\
+                (allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n";
+    for path in own.iter().map(PathBuf::as_path).chain(socket) {
+        profile += &format!(
+            "(allow network-outbound (remote unix-socket (subpath {})))\n",
+            quoted(path)?
+        );
+    }
+    Ok(profile)
+}
+
 /// The profile of one session. Seatbelt applies the last rule that matches.
 pub fn profile(grants: &Grants) -> Result<String, String> {
     let canonical = |path: &Path| {

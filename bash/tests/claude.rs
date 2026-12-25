@@ -652,6 +652,7 @@ fn credentials_stay_out_of_bash_the_journal_and_the_model() {
             "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_PROMPT_CACHE_TTL",
+            "CLAUDE_CODE_SDK_MCP_TOOL_IDLE_TIMEOUT",
             "DISABLE_AUTOUPDATER",
             "DISABLE_AUTO_COMPACT"
         ]
@@ -1232,6 +1233,9 @@ fn cache_ttl_and_effort_reach_claude_and_the_start_line() {
     let at = argv.iter().position(|a| *a == "--effort").unwrap();
     assert_eq!(argv[at + 1], "low");
     assert_eq!(t.find("env")[0]["CLAUDE_CODE_PROMPT_CACHE_TTL"], "1h");
+    // Without it, Claude Code gives up on a long call of ours (`delegate`, a card).
+    let idle = &t.find("env")[0]["CLAUDE_CODE_SDK_MCP_TOOL_IDLE_TIMEOUT"];
+    assert_eq!(idle, "86400000");
     let start = t
         .journal()
         .into_iter()

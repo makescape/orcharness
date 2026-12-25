@@ -243,7 +243,7 @@ pub(crate) fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Resu
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": check::client_capabilities(),
+                "clientCapabilities": check::client_capabilities(config.agent.found.is_some()),
                 "clientInfo": { "name": "orcharness", "title": "orcharness", "version": orcharness_kernel_core::VERSION },
             }),
             config.request_timeout,
@@ -258,7 +258,10 @@ pub(crate) fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Resu
 pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
     orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
     let mut config = config.clone();
-    config.sandbox = None;
+    // One no contract test validated never runs outside it (`AcpConfig::command`).
+    if config.agent.found.is_none() {
+        config.sandbox = None;
+    }
     let cwd = config.work_dir.join("catalog");
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
     let (sender, receiver) = rpc::channel();

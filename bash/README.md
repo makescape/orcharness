@@ -4,10 +4,12 @@ A **minimal** agent harness prototype, in the style of Philipp Schmid (Google De
 built to be compared **on equal terms** with `orcharness-kernel` on Terminal-Bench.
 
 - One tool exposed to the model: `bash`. A client's sessions (inser, orcli) add the engine's own sub-agents and web
-  search with Codex and Claude Code ([PRD 08](docs/prd/08-native-subagents-and-web-search.md)); the bench never does.
+  search with Codex and Claude Code ([PRD 08](docs/prd/08-native-subagents-and-web-search.md)), and `delegate`, by which any
+  engine hands work to any other; the bench never does.
 - Behavior lives in files: `AGENTS.md` + `skills/<name>/SKILL.md` (loaded on demand).
 - Thin loop, JSONL journal, secrets never inside the sandbox (egress proxy).
-- Native sign-in through Claude Code, Codex, Grok or OpenCode. Claude also has a direct API fallback.
+- Native sign-in through Claude Code, Codex, Grok, OpenCode or any agent of the Agent Client Protocol
+  ([ACP agents](#acp-agents)). Claude also has a direct API fallback.
 
 ## Code Mode
 
@@ -54,7 +56,7 @@ The journal is a new file (never overwritten), and must be outside the workdir;
 by default `./orcharness-bash-<unix timestamp>-<pid>.jsonl`, or in the temporary folder when the current folder
 is inside the workdir. Its path is printed on stderr at startup.
 
-Options: `--backend claude|codex|grok|opencode|api` (see below), `--task-file` (the task read from a file, out of the process list),
+Options: `--backend claude|codex|grok|opencode|acp|api` (see below; `acp` with `--agent <id>`), `--task-file` (the task read from a file, out of the process list),
 `--max-tool-calls` (bash commands run at most; the next one is not run and the run stops, code 3), `--model` (default `claude-opus-5-5`), `--max-tokens`, `--temperature` (api only), `--no-cache`,
 `--cache-ttl 5m|1h` (prompt cache lifetime, default `5m`, written in the journal's `start` line),
 `--effort <level>` (passed to the native engine, refused with `--backend api`),
@@ -62,15 +64,16 @@ Options: `--backend claude|codex|grok|opencode|api` (see below), `--task-file` (
 `--max-timeout` (lifetime of a background command, and the cap of `async_after` with `--no-background`, default 600),
 `--no-background` (ablation: a command is killed at `async_after` instead of moving to the background),
 `--no-keep-outputs` (no full copy of cut outputs), `--no-view-media` (ablation: the model sees only `bash`;
-Grok and OpenCode never get `view_media`, their transport carries no image), `--no-meter` (ablation: no meter
+Grok, OpenCode and ACP agents never get `view_media`, their transport carries no image), `--no-meter` (ablation: no meter
 line), `--max-turns` (requests to the model, default: no limit),
 `--skills-dir` (default `<workdir>/skills`), `--base-url` (api only, default `$ANTHROPIC_BASE_URL`),
 `--sandbox bwrap|seatbelt|none|docker:<container>` (default: `bwrap` on Linux, `seatbelt` on macOS), `--secret NAME=host1,host2`, `--allow-host host1,host2` (see below).
 Native sessions: `--session-id <uuid>` opens a session and `--resume <uuid>` continues it in a new process,
 using the same session journal directory for Codex and Grok.
 `--subagents` (Claude and Codex: the engine starts sub-agents of its own, 10 at most at once, each with our `bash` only;
-refused with `--max-turns` and `--max-tool-calls`), `--web-search` (Claude and Codex: the provider's own search). Both need an
-isolated sandbox and are off by default.
+refused with `--max-turns` and `--max-tool-calls`), `--delegate` (one more tool, `delegate`, for every engine but `api`: it hands
+work to any engine of the machine that is installed and signed in, 10 sub-agents a call, on several engines if asked;
+same refusals, and no tool when there is none), `--web-search` (Claude and Codex: the provider's own search). All need an isolated sandbox and are off by default.
 `--stop-file <path>` (the Stop: when the file appears, the running bash command is stopped with bwrap
 or Docker, the turn
 interrupted, background commands killed, a `stop` line with its delay journaled and the file removed;
@@ -290,8 +293,8 @@ orcli --harness bash doctor
 Orcli uses a dedicated Bash data directory. It receives command starts and bounded output previews
 when they are journaled and can read them again through the transcript after reconnecting. `--placement
 worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
-With Codex and Claude Code, a session may start sub-agents (`--subagents`, `subagentsProtocol` 1): the transcript tells
-each one in `agent` blocks (`started`, `message`, `cell`, `output`, `finished`) under a `delegate` call, as the Kernel does.
+With Codex and Claude Code, a session may start sub-agents (`--subagents`, `subagentsProtocol` 1), and with every engine
+some on any other (`--delegate`): the transcript tells each one in `agent` blocks (`started`, `message`, `cell`, `output`, `finished`) under a `delegate` call, as the Kernel does.
 Each has the session's rights, in a sandbox of its own, and asks its cards in the session; all of them end with the turn, on its Stop too, and
 their requests and commands count in it. The provider's web search needs no card, unlike a host reached by a command, and works in every mode, Plan included.
 Its commands read the repository that the worktree belongs to, so `git status`, `diff` and `log` work there. That
@@ -516,6 +519,30 @@ run's `-a` takes a stream); this reading is best effort, not Docker's whole CLI,
 pull for instance (it marks itself `$ORCHARNESS_JOB.docker.<pid>`). Its card is asked as an HTTPS host's
 (`proxy::ask`), on the same socket, and the time it waits is not the command's. A container that runs detached stays, as after any shell. Each command is
 in the run's journal before it starts (`role: proxy`, host `docker.orcharness.internal`, the command as `reason`).
+
+### ACP agents
+
+`--backend acp --agent <id>` (`src/acp.rs`) runs any agent of the [Agent Client Protocol](https://agentclientprotocol.com),
+as an engine like the others: sessions, `delegate`, cards, Stop, Plan. The daemon lists those of the machine beside its own
+engines (`src/engines.rs`, `src/acp_agents.rs`): the agents of the ACP registry whose program is in `PATH` and answers
+`--version`, and those the user declares in `~/.config/orcharness/acp-agents.json` (`$XDG_CONFIG_HOME/orcharness/`), which
+the Kernel reads too:
+
+```json
+{"agents": {"my-agent": {"name": "My agent", "command": "my-agent", "args": ["acp"],
+  "env": {"MY_AGENT_TELEMETRY": "0"}, "inherit": ["MY_AGENT_API_KEY"], "login": [".my-agent/auth.json"]}}}
+```
+
+Only `command` is required. `inherit` names variables of the user's environment to pass on, `login` the files or folders of
+the home that hold the sign-in. A mistake in one entry drops that entry, with its reason on stderr.
+
+- What it sees: a home of its own under `<journal dir>/acp-<id>`, where `login` alone is linked (and on macOS
+  `Library/Keychains`, where many of these programs keep their sign-in), and an empty working folder.
+  Seatbelt or Bubblewrap hides the project and the user's home from its process. Its network is open.
+- What it has: our `bash` (and `delegate`), through an MCP server on standard streams that relays to the harness.
+- Its own tools are refused when it asks, cut when it does not, and it is told to go on with ours, three times, then the run
+  stops (`tool_check`).
+- Sessions: `session/load` when it announces it, else the conversation is given again with the next message.
 
 ### Comparison profile, turn 0 and the engines' own harness
 

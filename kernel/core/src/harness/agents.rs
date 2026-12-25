@@ -14,8 +14,8 @@ use super::runtime::Auxiliary;
 use super::search::grep;
 use super::{Harness, HarnessError, Skills, Task};
 use crate::engine::{
-    Engine, EngineError, EngineStep, ModelChoice, ModelInfo, ToolResult, AGENT_NOTE,
-    AGENT_WEB_NOTE, DELEGATE_TOOL, MAX_AGENTS,
+    cut, Engine, EngineError, EngineStep, ModelChoice, ModelInfo, ToolResult, AGENT_NOTE,
+    AGENT_WEB_NOTE, DELEGATE_TOOL, MAX_AGENTS, REPORTS_LIMIT,
 };
 use crate::secret_values::SecretValues;
 use crate::taint::TaintSource;
@@ -348,27 +348,26 @@ impl Harness {
                 })
                 .collect()
         });
-        let mut text = String::new();
+        let mut sections = Vec::with_capacity(specs.len());
         let mut failed = 0;
         for (spec, report) in specs.iter().zip(reports) {
             let report = report?;
             failed += usize::from(!report.ok);
             let state = if report.ok { "report" } else { "FAILED" };
-            text += &format!(
-                "=== {} · {} ({state}) ===\n{}\n\n",
-                spec.label(),
-                spec.title,
-                report.text
-            );
+            let heading = format!("=== {} · {} ({state}) ===", spec.label(), spec.title);
+            sections.push(json!([heading, report.text]));
         }
         let status = if failed == specs.len() { "error" } else { "ok" };
-        let mut output = json!({
+        let mut sections = Value::Array(sections);
+        let redacted = crate::taint::value_tells(&sections, run.harness.config.baseline);
+        // Masked whole, then cut: a value split by the cut would not be recognized.
+        let cleaned = values.sanitize_value(&mut sections);
+        let output = json!({
             "status": status,
-            "stdout": text.trim_end(),
+            "stdout": joined_reports(&sections),
+            "reports": true,
             "durationMs": started.elapsed().as_millis() as u64,
         });
-        let redacted = crate::taint::value_tells(&output, run.harness.config.baseline);
-        let cleaned = values.sanitize_value(&mut output);
         if redacted {
             run.tainted(TaintSource::redacted("agent", None));
         }
@@ -392,6 +391,33 @@ impl Harness {
         let stopped = self.count_agents(&task.id, &mut task.spend, turn, tool_id, &usage)?;
         Ok((output, sources, stopped))
     }
+}
+
+/// The reports of a call under their headings (`[heading, report]` each), within
+/// [`REPORTS_LIMIT`]: a short one leaves its room to the longer ones, and each of those is cut
+/// in its own middle, so that none is lost to the others.
+fn joined_reports(sections: &Value) -> String {
+    let sections: Vec<(&str, &str)> = (sections.as_array().into_iter().flatten())
+        .map(|section| {
+            let part = |at: usize| section[at].as_str().unwrap_or_default();
+            (part(0), part(1).trim_end())
+        })
+        .collect();
+    // A heading, its line end and the blank line after the report.
+    let around: usize = sections.iter().map(|(heading, _)| heading.len() + 3).sum();
+    let mut room = REPORTS_LIMIT.saturating_sub(around);
+    let mut order: Vec<usize> = (0..sections.len()).collect();
+    order.sort_by_key(|&at| sections[at].1.len());
+    let mut shares = vec![0; sections.len()];
+    for (done, at) in order.into_iter().enumerate() {
+        shares[at] = sections[at].1.len().min(room / (sections.len() - done));
+        room -= shares[at];
+    }
+    let texts = sections.iter().zip(shares);
+    texts
+        .map(|((heading, report), share)| format!("{heading}\n{}", cut(report, share)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// The sub-agents of a call, each a declared agent of `declared` or an engine: checked
@@ -1600,6 +1626,42 @@ mod tests {
         assert_eq!(
             crate::engine::orcharness_kernel_beside_sandbox(&refused),
             Vec::<String>::new()
+        );
+    }
+
+    /// Ten reports of a web search weighed 68 KB: the parent read three of them and started the
+    /// seven others again.
+    #[test]
+    fn ten_long_reports_all_reach_the_parent_each_cut_in_its_own_middle() {
+        let long = |n: usize| format!("START-{n} {} END-{n}", "é".repeat(4_000));
+        let mut sections: Vec<Value> = (0..9)
+            .map(|n| json!([format!("=== claude · {n} (report) ==="), long(n)]))
+            .collect();
+        sections.push(json!(["=== codex · short (report) ===", "Nothing.\n"]));
+        let text = joined_reports(&json!(sections));
+        assert!(text.len() < REPORTS_LIMIT + 1024, "{}", text.len());
+        let (ok, read) = render_result(&ToolResult::Completed {
+            id: "t".into(),
+            output: json!({ "status": "ok", "stdout": text, "reports": true, "durationMs": 4 }),
+            images: Vec::new(),
+        });
+        assert!(ok && read.ends_with(&text), "nothing more is cut");
+        for n in 0..9 {
+            for part in [
+                format!("claude · {n} (report)"),
+                format!("START-{n}"),
+                format!("END-{n}"),
+            ] {
+                assert!(read.contains(&part), "{part}");
+            }
+        }
+        assert_eq!(read.matches("bytes omitted").count(), 9);
+        assert!(read.ends_with("=== codex · short (report) ===\nNothing."));
+        // Few or short, they are told whole.
+        let two = json!([["=== a ===", long(1)], ["=== b ===", "Done."]]);
+        assert_eq!(
+            joined_reports(&two),
+            format!("=== a ===\n{}\n\n=== b ===\nDone.", long(1))
         );
     }
 

@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod check;
 pub mod client;
 pub mod engine;
+pub mod machine;
 // Answered by the bridge, which only serves on Unix (`bridge::Bridge::start`).
 #[cfg_attr(not(unix), allow(dead_code))]
 mod mcp;
@@ -86,6 +87,9 @@ pub struct AcpAgent {
     /// What orcharness does for it outside its sessions: install it, read its version, and
     /// its providers' connections ([`setup`]); `None`: nothing, its user does it.
     pub setup: Option<&'static setup::AgentSetup>,
+    /// An agent of this machine that no contract test validated ([`on_machine`]): its program,
+    /// arguments and sign-in. Its version is not checked; the engine sandbox confines it, always.
+    pub found: Option<&'static machine::Found>,
 }
 
 /// Whether this machine's backend can give an agent a loopback under the engine
@@ -121,6 +125,40 @@ pub fn no_env(_: &Path) -> std::io::Result<AgentEnv> {
 /// The ACP agents orcharness can start, one registry entry each (`orcharness-kernel-host`), each
 /// validated by its contract test.
 pub static AGENTS: &[AcpAgent] = &[opencode::OPENCODE];
+
+/// The agents of this machine besides [`AGENTS`]: those of the official registry that are
+/// installed, and those the user declares ([`machine`]). Read once, when the
+/// registry of engines is; what is wrong with the user's file is said on the error output.
+pub fn on_machine() -> &'static [AcpAgent] {
+    static FOUND: std::sync::LazyLock<Vec<AcpAgent>> = std::sync::LazyLock::new(|| {
+        let path = orcharness_kernel_platform::shell_path::login_path();
+        let folder = machine::config_dir();
+        let (found, problems) = machine::found(folder.as_deref(), &path);
+        for problem in problems {
+            eprintln!("ACP agent left out: {problem}");
+        }
+        found.into_iter().map(of_machine).collect()
+    });
+    &FOUND
+}
+
+/// The entry of `found`, kept as long as the registry is.
+pub fn of_machine(found: machine::Found) -> AcpAgent {
+    let found: &'static machine::Found = Box::leak(Box::new(found));
+    AcpAgent {
+        id: &found.agent.id,
+        name: &found.agent.name,
+        logo: &found.agent.id,
+        program: |_| OsString::new(),
+        args: &[],
+        agent_name: &found.agent.name,
+        version: "",
+        env: no_env,
+        loopback: false,
+        setup: None,
+        found: Some(found),
+    }
+}
 
 /// The agent of `id`.
 pub fn agent(id: &str) -> Option<&'static AcpAgent> {
@@ -186,8 +224,19 @@ pub struct AcpConfig {
 impl AcpConfig {
     /// Resolves the agent's default launch command and validated protocol identity.
     pub fn new(agent: &'static AcpAgent, data_dir: &Path) -> Self {
-        let mut program = vec![(agent.program)(data_dir)];
-        program.extend(agent.args.iter().map(OsString::from));
+        let program = match agent.found {
+            Some(found) => {
+                let args = found.agent.args.iter().map(OsString::from);
+                std::iter::once(found.program.clone().into_os_string())
+                    .chain(args)
+                    .collect()
+            }
+            None => {
+                let mut program = vec![(agent.program)(data_dir)];
+                program.extend(agent.args.iter().map(OsString::from));
+                program
+            }
+        };
         Self {
             agent,
             program,
@@ -247,8 +296,12 @@ impl AcpConfig {
                     })?;
                 let tmp = self.work_dir.join("tmp");
                 std::fs::create_dir_all(&tmp)?;
-                let mut profile = sandbox.profile(&binary, std::slice::from_ref(&self.work_dir));
-                if self.agent.loopback {
+                let mut writable = vec![self.work_dir.clone()];
+                writable.extend(self.sign_in()?);
+                let mut profile = sandbox.profile(&binary, &writable);
+                // Whether it has a local server is not known: it may, where that is confined.
+                let loopback = self.agent.found.is_some() && loopback_confinable();
+                if self.agent.loopback || loopback {
                     profile.services = orcharness_kernel_sandbox::Services::EngineLoopback;
                     profile.loopback_ports = self.loopback_ports.clone();
                     if self.agent.id == opencode::OPENCODE.id {
@@ -260,6 +313,13 @@ impl AcpConfig {
                 let command = orcharness_kernel_sandbox::command(&binary, leading, &profile)
                     .map_err(std::io::Error::other)?;
                 (command, Some(tmp))
+            }
+            None if self.agent.found.is_some() => {
+                return Err(std::io::Error::other(format!(
+                    "{} has tools of its own that orcharness did not check: it runs under the \
+                     engine sandbox only (flag engine.sandbox)",
+                    self.agent.name
+                )));
             }
             None => {
                 let mut command = Command::new(program);
@@ -289,8 +349,48 @@ impl AcpConfig {
         std::fs::create_dir_all(&self.work_dir)?;
         orcharness_kernel_platform::restrict_dir(&self.work_dir)?;
         let mut env = (self.agent.env)(&self.work_dir)?;
+        if let Some(found) = self.agent.found {
+            self.sign_in()?;
+            env.push(("HOME".into(), self.work_dir.join("home").into_os_string()));
+            for name in &found.agent.inherit {
+                if let Some(value) = std::env::var_os(name) {
+                    env.push((name.into(), value));
+                }
+            }
+            let own = found.agent.env.iter();
+            env.extend(own.map(|(name, value)| (name.into(), value.into())));
+        }
         env.extend_from_slice(&self.env);
         Ok(env)
+    }
+
+    /// The home of an agent of the machine, its sign-in linked from the user's: what it reads
+    /// and writes there.
+    fn sign_in(&self) -> std::io::Result<Vec<PathBuf>> {
+        let Some(found) = self.agent.found else {
+            return Ok(Vec::new());
+        };
+        let own = self.work_dir.join("home");
+        std::fs::create_dir_all(&own)?;
+        let mut linked = Vec::new();
+        let home = orcharness_kernel_platform::home_dir();
+        for (place, real) in home.map_or_else(Vec::new, |home| found.agent.links(&home)) {
+            let real = real.canonicalize()?;
+            let link = own.join(place);
+            if let Some(parent) = link.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // One of an earlier start, or of a sign-in that moved.
+            if link.symlink_metadata().is_ok_and(|info| info.is_symlink()) {
+                std::fs::remove_file(&link)?;
+            }
+            if !link.exists() {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&real, &link)?;
+                linked.push(real);
+            }
+        }
+        Ok(linked)
     }
 
     fn apply_vault_env(&self, command: &mut Command) -> std::io::Result<()> {
@@ -388,6 +488,17 @@ fn withheld_env(command: &Command) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Bash has the same file (`bash/tests/workspace_guard.rs` lets it share no crate): an agent
+    /// found by one harness and not by the other would be a surprise.
+    #[test]
+    fn both_harnesses_have_the_same_agents_of_the_machine() {
+        let bash = include_str!("../../../bash/src/acp_agents.rs");
+        assert!(
+            include_str!("machine.rs") == bash,
+            "copy one onto the other"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn agent_commands_do_not_inherit_secrets_or_launcher_options() {
@@ -445,6 +556,7 @@ mod tests {
     }
 
     static AGENT: AcpAgent = AcpAgent {
+        found: None,
         id: "essai",
         name: "Essai",
         logo: "",
@@ -489,6 +601,7 @@ mod tests {
     #[test]
     fn an_agent_with_a_local_server_is_refused_where_the_loopback_cannot_be_confined() {
         static LOCAL: AcpAgent = AcpAgent {
+            found: None,
             loopback: true,
             ..AGENT
         };

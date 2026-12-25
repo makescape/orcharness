@@ -673,6 +673,7 @@ IFS= read -r input && printf '%s' "$input" > "$OUT/input"
 
     #[cfg(unix)]
     static AGENT: AcpAgent = AcpAgent {
+        found: None,
         id: "essai",
         name: "Essai",
         logo: "",

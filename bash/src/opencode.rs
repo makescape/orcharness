@@ -45,6 +45,7 @@
 //! them, or a login folder outside the denied roots, is refused (`login_paths`).
 
 use crate::agent::{self, Backend, Harness};
+use crate::tools;
 use serde_json::{Value, json};
 use std::fs::DirBuilder;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -61,8 +62,8 @@ pub const PROGRAM_VAR: &str = "ORCHARNESS_BASH_OPENCODE";
 /// read another configuration schema, so their tools could stay on.
 pub const MIN_VERSION: (u32, u32, u32) = (2, 4, 5);
 const TOOL: &str = "lean_bash";
+const DELEGATE_TOOL: &str = "lean_delegate";
 const AGENT: &str = "orcharness-bash";
-const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const STARTUP: Duration = Duration::from_secs(120);
 /// Silence that ends a turn: a long generation sends nothing until its part ends.
 const STALL: Duration = Duration::from_secs(1800);
@@ -194,37 +195,41 @@ fn session_id(id: &str) -> Option<&str> {
 /// can create, so the tool stays defined (Zen requires it) and never reads anything.
 const ZEN_READ_ONLY_ON: &str = "/nonexistent-orcharness-bash-never/*";
 
-/// Every tool refused, then the harness's `bash` allowed: the last matching rule wins,
-/// and a tool whose last rule denies `*` is not sent to the model. `zen`: `read`
-/// allowed on `ZEN_READ_ONLY_ON` only, so that its definition is sent.
-fn rules(zen: bool) -> Value {
+/// Every tool refused, then the harness's `bash` allowed, and its `delegate` when it serves it:
+/// the last matching rule wins, and a tool whose last rule denies `*` is not sent to the model.
+/// `zen`: `read` allowed on `ZEN_READ_ONLY_ON` only, so that its definition is sent.
+fn rules(zen: bool, delegates: bool) -> Value {
     let mut rules = vec![json!({"action": "*", "resource": "*", "effect": "deny"})];
     if zen {
         rules.push(json!({"action": "read", "resource": ZEN_READ_ONLY_ON, "effect": "allow"}));
     }
     rules.push(json!({"action": TOOL, "resource": "*", "effect": "allow"}));
+    if delegates {
+        rules.push(json!({"action": DELEGATE_TOOL, "resource": "*", "effect": "allow"}));
+    }
     Value::Array(rules)
 }
 
-/// Whether `model` goes through OpenCode Zen, whose requests need `read` defined.
+/// Whether `model` goes through OpenCode Zen, whose requests need `read` defined. None named:
+/// OpenCode chooses, one of Zen's without another sign-in.
 fn zen(model: &str) -> bool {
-    model.starts_with("opencode/")
+    model.is_empty() || model.starts_with("opencode/")
 }
 
 /// `OPENCODE_CONFIG_CONTENT`: the harness's agent with its system prompt, `bash` alone
 /// (and `read` defined but refused, on Zen).
-fn config(system: &str, url: &str, token: &str, zen: bool) -> Value {
+fn config(system: &str, url: &str, token: &str, zen: bool, delegates: bool) -> Value {
     let mut agents = serde_json::Map::new();
     agents.insert(
         AGENT.into(),
         json!({"mode": "primary", "description": "orcharness-bash: one bash tool",
-            "system": system, "permissions": rules(zen)}),
+            "system": system, "permissions": rules(zen, delegates)}),
     );
     for id in ["build", "plan", "general", "explore", "title"] {
         agents.insert(id.into(), json!({"disabled": true}));
     }
     for id in ["summary", "compaction"] {
-        agents.insert(id.into(), json!({"permissions": rules(zen)}));
+        agents.insert(id.into(), json!({"permissions": rules(zen, delegates)}));
     }
     json!({
         "update": "disable",
@@ -233,7 +238,7 @@ fn config(system: &str, url: &str, token: &str, zen: bool) -> Value {
         "lsp": false,
         "formatter": false,
         "plugins": ["-opencode.browser"],
-        "permissions": rules(zen),
+        "permissions": rules(zen, delegates),
         // Freehand's loop has no automatic compaction: OpenCode's is off (2.4.5's `compaction`).
         "compaction": {"auto": false, "background": false},
         "default_agent": AGENT,
@@ -243,9 +248,13 @@ fn config(system: &str, url: &str, token: &str, zen: bool) -> Value {
     })
 }
 
-fn instructions(system: &str, workdir: &Path) -> String {
+fn instructions(system: &str, workdir: &Path, delegates: bool) -> String {
+    let only = match delegates {
+        true => format!("`delegate` is {DELEGATE_TOOL}, and you have no other tool"),
+        false => "it is your only tool".into(),
+    };
     format!(
-        "{system}\n\nThe bash tool is named {TOOL} here, and it is your only tool. Its commands run \
+        "{system}\n\nThe bash tool is named {TOOL} here, and {only}. Its commands run \
          in the project directory {} under the harness's sandbox. The working directory and \
          temporary folder named below belong to the engine: ignore them.",
         workdir.display()
@@ -565,49 +574,6 @@ fn connection(stream: TcpStream, expected: &str, sender: &mpsc::Sender<Msg>) {
     }
 }
 
-/// Answers one MCP request; `Some(stop)` ends the run after the answer.
-fn call(h: &mut Harness, request: &Value) -> Result<(Value, Option<&'static str>), String> {
-    let id = request["id"].clone();
-    let result = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
-    let answer = match request["method"].as_str().unwrap_or_default() {
-        "initialize" => {
-            let asked = request["params"]["protocolVersion"]
-                .as_str()
-                .unwrap_or_default();
-            let version = PROTOCOLS
-                .into_iter()
-                .find(|v| *v == asked)
-                .unwrap_or(PROTOCOLS[0]);
-            result(
-                json!({"protocolVersion": version, "capabilities": {"tools": {}},
-                "serverInfo": {"name": "orcharness-bash", "version": env!("CARGO_PKG_VERSION")}}),
-            )
-        }
-        "ping" => result(json!({})),
-        "tools/list" => result(json!({"tools": [{"name": "bash",
-            "description": agent::tool_description(h.cfg), "inputSchema": agent::input_schema(h.cfg)}]})),
-        "tools/call" => {
-            let params = &request["params"];
-            let refuse =
-                (params["name"] != "bash").then_some("unknown tool: only bash is available");
-            let content = |text: &str, error: bool| json!({"content": [{"type": "text", "text": text}], "isError": error});
-            match h.bash(&params["arguments"], refuse)? {
-                Some((mut text, error)) => {
-                    h.append_meter(&mut text)?;
-                    result(content(&text, error))
-                }
-                None => {
-                    let text = "error: the tool call limit is reached";
-                    return Ok((result(content(text, true)), Some("max_tool_calls")));
-                }
-            }
-        }
-        method => json!({"jsonrpc": "2.0", "id": id,
-            "error": {"code": -32601, "message": format!("Method not found: {method}")}}),
-    };
-    Ok((answer, None))
-}
-
 /// `step_finish` tokens as the journal counts them.
 fn usage(part: &Value) -> (Value, u64, u64) {
     let tokens = &part["tokens"];
@@ -658,7 +624,7 @@ impl Backend for OpenCode {
         let model = model_arg(&h.cfg.model, h.cfg.effort.as_deref())?;
         let root = match (&h.cfg.session, h.cfg.journal.parent()) {
             (Some(_), Some(dir)) if !dir.as_os_str().is_empty() => dir.join("opencode"),
-            _ => h.run_dir.join("opencode"),
+            _ => h.engine_dir.join("opencode"),
         };
         create_dirs(&root)?;
         // The OpenCode session of this Bash session, once OpenCode has named it.
@@ -672,11 +638,13 @@ impl Backend for OpenCode {
         let server = Server::start(sender.clone())?;
         h.sandbox.close_port(server.port);
         let zen = zen(&h.cfg.model);
+        let delegates = !h.cfg.delegates.is_empty();
         let content = config(
-            &instructions(system, &h.cfg.workdir),
+            &instructions(system, &h.cfg.workdir, delegates),
             &server.url(),
             &server.token,
             zen,
+            delegates,
         );
         let log = root.join("opencode.stderr");
         let stderr = std::fs::File::create(&log).map_err(|e| format!("OpenCode log: {e}"))?;
@@ -717,7 +685,7 @@ impl Backend for OpenCode {
             "engine_compaction": "off (compaction.auto false)",
             // Tools the model sees besides bash: `read` (refused) on OpenCode Zen.
             "defined_tools": if zen { json!([TOOL, "read"]) } else { json!([TOOL]) }}),
-            if zen { &["bash", "read"] } else { &["bash"] },
+            &[agent::tools(h.cfg), if zen { vec!["read"] } else { vec![] }].concat(),
         )?;
         // The request being answered, from its first sign to its `step_finish`: OpenCode's
         // output can reach the harness after the step's bash call (measured on Linux).
@@ -758,7 +726,7 @@ impl Backend for OpenCode {
                         }
                         (step, text) = (Some(h.next_turn()), String::new());
                     }
-                    let (response, stop) = call(h, &request)?;
+                    let (response, stop) = tools::answer(h, &request)?;
                     let _ = reply.send(response);
                     progress = Instant::now();
                     match stop {
@@ -822,7 +790,9 @@ impl Backend for OpenCode {
                 kind if kind.contains("compaction") => {
                     h.write(json!({"role": "engine_compaction", "turn": turn, "event": kind}))?;
                 }
-                "tool_use" if part["tool"] != TOOL => {
+                "tool_use"
+                    if part["tool"] != TOOL && !(delegates && part["tool"] == DELEGATE_TOOL) =>
+                {
                     h.write(json!({"role": "error", "turn": turn, "phase": "tool_check",
                         "error": format!("OpenCode ran a tool of its own: {}", part["tool"])}))?;
                     return Ok("tool_check".into());

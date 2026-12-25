@@ -6,6 +6,8 @@
 //! What differs between operating systems is in `os.rs`.
 #![deny(missing_docs)]
 
+mod acp;
+mod acp_agents;
 mod agent;
 #[cfg(feature = "api")]
 mod api;
@@ -18,6 +20,7 @@ mod claude_title;
 mod context;
 mod daemon;
 mod docker;
+mod engines;
 mod guards;
 mod mcp;
 mod media;
@@ -32,6 +35,7 @@ mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;
 mod skills;
+mod tools;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -78,6 +82,10 @@ options:
   --max-timeout <s>       lifetime of a background command; with --no-background, upper bound for
                           `async_after` (default 600)
   --subagents             let Claude Code or Codex start its own sub-agents, with bash as their only way to act
+  --delegate              let the model start sub-agents on the engines of this machine, whatever its own, with
+                          bash in the same sandbox: those installed and signed in, ACP agents included
+  --agent <id>            the ACP agent of --backend acp: one that is installed, or declared in
+                          ~/.config/orcharness/acp-agents.json
   --web-search            let it search the web through its provider (nothing connects from here)
   --user-rules            also give the model the user's own instructions, those the engine's CLI reads by
                           itself, and for Claude the project's CLAUDE.md (off: AGENTS.md of the workdir only)
@@ -267,12 +275,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         return Err("expected the `run` subcommand".into());
     }
     let mut selected_model = None;
+    let (mut delegate, mut acp_agent) = (false, None);
     let mut cfg = agent::Config {
         task: String::new(),
         workdir: PathBuf::new(),
         skills_dir: PathBuf::new(),
         journal: PathBuf::new(),
         backend: agent::BackendKind::Claude,
+        agent: None,
         model: "claude-opus-5-5".into(),
         max_turns: agent::NO_LIMIT,
         max_tool_calls: None,
@@ -312,6 +322,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         background: true,
         view_media: true,
         subagents: false,
+        delegates: Vec::new(),
         web_search: false,
         trace: false,
         python_rule: true,
@@ -350,6 +361,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--subagents" => {
                 cfg.subagents = true;
+                continue;
+            }
+            "--delegate" => {
+                delegate = true;
                 continue;
             }
             "--web-search" => {
@@ -434,6 +449,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--effort" => return Err("--effort: expected a level such as low, high or max".into()),
             "--fast" if !value.is_empty() => cfg.fast = Some(value.clone()),
             "--fast" => return Err("--fast: expected the name of a tier".into()),
+            "--agent" => acp_agent = Some(value.clone()),
             "--account-home" => cfg.account_home = Some(PathBuf::from(value)),
             "--backend" => {
                 cfg.backend = match value.as_str() {
@@ -441,9 +457,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     "codex" => agent::BackendKind::Codex,
                     "grok" => agent::BackendKind::Grok,
                     "opencode" => agent::BackendKind::OpenCode,
+                    "acp" => agent::BackendKind::Acp,
                     "api" if cfg!(feature = "api") => agent::BackendKind::Api,
                     "api" => return Err("--backend api: built without the `api` feature".into()),
-                    _ => return Err("--backend: expected claude, codex, grok or api".into()),
+                    _ => {
+                        return Err(
+                            "--backend: expected claude, codex, grok, opencode, acp or api".into(),
+                        );
+                    }
                 }
             }
             "--temperature" => {
@@ -526,7 +547,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     let native_bash = matches!(
         cfg.backend,
-        agent::BackendKind::Codex | agent::BackendKind::Grok | agent::BackendKind::OpenCode
+        agent::BackendKind::Codex
+            | agent::BackendKind::Grok
+            | agent::BackendKind::OpenCode
+            | agent::BackendKind::Acp
     );
     if let Some(model) = selected_model {
         cfg.model = model;
@@ -535,10 +559,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     if native_bash {
         if !cfg.sandbox.isolated() {
-            return Err("Codex, Grok and OpenCode require the bwrap or seatbelt sandbox".into());
+            return Err(
+                "Codex, Grok, OpenCode and ACP agents require the bwrap or seatbelt sandbox".into(),
+            );
         }
-        // Codex's dynamic tools return images; Grok's answer schema and OpenCode's MCP
-        // relay carry none.
+        // Codex's dynamic tools return images; Grok's answer schema, OpenCode's MCP relay and
+        // the one of ACP agents carry none.
         if cfg.backend != agent::BackendKind::Codex {
             cfg.view_media = false;
         }
@@ -547,6 +573,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         cfg.backend,
         agent::BackendKind::Codex | agent::BackendKind::Claude
     );
+    if delegate && !((native || native_bash) && cfg.sandbox.isolated()) {
+        return Err("--delegate needs the bwrap or seatbelt sandbox, and not --backend api".into());
+    }
     if (cfg.subagents || cfg.web_search) && !(native && cfg.sandbox.isolated()) {
         return Err(
             "--subagents and --web-search need --backend claude or codex in the bwrap or seatbelt sandbox"
@@ -554,8 +583,27 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         );
     }
     // A child's requests and calls are its own: a cap of the run would not hold them.
-    if cfg.subagents && (cfg.max_turns != agent::NO_LIMIT || cfg.max_tool_calls.is_some()) {
-        return Err("--subagents has no --max-turns nor --max-tool-calls".into());
+    if (cfg.subagents || delegate)
+        && (cfg.max_turns != agent::NO_LIMIT || cfg.max_tool_calls.is_some())
+    {
+        return Err("--subagents and --delegate have no --max-turns nor --max-tool-calls".into());
+    }
+    if (cfg.backend == agent::BackendKind::Acp) != acp_agent.is_some() {
+        return Err("--agent names the agent of --backend acp, and goes with it alone".into());
+    }
+    if let Some(id) = acp_agent {
+        let (agents, problems) = engines::agents();
+        let agent = agents.into_iter().find(|engine| engine.id == id);
+        cfg.agent = Some(agent.and_then(|engine| engine.agent).ok_or_else(|| {
+            let why = problems
+                .iter()
+                .find(|why| why.starts_with(&format!("{id}:")));
+            let why = why.map(|why| format!(" ({why})")).unwrap_or_default();
+            format!("--agent {id}: no such ACP agent on this machine{why}")
+        })?);
+    }
+    if delegate {
+        cfg.delegates = engines::delegates(&cfg);
     }
     if cfg.max_timeout == 0 {
         return Err("--max-timeout must be at least 1".into());
@@ -881,6 +929,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
+    if let [relay, socket] = &args[..]
+        && relay == acp::RELAY
+    {
+        return match acp::relay(Path::new(socket)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{relay}: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("mcp") {
         return match mcp::command(&args[1..]) {
             Ok(text) => {
@@ -940,6 +999,7 @@ fn main() -> ExitCode {
         agent::BackendKind::Codex => Box::new(native::Codex),
         agent::BackendKind::Grok => Box::new(native::Grok),
         agent::BackendKind::OpenCode => Box::<opencode::OpenCode>::default(),
+        agent::BackendKind::Acp => Box::new(acp::Acp),
         #[cfg(feature = "api")]
         agent::BackendKind::Api => match api::Client::new(&base_url, credential.clone()) {
             Ok(client) => Box::new(client),
