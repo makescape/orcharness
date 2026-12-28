@@ -593,4 +593,47 @@ mod tests {
         )
         .unwrap();
     }
+
+    /// One address serves every agent. Within an agent, the same name and address are
+    /// refused, and a name alone never is.
+    #[test]
+    fn one_address_serves_every_agent_and_only_once_within_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_without_engine_sandbox(dir.path());
+        let sign_in = |engine: EngineChoice, email: &str| {
+            let account = host.create_engine_account(engine, "Travail").unwrap();
+            let account = AccountId::parse(&account.id).unwrap();
+            let signed_out = Cell::new(false);
+            let settled = host.settle_sign_in(
+                engine,
+                &account,
+                // The CLI of each agent is signed in to an account of its own.
+                |a| {
+                    Some(who(
+                        if a.is_cli() { "cli@example.com" } else { email },
+                        None,
+                    ))
+                },
+                || {
+                    signed_out.set(true);
+                    Ok(())
+                },
+            );
+            (settled, signed_out.get())
+        };
+        for engine in ["claude", "codex", "grok"] {
+            let engine = EngineChoice::parse(engine).unwrap();
+            let id = engine.id();
+            assert_eq!(sign_in(engine, "kev@example.com"), (Ok(()), false), "{id}");
+            let (again, signed_out) = sign_in(engine, "Kev@example.com");
+            let error = again.unwrap_err();
+            assert!(error.contains("\"Travail\""), "{id}: {error}");
+            assert!(signed_out, "{id}");
+            assert_eq!(
+                sign_in(engine, "autre@example.com"),
+                (Ok(()), false),
+                "{id}"
+            );
+        }
+    }
 }
