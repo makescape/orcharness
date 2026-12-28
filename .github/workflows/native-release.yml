@@ -43,7 +43,9 @@ jobs:
           - image: ubuntu-22.04
             arch: X64
             target: x86_64-unknown-linux-gnu
-          - image: macos-15
+          # GitHub sometimes has no Mac to give, and cancels the job before it starts. The
+          # MACOS_RUNNER variable names another one (blacksmith-6vcpu-macos-15), without a commit.
+          - image: ${{ vars.MACOS_RUNNER || 'macos-15' }}
             arch: ARM64
             target: aarch64-apple-darwin
           - image: windows-2025

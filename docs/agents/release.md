@@ -147,6 +147,11 @@ Linux x64 (`x86_64-unknown-linux-gnu`). Build on Ubuntu 22.04 to match the glibc
 minimum of the Inser package; the server package has the same minimum on the machine where it is installed.
 Every platform uses the same source commit.
 
+The macOS job runs on `macos-15`, or on the runner named by the `MACOS_RUNNER` variable of the
+GitHub repository (`blacksmith-6vcpu-macos-15` once the Blacksmith app covers this repository). Set
+it when GitHub cancels the job with "The job was not acquired by Runner": it had no Mac to give, and
+nothing ran. Inser has a variable of the same name in its own repository.
+
 ## Continuous integration
 
 Run the native workflow on `main` to validate a candidate before tagging. Its installation
