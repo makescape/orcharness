@@ -87,8 +87,9 @@ fn resume_natively(
     true
 }
 
-/// A borrowed Claude account may change behind its provider instance without an explicit
-/// switch. In that case withhold the old conversation, native or reconstructed.
+/// A conversation an earlier version opened on the CLI's borrowed login goes on with the same
+/// subscription only, now signed in to an account of its own. Another one, never chosen for
+/// it, gets nothing of the old conversation, native or reconstructed.
 fn require_original_account(
     events: &[orcharness_kernel_store::journal::Event],
     engine: &dyn Engine,
@@ -99,8 +100,8 @@ fn require_original_account(
         .take_while(|event| event.kind != "task.engine_changed")
         .find(|event| event.kind == "engine.claude.session")
         .and_then(|event| event.payload["accountBinding"].as_str());
-    if previous.is_some() && previous != engine.native_session_identity() {
-        return Err("The Claude CLI account changed. Restore the original sign-in or explicitly choose another account.".into());
+    if previous.is_some_and(|before| engine.native_session_identity().as_deref() != Some(before)) {
+        return Err("This conversation belongs to another Claude account. Sign that one in, or explicitly choose another account.".into());
     }
     Ok(())
 }
@@ -281,7 +282,7 @@ struct Models {
 impl Models {
     /// Sets `engine` to `choice`; what it runs on is unknown until that succeeds.
     fn apply(&mut self, engine: &mut dyn Engine, choice: &ModelChoice) -> Result<(), String> {
-        if !choice.model_context.is_default() && !matches!(self.id, "codex" | "claude" | "grok") {
+        if !choice.model_context.is_default() && !matches!(self.id, "codex" | "claude") {
             return Err("this engine has no configurable context".into());
         }
         self.applied = None;
@@ -593,7 +594,7 @@ impl LiveEngine {
             }
         }
         if let Some(choice) = model.filter(|_| !early) {
-            if !choice.model_context.is_default() && !matches!(engine.id(), "claude" | "grok") {
+            if !choice.model_context.is_default() && !matches!(engine.id(), "claude") {
                 return Err("this engine has no configurable context".into());
             }
             next.set_model(choice).map_err(|error| {

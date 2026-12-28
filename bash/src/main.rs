@@ -682,8 +682,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if !signed && cfg.fast.is_some() {
         return Err("--fast applies to the Claude and Codex backends".into());
     }
-    if cfg.backend != agent::BackendKind::Claude && cfg.account_home.is_some() {
-        return Err("--account-home applies to the Claude backend".into());
+    if !signed && cfg.backend != agent::BackendKind::Grok && cfg.account_home.is_some() {
+        return Err("--account-home applies to the Claude, Codex and Grok backends".into());
     }
     if cfg.backend == agent::BackendKind::Api && cfg.effort.is_some() {
         return Err("--effort applies to the Claude, Codex and Grok backends".into());

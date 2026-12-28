@@ -310,7 +310,7 @@ impl CodexEngine {
         search: Option<WebSearchSandbox>,
     ) -> Result<Self, EngineError> {
         orcharness_kernel_sandbox::require().map_err(err)?;
-        let config = config.for_turn().map_err(err)?;
+        let config = config.resolve_login().map_err(err)?;
         // Its turn timeout is then the sub-call's own deadline: activity never extends it.
         let activity_window = match deadline {
             Some(_) => Duration::ZERO,
@@ -370,8 +370,14 @@ impl CodexEngine {
         } else {
             None
         };
-        config.borrow_cli_login(&mut server).map_err(err)?;
+        config.give_login(&mut server).map_err(err)?;
         let account = auth::account(&mut server).map_err(err)?;
+        // The key of the user's own Codex is billed to them: never spent without being chosen.
+        if config.on_cli && !account.is_chatgpt() {
+            return Err(EngineError(
+                "the machine's Codex CLI is not signed in to ChatGPT (`codex login` in a terminal): pick another account".into(),
+            ));
+        }
         if account.kind.is_none() && account.requires_openai_auth {
             return Err(EngineError(
                 "no ChatGPT account signed in: sign in from the Codex page of the settings, or run `orcharness-kernel login`".into(),
@@ -721,23 +727,10 @@ impl CodexEngine {
             Message::Request { id, method, .. }
                 if method == "account/chatgptAuthTokens/refresh" =>
             {
-                let refreshed = self
-                    .server
-                    .borrowed_login
-                    .as_ref()
-                    .ok_or_else(|| "No external Codex login to renew".to_owned())
-                    .and_then(|previous| {
-                        self.config.renew_for(previous).map_err(|e| e.to_string())
-                    });
-                match refreshed {
-                    Ok(login) => {
-                        let reply = login.refreshed();
-                        self.server.borrowed_login = Some(login);
-                        self.server.respond(&id, reply)
-                    }
-                    Err(e) => self.server.respond_error(&id, -32000, &e.to_string()),
-                }
-                .map_err(err)?;
+                // Only a login given for this connection asks: nothing here can renew it.
+                self.server
+                    .respond_error(&id, -32000, auth::GIVEN_LOGIN_EXPIRED)
+                    .map_err(err)?;
                 Ok(None)
             }
             Message::Request { id, method, params } => self.decline(&id, &method, &params),

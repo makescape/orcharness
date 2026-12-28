@@ -128,11 +128,10 @@ neither token nor file.
 - **Programs.** They are looked up along the `PATH` of the account's login shell ([engine programs](engine-programs.md)).
   Claude Code is the user's own installation. Codex and OpenCode can also be installed by the harness
   (`harness_install_codex`, `harness_engine_install`).
-- **Claude.** `harness_login` holds the sign-in on the machine, `harness_login_url` gives the page the client opens, and
-  `harness_login_code` sends back the code the user pastes.
+- **Claude.** Claude Code signs in by itself, in a terminal of the machine: the account's view gives the command
+  (`signInCommand`), and the page's code is typed there, never sent through orcharness (DEV-INS-325, 28/12/2026).
 - **ChatGPT and Grok.** `harness_login` needs `loginMethod: "device"`: a browser sign-in would answer on the machine's
-  own `localhost`. `harness_login_device_code` gives the page and the code to type. An existing Codex login on the
-  machine is used as it is.
+  own `localhost`. `harness_login_device_code` gives the page and the code to type.
 - **ACP agents.** `harness_engine_login_terminal` returns a script to run once in a terminal of the machine
   (`ssh -t`).
 - **Several accounts.** `harness_engine_account_*` manages those of the machine ([engine accounts](engine-accounts.md)).

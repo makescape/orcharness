@@ -142,6 +142,7 @@ pub fn chatgpt(data_dir: &Path, account: &AccountId) -> AccountView {
         connections: None,
         configured: None,
         note: None,
+        sign_in_command: None,
     }
 }
 
@@ -168,7 +169,7 @@ mod tests {
         let Some(mut server) = fake(&FAKE.replace("signed_in = True", "signed_in = False")) else {
             return;
         };
-        let (login, _) = Login::new();
+        let login = Login::default();
         assert!(sign_in(&mut server, &login, |_| {}).is_err());
         assert!(login.device_code().is_none());
     }
@@ -177,7 +178,7 @@ mod tests {
     fn an_unrelated_completion_cannot_finish_the_chatgpt_login() {
         let Some(mut server) = fake(&FAKE.replace("signed_in = True", r#"send({"method":"account/login/completed", "params":{"loginId":None, "success":False}})
         signed_in = True"#)) else {return};
-        let (login, _) = Login::new();
+        let login = Login::default();
         sign_in(&mut server, &login, |_| {}).unwrap();
     }
 
@@ -186,7 +187,7 @@ mod tests {
         let Some(mut server) = fake(&FAKE.replace("verificationUrl", "missing")) else {
             return;
         };
-        let (login, _) = Login::new();
+        let login = Login::default();
         let error = sign_in(&mut server, &login, |_| panic!("unexpected prompt")).unwrap_err();
         assert!(!error.contains("ABCD-1234") && !error.contains(URL));
     }
@@ -220,7 +221,7 @@ for line in sys.stdin:
     #[test]
     fn a_linux_sign_in_asks_for_a_device_code_and_keeps_it_for_the_window() {
         let Some(mut server) = fake(FAKE) else { return };
-        let (login, _codes) = Login::new();
+        let login = Login::default();
         let seen = Mutex::new(Vec::new());
         sign_in(&mut server, &login, |url| {
             assert_eq!(login.url().as_deref(), Some(url));

@@ -7,7 +7,6 @@ use orcharness_kernel_engine_claude::accounts::AccountId;
 use orcharness_kernel_engine_claude::{ClaudeConfig, CLAUDE_VERSION};
 use orcharness_kernel_store::journal::Journal;
 use std::path::Path;
-use std::sync::mpsc::Receiver;
 
 /// The account and its quotas as Claude Code answers them on its control channel,
 /// in its working folder. A failure leaves the windows of the journal.
@@ -27,26 +26,16 @@ pub fn login_claude(
     account: &AccountId,
     email: Option<&str>,
     login: &Login,
-    codes: &Receiver<String>,
     on_url: impl Fn(&str) + Send + 'static,
 ) -> Result<LoginEnd, String> {
-    use orcharness_kernel_engine_claude::auth::{
-        login_detached_as, status, AuthError, LOGIN_TIMEOUT,
-    };
+    use orcharness_kernel_engine_claude::auth::{login_detached, status, AuthError, LOGIN_TIMEOUT};
     orcharness_kernel_engine_claude::accounts::require(data_dir, account)
         .map_err(|e| e.to_string())?;
     let config = ClaudeConfig::for_account(data_dir, account);
     if status(&config).map_err(|e| e.to_string())?.logged_in {
         return Ok(LoginEnd::Connected);
     }
-    let done = match login_detached_as(
-        &config,
-        email,
-        LOGIN_TIMEOUT,
-        &login.cancelled,
-        codes,
-        on_url,
-    ) {
+    let done = match login_detached(&config, email, LOGIN_TIMEOUT, &login.cancelled, on_url) {
         Err(AuthError::Cancelled) => return Ok(LoginEnd::Cancelled),
         done => done.map_err(|e| e.to_string())?,
     };
@@ -95,9 +84,11 @@ pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> Accoun
         }
         Err(_) => RuntimeView::any_version(None),
     };
+    let sign_in_command = orcharness_kernel_engine_claude::accounts::terminal_sign_in(&config);
     let failed = |error: String| {
         named(AccountView {
             runtime: runtime.clone(),
+            sign_in_command: sign_in_command.clone(),
             ..AccountView::failed("claude", error)
         })
     };
@@ -157,6 +148,7 @@ pub fn claude(data_dir: &Path, journal: &Journal, account: &AccountId) -> Accoun
         connections: None,
         configured: None,
         note: None,
+        sign_in_command: None,
     })
 }
 

@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updatedAt": "2026-12-21T00:00:00Z",
+  "updatedAt": "2026-12-28T00:00:00Z",
   "compatibility": [
     {
       "engine": "codex",
@@ -30,6 +30,15 @@
       "ranges": [
         { "range": "=2.5.1", "status": "supported" },
         { "range": "=2.6.4", "status": "supported" }
+      ]
+    },
+    {
+      "engine": "grok",
+      "orcharnessRange": ">=0.0.1",
+      "recommendedVersion": "1.0.116",
+      "recommendedRange": "=1.0.116",
+      "ranges": [
+        { "range": "=1.0.116", "status": "supported" }
       ]
     }
   ]

@@ -6,10 +6,11 @@
 //! The window reads the entries (`harness_engines`) instead of a list of its own,
 //! sub-agents may run on any of them their session's isolation allows, and the rest of the host only asks an
 //! [`EngineChoice`] what it can do, never which engine it is.
-mod acp;
+pub(crate) mod acp;
 #[cfg(feature = "agy")]
 mod acp_native;
 mod contracts;
+mod grok;
 mod isolation;
 mod openrouter;
 
@@ -233,7 +234,7 @@ impl Driver {
 pub struct Listing<'a> {
     /// Directory containing this engine's local account book.
     pub data_dir: &'a Path,
-    /// A sign-in of this account runs now: its card stays, with the link and the code field.
+    /// A sign-in of this account runs now: its card stays, with its link.
     pub signing_in: &'a dyn Fn(&AccountId) -> bool,
 }
 
@@ -367,7 +368,6 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
             instances: InstanceSpec {
                 home: "codex-home",
                 borrowed_login: true,
-                // Only its access token goes to the sandboxed engine: it runs everywhere.
                 auth: &[
                     crate::providers::AuthMethod::Subscription,
                     crate::providers::AuthMethod::ApiKey,
@@ -463,7 +463,7 @@ pub static ENGINES: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         },
     ];
     engines.push(openrouter::entry());
-    engines.push(openrouter::grok::entry());
+    engines.push(grok::entry());
     // Every ACP agent is a kernel engine. OpenCode, validated by its contract test
     // (`tests/opencode.rs`), is offered without dev mode; another one stays on trial.
     engines.extend(
@@ -824,6 +824,16 @@ impl EngineChoice {
     /// What its provider instances may be.
     pub(crate) fn instances(self) -> &'static InstanceSpec {
         &self.0.instances
+    }
+
+    /// Why the login of its machine's CLI starts nothing here, for an engine that borrows it.
+    pub(crate) fn borrowed_refusal(self, data_dir: &Path) -> Option<&'static str> {
+        match self.provider() {
+            "claude" => claude_cli_refusal(data_dir),
+            "chatgpt" => codex_cli_refusal(data_dir),
+            "grok" => grok_cli_refusal(data_dir),
+            _ => None,
+        }
     }
 
     /// The OpenAI-compatible driver of the declarative instances, out of [`Self::all`].
@@ -1406,10 +1416,40 @@ fn codex_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
         .into_iter()
         .map(codex_account)
         .collect();
-    if let Some(cli) = codex_accounts::cli_account() {
+    if let Some(mut cli) = codex_accounts::cli_account() {
+        cli.error = codex_cli_refusal(at.data_dir).map(str::to_owned);
         list.insert(0, codex_account(cli));
     }
     Ok(list)
+}
+
+/// Whether the engines of this machine start in their sandbox. Flags that cannot be read
+/// leave it on.
+fn engines_sandboxed(data_dir: &Path) -> bool {
+    let env = std::env::var(orcharness_kernel_core::flags::FLAGS_ENV).ok();
+    orcharness_kernel_core::flags::Flags::load(data_dir, env.as_deref(), &[])
+        .map_or(true, |flags| {
+            orcharness_kernel_core::engine::engine_sandboxed(&flags)
+        })
+}
+
+/// Why no session starts on the login of the machine's own Claude Code: the engine sandbox
+/// is on, and cannot hold it on this system.
+fn claude_cli_refusal(data_dir: &Path) -> Option<&'static str> {
+    (claude_accounts::CLI_UNCONFINABLE && engines_sandboxed(data_dir))
+        .then_some(claude_accounts::CLI_UNCONFINABLE_REASON)
+}
+
+/// The same for the login of the machine's own Codex.
+fn codex_cli_refusal(data_dir: &Path) -> Option<&'static str> {
+    orcharness_kernel_engine_codex::cli_unconfinable(engines_sandboxed(data_dir))
+        .then_some(orcharness_kernel_engine_codex::CLI_UNCONFINABLE_REASON)
+}
+
+/// The same for the login of the machine's own Grok.
+pub(crate) fn grok_cli_refusal(data_dir: &Path) -> Option<&'static str> {
+    use orcharness_kernel_engine_acp::grok;
+    grok::cli_unconfinable(engines_sandboxed(data_dir)).then_some(grok::CLI_UNCONFINABLE_REASON)
 }
 
 /// The Claude accounts of this machine: the CLI's login first when Claude Code is
@@ -1421,7 +1461,8 @@ fn claude_account_list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
     if orcharness_kernel_sandbox::require().is_err() {
         return Ok(list);
     }
-    if let Some(cli) = claude_accounts::cli_account(at.data_dir) {
+    if let Some(mut cli) = claude_accounts::cli_account(at.data_dir) {
+        cli.error = claude_cli_refusal(at.data_dir).map(str::to_owned);
         list.insert(0, cli);
     }
     let default = AccountId::default();
@@ -1651,7 +1692,7 @@ mod tests {
         );
         assert!(grok.instances().endpoints.is_empty());
         assert!(grok.instances().env.is_empty());
-        assert!(grok.program(dir.path()).is_none());
+        assert!(grok.program_env().is_some());
         let gone = AccountId::parse("deleted").unwrap();
         assert!(grok.require_account(dir.path(), &gone).is_err());
         let missing = EngineIdentity {

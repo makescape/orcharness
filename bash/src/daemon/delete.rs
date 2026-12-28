@@ -69,6 +69,7 @@ impl Daemon {
     ) -> Result<(), String> {
         let name = session.runs.file_name().ok_or("Missing session folder")?;
         forget_claude(session, homes).map_err(|error| error.to_string())?;
+        crate::native::forget_codex(&session.runs).map_err(|error| error.to_string())?;
         // First, while the session's folder can tell whose work it holds: the others stay.
         let copies = session.runs.join(COPIES);
         let copies = crate::copies::settle(&copies, &session.folder, discard.copies)?;
@@ -108,7 +109,7 @@ pub(crate) fn remove_dir(path: &Path) -> Result<(), String> {
 }
 
 /// The conversations that Claude Code kept of the session, by the ids its own turns journaled.
-/// Codex and Grok keep theirs in the session's folder.
+/// Codex and Grok keep theirs in the session's folder, but on an account (`forget_codex`).
 fn forget_claude(session: &Session, homes: &BTreeSet<PathBuf>) -> std::io::Result<()> {
     let mut ids = BTreeSet::new();
     if session.engine == ENGINE {

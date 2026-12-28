@@ -457,7 +457,7 @@ different turn or the current working tree for a missing measurement.
 The daemon and `run` work on macOS with the Seatbelt sandbox (`sandbox-exec`, present on every Mac),
 the default there. Claude Code keeps its macOS login in the keychain under the account `$USER`: the
 harness gives `claude` (and `claude auth status`) the `USER` variable on macOS and nothing more; Codex and
-Grok read `~/.codex/auth.json` and `~/.grok/auth.json` as on Linux; OpenCode 2.x keeps its login in
+Grok read and renew `~/.codex/auth.json` (through a link) and `~/.grok/auth.json` (`GROK_AUTH_PATH`) as on Linux; OpenCode 2.x keeps its login in
 `~/.local/share/opencode/opencode.db` and its configuration in `~/.config/opencode` on macOS too (nothing under
 `~/Library`). None of these ever reaches the sandbox (the whole home is denied, and a login folder set outside
 it with `XDG_DATA_HOME` or `XDG_CONFIG_HOME` is refused). OpenCode's MCP port on `127.0.0.1` is not reachable
@@ -721,9 +721,11 @@ data its sandbox opens.
   (`src/attachments.rs`). The model reads them with bash, and the images with `view_media`.
 - `fast`: the model's fast tier for this message, never kept by omission. Claude Code gets its `fastMode` setting, Codex
   its `serviceTier`.
-- `account` with `accountHome` (Claude): the client's account and its `CLAUDE_CONFIG_DIR`, which Kernel gives
-  (`harness_engine_account_home`). `cli`, or no word of it in a new session, is Claude Code's own login on the machine.
-  Claude Code keeps a thread with its login: another account starts a new one from a handoff, as another engine does.
+- `account` with `accountHome` (Claude, Codex, Grok): the client's account and its folder (`CLAUDE_CONFIG_DIR`,
+  `CODEX_HOME`, `GROK_HOME`), which Kernel gives (`harness_engine_account_home`): the CLI reads and renews its login
+  there, the harness never does. `cli`, or no word of it in a new session, is the CLI's own login on the machine. An engine
+  keeps a thread with its login: another account starts a new one from a handoff, as another engine does. Codex keeps its
+  conversations beside the login; those of a session go when it is deleted, its database and its logs stay in the session's folder.
 
 A failed turn is in the journal as `turn.failed`, with its `error`. When a window of the subscription is used up, and only
 then, `refusal` says so as Kernel does (`{kind: "quota", limit, resetsAtMs}`, `src/refusal.rs`): the client decides of

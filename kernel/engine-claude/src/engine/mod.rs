@@ -33,7 +33,7 @@ pub use catalog::models;
 pub use mcp::mcp_reply;
 
 use crate::stream::{ClaudeProcess, StreamError};
-use crate::{accounts, auth, context, ClaudeConfig, Mode, CLI_ACCOUNT_CHANGED, MCP_SERVER};
+use crate::{accounts, auth, context, ClaudeConfig, Mode, MCP_SERVER};
 use catalog::DEFAULT_MODEL;
 use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use orcharness_kernel_core::engine::AutoCompact;
@@ -87,12 +87,6 @@ pub fn allowed_tools(capabilities: &orcharness_kernel_core::engine::Capabilities
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stop waits for the receipt of its interrupt, when no deadline bounds it.
 const STOP_INTERRUPT: Duration = Duration::from_secs(10);
-/// How long a failed renewal of the CLI's token stands for the checks that follow it
-/// ([`Engine::exited`]): the host's two checks before one message come milliseconds apart and
-/// share one attempt; the check after a failed turn and the next message's first one are
-/// apart by the user, and the latter tries again.
-const RENEWAL_RETRY: Duration = Duration::from_secs(5);
-
 fn client_uuid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -124,11 +118,8 @@ const CLI_NOT_LOGGED_IN: &str =
     "the machine's Claude Code is no longer signed in: `claude auth login` in a terminal, or pick another account";
 const NOT_LOGGED_IN: &str =
     "no Claude account signed in: sign Claude Code in on this machine (`claude auth login`), sign in under Plan and usage, or run `orcharness-kernel login --engine claude`";
-/// The CLI's login was renewed on the machine while this process still ran on the access
-/// token it was started with, which the renewal revoked: the login itself is fine. A
-/// diagnostic only: the host says the restart that follows, the CLI command restarts nothing.
-const CLI_TOKEN_STALE: &str =
-    "the Claude Code sign-in was renewed on the machine while Claude still ran with the old one";
+const NO_ACCOUNT_HERE: &str =
+    "no Claude account signed in: sign in under Plan and usage, or run `orcharness-kernel login --engine claude`. The sign-in of the machine's own Claude Code stays out of the engine sandbox on this system";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaudePermissionMode {
@@ -228,10 +219,6 @@ pub struct ClaudeEngine {
     /// The turn's context breakdown was asked for: once per turn.
     context_read: bool,
     auth_failed: bool,
-    /// The last between-turns renewal of the CLI's token that failed ([`Engine::exited`]):
-    /// when, and its error, which a turn refused as signed out reports. Cleared by a check
-    /// that finds a usable token.
-    cli_renewal_failed: Option<(Instant, String)>,
     /// Model of the last assistant message: Claude Code can switch mid-session.
     model: Option<String>,
     catalog_models: BTreeMap<String, String>,
@@ -307,6 +294,7 @@ fn err(error: impl std::fmt::Display) -> EngineError {
 /// login is read in its own configuration, on the host. The default account without a
 /// login of its own runs on the CLI's when that one is signed in: `config` becomes it.
 fn signed_in(config: &mut ClaudeConfig) -> Result<auth::Status, EngineError> {
+    accounts::cli_login_usable(config).map_err(EngineError)?;
     let account = if config.account.is_cli() {
         auth::cli_status(config)
     } else {
@@ -314,13 +302,6 @@ fn signed_in(config: &mut ClaudeConfig) -> Result<auth::Status, EngineError> {
     }
     .map_err(err)?;
     if account.logged_in {
-        if config
-            .cli_session_identity
-            .as_ref()
-            .is_some_and(|expected| account.session_identity().as_ref() != Some(expected))
-        {
-            return Err(EngineError(CLI_ACCOUNT_CHANGED.into()));
-        }
         return Ok(account);
     }
     if let Some(cli) = config.on_cli_login() {
@@ -333,6 +314,9 @@ fn signed_in(config: &mut ClaudeConfig) -> Result<auth::Status, EngineError> {
     }
     Err(EngineError(if config.account.is_cli() {
         CLI_NOT_LOGGED_IN.into()
+    } else if accounts::CLI_UNCONFINABLE && config.sandbox.is_some() {
+        // Signing the machine's own Claude Code in would change nothing here.
+        NO_ACCOUNT_HERE.into()
     } else {
         NOT_LOGGED_IN.into()
     }))
@@ -692,11 +676,6 @@ impl ClaudeEngine {
         cwd: PathBuf,
     ) -> Result<Self, EngineError> {
         orcharness_kernel_sandbox::require().map_err(err)?;
-        if config.cli_token_only() {
-            let mut engine = Self::connect(config, turn_timeout)?;
-            engine.set_cwd(cwd);
-            return Ok(engine);
-        }
         reserve_session(&mut config);
         let started = launch(&config, &cwd, None, turn_timeout, &Default::default()).ok();
         let Some((process, initialized)) = started else {
@@ -721,14 +700,6 @@ impl ClaudeEngine {
     }
 
     fn new(mut config: ClaudeConfig, turn_timeout: Duration, account: auth::Status) -> Self {
-        let newly_bound = config.cli_token_only() && config.cli_session_identity.is_none();
-        if newly_bound {
-            let identity = account.session_identity();
-            config.work_dir = config
-                .work_dir
-                .join(identity.as_deref().unwrap_or("unverified"));
-            config.cli_session_identity = identity;
-        }
         let session_id = reserve_session(&mut config);
         Self {
             config,
@@ -755,7 +726,6 @@ impl ClaudeEngine {
             session_cost_usd: None,
             context_read: false,
             auth_failed: false,
-            cli_renewal_failed: None,
             model: None,
             catalog_models: BTreeMap::new(),
             foreground_model: None,
@@ -956,51 +926,14 @@ impl ClaudeEngine {
         self.stopped = Some(reason.to_owned());
     }
 
-    /// On the CLI's login under the engine sandbox ([`ClaudeConfig::cli_token_only`]): whether
-    /// the running process carries an access token that is no longer the CLI's current one,
-    /// read again from the CLI's file, a token about to expire renewed by the CLI first
-    /// ([`accounts::cli_access_token`], a wait of up to the request timeout). `Err`: the CLI's
-    /// login is not usable, said as `cli_access_token` says it. Never the refresh token; the
-    /// tokens are never shown.
-    fn cli_token_stale(&self) -> Result<bool, String> {
-        let Some(process) = self
-            .process
-            .as_ref()
-            .filter(|_| self.config.cli_token_only())
-        else {
-            return Ok(false);
-        };
-        let login = accounts::cli_access_token(&accounts::cli_credentials_file(), || {
-            auth::renew_cli_login(&self.config).map_err(|e| e.to_string())
-        })?;
-        Ok(!process.carries(&login.token))
-    }
-
-    /// Why a turn Claude Code refused as signed out failed: an access token the CLI renewed
-    /// since this process started, the renewal that failed before it, a CLI login that is not
-    /// usable, or really no login. The CLI's file is only read ([`accounts::cli_current_token`]):
-    /// this runs while a result is handled, an interrupt's drain included, and never waits for
-    /// a renewal. A failed renewal kept from before ([`Engine::exited`]) is said only while it
-    /// still holds: not once the file has another usable token, which the next check reads.
+    /// Why a turn Claude Code refused as signed out failed.
     fn auth_failure(&self, detail: &str) -> String {
-        let now = self
-            .process
-            .as_ref()
-            .filter(|_| self.config.cli_token_only())
-            .map(|process| {
-                accounts::cli_current_token(&accounts::cli_credentials_file())
-                    .map(|(login, usable)| (!process.carries(&login.token), usable))
-            });
-        let kept = self.cli_renewal_failed.as_ref().map(|(_, error)| error);
-        match (now, kept) {
-            (Some(Ok((true, usable))), kept) if usable || kept.is_none() => {
-                format!("{CLI_TOKEN_STALE} ({detail})")
-            }
-            (_, Some(renewal)) => format!("{renewal} ({detail})"),
-            (Some(Err(unusable)), None) => format!("{unusable} ({detail})"),
-            _ if self.config.account.is_cli() => format!("{CLI_NOT_LOGGED_IN} ({detail})"),
-            _ => format!("{NOT_LOGGED_IN} ({detail})"),
-        }
+        let reason = if self.config.account.is_cli() {
+            CLI_NOT_LOGGED_IN
+        } else {
+            NOT_LOGGED_IN
+        };
+        format!("{reason} ({detail})")
     }
 
     /// When the running request is cut: the turn timeout, or, once the prompt was accepted,
@@ -1370,35 +1303,6 @@ impl ClaudeEngine {
     fn announced_usage(&self) -> Vec<TokenUsage> {
         self.cumulative_usage(self.provider_usage())
     }
-
-    #[doc(hidden)]
-    pub fn exited_with_clock(&mut self, now: impl Fn() -> Instant) -> Option<EngineExit> {
-        if self.exit.is_none() {
-            self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
-        }
-        let just_failed = self
-            .cli_renewal_failed
-            .as_ref()
-            .is_some_and(|(at, _)| now().saturating_duration_since(*at) < RENEWAL_RETRY);
-        if self.exit.is_none()
-            && self.deadline.is_none()
-            && self.pending_call.is_none()
-            && !just_failed
-        {
-            match self.cli_token_stale() {
-                Ok(true) => {
-                    self.cli_renewal_failed = None;
-                    // Dropped: Claude Code gets its own graceful stop.
-                    self.process = None;
-                    self.stopped = Some(CLI_TOKEN_STALE.into());
-                    self.exit = Some(EngineExit::stopped(CLI_TOKEN_STALE, true));
-                }
-                Ok(false) => self.cli_renewal_failed = None,
-                Err(error) => self.cli_renewal_failed = Some((now(), error)),
-            }
-        }
-        self.exit.clone()
-    }
 }
 
 impl Engine for ClaudeEngine {
@@ -1522,7 +1426,7 @@ impl Engine for ClaudeEngine {
     fn runtime_cache_paths(&self) -> Vec<PathBuf> {
         // Register the provider root plus the task's exact session id even
         // before Claude flushes its first transcript. Do not guess its cwd key.
-        vec![self.config.claude_dir().join("projects")]
+        vec![self.config.config_dir.join("projects")]
     }
     fn runtime_session(&self) -> Option<String> {
         self.session_id.clone()
@@ -1539,8 +1443,8 @@ impl Engine for ClaudeEngine {
     ) -> Result<(), EngineError> {
         self.adopt(adopted)
     }
-    fn native_session_identity(&self) -> Option<&str> {
-        self.config.cli_session_identity.as_deref()
+    fn native_session_identity(&self) -> Option<String> {
+        auth::status(&self.config).ok()?.session_identity()
     }
     /// Web search has no persistent model session.
     fn loads_sessions(&self) -> bool {
@@ -1615,16 +1519,11 @@ impl Engine for ClaudeEngine {
         StoppedUsage { report, complete }
     }
 
-    /// Asked by the host before each turn (twice: `ready`, then `run_turn`) and after a failed
-    /// one. Between turns, a process on the CLI's login whose access token is no longer the
-    /// CLI's current one (renewed on the machine, which revokes the former, or about to expire
-    /// and renewed now) is stopped as a cap: the host starts a new one on the current token,
-    /// loading the same managed session when the account still matches
-    /// ([`ClaudeConfig::keeps_sessions`]). A renewal that failed less than [`RENEWAL_RETRY`]
-    /// ago is not tried again, and nothing is restarted on the strength of it: the restart
-    /// would try once more. Its error stands until a later check finds a usable token.
     fn exited(&mut self) -> Option<EngineExit> {
-        self.exited_with_clock(Instant::now)
+        if self.exit.is_none() {
+            self.exit = self.process.as_mut().and_then(ClaudeProcess::exit);
+        }
+        self.exit.clone()
     }
 
     /// Before the first turn it only sets the command line. Afterwards the

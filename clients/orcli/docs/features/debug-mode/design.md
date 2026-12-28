@@ -154,7 +154,7 @@ back as `Msg::Reply(Call::Doctor, report)`; the dialog shows `render(report)`.
 | Risk | Mitigation |
 | --- | --- |
 | A secret in the trace | masked by key name in both directions; test with an API key and a sign-in code; the README says the file may hold prompts and file contents |
-| A new secret field of a later harness | the list of names is one constant; unknown names under `harness_provider_instance_add` and `harness_login_code` params are masked whole |
+| A new secret field of a later harness | the list of names is one constant; unknown names under `harness_provider_instance_add` params are masked whole |
 | Trace growth | rotation at 5 MB, one generation kept |
 | Cost when off | `Option<Arc<Trace>>` checked once per line; nothing else changes (AC7) |
 | `/doctor` during a turn | read-only calls, already made by the interface at start |

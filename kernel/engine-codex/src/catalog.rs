@@ -165,12 +165,12 @@ impl CodexConfig {
             .map_err(|e| std::io::Error::other(format!("Codex model catalog unreadable: {e}")))
     }
 
-    /// With a borrowed login, `codex_home` has no account: `debug models` falls
-    /// back there on the list bundled in the binary, which lacks models of the
+    /// On the CLI's login, `codex_home` has no catalog of its own at first: `debug models`
+    /// falls back there on the list bundled in the binary, which lacks models of the
     /// account. The CLI keeps the account's catalog in its cache, without any
     /// credential. The desktop and CLI may write it with different versions.
     fn cli_catalog(&self) -> Option<Value> {
-        if self.codex_home.join("auth.json").exists() {
+        if !self.on_cli && self.codex_home.join("auth.json").exists() {
             return None;
         }
         let text = std::fs::read(self.cli_home.as_deref()?.join(CLI_CATALOG_FILE)).ok()?;

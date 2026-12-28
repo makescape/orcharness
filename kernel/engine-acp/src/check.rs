@@ -34,7 +34,10 @@ pub fn check_initialize(
     if agent.found.is_some() {
         return Ok(());
     }
-    let info = &answer["agentInfo"];
+    let info = match agent.id == crate::grok::GROK.id {
+        true => &crate::grok::info(answer),
+        false => &answer["agentInfo"],
+    };
     let (name, version) = (info["name"].as_str(), info["version"].as_str());
     let known = version.is_some_and(|version| accepted.iter().any(|v| v == version));
     if name != Some(agent.agent_name) || !known {
@@ -55,10 +58,10 @@ pub fn check_initialize(
 }
 
 /// The capabilities orcharness declares in `initialize`: files and terminals, both served
-/// through the kernel. None for an agent of the machine (`found`), whose session opens in an
-/// empty folder: `run_code` alone reaches the project.
-pub fn client_capabilities(found: bool) -> Value {
-    let served = !found;
+/// through the kernel. None for an agent whose session opens in an empty folder
+/// ([`AcpConfig::apart`](crate::AcpConfig::apart)): `run_code` alone reaches the project.
+pub fn client_capabilities(apart: bool) -> Value {
+    let served = !apart;
     json!({ "fs": { "readTextFile": served, "writeTextFile": served }, "terminal": served })
 }
 

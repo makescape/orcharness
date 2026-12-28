@@ -58,8 +58,8 @@ pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
 }
 
 /// The account the server runs on, as a conversation names its own: `None` for an API key, and
-/// when the user of the workspace cannot be told. `account/read` says who it is from a later
-/// version than the oldest one the harness runs (0.164.0); before, a borrowed token does.
+/// when the user of the workspace cannot be told: `account/read` says who it is from a later
+/// version than the oldest one the harness runs (0.164.0).
 pub fn owner(server: &mut AppServer) -> Result<Option<Owner>, ClientError> {
     let read = server.request("account/read", json!({ "refreshToken": false }), SHORT)?;
     if read["account"]["type"] != "chatgpt" {
@@ -68,32 +68,26 @@ pub fn owner(server: &mut AppServer) -> Result<Option<Owner>, ClientError> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let account = text(&read["workspaceRouting"]["chatgptAccountId"]);
     let group = text(&read["userId"]);
-    let borrowed = server.borrowed_login.as_ref().and_then(CliLogin::owner);
-    // What the server says of itself is never set aside for what the token says.
-    let borrowed = borrowed.filter(|owner| {
-        account.as_ref().is_none_or(|id| *id == owner.account)
-            && group.as_ref().is_none_or(|id| *id == owner.group)
-    });
-    Ok(match (account, group) {
-        (Some(account), Some(group)) => Some(Owner { account, group }),
-        _ => borrowed,
-    })
+    Ok(account
+        .zip(group)
+        .map(|(account, group)| Owner { account, group }))
 }
 
-/// The ChatGPT login of the Codex CLI. Only the access token leaves `auth.json`:
-/// the refresh token is single-use and stays with the CLI, its only user.
+/// A ChatGPT access token the operator of a benchmark hands over
+/// ([`crate::CodexConfig::given_login`]), without its refresh token. Nothing else reads one:
+/// Codex keeps, reads and renews its own login, the CLI's included.
 #[derive(Clone, PartialEq)]
-pub struct CliLogin {
-    /// Borrowed access token passed to app-server for the session.
+pub struct GivenLogin {
+    /// Access token passed to app-server for the session.
     pub access_token: String,
-    /// Codex account identifier that accompanies the borrowed token.
+    /// Codex account identifier that accompanies the token.
     pub account_id: String,
 }
 
 /// Never the token nor the account: a configuration holding a login may be printed.
-impl std::fmt::Debug for CliLogin {
+impl std::fmt::Debug for GivenLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CliLogin { .. }")
+        f.write_str("GivenLogin { .. }")
     }
 }
 
@@ -111,24 +105,10 @@ pub fn cli_home() -> Option<PathBuf> {
         .or_else(|| orcharness_kernel_platform::home_dir().map(|home| home.join(".codex")))
 }
 
-/// `None` for an API key, or when the CLI keeps its tokens in the system keyring.
-pub fn read_cli_login(home: &Path) -> Option<CliLogin> {
-    let text = std::fs::read_to_string(home.join("auth.json")).ok()?;
-    let auth: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    if auth.get("auth_mode").and_then(Value::as_str) != Some("chatgpt") {
-        return None;
-    }
-    let token = |key: &str| {
-        auth["tokens"]
-            .get(key)?
-            .as_str()
-            .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
-            .map(str::to_owned)
-    };
-    Some(CliLogin {
-        access_token: token("access_token")?,
-        account_id: token("account_id")?,
-    })
+/// The file the Codex CLI keeps its login in, when there is one: never opened here. A CLI that
+/// keeps it in the system keyring has none.
+pub fn cli_login_file(home: &Path) -> Option<PathBuf> {
+    Some(home.join("auth.json")).filter(|file| file.is_file())
 }
 
 /// The claims of a JWT; its signature is the server's business.
@@ -154,27 +134,13 @@ fn jwt_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-impl CliLogin {
+impl GivenLogin {
     /// UTC expiry, in seconds since the Unix epoch, when the token declares one.
     pub fn expiry(&self) -> Option<i64> {
         jwt_claims(&self.access_token)?.get("exp")?.as_i64()
     }
 
-    /// The account the token was given to, when it says all of it and agrees with the file.
-    fn owner(&self) -> Option<Owner> {
-        let claims = jwt_claims(&self.access_token)?;
-        let auth = claims.get("https://api.openai.com/auth")?;
-        let text = |key: &str| {
-            let value = auth.get(key).and_then(Value::as_str);
-            value.filter(|text| !text.is_empty()).map(str::to_owned)
-        };
-        Some(Owner {
-            account: text("chatgpt_account_id").filter(|id| *id == self.account_id)?,
-            group: text("chatgpt_user_id").or_else(|| text("user_id"))?,
-        })
-    }
-
-    /// An unreadable expiry counts as valid: Codex then asks for a refresh itself.
+    /// An unreadable expiry counts as valid: OpenAI then says so.
     pub fn expires_within(&self, margin: Duration) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -183,8 +149,7 @@ impl CliLogin {
             .is_some_and(|exp| exp <= now + margin.as_secs() as i64)
     }
 
-    /// Answer to `account/chatgptAuthTokens/refresh`.
-    pub fn refreshed(&self) -> Value {
+    fn params(&self) -> Value {
         json!({
             "accessToken": self.access_token,
             "chatgptAccountId": self.account_id,
@@ -193,11 +158,9 @@ impl CliLogin {
     }
 }
 
-/// App-server without a login of its own gets the CLI's for this connection: nothing
-/// is written, and it asks for a new token when this one expires. The caller checks
-/// first that the home has no login ([`account`]), before the CLI's is read or renewed.
-pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), ClientError> {
-    let mut params = login.refreshed();
+/// App-server runs on the login given for this connection: nothing is written.
+pub(crate) fn give_login(server: &mut AppServer, login: &GivenLogin) -> Result<(), ClientError> {
+    let mut params = login.params();
     params["type"] = json!("chatgptAuthTokens");
     server
         .request("account/login/start", params, SHORT)
@@ -213,7 +176,6 @@ pub fn borrow_cli_login(server: &mut AppServer, login: &CliLogin) -> Result<(), 
             },
             other => other,
         })?;
-    server.borrowed_login = Some(login.clone());
     Ok(())
 }
 
@@ -412,54 +374,12 @@ mod tests {
             Some(json!({ "exp": 1_800_000_000, "sub": "é" }))
         );
         assert_eq!(jwt_claims("not-a-jwt"), None);
-        let login = |exp: i64| CliLogin {
+        let login = |exp: i64| GivenLogin {
             access_token: jwt(&format!(r#"{{"exp":{exp}}}"#)),
             account_id: "a".into(),
         };
         assert!(login(1).expires_within(Duration::ZERO));
         assert!(!login(9_999_999_999).expires_within(Duration::from_secs(300)));
         assert_eq!(login(1).expiry(), Some(1));
-    }
-
-    #[test]
-    fn a_token_names_its_account_whole_or_not_at_all() {
-        let owner = |auth: &str| {
-            let claims = format!(r#"{{"https://api.openai.com/auth":{auth}}}"#);
-            let login = CliLogin {
-                access_token: jwt(&claims),
-                account_id: "workspace".into(),
-            };
-            login.owner().map(|owner| (owner.account, owner.group))
-        };
-        let whole = Some(("workspace".to_owned(), "person".to_owned()));
-        let named = r#"{"chatgpt_account_id":"workspace","chatgpt_user_id":"person"}"#;
-        assert_eq!(owner(named), whole);
-        let earlier = r#"{"chatgpt_account_id":"workspace","user_id":"person"}"#;
-        assert_eq!(owner(earlier), whole);
-        for partial in [
-            "{}",
-            r#"{"chatgpt_account_id":"workspace"}"#,
-            r#"{"chatgpt_account_id":"workspace","chatgpt_user_id":""}"#,
-            r#"{"chatgpt_user_id":"person"}"#,
-            // Not the account the CLI signed in with.
-            r#"{"chatgpt_account_id":"another","chatgpt_user_id":"person"}"#,
-        ] {
-            assert_eq!(owner(partial), None, "{partial}");
-        }
-    }
-
-    #[test]
-    fn only_a_chatgpt_login_is_borrowed_and_never_its_refresh_token() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(read_cli_login(dir.path()).is_none());
-        let write = |text: &str| std::fs::write(dir.path().join("auth.json"), text).unwrap();
-        write(r#"{"auth_mode":"apikey","OPENAI_API_KEY":"k"}"#);
-        assert!(read_cli_login(dir.path()).is_none());
-        write(
-            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":"secret","account_id":"c"}}"#,
-        );
-        let login = read_cli_login(dir.path()).unwrap();
-        assert_eq!(login.account_id, "c");
-        assert!(!login.refreshed().to_string().contains("secret"));
     }
 }

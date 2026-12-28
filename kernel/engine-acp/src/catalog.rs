@@ -52,6 +52,10 @@ pub(crate) struct SessionModel {
     active: Option<String>,
     selection_requested: bool,
     pending: Option<(Value, String)>,
+    effort_option: Option<String>,
+    effort: Option<String>,
+    /// The window of each model, where the session tells it (Grok).
+    windows: std::collections::BTreeMap<String, u64>,
 }
 
 pub(crate) struct ModelError {
@@ -63,20 +67,35 @@ impl SessionModel {
     pub fn new(answer: &Value, loaded: bool) -> Self {
         let (slot, _) = session_models(answer);
         let active = slot.current(answer).map(str::to_owned);
-        Self {
+        let mut session = Self {
             slot,
             default: if loaded { None } else { active.clone() },
             active,
             selection_requested: false,
             pending: None,
-        }
+            effort_option: None,
+            effort: None,
+            windows: catalog("", answer)
+                .into_iter()
+                .filter_map(|model| Some((model.id, model.context_window?)))
+                .collect(),
+        };
+        session.read_effort(answer);
+        session
     }
 
     pub fn active(&self) -> Option<&str> {
         self.active.as_deref()
     }
 
+    /// The tokens the active model's conversation may hold.
+    pub fn window(&self) -> Option<u64> {
+        self.windows.get(self.active()?).copied()
+    }
+
     fn acknowledge(&mut self, answer: &Value, requested: &str) {
+        // Each model has its own efforts.
+        self.read_effort(answer);
         self.active = self
             .slot
             .current(answer)
@@ -147,6 +166,55 @@ impl SessionModel {
                 refused: true,
             }),
             Err(error) => Err(self.transport_error(error, &model)),
+        }
+    }
+
+    /// The effort of the session's model, where the session offers it (a config option of
+    /// category `thought_level`). One the model does not take is refused, never ignored.
+    pub fn apply_effort(
+        &mut self,
+        process: &mut AgentProcess,
+        session_id: &str,
+        requested: Option<&str>,
+        agent: &str,
+        timeout: Duration,
+    ) -> Result<(), ModelError> {
+        let Some(effort) = requested.filter(|effort| self.effort.as_deref() != Some(*effort))
+        else {
+            return Ok(());
+        };
+        let refused = |error: String| ModelError {
+            error: EngineError(error),
+            refused: true,
+        };
+        let Some(option) = self.effort_option.clone() else {
+            return Err(refused(format!(
+                "{agent} offers no reasoning effort for this model"
+            )));
+        };
+        let params = json!({ "sessionId": session_id, "configId": option, "value": effort });
+        match process.request("session/set_config_option", params, timeout) {
+            Ok(answer) => {
+                self.read_effort(&answer);
+                match self.effort.as_deref() == Some(effort) {
+                    true => Ok(()),
+                    false => Err(refused(format!("{agent} did not take the effort {effort}"))),
+                }
+            }
+            Err(error @ RpcError::Remote { .. }) => Err(refused(error.to_string())),
+            Err(error) => Err(ModelError {
+                error: EngineError(error.to_string()),
+                refused: false,
+            }),
+        }
+    }
+
+    fn read_effort(&mut self, answer: &Value) {
+        let options = answer["configOptions"].as_array();
+        if let Some(options) = options {
+            let effort = options.iter().find(|o| o["category"] == "thought_level");
+            let text = |key: &str| effort.and_then(|o| o[key].as_str()).map(str::to_owned);
+            (self.effort_option, self.effort) = (text("id"), text("currentValue"));
         }
     }
 
@@ -232,8 +300,34 @@ pub fn catalog(agent_name: &str, answer: &Value) -> Vec<ModelInfo> {
     }
     models
         .into_iter()
-        .map(|(id, name, description)| info(id, name, description))
+        .map(|(id, name, description)| {
+            let mut model = info(id, name, description);
+            describe(&mut model, answer);
+            model
+        })
         .collect()
+}
+
+/// What Grok says of a model beside ACP: its window and its reasoning efforts.
+fn describe(model: &mut ModelInfo, answer: &Value) {
+    let listed = answer["models"]["availableModels"].as_array();
+    let Some(entry) = listed.and_then(|list| list.iter().find(|m| m["modelId"] == *model.id))
+    else {
+        return;
+    };
+    let meta = &entry["_meta"];
+    model.context_window = meta["totalContextTokens"]
+        .as_u64()
+        .filter(|window| *window > 0);
+    for effort in meta["reasoningEfforts"].as_array().into_iter().flatten() {
+        let Some(id) = effort["id"].as_str() else {
+            continue;
+        };
+        if effort["default"] == true {
+            model.default_effort = Some(id.to_owned());
+        }
+        model.efforts.push(id.to_owned());
+    }
 }
 
 /// `initialize` and its check, the same at every start.
@@ -243,7 +337,7 @@ pub(crate) fn initialize(process: &mut AgentProcess, config: &AcpConfig) -> Resu
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": check::client_capabilities(config.agent.found.is_some()),
+                "clientCapabilities": check::client_capabilities(config.apart()),
                 "clientInfo": { "name": "orcharness", "title": "orcharness", "version": orcharness_kernel_core::VERSION },
             }),
             config.request_timeout,

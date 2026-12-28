@@ -1,21 +1,16 @@
-//! The plan's usage limit of a Grok subscription, read where the official CLI's `/usage`
-//! reads it: the billing route of the proxy that serves the model, with the same login.
+//! The plan's usage limit of a Grok subscription, as its program reads it for its own `/usage`.
 //! Only the period and the share used are kept: balances and payment settings are not.
 use super::super::UsageWindow;
 use chrono::DateTime;
 use serde::Deserialize;
+use serde_json::Value;
 
-pub(super) const PATH: &str = "/v1/billing?format=credits";
 const WEEK: i64 = 7 * 1440;
 const INVALID: &str = "xAI sent an unreadable usage limit.";
 
 /// The plan's window. A week takes the name Claude gives its own (`seven_day`), which every
 /// client already words; another period keeps the provider's name and its length.
-pub(super) fn windows(body: &[u8]) -> Result<Vec<UsageWindow>, String> {
-    #[derive(Deserialize)]
-    struct Reply {
-        config: Config,
-    }
+pub(super) fn windows(said: &Value) -> Result<Vec<UsageWindow>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Config {
@@ -27,9 +22,8 @@ pub(super) fn windows(body: &[u8]) -> Result<Vec<UsageWindow>, String> {
         start: String,
         end: String,
     }
-    let config = serde_json::from_slice::<Reply>(body)
-        .map_err(|_| INVALID)?
-        .config;
+    let config = said.get("config").unwrap_or(said);
+    let config = Config::deserialize(config).map_err(|_| INVALID)?;
     let Some(period) = config.current_period else {
         return Err("xAI reports no usage limit for this Grok plan.".into());
     };

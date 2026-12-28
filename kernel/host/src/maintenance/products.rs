@@ -13,6 +13,9 @@ pub enum NativeInstaller {
     /// `~/.opencode/bin/opencode`, written by `curl … opencode.ai/install | bash`:
     /// `opencode upgrade --method curl`.
     OpenCode,
+    /// `~/.grok/downloads/grok-<version>-…`, linked from `~/.grok/bin` and `~/.local/bin`:
+    /// `grok update`.
+    Grok,
 }
 
 impl NativeInstaller {
@@ -22,6 +25,7 @@ impl NativeInstaller {
             Self::Claude => "claude",
             Self::CodexStandalone => "codex-standalone",
             Self::OpenCode => "opencode",
+            Self::Grok => "grok",
         }
     }
 
@@ -32,13 +36,14 @@ impl NativeInstaller {
             Self::Claude => "claude",
             Self::CodexStandalone => "codex",
             Self::OpenCode => "opencode",
+            Self::Grok => "grok",
         }
     }
 
     /// The arguments that update it in place.
     pub(crate) fn args(self) -> &'static [&'static str] {
         match self {
-            Self::Claude | Self::CodexStandalone => &["update"],
+            Self::Claude | Self::CodexStandalone | Self::Grok => &["update"],
             // Its own updater would guess the method again; it was proven here.
             Self::OpenCode => &["upgrade", "--method", "curl"],
         }
@@ -80,6 +85,12 @@ const OPENCODE: Product = Product {
     native: Some(NativeInstaller::OpenCode),
 };
 
+const GROK: Product = Product {
+    binary: "grok",
+    packages: &[],
+    native: Some(NativeInstaller::Grok),
+};
+
 /// The product of an engine of the registry, by its id; an unknown one has its id
 /// for program name, and nothing else known.
 pub(crate) fn of(engine: &'static str) -> Product {
@@ -87,6 +98,7 @@ pub(crate) fn of(engine: &'static str) -> Product {
         "codex" => CODEX,
         "claude" => CLAUDE,
         "opencode" => OPENCODE,
+        "grok" => GROK,
         other => Product {
             binary: other,
             packages: &[],
@@ -105,6 +117,7 @@ pub(crate) fn usual_places(product: &Product, home: &Path) -> Vec<PathBuf> {
             vec![home.join(".local/bin").join(name)]
         }
         Some(NativeInstaller::OpenCode) => vec![home.join(".opencode/bin").join(name)],
+        Some(NativeInstaller::Grok) => vec![home.join(".grok/bin").join(name)],
         None => Vec::new(),
     }
 }
@@ -132,7 +145,8 @@ mod tests {
             assert_eq!(product.binary, runtime.id());
             let native = product.native.expect(id);
             assert_eq!(native.program(), product.binary);
-            assert!(!product.packages.is_empty(), "{id}");
+            // Grok is no npm package: its installer alone is known.
+            assert_eq!(product.packages.is_empty(), id == &"grok", "{id}");
         }
         let unknown = of("other");
         assert!(unknown.native.is_none() && unknown.packages.is_empty());

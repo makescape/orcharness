@@ -348,6 +348,11 @@ fn availability(
             engine.name()
         ));
     }
+    if instance.home == Home::Borrowed {
+        if let Some(reason) = engine.borrowed_refusal(data_dir) {
+            return Availability::Unavailable(reason.into());
+        }
+    }
     // What the environment holds first (its own reasons), then where it is sent.
     if let Err(reason) = env::check(engine, instance, &Vault::for_machine(data_dir)) {
         return Availability::Unavailable(reason);

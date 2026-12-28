@@ -213,9 +213,6 @@ pub struct ClaudeConfig {
     /// Claude Code keeps the session in `config_dir` (without `--no-session-persistence`),
     /// so that a reopened task or a restarted engine goes on in it (`--resume`).
     pub persist_session: bool,
-    /// Host-verified binding of a sandboxed CLI account to its managed session directory.
-    #[doc(hidden)]
-    pub cli_session_identity: Option<String>,
     /// The session to go on in (`--resume`, the SDK's `resume`).
     pub resume_session: Option<String>,
     /// The id of the new session (`--session-id`, the SDK's `sessionId`).
@@ -369,25 +366,10 @@ pub const PUBLISHED_CATALOG_KEPT_ENV: &str = "ORCHARNESS_KERNEL_CLAUDE_PUBLISHED
 /// an OAuth token of Claude Code (`CLAUDE_CODE_OAUTH_TOKEN`), never a base URL.
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
-/// Where a sandboxed Claude Code on the CLI's login gets that login's current access
-/// token, on Linux and Windows ([`accounts::CLI_TOKEN_ONLY`]): read from the CLI's own
-/// file at each start, never from [`ClaudeConfig::secret_env`], never kept by orcharness.
-pub const CLI_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-const CLI_ACCOUNT_CHANGED: &str =
-    "The Claude CLI account changed. Restore the original sign-in or explicitly choose another account.";
-/// The scopes of [`CLI_TOKEN_ENV`]'s login, space-separated, as Claude Code reads them.
-pub const CLI_SCOPES_ENV: &str = "CLAUDE_CODE_OAUTH_SCOPES";
-/// The plan of [`CLI_TOKEN_ENV`]'s login (`max`), as Claude Code reads it.
-pub const CLI_SUBSCRIPTION_ENV: &str = "CLAUDE_CODE_SUBSCRIPTION_TYPE";
-/// The rate-limit tier of [`CLI_TOKEN_ENV`]'s login, as Claude Code reads it.
-pub const CLI_RATE_LIMIT_TIER_ENV: &str = "CLAUDE_CODE_RATE_LIMIT_TIER";
-
 /// Bench binary only (feature `tbench`, `tools/bench/decisive/README.md`, G1): the Claude Code
 /// OAuth token the operator made with `claude setup-token` and handed to the benchmark,
 /// as Harbor's own `claude-code` agent takes it. The default build takes no such token
-/// from a user or a vault: orcharness never collects a Claude token. Its only one is the
-/// CLI's own current access token, read from the CLI's file ([`CLI_TOKEN_ENV`]).
-#[cfg(feature = "tbench")]
+/// from a user, a vault or the CLI's own files: orcharness never collects a Claude token.
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// What [`ClaudeConfig::secret_env`] may set without a gateway.
@@ -495,8 +477,8 @@ fn inherited_identity(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// The secret values `command` carries in its environment (the CLI's access token, an
-/// API key or a gateway's), to mask them in whatever its program writes back.
+/// The secret values `command` carries in its environment (an API key, a gateway's, the
+/// benchmark's token), to mask them in whatever its program writes back.
 pub(crate) fn secret_values(
     command: &Command,
 ) -> Vec<orcharness_kernel_core::engine_env::SecretValue> {
@@ -506,7 +488,7 @@ pub(crate) fn secret_values(
         // case keeps the inherited name.
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
-            [CLI_TOKEN_ENV, API_KEY_ENV, AUTH_TOKEN_ENV]
+            [OAUTH_TOKEN_ENV, API_KEY_ENV, AUTH_TOKEN_ENV]
                 .iter()
                 .any(|secret| name.eq_ignore_ascii_case(secret))
         })
@@ -532,7 +514,6 @@ impl ClaudeConfig {
         Self {
             sdk_bridge: None,
             persist_session: false,
-            cli_session_identity: None,
             resume_session: None,
             requested_session: None,
             fork_from: None,
@@ -563,13 +544,10 @@ impl ClaudeConfig {
     }
 
     /// Claude Code keeps its session on disk: asked for (`persist_session`, by the host or
-    /// `runtime.context`). The borrowed login keeps sessions only with token-only confinement
-    /// in an Orcharness-owned directory scoped to the verified CLI identity.
+    /// `runtime.context`). The borrowed login keeps one only for a conversation of its own
+    /// that the task goes on in ([`Self::adopted`]).
     pub fn keeps_sessions(&self) -> bool {
-        self.persist_session
-            && (!self.account.is_cli()
-                || self.adopted
-                || (self.cli_token_only() && self.cli_session_identity.is_some()))
+        self.persist_session && (!self.account.is_cli() || self.adopted)
     }
 
     /// Auto always requests a sandboxed kernel. Only a sandbox backend can confine it.
@@ -581,9 +559,7 @@ impl ClaudeConfig {
     /// Program with the isolated config dir and a cleaned environment. Claude
     /// Code reads and renews its own login there: orcharness never hands it a token.
     /// The CLI's login runs without `CLAUDE_CONFIG_DIR`, in a folder orcharness leaves as
-    /// it is, except under the engine sandbox on Linux and Windows
-    /// ([`accounts::CLI_TOKEN_ONLY`]): there it runs in `claude-cli` with the CLI's current
-    /// access token, renewed first by the CLI on the host when it is about to expire.
+    /// it is. Refused under an engine sandbox that cannot hold it ([`accounts::CLI_UNCONFINABLE`]).
     pub fn base_command(&self) -> std::io::Result<Command> {
         self.base_command_excluding(None)
     }
@@ -595,14 +571,13 @@ impl ClaudeConfig {
     fn base_command_for(
         &self,
         excluded: Option<&Path>,
-        background_title: bool,
+        #[cfg_attr(not(windows), allow(unused_variables))] background_title: bool,
     ) -> std::io::Result<Command> {
+        accounts::cli_login_usable(self).map_err(std::io::Error::other)?;
         let cli = self.account.is_cli();
-        // Claude Code keeps its own files in a folder of orcharness's: every account's,
-        // and the CLI's login when only its token reaches the sandbox.
-        let token_only = self.cli_token_only();
-        let own_dir = !cli || token_only;
-        let claude_dir = self.claude_dir();
+        // Claude Code keeps its own files in a folder of orcharness's, but the CLI's login.
+        let own_dir = !cli;
+        let claude_dir = self.config_dir.as_path();
         if own_dir {
             std::fs::create_dir_all(claude_dir)?;
             orcharness_kernel_platform::restrict_dir(claude_dir)?;
@@ -714,57 +689,6 @@ impl ClaudeConfig {
             self.secret_env
                 .apply(&mut command, CREDENTIAL_ENV)
                 .map_err(std::io::Error::other)?;
-        } else if token_only {
-            // The CLI's access token alone, read now: renewed by the CLI itself, on the
-            // host, when it is about to expire. Never its refresh token, never logged.
-            let file = accounts::cli_credentials_file();
-            let login = if !background_title {
-                accounts::cli_access_token(&file, || {
-                    auth::renew_cli_login(self).map_err(|e| e.to_string())
-                })
-            } else {
-                // A background request must not race the main launch to renew a single-use token.
-                accounts::cli_current_token(&file).and_then(|(login, fresh)| {
-                    fresh
-                        .then_some(login)
-                        .ok_or_else(|| "Claude Code login needs renewal".into())
-                })
-            }
-            .map_err(std::io::Error::other)?;
-            if let Some(expected) = &self.cli_session_identity {
-                // A sign-in while the host is preparing this command must not launch an
-                // old transcript with the new account's token.
-                let current = auth::cli_status(self)
-                    .ok()
-                    .and_then(|status| status.session_identity());
-                let login_matches = accounts::cli_current_token(&accounts::cli_credentials_file())
-                    .is_ok_and(|(current, usable)| {
-                        usable && current.token.expose() == login.token.expose()
-                    });
-                if current.as_ref() != Some(expected) || !login_matches {
-                    return Err(std::io::Error::other(CLI_ACCOUNT_CHANGED));
-                }
-            }
-            command.env(CLI_TOKEN_ENV, login.token.expose());
-            // A token alone makes Claude Code assume the scope `user:inference` only, and
-            // then it arms `claude-opus-4-8` rather than `claude-opus-5` as the refusal
-            // fallback of a first-party login (2.1.336: `Ul()` walks the Opus line-up down
-            // one model when the login lacks `user:profile`), while the CLI on its own login
-            // arms `claude-opus-5`. Its login's real scopes keep the two alike. Tied to the
-            // fallback on purpose: Claude Code gates other behaviours on `user:profile`,
-            // not inventoried yet.
-            if let Some(scopes) = login.scopes.filter(|_| self.refusal_fallback) {
-                command.env(CLI_SCOPES_ENV, scopes.join(" "));
-            }
-            // Without its plan, Claude Code 2.1.340 on a token alone runs Sonnet 5.5 as its
-            // default while the CLI on its own Max login, and the catalog this process
-            // lists, say Opus 5.5 (09/12/2026, orcharness#204).
-            if let Some(plan) = login.subscription_type {
-                command.env(CLI_SUBSCRIPTION_ENV, plan);
-            }
-            if let Some(tier) = login.rate_limit_tier {
-                command.env(CLI_RATE_LIMIT_TIER_ENV, tier);
-            }
         }
         Ok(command)
     }

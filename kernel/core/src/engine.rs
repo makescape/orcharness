@@ -1201,8 +1201,9 @@ pub trait Engine: Send {
     fn loads_sessions(&self) -> bool {
         false
     }
-    /// Local binding of a managed conversation to the borrowed account that opened it.
-    fn native_session_identity(&self) -> Option<&str> {
+    /// A digest of the account it runs on, compared with the one an earlier version journaled
+    /// for a conversation opened on a borrowed login. Asked only then: it may start a program.
+    fn native_session_identity(&self) -> Option<String> {
         None
     }
     /// The cost in US dollars of the session the engine loads again, as it last reported

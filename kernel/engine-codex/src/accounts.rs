@@ -1,15 +1,16 @@
 //! Several ChatGPT subscriptions, one `CODEX_HOME` each, as Claude has one
 //! `CLAUDE_CONFIG_DIR` per account. Codex keeps one login per home (the keychain
-//! item is named after it, or `auth.json` on Linux and Windows). Codex signs in
-//! and renews there. File-backed turns receive only the current access token.
+//! item is named after it, or `auth.json` on Linux and Windows), signs in and renews it
+//! there. orcharness never reads a token.
 //!
 //! The account `default` is `codex-home`, as before, and keeps its fallback on the
 //! CLI's login when it has none of its own. The others live in `codex-accounts/<id>/`
 //! with an `account.json` (name, creation time, never a secret) and never borrow the
 //! CLI's login: a chosen account that is signed out fails, nothing replaces it. The
-//! account `cli` is the login of the machine's Codex CLI (`~/.codex`), borrowed as
-//! `with_cli_login` does: only its access token reaches the engine, which runs in
-//! `codex-cli`, a home without a login of its own; orcharness never signs it in or out.
+//! account `cli` is the login of the machine's Codex CLI (`~/.codex`): Codex runs in
+//! `codex-cli`, a home that links to that login ([`CodexConfig::on_cli_login`]), and renews it
+//! where the CLI keeps it. orcharness never signs it in or out, and it is refused where the
+//! engine sandbox cannot hold it ([`crate::cli_unconfinable`]).
 use crate::auth;
 use crate::client::ClientError;
 use crate::CodexConfig;
@@ -26,8 +27,7 @@ pub const CLI_ACCOUNT: &str = "cli";
 pub const ACCOUNTS_DIR: &str = "codex-accounts";
 /// Home of the default account, in the data directory.
 pub const DEFAULT_HOME: &str = "codex-home";
-/// Home the engine runs in on the CLI's login: it has no login of its own, so the
-/// CLI's is the one borrowed, whatever `codex-home` holds.
+/// Home the engine runs in on the CLI's login: it holds a link to it, and none of its own.
 pub const CLI_ENGINE_HOME: &str = "codex-cli";
 const META_FILE: &str = "account.json";
 const MAX_ID: usize = 40;
@@ -99,11 +99,9 @@ pub fn account_dir(data_dir: &Path, id: &str) -> PathBuf {
     }
 }
 
-/// The CLI's login, readable (`auth.json` in ChatGPT mode): nothing else of it is kept.
+/// The CLI keeps a login in a file. Codex says whose it is, once it runs on it.
 fn cli_signed_in() -> bool {
-    auth::cli_home()
-        .and_then(|home| auth::read_cli_login(&home))
-        .is_some()
+    auth::cli_home().is_some_and(|home| auth::cli_login_file(&home).is_some())
 }
 
 /// The default account always exists: Codex creates its home on first use.
@@ -220,8 +218,8 @@ pub fn list(data_dir: &Path) -> Result<Vec<Account>, AccountError> {
     Ok(accounts)
 }
 
-/// The CLI's login, when its `auth.json` holds a ChatGPT login; listed first by the
-/// callers. `None` when signed out, an API key, or kept in the system keyring.
+/// The CLI's login, when it keeps one in a file; listed first by the callers. `None` when
+/// signed out, or kept in the system keyring.
 pub fn cli_account() -> Option<Account> {
     cli_signed_in().then(|| Account {
         id: CLI_ACCOUNT.to_owned(),
@@ -364,7 +362,7 @@ pub fn remove(config: &CodexConfig, data_dir: &Path, id: &str) -> Result<(), Acc
     }
     require_own(data_dir, id)?;
     let dir = account_dir(data_dir, id);
-    if config.codex_home != dir || config.cli_home.is_some() {
+    if config.codex_home != dir || config.cli_home.is_some() || config.on_cli {
         return Err(AccountError::Io(std::io::Error::other(
             "Codex configuration on a folder other than the removed account's",
         )));
@@ -388,6 +386,10 @@ impl CodexConfig {
     pub fn on_account(mut self, data_dir: &Path, id: &str) -> Self {
         self.codex_home = account_dir(data_dir, id);
         self.cli_home = None;
+        self.on_cli = id == CLI_ACCOUNT;
+        if self.on_cli {
+            self.credentials_store = Some("file".into());
+        }
         match id {
             DEFAULT_ACCOUNT | CLI_ACCOUNT => self.with_cli_login(),
             _ => self,
@@ -399,6 +401,7 @@ impl CodexConfig {
     pub fn own_account(mut self, data_dir: &Path, id: &str) -> Self {
         self.codex_home = account_dir(data_dir, id);
         self.cli_home = None;
+        self.on_cli = false;
         self
     }
 }

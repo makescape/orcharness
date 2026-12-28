@@ -2,7 +2,7 @@
 
 ## Session context
 
-The last request and the accumulated task budget are separate readings. For the direct Grok,
+The last request and the accumulated task budget are separate readings. For the direct
 OpenRouter and OpenAI-compatible drivers, `engine.<id>.usage` carries the selected model ID and
 its positive catalog `contextWindow` when available. `usage.totalTokens` keeps its incremental
 accounting meaning. When several updates describe one request, `usage.requestTokens` gives the
@@ -10,18 +10,13 @@ latest request size if it differs from the increment. A client can also match th
 in `harness_models` by its exact ID for a restored session. A catalog size is an estimate of
 the effective window. A session reading takes precedence.
 
-The Grok subscription route sends the conversation's random, in-memory identifier as
-[`x-grok-conv-id`](https://docs.grok.com/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits).
-Retries and tool continuations reuse that value. It contains no local identifier and is
-never added to requests to a compatible endpoint. The provider can still evict a cache entry.
+Grok says after each turn what its last request held (`_meta.totalTokens`) and, with its models, their window
+(`totalContextTokens`): `engine.grok.context` carries both.
 
-Grok subscription models use `info.context_window` from the exact entry in the CLI model
-cache. On Unix the CLI may create `.grok` with mode 0755 and recreate `models_cache.json`
-with mode 0644 or 0664. The catalog holds no secret, so Kernel reads it when only its owner
-can write the file and the directory. A private `.grok` directory also allows a group-writable
-file. Links, foreign owners and world-writable files are refused. Credentials and locks still
-require private files. `context_windows` lists alternatives. Never select its largest entry by default.
-Missing or inconsistent metadata leaves the window unknown. No catalog lookup starts a
+For tasks of an earlier version, Kernel uses `info.context_window` from the exact entry in the list the program keeps
+(`models_cache.json` in the `GROK_HOME` of an account, or `~/.grok`). It holds no secret, so Kernel reads it when only
+its owner can write the file and the directory. A private directory also allows a group-writable file. Links, foreign
+owners and world-writable files are refused. Missing or inconsistent metadata leaves the window unknown. No catalog lookup starts a
 model turn. OpenRouter uses `context_length` and compatible endpoints use the declared
 `contextTokens` when present. These values only affect reporting.
 

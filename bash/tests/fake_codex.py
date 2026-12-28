@@ -19,6 +19,7 @@ harness makes and, on `turn/start`, plays the steps of `scenario.json` next to i
 `account` of `options.json` is what `account/read` says besides, `refuse_items` refuses
 `thread/inject_items`; a thread is `thr_fake`, the items it is given are logged ({"items": ..}).
 With a file `setup-hangs` next to it, `debug models` writes its pid to `setup-pid`, then hangs.
+With `keep` in `options.json`, a thread leaves its files in `CODEX_HOME`.
 `features list` names the feature that hands our tools to a sub-agent.
 Everything it receives or sends to the model is appended to `codex.log` (JSON lines).
 """
@@ -49,7 +50,7 @@ if args[:2] == ["features", "list"]:
     print("multi_agent_v2_dynamic_tools   under development  false")
     sys.exit(0)
 assert args[:1] == ["app-server"], args
-log({"argv": args})
+log({"argv": args, "home": os.environ.get("CODEX_HOME")})
 
 
 def send(message):
@@ -148,6 +149,13 @@ def answer(message):
              "tools": [tool["name"] for tool in params.get("dynamicTools", [])],
              "engines": [tool["inputSchema"]["properties"]["agents"]["items"]["properties"]["engine"]["enum"]
                          for tool in params.get("dynamicTools", []) if tool["name"] == "delegate"]})
+        if not params.get("ephemeral") and "keep" in options:
+            # As Codex keeps a conversation, and one of its sub-agents.
+            kept = Path(os.environ["CODEX_HOME"]) / "sessions/2026/12/28"
+            kept.mkdir(parents=True, exist_ok=True)
+            for name in (thread, "thr_child"):
+                meta = {"type": "session_meta", "payload": {"id": name, "cwd": params["cwd"]}}
+                (kept / f"rollout-{os.getpid()}-{name}.jsonl").write_text(json.dumps(meta) + "\n{}\n")
         send({"id": request_id, "result": {"thread": {"id": thread}, "model": "gpt-fake"}})
     elif method == "turn/start":
         log({"input": params["input"]})

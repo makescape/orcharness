@@ -40,7 +40,12 @@ fn list(at: &Listing<'_>) -> Result<Vec<EngineAccount>, String> {
             label: None,
             created_at_ms: None,
             borrowed: id.is_cli(),
-            error: view.error,
+            error: view.error.or_else(|| {
+                let refused = id
+                    .is_cli()
+                    .then(|| crate::engines::grok_cli_refusal(at.data_dir));
+                refused.flatten().map(str::to_owned)
+            }),
         });
     }
     entries.extend(folders(at.data_dir)?);
@@ -126,7 +131,7 @@ fn create(data_dir: &Path, name: &str) -> Result<EngineAccount, String> {
         if !store.reserve()? {
             continue;
         }
-        let _held = store.lock(None)?;
+        let _held = store.lock()?;
         let meta = Metadata {
             label: name,
             created_at_ms: crate::accounts::now_ms(),
@@ -153,7 +158,14 @@ fn remove(data_dir: &Path, id: &AccountId) -> Result<(), String> {
     let store = storage::managed(data_dir, id);
     let _held = store.lock_existing()?.ok_or(UNKNOWN)?;
     require(data_dir, id)?;
-    store.clear()?;
+    super::sign_out(data_dir, id)?;
+    // Its conversations go with it.
+    match std::fs::remove_dir_all(super::work_dir(data_dir, id)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err("Cannot remove the folder of this Grok account.".into());
+        }
+        _ => {}
+    }
     // The unregistered directory retains its lock inode. Another process
     // opening the old path will acquire the same lock and then see it is gone.
     storage::remove_private(&store.directory.join(META))

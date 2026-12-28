@@ -8,7 +8,10 @@ fn a_sandboxed_app_server_uses_the_login_of_the_cli_without_keeping_it() {
     let root = orcharness_kernel_platform::default_data_dir();
     std::fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(root).unwrap();
-    let mut config = CodexConfig::isolated(dir.path()).with_cli_login();
+    // The machine's own Codex, as the harness chooses it, never a wrapper of a terminal.
+    let manifest = orcharness_kernel_core::compat::Manifest::embedded();
+    let (config, _) = CodexConfig::on_machine(dir.path(), &manifest);
+    let mut config = config.with_cli_login();
     config.sandbox = Some(EngineSandbox::default());
 
     let mut server = config.connect().unwrap();
@@ -16,5 +19,9 @@ fn a_sandboxed_app_server_uses_the_login_of_the_cli_without_keeping_it() {
     assert!(server.borrows_cli_login());
     assert!(auth::account(&mut server).unwrap().is_chatgpt());
     assert!(auth::rate_limits(&mut server).is_ok());
-    assert!(!config.codex_home.join("auth.json").exists());
+    let linked = config
+        .codex_home
+        .with_file_name("codex-cli")
+        .join("auth.json");
+    assert!(linked.is_symlink() && !config.codex_home.join("auth.json").exists());
 }

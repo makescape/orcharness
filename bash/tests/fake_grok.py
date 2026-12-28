@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A scripted `grok` (headless, one request per process). Next to it, optional:
 `grok-command`: the command it asks for first;
+`grok-auth.log`: the login each request was given (`GROK_AUTH_PATH`);
 `hang`: start a child, write both pids to `pids`, then hang (Stop must end both);
 `at-exit`: after its answer, append to `exits.jsonl` where it ran (process group,
 session, terminal, the runner's), run the user's Claude Code `SessionEnd` hooks as
@@ -42,6 +43,9 @@ prompt = Path(option("--prompt-file")).read_text()
 with open(here / "grok-prompts.jsonl", "a") as prompts:
     prompts.write(json.dumps(prompt) + "\n")
 continued = '"role":"bash"' in prompt
+with open(here / "grok-auth.log", "a") as logins:
+    logins.write(os.environ["GROK_AUTH_PATH"] + "\n")
+assert not (Path(os.environ["GROK_HOME"]) / "auth.json").exists()
 catalog = Path(os.environ["GROK_HOME"]) / "models_cache.json"
 catalog.write_text(json.dumps({"models": {"grok-fixture": {"info": {
     "id": "grok-fixture", "context_window": 256000, "context_windows": [256000, 500000]

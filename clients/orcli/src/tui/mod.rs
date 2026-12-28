@@ -3417,8 +3417,9 @@ mod tests {
         );
         let attempt = sign_in.attempt;
         app.dialog = Some(Dialog::SignIn(sign_in));
+        // Nothing to send in the browser's sign-in, waiting or ended.
         let rows = screen(&mut app, 100, 30).join("\n");
-        assert!(rows.contains("entrée pour envoyer"), "{rows}");
+        assert!(!rows.contains("entrée pour envoyer"), "{rows}");
         app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
         type_text(&mut app, "abc");
         app.update(Msg::Term(Event::Paste("def".into())));
@@ -3429,7 +3430,6 @@ mod tests {
             "{rows}"
         );
         assert!(!rows.contains("entrée pour envoyer"), "{rows}");
-        assert!(!rows.contains("colle-le ici"), "{rows}");
         assert!(!rows.contains("abc") && !rows.contains("def"), "{rows}");
         let Some(Dialog::SignIn(sign_in)) = &app.dialog else {
             panic!("no sign-in box");
@@ -3453,6 +3453,26 @@ mod tests {
         sign_in.url = url.map(str::to_owned);
         app.dialog = Some(Dialog::SignIn(sign_in));
         app
+    }
+
+    /// Claude's page may end on a code: the box gives Claude Code's own command, whole, and no
+    /// place to type that code.
+    #[test]
+    fn a_claude_sign_in_gives_its_terminal_command_and_no_field() {
+        use super::dialog::Dialog;
+        let mut app = claude_box(Some("https://claude.ai/oauth/authorize?code=true"));
+        let Some(Dialog::SignIn(sign_in)) = &mut app.dialog else {
+            panic!("no sign-in box");
+        };
+        sign_in.command = Some("CLAUDE_CONFIG_DIR='/data/claude-home' claude auth login".into());
+        let rows = screen(&mut app, 100, 30).join("\n");
+        assert!(
+            rows.contains("CLAUDE_CONFIG_DIR='/data/claude-home' claude auth login"),
+            "{rows}"
+        );
+        assert!(rows.contains("la copie"), "{rows}");
+        assert!(!rows.contains("https://") && !rows.contains("› "), "{rows}");
+        assert!(app.drawn.borrow().links.is_empty());
     }
 
     #[test]

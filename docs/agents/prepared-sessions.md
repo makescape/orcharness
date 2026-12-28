@@ -131,12 +131,8 @@ The `contextWindows` list names selectable sizes. `autoCompact` names the contro
   until the replacement starts. A change to effort alone keeps the thread.
 - `sdk` uses Claude Code's session settings for automatic, off or a compaction
   window of 100000 to 1000000 tokens. It does not change model capacity.
-- `history` uses the selected Grok window as a local budget. The driver sends
-  `reasoning_effort` only for an explicitly selected catalog level. At the start
-  of the next turn it reduces completed history at 70% by default, using the
-  last request's token count. It retains instructions and recent excerpts of
-  user messages and final answers, omitting whole tool exchanges. No extra
-  inference is issued. An overflow can still trigger emergency recovery.
+- `history`, the local budget of the direct Grok driver, has no user since 28/12/2026: Grok's own program compacts its
+  conversation. An overflow of a direct driver still triggers emergency recovery.
 
 With `runtime.context`, the runtime alone decides when to compact Claude or
 Codex history. Manual compaction stays separate from the automatic threshold.

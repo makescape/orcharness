@@ -106,7 +106,7 @@ fn verify(
     }
     let account = match asked.provider {
         ImportProvider::Claude => crate::import::claude_owner(login.home.as_deref()),
-        ImportProvider::Codex => crate::native::codex_owner(),
+        ImportProvider::Codex => crate::native::codex_owner(login.home.as_deref()),
     };
     match read.belongs_to(account.as_ref()) {
         Belongs::Yes => {}

@@ -196,8 +196,8 @@ pub struct AppServer {
     stderr: Arc<Mutex<String>>,
     stderr_done: Arc<AtomicBool>,
     closed: Option<String>,
-    /// Signed in with the login of the Codex CLI, see `auth::borrow_cli_login`.
-    pub(crate) borrowed_login: Option<crate::auth::CliLogin>,
+    /// Runs on the login of the Codex CLI (`CodexConfig::on_cli_login`).
+    pub(crate) on_cli_login: bool,
 }
 
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
@@ -336,7 +336,7 @@ impl AppServer {
             stderr,
             stderr_done,
             closed: None,
-            borrowed_login: None,
+            on_cli_login: false,
         })
     }
 
@@ -390,9 +390,9 @@ impl AppServer {
         }
     }
 
-    /// Whether this server session was initialized with the borrowed CLI login.
+    /// Whether this server runs on the login of the machine's Codex CLI.
     pub fn borrows_cli_login(&self) -> bool {
-        self.borrowed_login.is_some()
+        self.on_cli_login
     }
 
     /// Returns the retained diagnostic tail from app-server's standard error.

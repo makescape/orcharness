@@ -256,10 +256,9 @@ impl Login {
     }
 }
 
-/// Whether an engine may run on another login than its CLI's own. Codex keeps its other
-/// accounts in the keychain on macOS, under the name of a folder that is not the session's.
+/// Whether an engine may run on another login than its CLI's own.
 fn has_logins(engine: &str) -> bool {
-    engine == ENGINE
+    matches!(engine, ENGINE | "codex" | "grok")
 }
 
 /// Whether an engine has a fast tier that a turn can ask for.
@@ -1336,6 +1335,8 @@ impl Daemon {
                 // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
                 // journal tells the mode and the model of a session.
                 status["composerProtocol"] = json!(1);
+                // The engines that run on such an account (`has_logins`).
+                status["accountEngines"] = json!([ENGINE, "codex", "grok"]);
                 // A client opts in for each full turn. Older clients stay offline.
                 status["npmRegistryProtocol"] = json!(1);
                 // A card's whole input on demand, and a refusal's note for the model.

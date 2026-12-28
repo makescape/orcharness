@@ -189,6 +189,8 @@ pub struct Login {
     pub generation: u32,
     /// Its own account; `None` while it is read.
     pub own: Option<Result<Own, String>>,
+    /// The engine's own sign-in to that account, for a terminal (`signInCommand`).
+    pub command: Option<String>,
     /// Its CLI's accounts asked in this generation, by instance id: the listing
     /// generation each was asked under, and its read (`None` while out).
     pub cli: HashMap<String, (u32, Option<Result<bool, String>>)>,
@@ -287,8 +289,6 @@ pub enum Call {
     LoginDeviceCode(u32),
     /// The sign-in in progress stopped (Esc).
     LoginCancel,
-    /// The code pasted for the sign-in in progress, from the box of that attempt.
-    LoginCode(u32),
     /// The sign-in of an agent's providers, in a terminal (OpenCode).
     LoginTerminal,
     LogoutInstances(u32),
@@ -4485,6 +4485,14 @@ impl App {
             || provider == "chatgpt" && cfg!(target_os = "linux") && !self.device_code_unknown,
             |method| method == "device",
         );
+        // A harness older than `signInCommand` names none: the plain command, as it says itself.
+        sign_in.command = (provider == "claude").then(|| {
+            let known = self
+                .logins
+                .get(engine)
+                .and_then(|login| login.command.clone());
+            known.unwrap_or_else(|| "claude auth login".to_owned())
+        });
         let mut params = json!({ "provider": provider });
         if let Some(method) = method {
             params["loginMethod"] = json!(method);
@@ -4493,8 +4501,8 @@ impl App {
         self.call(Call::Login(self.sign_ins), "harness_login", params);
     }
 
-    /// The keys of a sign-in: a code or a key typed, Enter to send it, ctrl+y to copy its
-    /// page, Esc to leave (a sign-in in the browser stops with it).
+    /// The keys of a sign-in: a key or an address typed, Enter to send it, ctrl+y to copy its
+    /// page or its command, Esc to leave (a sign-in in the browser stops with it).
     fn sign_in_key(&mut self, key: KeyEvent) {
         let Some(Dialog::SignIn(sign_in)) = &mut self.dialog else {
             return;
@@ -4521,7 +4529,7 @@ impl App {
                     Some(device) => Some(device.code.clone()),
                     // The page is not shown while a device code is awaited: nothing to copy.
                     None if sign_in.device_expected || sign_in.device_done => None,
-                    None => sign_in.url.clone(),
+                    None => sign_in.command.clone().or_else(|| sign_in.url.clone()),
                 };
                 if let Some(copy) = copy {
                     self.copied(copy);
@@ -4535,7 +4543,7 @@ impl App {
             KeyCode::Backspace if !sign_in.saving => {
                 sign_in.input.pop();
             }
-            // A sign-in that ended takes no code: a new attempt is a new box.
+            // A sign-in that ended takes nothing: a new attempt is a new box.
             KeyCode::Enter
                 if !sign_in.saving
                     && !sign_in.ended
@@ -4550,12 +4558,9 @@ impl App {
             {
                 let typed = std::mem::take(&mut sign_in.input).trim().to_owned();
                 sign_in.error = None;
-                let code = Call::LoginCode(sign_in.attempt);
                 match &mut sign_in.kind {
-                    SignInKind::Browser { provider } => {
-                        let params = json!({ "provider": provider, "code": typed });
-                        self.call(code, "harness_login_code", params);
-                    }
+                    // It takes no input (`SignIn::accepts_input`).
+                    SignInKind::Browser { .. } => {}
                     // The address the browser landed on, for a browser that could not come
                     // back to the harness's machine.
                     SignInKind::Mcp => {
@@ -4650,7 +4655,6 @@ impl App {
             Call::Login(attempt)
             | Call::KeyAdd(attempt)
             | Call::LoginUrl(attempt)
-            | Call::LoginCode(attempt)
             | Call::LoginDeviceCode(attempt) => Some(attempt),
             _ => None,
         };
@@ -4788,17 +4792,11 @@ impl App {
                         sign_in.ended = true;
                         sign_in.device = None;
                         sign_in.url = None;
+                        sign_in.command = None;
                         sign_in.input.clear();
                     }
                     sign_in.error = Some(error);
                 }
-                None => self.flash(error),
-            },
-            (Call::LoginCode(_), Ok(_)) if sign_in.is_none() => {
-                self.flash(tr!("code sent", "code transmis"));
-            }
-            (Call::LoginCode(_), Err(error)) => match sign_in {
-                Some(sign_in) => sign_in.error = Some(error),
                 None => self.flash(error),
             },
             (Call::LoginTerminal, Ok(login)) => {
@@ -5400,7 +5398,8 @@ impl App {
                     let live = due && !sign_in.ended;
                     let provider = sign_in.provider();
                     if let (Some(provider), None, true) = (
-                        provider.filter(|provider| *provider != "grok"),
+                        provider
+                            .filter(|provider| *provider != "grok" && sign_in.command.is_none()),
                         &sign_in.url,
                         live,
                     ) {
@@ -5457,7 +5456,7 @@ impl App {
                 self.alerts.clear();
             }
             Msg::Term(Event::FocusLost) => self.focus = Some(false),
-            // A code or a key pasted in a sign-in: one line, its spaces around dropped.
+            // A key or an address pasted in a sign-in: one line, its spaces around dropped.
             Msg::Term(Event::Paste(text)) if matches!(self.dialog, Some(Dialog::SignIn(_))) => {
                 if let Some(Dialog::SignIn(sign_in)) = &mut self.dialog {
                     if sign_in.accepts_input() {
@@ -7221,6 +7220,7 @@ impl App {
                     }),
                     false => Err(account["error"].as_str().unwrap_or_default().to_owned()),
                 });
+                login.command = account["signInCommand"].as_str().map(str::to_owned);
                 self.read_cli_accounts(&id);
                 self.login_checked();
             }
@@ -7347,7 +7347,6 @@ impl App {
                 call @ (Call::Login(_)
                 | Call::LoginUrl(_)
                 | Call::LoginDeviceCode(_)
-                | Call::LoginCode(_)
                 | Call::LoginTerminal
                 | Call::KeyAdd(_)),
                 result,
@@ -17165,7 +17164,6 @@ mod tests {
         device_reply(&mut app, Ok(device()));
         app.update(Msg::Term(Event::Paste("synthetic-value".into())));
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(calls_of(&app, "harness_login_code").is_empty());
         assert!(sign_in(&app).input.is_empty());
     }
 
@@ -17469,31 +17467,20 @@ mod tests {
     }
 
     #[test]
-    fn login_regression_a_late_code_acknowledgement_is_visible() {
-        let mut app = app();
-        claude_sign_in(&mut app);
-        let attempt = sign_in(&app).attempt;
-        app.update(Msg::Term(Event::Paste("abc#def".into())));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        app.update(Msg::Reply(Call::LoginCode(attempt), Ok(Value::Null)));
-        assert_eq!(app.flash_text(), Some("code transmis"));
-        assert!(app.dialog.is_none());
-    }
-
-    #[test]
     fn login_regression_failed_browser_login_has_no_copyable_link() {
-        let mut app = app();
-        claude_sign_in(&mut app);
-        let attempt = sign_in(&app).attempt;
-        app.update(Msg::Reply(
-            Call::LoginUrl(attempt),
-            Ok(json!("https://claude.ai/login")),
-        ));
-        app.update(Msg::Reply(Call::Login(attempt), Err("expired".into())));
-        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
-        assert!(app.copy.borrow().is_none());
-        assert!(sign_in(&app).url.is_none());
+        for sign in [page_sign_in, claude_sign_in] {
+            let mut app = app();
+            sign(&mut app);
+            let attempt = sign_in(&app).attempt;
+            app.update(Msg::Reply(
+                Call::LoginUrl(attempt),
+                Ok(json!("https://auth.openai.com/oauth/authorize")),
+            ));
+            app.update(Msg::Reply(Call::Login(attempt), Err("expired".into())));
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+            assert!(app.copy.borrow().is_none());
+            assert!(sign_in(&app).url.is_none() && sign_in(&app).command.is_none());
+        }
     }
 
     #[test]
@@ -17559,11 +17546,22 @@ mod tests {
         assert_eq!(sign_in(app).provider(), Some("claude"));
     }
 
+    /// A sign-in in the browser that shows its page (ChatGPT, no device code here).
+    fn page_sign_in(app: &mut App) {
+        app.device_code_unknown = true;
+        app.engines[1]["accounts"] = json!(true);
+        app.engines[1]["provider"] = json!("chatgpt");
+        app.pick(PickerKind::Login, Choice::new("codex", "Codex", ""));
+        account(app, 1, Ok(json!({ "connected": false })));
+        listing(app, Ok(json!([])));
+        assert!(!sign_in(app).device_expected);
+    }
+
     #[test]
     fn the_page_of_a_closed_sign_in_reaches_no_box_open_since() {
         let mut app = self::app();
         with_openrouter(&mut app);
-        claude_sign_in(&mut app);
+        page_sign_in(&mut app);
         tick(&mut app, 4);
         let first = sign_in(&app).attempt;
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -17571,21 +17569,21 @@ mod tests {
             PickerKind::Login,
             Choice::new("openrouter", "OpenRouter", ""),
         );
-        let page = "https://claude.ai/oauth/authorize?code=true";
+        let page = "https://auth.openai.com/oauth/authorize?code=true";
         app.update(Msg::Reply(Call::LoginUrl(first), Ok(json!(page))));
         assert_eq!(sign_in(&app).url, None);
         press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(*app.copy.borrow(), None);
-        // Claude reopened: its own page is asked, and only its own answer lands.
+        // Reopened: its own page is asked, and only its own answer lands.
         press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        claude_sign_in(&mut app);
+        page_sign_in(&mut app);
         let asked = calls_of(&app, "harness_login_url").len();
         app.update(Msg::Reply(Call::LoginUrl(first), Ok(json!(page))));
         assert_eq!(sign_in(&app).url, None);
         tick(&mut app, 4);
         assert_eq!(calls_of(&app, "harness_login_url").len(), asked + 1);
         let attempt = sign_in(&app).attempt;
-        let fresh = "https://claude.ai/oauth/authorize?code=fresh";
+        let fresh = "https://auth.openai.com/oauth/authorize?code=fresh";
         app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(fresh))));
         assert_eq!(sign_in(&app).url.as_deref(), Some(fresh));
     }
@@ -17617,39 +17615,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_code_of_a_closed_or_ended_sign_in_only_says_itself() {
-        let mut app = self::app();
-        with_openrouter(&mut app);
-        claude_sign_in(&mut app);
-        let first = sign_in(&app).attempt;
-        app.update(Msg::Term(Event::Paste("abc#def".into())));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        app.pick(
-            PickerKind::Login,
-            Choice::new("openrouter", "OpenRouter", ""),
-        );
-        app.update(Msg::Reply(
-            Call::LoginCode(first),
-            Err("code refusé".into()),
-        ));
-        assert_eq!(sign_in(&app).error, None);
-        assert_eq!(app.flash_text(), Some("code refusé"));
-        // A sign-in that ended keeps its last word.
-        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        claude_sign_in(&mut app);
-        let attempt = sign_in(&app).attempt;
-        app.update(Msg::Term(Event::Paste("abc#def".into())));
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
-        app.update(Msg::Reply(
-            Call::LoginCode(attempt),
-            Err("code refusé".into()),
-        ));
-        assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
-    }
-
-    #[test]
     fn enter_in_a_failed_sign_in_sends_no_code_and_keeps_its_error() {
         let mut app = chatgpt_sign_in();
         device_reply(&mut app, Ok(device()));
@@ -17658,7 +17623,6 @@ mod tests {
         app.update(Msg::Reply(Call::Login(attempt), Err("code expiré".into())));
         type_text(&mut app, "x");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(calls_of(&app, "harness_login_code").is_empty());
         assert_eq!(sign_in(&app).error.as_deref(), Some("code expiré"));
     }
 
@@ -17748,30 +17712,26 @@ mod tests {
         assert_eq!(picker.kind, PickerKind::Login);
         assert_eq!(picker.choices.len(), 3);
         assert_eq!(picker.choices[2].hint, "Claude · non connecté");
-        // Claude: its page in the browser, its link once the harness has it.
+        // Claude: its page in the browser.
         app.dialog = None;
         app.pick(PickerKind::Login, Choice::new("claude", "Claude Code", ""));
-        account(&mut app, 2, Ok(json!({ "connected": false })));
+        let command = "CLAUDE_CONFIG_DIR='/data/claude-home' claude auth login";
+        let signed_out = json!({ "connected": false, "signInCommand": command });
+        account(&mut app, 2, Ok(signed_out));
         listing(&mut app, Ok(json!([])));
         assert_eq!(sign_in(&app).provider(), Some("claude"));
-        assert_eq!(sign_in(&app).url, None);
-        let attempt = sign_in(&app).attempt;
-        let url = "https://claude.ai/oauth/authorize?code=true";
-        app.update(Msg::Reply(Call::LoginUrl(attempt), Ok(json!(url))));
-        assert_eq!(sign_in(&app).url.as_deref(), Some(url));
-        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
-        assert_eq!(app.copy.borrow().as_deref(), Some(url));
-        // The code the page gives, typed or pasted, goes on Enter.
+        // Its page ends on a code, which is Claude Code's alone: no page is asked for, nothing
+        // is taken here, and the command that asks for that code itself is what is copied.
+        tick(&mut app, 8);
+        assert!(calls_of(&app, "harness_login_url").is_empty());
         app.update(Msg::Term(Event::Paste("  abc#def \n".into())));
-        assert_eq!(sign_in(&app).input, "abc#def");
-        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        type_text(&mut app, "abc#def");
         assert_eq!(sign_in(&app).input, "");
-        // A refusal stays in the dialog, as the harness said it.
-        app.update(Msg::Reply(
-            Call::LoginCode(attempt),
-            Err("code refusé".into()),
-        ));
-        assert_eq!(sign_in(&app).error.as_deref(), Some("code refusé"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::SignIn(_))));
+        assert_eq!(calls_of(&app, "harness_login").len(), 1);
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.copy.borrow().as_deref(), Some(command));
         let attempt = sign_in(&app).attempt;
         app.update(Msg::Reply(Call::Login(attempt), Ok(json!("connected"))));
         assert!(app.dialog.is_none());

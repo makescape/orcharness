@@ -129,6 +129,7 @@ mod tests {
                 "opencode",
                 orcharness_kernel_engine_acp::opencode::OPENCODE_VERSION,
             ),
+            ("grok", orcharness_kernel_engine_acp::grok::GROK_VERSION),
         ];
         assert_eq!(manifest.compatibility.len(), validated.len());
         for (engine, version) in validated {
@@ -142,6 +143,7 @@ mod tests {
                 "codex" => ("0.179.0", ["0.164.1", "0.178.0", "0.179.1"]),
                 "claude" => ("2.1.319", ["2.1.320", "2.1.352", "2.1.354"]),
                 "opencode" => ("2.6.4", ["2.5.2", "2.6.3", "2.6.5"]),
+                "grok" => (version, ["1.0.106", "1.0.115", "1.0.117"]),
                 _ => unreachable!(),
             };
             for untested in untested {
@@ -150,10 +152,18 @@ mod tests {
                     Status::Unknown
                 );
             }
-            let checked = [version, other];
+            // One exact version for a driver validated once (Grok).
+            let mut checked = vec![version, other];
+            checked.dedup();
             assert_eq!(
                 policy.recommended_range.as_deref(),
-                Some(format!("={version} || ={other}").as_str())
+                Some(
+                    match other == version {
+                        true => format!("={version}"),
+                        false => format!("={version} || ={other}"),
+                    }
+                    .as_str()
+                )
             );
             assert_eq!(policy.ranges.len(), checked.len(), "{engine}");
             for (entry, checked) in policy.ranges.iter().zip(checked) {

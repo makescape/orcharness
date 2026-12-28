@@ -74,9 +74,9 @@ pub struct SandboxProfile {
     /// Readable and writable: the task worktree and the kernel scratch directory.
     pub writable: Vec<PathBuf>,
     /// Readable and writable, and creatable, by name: each path and its siblings
-    /// `<path>.<suffix>` (lock, temporary file of an atomic write, backup), never
-    /// what is under them. For a file saved in a denied folder, such as
-    /// `~/.claude.json`. Seatbelt only: an AppContainer and Landlock refuse a
+    /// `<path>.<suffix>` and `<path>-<suffix>` (lock, temporary file of an atomic write,
+    /// backup), never what is under them. Of their folder, only that it exists. For a file
+    /// saved in a denied folder, such as `~/.claude.json`. Seatbelt only: an AppContainer and Landlock refuse a
     /// profile with any.
     pub writable_siblings: Vec<PathBuf>,
     /// Readable but never writable, even beneath a writable path, whether they

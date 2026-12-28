@@ -72,7 +72,11 @@ pub fn named(id: &str) -> Option<Engine> {
 /// own, when it has sub-agents of its own, only for those that work in a copy of the repository.
 pub fn delegates(cfg: &Config) -> Vec<Engine> {
     let mut engines = all();
-    engines.retain(|engine| engine.ready() && (!engine.has_agents_in(cfg) || copies(cfg)));
+    // Its own runs already, maybe on an account while its CLI is signed out.
+    engines.retain(|engine| {
+        let ready = engine.ready() || cfg.account_home.is_some() && engine.runs(cfg);
+        ready && (!engine.has_agents_in(cfg) || copies(cfg))
+    });
     engines
 }
 

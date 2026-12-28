@@ -23,6 +23,7 @@ pub mod catalog;
 pub mod check;
 pub mod client;
 pub mod engine;
+pub mod grok;
 pub mod machine;
 // Answered by the bridge, which only serves on Unix (`bridge::Bridge::start`).
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -214,6 +215,11 @@ pub struct AcpConfig {
     pub request_timeout: Duration,
     /// Model chosen in the composer; `None` keeps the agent's.
     pub model: Option<String>,
+    /// Reasoning effort chosen with it, for an agent whose session offers one.
+    pub effort: Option<String>,
+    /// The login of the machine's own CLI, in the file that CLI keeps it in: the agent reads
+    /// and renews it there ([`grok`]). `None`: the login of its own folder.
+    pub borrowed_login: Option<PathBuf>,
     /// The versions `initialize` may answer ([`check::check_initialize`]): the agent's
     /// validated one alone, as the contract test runs it. The app, the CLI and the bench
     /// ([`opencode::on_machine`]) set the version of the program they chose, the machine's
@@ -274,6 +280,8 @@ impl AcpConfig {
             loopback_ports: Vec::new(),
             request_timeout: Duration::from_secs(30),
             model: None,
+            effort: None,
+            borrowed_login: None,
             accepted_versions: vec![agent.version.to_owned()],
         }
     }
@@ -287,6 +295,12 @@ impl AcpConfig {
         }
         self.accepted_versions = accepted;
         self
+    }
+
+    /// Its session opens in an empty folder: the project is the kernel's alone to read, for an
+    /// agent of the machine, whose tools are not known, and for Grok ([`grok`]).
+    pub fn apart(&self) -> bool {
+        self.agent.found.is_some() || self.agent.id == grok::GROK.id
     }
 
     /// Instructions of orcharness mode, the same block as every engine gets.
@@ -323,6 +337,12 @@ impl AcpConfig {
                 let mut writable = vec![self.work_dir.clone()];
                 writable.extend(self.sign_in()?);
                 let mut profile = sandbox.profile(&binary, &writable);
+                if let Some(login) = &self.borrowed_login {
+                    if grok::cli_unconfinable(true) {
+                        return Err(std::io::Error::other(grok::CLI_UNCONFINABLE_REASON));
+                    }
+                    profile.writable_siblings = vec![login.clone()];
+                }
                 // A virtual environment is part of this declared program only.
                 // A program override must never inherit its installation.
                 if let Some(found) = self.agent.found.filter(|found| found.program == binary) {
@@ -402,6 +422,9 @@ impl AcpConfig {
             }
             let own = found.agent.env.iter();
             env.extend(own.map(|(name, value)| (name.into(), value.into())));
+        }
+        if let Some(login) = &self.borrowed_login {
+            env.push(("GROK_AUTH_PATH".into(), login.clone().into_os_string()));
         }
         env.extend_from_slice(&self.env);
         Ok(env)

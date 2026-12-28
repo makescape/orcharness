@@ -344,10 +344,10 @@ nested: the flag still applies only to orcharness mode.
   `usecase`, `bench`) launches its engines with the profile, now by default; `--in-place` adds the task folder to reads,
   as the app does.
 - **What the sandbox refuses, reported before the turn**:
-  - Claude CLI account (`cli`) on Linux and Windows: `writable_siblings` does not exist there (`~/.claude.json` writes
-    to neighboring names that will be created). Since 02/12/2026 it runs in the sandbox anyway, never outside it: in
-    orcharness's `claude-cli` with the CLI's current access token alone, renewed by the official CLI on the host
-    (`engine-accounts.md`; the former refusal `CLI_UNSANDBOXABLE` is removed). On macOS, the profile opens `~/.claude`,
+  - The CLI accounts (`cli`) of Claude, Codex and Grok on Linux and Windows: `writable_siblings` does not exist there
+    (each CLI saves its login under a neighboring name, then renames it). They start nothing in the sandbox, never outside
+    it instead: the account is listed with its reason, and one of the app is signed in once (`engine-accounts.md`,
+    28/12/2026). On macOS, the profile opens `~/.claude`,
     `~/.claude.json` and its neighbors (`tests/cli_sandbox.rs`, temporary HOME); the real turn using the CLI login
     (`kernel/cli/tests/cli_login.rs`, ignored by default) was not rerun on 08/11/2026 because it writes to `~/.claude`.
   - OpenCode (a kernel engine over ACP) where `loopback_status` fails: Windows (an AppContainer reaches the

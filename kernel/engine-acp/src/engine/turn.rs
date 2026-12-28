@@ -111,6 +111,11 @@ impl AcpEngine {
             return Ok(());
         }
         let method = message["method"].as_str().unwrap_or_default().to_owned();
+        if self.is_grok() {
+            if let Some(own) = crate::grok::strayed(&method, &message["params"]) {
+                return Err(EngineError(own));
+            }
+        }
         let Some(id) = message.get("id").cloned() else {
             if method == "session/update" {
                 let params = &message["params"];
@@ -377,10 +382,14 @@ impl AcpEngine {
             kind: self.kind("usage"),
             payload: usage,
         });
-        let context = self
-            .context
-            .take()
-            .unwrap_or_else(|| json!({ "measured": false }));
+        // Grok says beside ACP what its last request held.
+        let held = result["_meta"]["totalTokens"].as_u64();
+        let window = self.session.as_ref().and_then(|s| s.model.window());
+        let told = held.zip(window).filter(|_| self.is_grok());
+        let context = self.context.take().unwrap_or_else(|| match told {
+            Some((used, size)) => json!({ "measured": true, "used": used, "size": size }),
+            None => json!({ "measured": false }),
+        });
         self.steps.push_back(EngineStep::Event {
             kind: self.kind("context"),
             payload: context,

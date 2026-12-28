@@ -699,7 +699,7 @@ mod tests {
         let ready = daemon.host.ready_ref().unwrap();
         let caller = ready.reset.client().unwrap();
         let _other = ready.reset.client().unwrap();
-        let (login, _codes) = crate::accounts::Login::new();
+        let login = crate::accounts::Login::default();
         let login = Arc::new(login);
         ready.logins.lock().unwrap().insert(
             "claude:default".into(),

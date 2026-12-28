@@ -622,90 +622,109 @@ fn a_linux_login_is_kept_in_the_home_and_read_back_under_the_engine_profile() {
     );
 }
 
-/// A signed-in `codex-home` runs on its own login: the CLI's is neither read for this
-/// connection nor renewed, even about to expire.
+/// The CLI's login, a file no test reads: the fakes are told who is signed in.
+fn cli_home(fake: &Fake) -> PathBuf {
+    let cli = fake.dir.path().canonicalize().unwrap().join("cli");
+    std::fs::create_dir_all(&cli).unwrap();
+    std::fs::write(cli.join("auth.json"), "{\"never\":\"read\"}").unwrap();
+    cli
+}
+
+fn requests(fake: &Fake) -> Vec<Value> {
+    let log = fake.log().into_iter();
+    log.filter_map(|e| e.get("received").cloned()).collect()
+}
+
+/// A signed-in `codex-home` runs on its own login, the CLI's left alone.
 #[test]
 fn a_signed_in_home_never_touches_the_cli_login() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1")]) else {
         return;
     };
-    let cli = fake.dir.path().join("cli");
-    std::fs::create_dir_all(&cli).unwrap();
-    // A JWT that expired in 1970: the CLI would be asked to renew it.
-    std::fs::write(
-        cli.join("auth.json"),
-        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x","refresh_token":"fake-refresh","account_id":"acct-fake"}}"#,
-    )
-    .unwrap();
-    fake.config.cli_home = Some(cli);
+    fake.config.cli_home = Some(cli_home(&fake));
     let mut server = fake.config.connect().unwrap();
     assert!(!server.borrows_cli_login());
     assert!(auth::account(&mut server).unwrap().is_chatgpt());
-    let sent: Vec<Value> = fake
-        .log()
-        .into_iter()
-        .filter_map(|e| e.get("received").cloned())
-        .collect();
-    assert!(
-        !sent
-            .iter()
-            .any(|m| m["method"] == "account/login/start" || m["params"]["refreshToken"] == true),
-        "{sent:?}"
-    );
+    assert!(!fake.config.codex_home.with_file_name("codex-cli").exists());
+}
+
+/// Without a login of its own, the default account runs in a home that links to the CLI's
+/// file: Codex reads and renews it there, and no token goes through orcharness.
+#[cfg(unix)]
+#[test]
+fn a_signed_out_home_runs_on_a_link_to_the_cli_login() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0"), ("FAKE_VERSION", "0.180.0")]) else {
+        return;
+    };
+    let cli = cli_home(&fake);
+    fake.config.cli_home = Some(cli.clone());
+    fake.config.accepted_versions = vec!["0.180.0".into()];
+    let linked = fake.config.on_cli_login().unwrap();
+    assert_eq!(linked.credentials_store.as_deref(), Some("file"));
+    let server = fake.config.connect().unwrap();
+    assert!(server.borrows_cli_login());
+    for name in ["auth.json", "auth.lock"] {
+        let link = std::fs::read_link(linked.codex_home.join(name)).unwrap();
+        assert_eq!(link, cli.join(name));
+    }
+    assert!(requests(&fake)
+        .iter()
+        .all(|m| m["method"] != "account/login/start"));
+    // A login another program put there in the link's place is not taken for the CLI's.
+    std::fs::remove_file(linked.codex_home.join("auth.json")).unwrap();
+    std::fs::write(linked.codex_home.join("auth.json"), "{}").unwrap();
+    let refused = linked.connect().err().unwrap().to_string();
+    assert!(refused.contains("not the link"), "{refused}");
 }
 
 const GIVEN_TOKEN: &str = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.fake";
 
+/// A file-backed account runs in its own home: Codex alone reads and renews its login.
 #[test]
-fn a_managed_chatgpt_session_has_only_the_access_token_in_its_runtime_home() {
+fn a_file_backed_account_runs_in_its_own_home_and_is_given_no_token() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
         return;
     }
-    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
+    let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "1")]) else {
         return;
     };
     fake.config.credentials_store = Some("file".into());
     let managed = fake.config.codex_home.clone();
     orcharness_kernel_platform::private_dir(&managed).unwrap();
-    let path = managed.join("auth.json");
-    let original = serde_json::json!({"auth_mode":"chatgpt","tokens":{
-        "account_id":"managed", "access_token":GIVEN_TOKEN, "refresh_token":"unused-synthetic-refresh"
-    }}).to_string();
-    std::fs::write(&path, &original).unwrap();
-    fake.config.cli_home = Some(fake.dir.path().join("unrelated-user"));
+    std::fs::write(managed.join("auth.json"), "{\"never\":\"read\"}").unwrap();
+    fake.config.cli_home = Some(cli_home(&fake));
     let _engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
     let start = &fake.log()[0];
-    let runtime = PathBuf::from(start["codex_home"].as_str().unwrap());
-    assert!(!path.starts_with(&runtime));
-    assert!(!runtime.join("auth.json").exists());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-    let params = &fake.received("account/login/start")["params"];
-    assert_eq!(params["type"], "chatgptAuthTokens");
-    assert_eq!(params["chatgptAccountId"], "managed");
-    assert!(params["accessToken"] == GIVEN_TOKEN);
-    assert!(!params.to_string().contains("unused-synthetic-refresh"));
+    assert_eq!(
+        PathBuf::from(start["codex_home"].as_str().unwrap()),
+        managed
+    );
+    assert!(requests(&fake)
+        .iter()
+        .all(|m| m["method"] != "account/login/start"));
 }
 
-fn given_login() -> auth::CliLogin {
-    auth::CliLogin {
+fn given_login() -> auth::GivenLogin {
+    auth::GivenLogin {
         access_token: GIVEN_TOKEN.into(),
         account_id: "acct-fake".into(),
     }
 }
 
-/// The bench's access token (`given_login`) goes through the borrowed path: sent to
-/// app-server for this connection, never shown by `Debug`.
+/// The bench's access token (`given_login`) is sent to app-server for this connection, never
+/// shown by `Debug`, and is not the CLI's login.
 #[test]
-fn a_given_access_token_is_borrowed() {
+fn a_given_access_token_is_used_for_its_connection() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
         return;
     };
     fake.config.given_login = Some(given_login());
     let mut server = fake.config.connect().unwrap();
-    assert!(server.borrows_cli_login());
+    assert!(!server.borrows_cli_login());
     assert!(auth::account(&mut server).unwrap().is_chatgpt());
     let start = &fake.received("account/login/start")["params"];
     assert_eq!(start["type"], "chatgptAuthTokens");
@@ -744,7 +763,7 @@ fn an_expired_given_access_token_is_refused_at_start() {
     let Some(mut fake) = Fake::new(&[("FAKE_SIGNED_IN", "0")]) else {
         return;
     };
-    fake.config.given_login = Some(auth::CliLogin {
+    fake.config.given_login = Some(auth::GivenLogin {
         access_token: "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x".into(),
         account_id: "acct-fake".into(),
     });

@@ -10,7 +10,6 @@ use orcharness_kernel_core::engine_env::SecretValue;
 use std::path::Path;
 
 mod direct;
-pub(super) mod grok;
 mod response;
 mod transport;
 

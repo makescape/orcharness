@@ -190,7 +190,6 @@ pub const METHODS: &[Method] = &[
     reads("harness_login_url"),
     // The URL and code of a ChatGPT sign-in by device code (Linux); an older harness lacks it.
     reads("harness_login_device_code"),
-    reads("harness_login_code"),
     reads("harness_login_cancel"),
     works("harness_logout"),
     // The accounts of an engine that has several.

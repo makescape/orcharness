@@ -436,8 +436,7 @@ impl Report {
 /// How a provider signs in from the app.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SignInKind {
-    /// Its own page in the browser (Claude, ChatGPT), opened by the harness on this
-    /// machine; Claude may then give a code to paste here.
+    /// Its own page in the browser (Claude, ChatGPT), opened by the harness on this machine.
     Browser {
         provider: String,
     },
@@ -481,7 +480,10 @@ pub struct SignIn {
     /// The page of the sign-in, once the harness has it: to open by hand when no
     /// browser opened.
     pub url: Option<String>,
-    /// The code (browser) or the key (API key) typed or pasted; a key is never shown.
+    /// The engine's own sign-in, to run in a terminal when no browser answers (Claude): the
+    /// code its page then gives is typed in the engine's program, never here.
+    pub command: Option<String>,
+    /// The key (API key) or the address (MCP) typed or pasted; a key is never shown.
     pub input: String,
     /// Why the last step failed, as the harness said it.
     pub error: Option<String>,
@@ -517,6 +519,7 @@ impl SignIn {
             select_engine: false,
             kind,
             url: None,
+            command: None,
             input: String::new(),
             error: None,
             saving: false,
@@ -539,7 +542,7 @@ impl SignIn {
     pub fn accepts_input(&self) -> bool {
         !self.saving
             && !self.ended
-            && self.provider().is_none_or(|provider| provider == "claude")
+            && self.provider().is_none()
             && !matches!(
                 &self.kind,
                 SignInKind::Endpoint(EndpointForm {

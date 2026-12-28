@@ -2,6 +2,7 @@
 //! call: its engine crate does (`CONTRACT`), so that the CLI matches local results with the
 //! same digest (`orcharness_kernel_core::compat::validation::Contract`).
 pub use orcharness_kernel_core::compat::validation::Contract;
+pub use orcharness_kernel_engine_acp::grok::CONTRACT as GROK;
 #[cfg(feature = "agy")]
 pub use orcharness_kernel_engine_acp::native::agy::CONTRACT as AGY;
 pub use orcharness_kernel_engine_acp::opencode::CONTRACT as OPENCODE;

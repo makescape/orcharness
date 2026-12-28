@@ -4523,6 +4523,25 @@ fn sign_in_box(
                 TEXT,
             ));
             match &sign_in.url {
+                _ if sign_in.command.is_some() => {
+                    let command = sign_in.command.as_deref().unwrap_or_default();
+                    lines.extend(say(
+                        tr!(
+                            "No browser here, or a page that shows a code? Leave, and run this in a terminal of this machine:",
+                            "Pas de navigateur ici, ou une page qui affiche un code ? Quitte, puis lance ceci dans un terminal de cette machine :"
+                        ),
+                        MUTED,
+                    ));
+                    // Whole, cut at the width of the box: the key below copies it in one piece.
+                    let chars: Vec<char> = command.chars().collect();
+                    for piece in chars.chunks(room).take(8) {
+                        let piece: String = piece.iter().collect();
+                        lines.push(Line::styled(piece, theme::on_canvas(TEXT)));
+                    }
+                    if let Some(key) = &copy_key {
+                        lines.extend(say(&trf!("{key} copies it", "{key} la copie"), MUTED));
+                    }
+                }
                 None => lines.extend(say(
                     tr!("waiting for its link…", "en attente de son lien…"),
                     FAINT,
@@ -4554,13 +4573,7 @@ fn sign_in_box(
                 }
             }
             match &sign_in.kind {
-                // Claude may end on a page that gives a code to paste back.
-                SignInKind::Browser { provider } => (provider == "claude").then(|| {
-                    tr!(
-                        "If the page gives a code, paste it here:",
-                        "Si la page donne un code, colle-le ici :"
-                    )
-                }),
+                SignInKind::Browser { .. } => None,
                 // A browser that cannot come back to the harness's machine (SSH) lands on
                 // an address that ends the sign-in once pasted.
                 _ => sign_in.url.is_some().then(|| {

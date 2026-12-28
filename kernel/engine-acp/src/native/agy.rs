@@ -31,6 +31,7 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/engine/mod.rs"),
         contract_source!("src/engine/tests.rs"),
         contract_source!("src/engine/turn.rs"),
+        contract_source!("src/grok.rs"),
         contract_source!("src/lib.rs"),
         contract_source!("src/machine.rs"),
         contract_source!("src/mcp.rs"),

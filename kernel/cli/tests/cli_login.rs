@@ -1,5 +1,6 @@
 //! `orcharness-kernel login` on Linux, with fake Claude Code and Codex and a fake HOME: an
-//! existing CLI login is detected, as a start would use it, before any sign-in is offered;
+//! existing CLI login is detected, as a start would use it, before any sign-in is offered
+//! (Claude Code's own only without the engine sandbox, which cannot hold it);
 //! only Claude's own `auth login` runs outside the engine sandbox (inside it the
 //! launcher's process group is not the terminal's: it was stopped by SIGTTOU, silently),
 //! its status reads and Codex's app-server stay in it. No token here is real.
@@ -27,8 +28,6 @@ struct Machine {
     dir: tempfile::TempDir,
 }
 
-const FAKE_TOKEN: &str = "fake-access-cli";
-
 impl Machine {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -41,21 +40,9 @@ impl Machine {
         self.dir.path().join("home")
     }
 
-    /// The CLI's Claude Code signed in, its access token expiring in `minutes`.
-    fn claude_cli_signed_in(&self, minutes: i64) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+    /// The CLI's Claude Code signed in.
+    fn claude_cli_signed_in(&self) {
         std::fs::write(self.home().join("cli-signed-in"), "").unwrap();
-        std::fs::write(
-            self.home().join(".claude/.credentials.json"),
-            format!(
-                r#"{{"claudeAiOauth":{{"accessToken":"{FAKE_TOKEN}","refreshToken":"fake-refresh","expiresAt":{}}}}}"#,
-                now + minutes * 60_000
-            ),
-        )
-        .unwrap();
     }
 
     /// Whether the fake wrote `name` into the fake HOME by its absolute path: out of the
@@ -67,13 +54,12 @@ impl Machine {
     /// A fake Claude Code: the CLI's configuration (no `CLAUDE_CONFIG_DIR`) is signed in
     /// when `$HOME/cli-signed-in` exists, an isolated folder once its own sign-in ran. A
     /// status read of an isolated folder notes `status-outside`, `auth login` notes
-    /// `login-ran`, both by absolute path; `auth status --text` (the CLI's renewal) fails.
+    /// `login-ran`, both by absolute path.
     fn claude(&self) -> PathBuf {
         let path = self.dir.path().join("claude");
         let script = format!(
             r#"#!/bin/sh
 case "$1 $2 $3" in
-"auth status --text") exit 1 ;;
 "auth status --json")
   [ -n "$CLAUDE_CONFIG_DIR" ] && echo x >> '{home}/status-outside' 2>/dev/null
   if [ -z "$CLAUDE_CONFIG_DIR" ] && [ -e "$HOME/cli-signed-in" ] || [ -e "$CLAUDE_CONFIG_DIR/signed-in" ]; then
@@ -118,9 +104,7 @@ esac
 }
 
 fn stdout(output: &Output) -> String {
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(!text.contains(FAKE_TOKEN), "{text}");
-    text
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 #[test]
@@ -129,34 +113,31 @@ fn a_signed_in_claude_code_is_used_and_no_sign_in_is_offered() {
         return;
     }
     let machine = Machine::new();
-    machine.claude_cli_signed_in(60);
-    let text = machine.login_claude(&[]);
+    machine.claude_cli_signed_in();
+    let text = machine.login_claude(&["--flag", "engine.sandbox=off"]);
     assert!(
         text.contains("Already logged in through Claude Code (cli@example.test · max)"),
         "{text}"
     );
     assert!(!machine.outside("login-ran"));
-    assert!(
-        !machine.outside("status-outside"),
-        "status read in the sandbox"
-    );
 }
 
+/// Under the engine sandbox a run could not use it: orcharness's own account is signed in.
 #[test]
-fn an_expired_claude_code_login_is_not_announced_and_a_sign_in_follows() {
+fn a_signed_in_claude_code_does_not_spare_the_sign_in_under_the_engine_sandbox() {
     if !sandbox_or_skip() {
         return;
     }
     let machine = Machine::new();
-    machine.claude_cli_signed_in(-10);
+    machine.claude_cli_signed_in();
     let text = machine.login_claude(&[]);
-    assert!(
-        text.contains("Claude Code's login cannot be used"),
-        "{text}"
-    );
-    assert!(text.contains("open Claude Code once"), "{text}");
     assert!(!text.contains("Already logged in"), "{text}");
+    assert!(text.contains("Logged in to Claude"), "{text}");
     assert!(machine.outside("login-ran"));
+    assert!(
+        !machine.outside("status-outside"),
+        "status read in the sandbox"
+    );
 }
 
 /// `login --account default` signs orcharness's own account in even while the Claude
@@ -168,7 +149,7 @@ fn a_named_default_account_signs_claude_in_beside_the_claude_code_login() {
         return;
     }
     let machine = Machine::new();
-    machine.claude_cli_signed_in(60);
+    machine.claude_cli_signed_in();
     let text = machine.login_claude(&["--account", "default"]);
     assert!(
         !text.contains("Already logged in through Claude Code"),
@@ -267,6 +248,13 @@ fn a_chatgpt_login_of_the_codex_cli_is_used_from_a_sandboxed_app_server() {
     };
     std::fs::write(machine.home().join(".codex/auth.json"), CLI_CHATGPT).unwrap();
     let (text, log) = machine.login_codex(&codex, "0", &[]);
+    // Landlock cannot hold the CLI's login: orcharness's own account is signed in instead.
+    if cfg!(target_os = "linux") {
+        assert!(text.contains("Logged in to ChatGPT"), "{text}");
+        assert!(log.contains("account/login/start"), "{log}");
+        assert!(!log.contains("fake-access"), "{log}");
+        return;
+    }
     assert!(
         text.contains("Already logged in to ChatGPT through the Codex CLI"),
         "{text}"

@@ -7,7 +7,7 @@
 //! the rate-limit events of past turns on that account in the journal, with the
 //! time they were observed. The CLI's login has only the journal: its token is
 //! the CLI's secret.
-//! Grok: the login's own files, and the plan's usage limit asked of the proxy that serves it.
+//! Grok: its program says who is signed in and where the plan's usage limit stands.
 //! An ACP agent with a setup (OpenCode): its program and its providers' connections.
 mod agent;
 mod chatgpt;
@@ -68,6 +68,11 @@ pub struct AccountView {
     /// spent, and what its limit leaves); absent for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The engine's own sign-in to this signed-out account, to run in a terminal of the
+    /// machine when no browser answers there (Claude): what its page asks to paste is then
+    /// typed in the engine's program, never in a window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_command: Option<String>,
 }
 
 pub use orcharness_rpc::accounts::ConfiguredView;
@@ -90,6 +95,7 @@ impl AccountView {
             connections: None,
             configured: None,
             note: None,
+            sign_in_command: None,
         }
     }
 }
@@ -138,6 +144,7 @@ pub fn signed_in_as(
                 )
             })?
         }
+        "grok" => grok::signed_in_as(data_dir, account),
         _ => None,
     }
 }

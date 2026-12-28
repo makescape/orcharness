@@ -22,8 +22,8 @@ fn fresh_context_does_not_forget_the_original_claude_account() {
         fn name(&self) -> &str {
             "identity-only"
         }
-        fn native_session_identity(&self) -> Option<&str> {
-            self.0
+        fn native_session_identity(&self) -> Option<String> {
+            self.0.map(str::to_owned)
         }
         fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
             unreachable!()

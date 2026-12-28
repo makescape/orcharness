@@ -106,10 +106,10 @@ a test compares the source list to prevent omissions.
 
 The local mechanism is shared by every driver that declares a contract in its registry `ProgramSpec`.
 Each engine crate declares its suites and sources (`CONTRACT`, an `orcharness_kernel_core::compat::validation::Contract`), re-exported by `compat/contracts.rs`; `EngineChoice::contract()` and `program_env()` provide
-these capabilities to the runner, which never branches on the engine name. Codex, Claude Code and OpenCode declare
+these capabilities to the runner, which never branches on the engine name. Codex, Claude Code, OpenCode and Grok declare
 them. A new driver must register its suites and sources. Without a contract, the runner refuses all
-validation. Grok has no standalone driver today: a Grok model used by OpenCode falls under that client's contract,
-which does not prove this provider's availability or responses.
+validation. Grok's (`tests/grok.rs`) runs the installed program against a fake xAI on the loopback, without an account: it proves
+what its model is given, not the provider's availability or answers.
 
 Run these commands at the repository root. Build the Claude bridge with
 `(cd kernel/claude-sdk && bun run build)` first, or use the absolute path

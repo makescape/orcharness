@@ -154,16 +154,16 @@ mod tests {
             Status::Unknown
         );
         let mut unknown = codex;
-        unknown.engine = "grok".into();
+        unknown.engine = "openrouter".into();
         save(dir.path(), unknown).unwrap();
         assert_eq!(
             loaded(dir.path())
                 .manifest
-                .resolve("grok", "Grok", Some(version))
+                .resolve("openrouter", "OpenRouter", Some(version))
                 .status,
             Status::Unknown
         );
-        assert!(result_for("grok", version.into()).is_err());
+        assert!(result_for("openrouter", version.into()).is_err());
     }
 
     #[cfg(unix)]

@@ -1,11 +1,11 @@
 //! How orcharness runs `codex app-server`: mode, disabled features, command, login, connection.
 
-use crate::auth;
 use crate::catalog::{MODEL_CATALOG_FILE, SEND_MESSAGE_TO_USER_ASYNC};
 use crate::client::{AppServer, ClientError};
 use crate::release::{
     choose_program, default_program, prefer_installed, version_from_user_agent, CODEX_VERSION,
 };
+use crate::{accounts, auth};
 use orcharness_kernel_core::compat::Manifest;
 use orcharness_kernel_core::engine::WebSearchSandbox;
 use orcharness_kernel_core::engine_program::ProgramChoice;
@@ -96,12 +96,16 @@ pub struct CodexConfig {
     /// Flag `engine.sandbox`: app-server itself runs under Seatbelt (orcharness mode
     /// only; native Codex starts its own sandbox, which cannot be nested).
     pub sandbox: Option<EngineSandbox>,
-    /// Home of the Codex CLI, whose login serves when `codex_home` has none.
+    /// Home of the Codex CLI, whose login serves when `codex_home` has none
+    /// ([`Self::on_cli_login`]).
     pub cli_home: Option<PathBuf>,
+    /// Runs on that login: `codex_home` is a folder of orcharness's that links to its file, so
+    /// that Codex reads and renews it where the CLI keeps it. orcharness never opens it.
+    pub on_cli: bool,
     /// A ChatGPT access token handed over without its refresh token (the bench's
-    /// `--codex-login-file`): borrowed like the CLI's login, before it and in its
-    /// place, and never renewed. Once expired, the session fails ([`auth::GIVEN_LOGIN_EXPIRED`]).
-    pub given_login: Option<auth::CliLogin>,
+    /// `--codex-login-file`): it goes before any other login and is never renewed. Once
+    /// expired, the session fails ([`auth::GIVEN_LOGIN_EXPIRED`]).
+    pub given_login: Option<auth::GivenLogin>,
     /// The versions orcharness mode accepts from `initialize`: [`CODEX_VERSION`] alone in
     /// [`Self::isolated`]. The app (orcharness-kernel-host, DEV-ESC-82), the CLI and the bench
     /// ([`Self::on_machine`]) set the version of the program they chose, the
@@ -234,66 +238,44 @@ fn engine_profile(
     }
 }
 
-/// Serialize refresh across the CLI driver and the daemon, including a second
-/// session whose request was already on the way when the first token rotated.
-fn renew_once(
-    home: &Path,
-    previous: &auth::CliLogin,
-    timeout: Duration,
-    renew: impl FnOnce() -> Result<(), ClientError>,
-) -> Result<auth::CliLogin, ClientError> {
-    let setup = |text: &str| ClientError::Setup(std::io::Error::other(text.to_owned()));
-    // Lock the folder, not auth.json: Codex replaces that file by rename.
+/// Whether nothing of orcharness's can run on the CLI's login here whatever its sandbox:
+/// Windows makes a link for an administrator or a developer only.
+const CLI_UNLINKABLE: bool = cfg!(windows);
+/// Whether the engine sandbox of this system keeps Codex from the CLI's own login: it saves
+/// it by a rename in `~/.codex`, which Landlock grants whole or not at all.
+const CLI_UNCONFINABLE: bool = CLI_UNLINKABLE || cfg!(target_os = "linux");
+/// Why the CLI's login starts nothing here, and the way in.
+pub const CLI_UNCONFINABLE_REASON: &str =
+    "the sign-in of the machine's Codex CLI stays out of the engine sandbox on this system: \
+     sign in once to an account of this app, or pick another account";
+/// Whether the CLI's login starts nothing for an engine, `sandboxed` or not.
+pub fn cli_unconfinable(sandboxed: bool) -> bool {
+    CLI_UNLINKABLE || CLI_UNCONFINABLE && sandboxed
+}
+
+/// `link` names `target`, and nothing else is ever put in its place.
+fn link_to(target: &Path, link: &Path) -> std::io::Result<()> {
+    match std::fs::read_link(link) {
+        Ok(found) if found == target => return Ok(()),
+        // The CLI's home moved since.
+        Ok(_) => std::fs::remove_file(link)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(std::io::Error::other(format!(
+                "{} is not the link to the Codex CLI's sign-in: remove it",
+                link.display()
+            )))
+        }
+    }
     #[cfg(unix)]
-    let lock = std::fs::File::open(home).map_err(ClientError::Setup)?;
-    // Windows cannot lock a directory handle. One per-user gate protects all
-    // local CLI homes without writing a file inside the user's Codex settings.
+    let made = std::os::unix::fs::symlink(target, link);
     #[cfg(windows)]
-    let lock = {
-        let parent = PathBuf::from(
-            std::env::var_os("LOCALAPPDATA")
-                .ok_or_else(|| setup("no local data directory for Codex refresh"))?,
-        )
-        .join("orcharness");
-        orcharness_kernel_platform::private_dir(&parent).map_err(ClientError::Setup)?;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(parent.join("codex-refresh.lock"))
-            .map_err(ClientError::Setup)?
-    };
-    let start = Instant::now();
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(setup("Codex sign-in refresh busy"))
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(ClientError::Setup(error)),
-        }
+    let made = std::os::windows::fs::symlink_file(target, link);
+    match made {
+        // Another session made it meanwhile.
+        Err(_) if std::fs::read_link(link).is_ok_and(|found| found == target) => Ok(()),
+        made => made,
     }
-    let read = || {
-        let login =
-            auth::read_cli_login(home).ok_or_else(|| setup("Codex CLI login unreadable"))?;
-        if login.account_id != previous.account_id {
-            return Err(setup("Codex account changed: start a new session"));
-        }
-        Ok(login)
-    };
-    let current = read()?;
-    if current != *previous && !current.expires_within(Duration::ZERO) {
-        return Ok(current);
-    }
-    renew()?;
-    let renewed = read()?;
-    if renewed.expires_within(Duration::ZERO) {
-        return Err(setup("Codex CLI login expired: sign in again"));
-    }
-    Ok(renewed)
 }
 
 impl CodexConfig {
@@ -338,6 +320,7 @@ impl CodexConfig {
             request_timeout: Duration::from_secs(30),
             sandbox: None,
             cli_home: None,
+            on_cli: false,
             given_login: None,
             accepted_versions: vec![CODEX_VERSION.to_owned()],
             secret_env: Default::default(),
@@ -357,42 +340,73 @@ impl CodexConfig {
         self
     }
 
-    /// Only the short-lived sign-in helper uses the file-backed account home.
-    /// A turn has an independent writable directory and an in-memory login.
-    pub(crate) fn for_turn(mut self) -> std::io::Result<Self> {
-        if self.mode != Mode::Orcharness
-            || self.credentials_store.as_deref() != Some("file")
-            || self.gateway.is_some()
-            || !self.secret_env.is_empty()
-            || self.given_login.is_some()
-        {
+    /// This configuration on the CLI's login, in a folder beside `codex_home`. `None` when the
+    /// CLI keeps none in a file, for a key or a gateway, or where it cannot run
+    /// ([`cli_unconfinable`]).
+    pub fn on_cli_login(&self) -> Option<Self> {
+        let home = self.cli_home.as_deref()?;
+        let other = !self.secret_env.is_empty() || self.gateway.is_some();
+        if other || self.given_login.is_some() || self.cli_refused() {
+            return None;
+        }
+        auth::cli_login_file(home)?;
+        let codex_home = match self.on_cli {
+            true => self.codex_home.clone(),
+            false => self.codex_home.with_file_name(accounts::CLI_ENGINE_HOME),
+        };
+        Some(Self {
+            codex_home,
+            credentials_store: Some("file".into()),
+            on_cli: true,
+            ..self.clone()
+        })
+    }
+
+    fn cli_refused(&self) -> bool {
+        cli_unconfinable(self.sandbox.is_some() && self.mode == Mode::Orcharness)
+    }
+
+    /// Which login a start runs on: the home's own first, whoever is signed in there, else the
+    /// CLI's when it has one.
+    pub fn resolve_login(self) -> Result<Self, ClientError> {
+        if self.on_cli {
             return Ok(self);
         }
-        let auth_file = self.codex_home.join("auth.json");
-        if auth_file.try_exists()? {
-            if !auth_file.symlink_metadata()?.is_file() {
-                return Err(std::io::Error::other(
-                    "Codex credentials must be a regular file",
-                ));
-            }
-            if auth::read_cli_login(&self.codex_home).is_none() {
-                return Err(std::io::Error::other(
-                    "Codex account unreadable: sign in again",
-                ));
-            }
-            self.cli_home = Some(self.codex_home.clone());
+        let Some(cli) = self.on_cli_login() else {
+            return Ok(self);
+        };
+        // A login in the system keyring is Codex's to tell.
+        let own = if self.credentials_store.as_deref() == Some("file") {
+            auth::cli_login_file(&self.codex_home).is_some()
+        } else {
+            let (mut server, _) = self.start_app_server(None, None, None)?;
+            auth::account(&mut server)?.kind.is_some()
+        };
+        Ok(if own { self } else { cli })
+    }
+
+    /// Links `codex_home` to the CLI's login, and to the lock its renewals take (0.166): Codex
+    /// then excludes the user's own Codex as it does another of its processes. It saves through
+    /// the link: in place up to 0.166, by a rename beside the file the link names from 0.167.
+    fn link_cli_login(&self) -> std::io::Result<()> {
+        let refused = || std::io::Error::other(CLI_UNCONFINABLE_REASON);
+        if self.cli_refused() {
+            return Err(refused());
         }
-        if self.cli_home.is_some() {
-            let runtime = self.codex_home.join("engine");
-            if runtime.is_symlink() {
-                return Err(std::io::Error::other(
-                    "Codex runtime directory cannot be a link",
-                ));
-            }
-            self.codex_home = runtime;
-            self.credentials_store = Some("ephemeral".into());
+        for file in self.cli_login_files()? {
+            let name = file.file_name().ok_or_else(refused)?;
+            link_to(&file, &self.codex_home.join(name))?;
         }
-        Ok(self)
+        Ok(())
+    }
+
+    fn cli_login_files(&self) -> std::io::Result<[PathBuf; 2]> {
+        let home = self
+            .cli_home
+            .as_deref()
+            .and_then(|home| home.canonicalize().ok());
+        let home = home.ok_or_else(|| std::io::Error::other("the Codex CLI has no home here"))?;
+        Ok([home.join("auth.json"), home.join("auth.lock")])
     }
 
     /// `codex --version`; `ClientError::Spawn` when Codex is not there.
@@ -416,70 +430,6 @@ impl CodexConfig {
             .map(str::to_owned))
     }
 
-    /// The CLI's login, renewed by the CLI first if it is about to expire.
-    fn cli_login(&self) -> Option<auth::CliLogin> {
-        let login = auth::read_cli_login(self.cli_home.as_deref()?)?;
-        if login.expires_within(Duration::from_secs(5 * 60)) {
-            return self.renew_for(&login).ok();
-        }
-        Some(login)
-    }
-
-    /// Asks Codex, outside the sandbox and in the CLI's own home, to refresh
-    /// its login: a single-use refresh token must have a single user.
-    pub fn renew_cli_login(&self) -> Result<auth::CliLogin, ClientError> {
-        let login = self
-            .cli_home
-            .as_deref()
-            .and_then(auth::read_cli_login)
-            .ok_or_else(|| ClientError::Setup(std::io::Error::other("no CLI login to renew")))?;
-        self.renew_for(&login)
-    }
-
-    pub(crate) fn renew_for(
-        &self,
-        previous: &auth::CliLogin,
-    ) -> Result<auth::CliLogin, ClientError> {
-        let setup = |text: &str| ClientError::Setup(std::io::Error::other(text.to_owned()));
-        if self.given_login.is_some() {
-            return Err(setup(auth::GIVEN_LOGIN_EXPIRED));
-        }
-        let home = self
-            .cli_home
-            .as_deref()
-            .ok_or_else(|| setup("no CLI login to renew"))?;
-        renew_once(home, previous, self.request_timeout, || {
-            self.refresh_with_codex(home)
-        })
-    }
-
-    fn refresh_with_codex(&self, home: &Path) -> Result<(), ClientError> {
-        let (program, leading) = self
-            .program
-            .split_first()
-            .ok_or_else(|| ClientError::Setup(std::io::Error::other("empty Codex program")))?;
-        let mut command = Command::new(program);
-        command
-            .args(leading)
-            .args(["app-server", "-c", "check_for_update_on_startup=false"]);
-        if self.credentials_store.as_deref() == Some("ephemeral")
-            && self.codex_home.parent() == Some(home)
-        {
-            command.args(["-c", "cli_auth_credentials_store=\"file\""]);
-        }
-        withhold_inherited_identity(&mut command);
-        command.env("CODEX_HOME", home);
-        orcharness_kernel_core::engine_env::withhold(&mut command);
-        let mut server = AppServer::spawn(command)?;
-        self.initialize(&mut server)?;
-        server.request(
-            "account/read",
-            json!({ "refreshToken": true }),
-            self.request_timeout,
-        )?;
-        Ok(())
-    }
-
     /// `codex <subcommand…>` with this CODEX_HOME (0700), without configuration flags.
     pub(crate) fn base_command(&self, subcommand: &[&str]) -> std::io::Result<Command> {
         self.base_command_excluding(subcommand, None)
@@ -492,6 +442,9 @@ impl CodexConfig {
     ) -> std::io::Result<Command> {
         std::fs::create_dir_all(&self.codex_home)?;
         orcharness_kernel_platform::restrict_dir(&self.codex_home)?;
+        if self.on_cli {
+            self.link_cli_login()?;
+        }
         let (program, leading) = self
             .program
             .split_first()
@@ -509,6 +462,12 @@ impl CodexConfig {
                 let mut profile =
                     engine_profile(sandbox, &binary, std::slice::from_ref(&self.codex_home));
                 profile.denied.extend(excluded.map(Path::to_path_buf));
+                if self.on_cli {
+                    let [login, lock] = self.cli_login_files()?;
+                    // Codex writes `.auth-<random>` beside its login, then renames it.
+                    let written = login.with_file_name(".auth");
+                    profile.writable_siblings = vec![login, lock, written];
+                }
                 let mut command = orcharness_kernel_sandbox::command(&binary, &args, &profile)
                     .map_err(std::io::Error::other)?;
                 // The inherited directory (a repo, a home) is not readable here.
@@ -534,7 +493,10 @@ impl CodexConfig {
         // Last: nothing above removes or replaces it.
         if let Some(gateway) = self.gateway {
             // Its key, and only its key, in the instance's own home.
-            if self.cli_home.is_some() || self.secret_env.names() != [gateway.key_env()] {
+            if self.cli_home.is_some()
+                || self.on_cli
+                || self.secret_env.names() != [gateway.key_env()]
+            {
                 return Err(std::io::Error::other(
                     "a Codex provider other than OpenAI takes its key, and nothing else",
                 ));
@@ -548,7 +510,7 @@ impl CodexConfig {
                 .apply(&mut command, &[gateway.key_env()])
                 .map_err(std::io::Error::other)?;
         } else if !self.secret_env.is_empty() {
-            if self.cli_home.is_some() {
+            if self.cli_home.is_some() || self.on_cli {
                 return Err(std::io::Error::other(
                     "an API key does not go with the Codex CLI login",
                 ));
@@ -653,8 +615,17 @@ impl CodexConfig {
     /// Same as `connect`, plus the Codex version announced by `initialize`.
     pub fn connect_versioned(&self) -> Result<(AppServer, Option<String>), ClientError> {
         let (mut server, version) = self.start_app_server(None, None, None)?;
-        self.borrow_cli_login(&mut server)?;
-        Ok((server, version))
+        if self.give_login(&mut server)? || self.on_cli {
+            return Ok((server, version));
+        }
+        // The home's own login first: the CLI's serves only when the home has none.
+        match self.on_cli_login() {
+            Some(cli) if auth::account(&mut server)?.kind.is_none() => {
+                drop(server);
+                cli.start_app_server(None, None, None)
+            }
+            _ => Ok((server, version)),
+        }
     }
 
     pub(crate) fn start_app_server(
@@ -677,33 +648,21 @@ impl CodexConfig {
             server.set_deadline(deadline.clone())?;
         }
         let version = self.initialize(&mut server)?;
+        server.on_cli_login = self.on_cli;
         Ok((server, version))
     }
 
-    /// The home's own login first: the CLI's is read, and renewed by the CLI, only when
-    /// the home has none.
-    pub(crate) fn borrow_cli_login(&self, server: &mut AppServer) -> Result<(), ClientError> {
-        if let Some(login) = &self.given_login {
-            if login.expires_within(Duration::ZERO) {
-                return Err(ClientError::Setup(std::io::Error::other(
-                    auth::GIVEN_LOGIN_EXPIRED,
-                )));
-            }
-            return auth::borrow_cli_login(server, login);
+    /// Whether a login was given for this connection ([`Self::given_login`]), and is in use.
+    pub(crate) fn give_login(&self, server: &mut AppServer) -> Result<bool, ClientError> {
+        let Some(login) = &self.given_login else {
+            return Ok(false);
+        };
+        if login.expires_within(Duration::ZERO) {
+            return Err(ClientError::Setup(std::io::Error::other(
+                auth::GIVEN_LOGIN_EXPIRED,
+            )));
         }
-        if self.cli_home.is_none() || auth::account(server)?.kind.is_some() {
-            return Ok(());
-        }
-        if let Some(login) = self.cli_login() {
-            auth::borrow_cli_login(server, &login)?;
-        }
-        Ok(())
-    }
-
-    /// Whether the CLI's login can run a session, as a start would find it: a ChatGPT
-    /// login in its `auth.json`, renewed first by the CLI when about to expire.
-    pub fn cli_login_usable(&self) -> bool {
-        self.cli_login().is_some()
+        auth::give_login(server, login).map(|()| true)
     }
 
     /// The handshake; returns the version Codex announces.
@@ -801,46 +760,6 @@ mod gateway_tests {
 
     /// OpenRouter as its documentation sets Codex up: the provider block in the
     /// instance's `config.toml`, the key in `OPENROUTER_API_KEY`, never in the file.
-    #[test]
-    fn a_rotated_login_is_refreshed_once_and_never_switches_account() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("auth.json");
-        let write = |token: &str, id: &str| {
-            std::fs::write(
-                &path,
-                json!({
-                    "auth_mode":"chatgpt", "tokens":{"access_token":token,"account_id":id}
-                })
-                .to_string(),
-            )
-            .unwrap()
-        };
-        write("old", "first");
-        let previous = auth::read_cli_login(dir.path()).unwrap();
-        let both_ready = std::sync::Barrier::new(2);
-        let passes = std::sync::atomic::AtomicUsize::new(0);
-        let refresh = || {
-            both_ready.wait();
-            let result = renew_once(dir.path(), &previous, Duration::from_secs(5), || {
-                passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                write("renewed", "first");
-                Ok(())
-            })
-            .unwrap();
-            assert!(result.access_token == "renewed");
-        };
-        std::thread::scope(|scope| {
-            scope.spawn(refresh);
-            refresh();
-        });
-        assert_eq!(passes.into_inner(), 1);
-        write("other", "second");
-        let refused = renew_once(dir.path(), &previous, Duration::from_secs(1), || {
-            panic!("wrong account")
-        });
-        assert!(refused.unwrap_err().to_string().contains("account changed"));
-    }
-
     #[test]
     fn openrouter_is_set_in_the_home_and_its_key_only_in_the_environment() {
         std::env::set_var("OPENROUTER_API_KEY", "inherited-key");

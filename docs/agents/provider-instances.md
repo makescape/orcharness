@@ -96,14 +96,14 @@ remain those of orcharness, whatever the instance: sandbox, `engine_env`, isolat
 - **Claude, subscription**: keep what orcharness does better than T3, sign in within the app (`claude auth login
   --claudeai`) in the instance's managed home. orcharness never reads, passes or renews a token of its own instances.
   Account and quotas go through the control protocol. The "Compte du CLI" (CLI account) becomes borrowed instance
-  `claude-cli`: orcharness never signs it in or out, or deletes it; under the engine sandbox on Linux and Windows it
-  passes only that login's current access token, renewed by the official CLI (`engine-accounts.md`), as Codex's does.
+  `claude-cli`: orcharness never signs it in or out, or deletes it. Where the engine sandbox cannot hold its files
+  (Linux, Windows), it is unavailable with its reason (`engine-accounts.md`), as Codex's and Grok's are.
 - **Codex, subscription**: a per-instance managed `CODEX_HOME`, signed in outside the sandbox in that home, which
-  keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login passes
-  only its access token (`chatgptAuthTokens`), never a copy of `auth.json` (clarified 08/11/2026). We **do not copy**
+  keeps and renews its own login (keychain on macOS), as `codex-home` always has. The CLI's **borrowed** login is
+  reached by a link to its file, which Codex reads and renews where it is: no token passes through orcharness. We **do not copy**
   T3's own OAuth (`managed`): orcharness never holds a Codex refresh token. The CLI login becomes borrowed instance `codex-cli`.
 - **Grok subscription** uses `grok-cli` for the official CLI login and `grok` for the default account.
-  Each managed account owns a separate device grant in `grok-home/<account>/`.
+  Each managed account is a `GROK_HOME` of its own, where the official program keeps its login.
   Device codes use the same RPC as ChatGPT. See [the driver decision and renewal rules](engine-accounts.md).
 - **API key** (Anthropic, OpenAI): a driver that declares it accepts it as an instance method. That instance is billed
   to the API, and the card and selector say so. This decision **replaces** "never an API key" for Claude. It does not

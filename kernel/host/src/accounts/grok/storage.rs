@@ -1,10 +1,6 @@
 //! Private account files and a stable interprocess lock for each managed grant.
-use super::{bearer, credential_chars, oidc, AccountId, Credentials, Login, Stored, CANCELLED};
-use chrono::{DateTime, Utc};
-use orcharness_kernel_core::engine_env::SecretValue;
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use super::AccountId;
+use serde::Serialize;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -16,20 +12,6 @@ const UNREADABLE: &str = "Cannot read the private Grok account file.";
 const UNSAFE_DIR: &str = "Grok credentials require a private directory without symbolic links.";
 const UNWRITABLE: &str = "Cannot write the private Grok account file.";
 const BUSY: &str = "The Grok account is busy. Try again.";
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum Disk<'a> {
-    Credentials {
-        #[serde(borrow)]
-        access: &'a str,
-        #[serde(borrow)]
-        refresh: &'a str,
-        issued: DateTime<Utc>,
-        expires: DateTime<Utc>,
-    },
-    SignInRequired,
-}
 
 pub(super) struct Store {
     root: PathBuf,
@@ -53,8 +35,25 @@ impl Store {
         Ok(directory(&self.root, true)? && directory(&self.directory, true)?)
     }
 
-    fn path(&self) -> PathBuf {
+    /// The tokens an earlier version kept itself: never read any more.
+    fn former_login(&self) -> PathBuf {
         self.directory.join("credentials.json")
+    }
+
+    pub(super) fn has_former_login(&self) -> Result<bool, String> {
+        Ok(self.exists()? && self.former_login().is_file())
+    }
+
+    pub(super) fn clear_former_login(&self) -> Result<(), String> {
+        match self.exists()? {
+            true => remove_private(&self.former_login()),
+            false => Ok(()),
+        }
+    }
+
+    pub(super) fn ensure(&self) -> Result<(), String> {
+        ensure_private_directory(&self.root)?;
+        ensure_private_directory(&self.directory)
     }
 
     pub(super) fn reserve(&self) -> Result<bool, String> {
@@ -66,12 +65,11 @@ impl Store {
         if !self.exists()? {
             return Ok(None);
         }
-        self.lock(None).map(Some)
+        self.lock().map(Some)
     }
 
-    pub(super) fn lock(&self, login: Option<&Login>) -> Result<File, String> {
-        ensure_private_directory(&self.root)?;
-        ensure_private_directory(&self.directory)?;
+    pub(super) fn lock(&self) -> Result<File, String> {
+        self.ensure()?;
         let mut options = no_links();
         let file = orcharness_kernel_platform::private_file(
             options.read(true).write(true).create(true).truncate(false),
@@ -81,9 +79,6 @@ impl Store {
         require_file(&file, FileKind::Private)?;
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
-            if login.is_some_and(Login::is_cancelled) {
-                return Err(CANCELLED.into());
-            }
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
@@ -93,50 +88,6 @@ impl Store {
                 Err(_) => return Err(UNREADABLE.into()),
             }
         }
-    }
-
-    pub(super) fn read(&self) -> Result<Option<Stored>, String> {
-        if !self.exists()? {
-            return Ok(None);
-        }
-        let Some(bytes) = read_private(&self.path())? else {
-            return Ok(None);
-        };
-        let disk: Disk<'_> = serde_json::from_slice(&bytes).map_err(|_| UNREADABLE)?;
-        match disk {
-            Disk::Credentials {
-                access,
-                refresh,
-                issued,
-                expires,
-            } if bearer(access) && credential_chars(refresh) && expires > issued => {
-                Ok(Some(Stored::Credentials(Credentials {
-                    access: SecretValue::new(access.to_owned()),
-                    refresh: SecretValue::new(refresh.to_owned()),
-                    issued,
-                    expires,
-                })))
-            }
-            Disk::SignInRequired => Ok(Some(Stored::SignInRequired)),
-            _ => Err(UNREADABLE.into()),
-        }
-    }
-
-    pub(super) fn save(&self, value: &Stored) -> Result<(), String> {
-        let disk = match value {
-            Stored::Credentials(tokens) => Disk::Credentials {
-                access: tokens.access.expose(),
-                refresh: tokens.refresh.expose(),
-                issued: tokens.issued,
-                expires: tokens.expires,
-            },
-            Stored::SignInRequired => Disk::SignInRequired,
-        };
-        write_private(&self.path(), &disk)
-    }
-
-    pub(super) fn clear(&self) -> Result<(), String> {
-        remove_private(&self.path())
     }
 }
 
@@ -193,40 +144,6 @@ fn sync_directory(dir: &Path) -> Result<(), String> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
-}
-
-pub(super) fn read_cli(home: &Path) -> Result<Option<(SecretValue, DateTime<Utc>)>, String> {
-    let dir = home.join(".grok");
-    if !directory(&dir, false)? {
-        return Ok(None);
-    }
-    let Some(bytes) = read_private(&dir.join("auth.json"))? else {
-        return Ok(None);
-    };
-    // Borrow only the expected entry. Other credential types, emails and embedded
-    // refresh tokens are never deserialized into allocations.
-    let entries: BTreeMap<&str, &RawValue> =
-        serde_json::from_slice(&bytes).map_err(|_| UNREADABLE)?;
-    let entry = format!("{}::{}", oidc::ISSUER, oidc::CLIENT_ID);
-    let Some(entry) = entries.get(entry.as_str()) else {
-        return Ok(None);
-    };
-    #[derive(Deserialize)]
-    struct Cli<'a> {
-        key: &'a str,
-        auth_mode: &'a str,
-        oidc_issuer: &'a str,
-        oidc_client_id: &'a str,
-        create_time: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
-    }
-    let entry: Cli<'_> = serde_json::from_str(entry.get()).map_err(|_| UNREADABLE)?;
-    Ok((entry.auth_mode == "oidc"
-        && entry.oidc_issuer == oidc::ISSUER
-        && entry.oidc_client_id == oidc::CLIENT_ID
-        && entry.expires_at > entry.create_time
-        && bearer(entry.key))
-    .then(|| (SecretValue::new(entry.key.to_owned()), entry.expires_at)))
 }
 
 pub(super) fn directory(path: &Path, private: bool) -> Result<bool, String> {
@@ -337,21 +254,6 @@ fn require_file(file: &File, kind: FileKind) -> Result<(), String> {
 
 pub(super) fn read_private(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     read_file(path, FileKind::Private)
-}
-
-/// The model catalog the harness read itself, beside the accounts' folders.
-pub(super) fn read_catalog(data_dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-    let root = root(data_dir);
-    if !directory(&root, true)? {
-        return Ok(None);
-    }
-    read_private(&root.join("models.json"))
-}
-
-pub(super) fn write_catalog(data_dir: &Path, catalog: &impl Serialize) -> Result<(), String> {
-    let root = root(data_dir);
-    ensure_private_directory(&root)?;
-    write_private(&root.join("models.json"), catalog)
 }
 
 /// The CLI creates its folder and model metadata with the user's umask (often

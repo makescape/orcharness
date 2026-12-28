@@ -19,8 +19,8 @@ mod executable_fixture;
 
 pub use catalog::MODEL_CATALOG_FILE;
 pub use config::{
-    CodexConfig, Gateway, Mode, API_KEY_ENV, DISABLED_FEATURES, OPENROUTER_BASE_URL,
-    OPENROUTER_KEY_ENV,
+    cli_unconfinable, CodexConfig, Gateway, Mode, API_KEY_ENV, CLI_UNCONFINABLE_REASON,
+    DISABLED_FEATURES, OPENROUTER_BASE_URL, OPENROUTER_KEY_ENV,
 };
 pub use orcharness_kernel_core::engine_program::ProgramChoice;
 pub use release::{

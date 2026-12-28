@@ -1,14 +1,14 @@
 //! A sign-in started from the window, and how it ended.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-/// A sign-in in progress, reachable from the window while its thread waits.
+/// A sign-in in progress, reachable from the window while its thread waits. It takes nothing
+/// from the window: a code of Claude's page is typed in Claude Code alone (DEV-INS-325).
+#[derive(Default)]
 pub struct Login {
     pub(super) cancelled: AtomicBool,
     pub(crate) connection_closed: Option<Arc<AtomicBool>>,
     pub(crate) method: Option<orcharness_rpc::accounts::LoginMethod>,
-    code: Mutex<Sender<String>>,
     prompt: Mutex<Option<Prompt>>,
 }
 
@@ -19,19 +19,6 @@ enum Prompt {
 }
 
 impl Login {
-    /// Creates a sign-in state and the receiver for a code entered by its client.
-    pub fn new() -> (Self, Receiver<String>) {
-        let (code, codes) = channel();
-        let login = Self {
-            cancelled: AtomicBool::new(false),
-            connection_closed: None,
-            method: None,
-            code: Mutex::new(code),
-            prompt: Mutex::default(),
-        };
-        (login, codes)
-    }
-
     /// Publishes the current browser sign-in URL.
     pub fn set_url(&self, url: &str) {
         if let Ok(mut prompt) = self.prompt.lock() {
@@ -87,15 +74,6 @@ impl Login {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
-
-    /// Delivers a user-entered code to the ongoing sign-in.
-    pub fn send_code(&self, code: String) -> Result<(), String> {
-        self.code
-            .lock()
-            .map_err(|e| e.to_string())?
-            .send(code)
-            .map_err(|e| e.to_string())
-    }
 }
 
 pub use orcharness_rpc::accounts::{DeviceCode, LoginEnd};
@@ -106,7 +84,7 @@ mod tests {
 
     #[test]
     fn a_device_prompt_is_published_and_retired_as_one_value() {
-        let (login, _) = Login::new();
+        let login = Login::default();
         let page = "https://auth.openai.com/codex/device";
         login.set_device_code(page, "TEST-ONLY");
         assert_eq!(login.url().as_deref(), Some(page));
@@ -122,7 +100,7 @@ mod tests {
 
     #[test]
     fn cancelled_sign_in_never_serves_a_late_prompt() {
-        let (login, _) = Login::new();
+        let login = Login::default();
         login.set_url("https://claude.ai/login");
         login.cancel();
         assert!(login.url().is_none());

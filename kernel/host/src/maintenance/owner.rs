@@ -206,6 +206,9 @@ fn is_native(installer: NativeInstaller, lowered: &str) -> bool {
                 || lowered.contains("/.local/share/claude/")
         }
         NativeInstaller::CodexStandalone => lowered.contains("/packages/standalone/"),
+        NativeInstaller::Grok => ["/.grok/downloads/", "/.grok/bin/"]
+            .iter()
+            .any(|place| lowered.contains(place)),
         NativeInstaller::OpenCode => {
             lowered.ends_with("/.opencode/bin/opencode")
                 || lowered.ends_with("/.opencode/bin/opencode.exe")

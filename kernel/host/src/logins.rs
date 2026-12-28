@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Longest sign-in code accepted from a window.
-const MAX_LOGIN_CODE: usize = 4096;
 /// Longest address passed to `claude auth login --email`.
 const MAX_EMAIL: usize = 254;
 
@@ -218,7 +216,7 @@ impl HarnessHost {
             }
             _ => {}
         }
-        let (mut login, codes) = accounts::Login::new();
+        let mut login = accounts::Login::default();
         login.method = method;
         login.connection_closed = connection_closed;
         let login = Arc::new(login);
@@ -242,17 +240,10 @@ impl HarnessHost {
                     .map(|()| LoginEnd::Connected)
             } else {
                 let seen = Arc::clone(&login);
-                accounts::login_claude(
-                    &ready.data_dir,
-                    account,
-                    email,
-                    &login,
-                    &codes,
-                    move |url| {
-                        seen.set_url(url);
-                        on_url(url);
-                    },
-                )
+                accounts::login_claude(&ready.data_dir, account, email, &login, move |url| {
+                    seen.set_url(url);
+                    on_url(url);
+                })
             }
         };
         #[cfg(test)]
@@ -383,21 +374,6 @@ impl HarnessHost {
         }
     }
 
-    /// Validates and forwards a user-entered code to the account's pending sign-in.
-    pub fn send_login_code(
-        &self,
-        provider: &str,
-        account: &AccountId,
-        code: &str,
-    ) -> Result<(), String> {
-        let code = code.trim();
-        if code.is_empty() || code.len() > MAX_LOGIN_CODE || code.chars().any(char::is_control) {
-            return Err("invalid sign-in code".into());
-        }
-        self.login_in_progress(provider, account)?
-            .send_code(code.to_owned())
-    }
-
     /// The link of the sign-in in progress, once the engine printed it.
     pub fn login_url(&self, provider: &str, account: &AccountId) -> Result<Option<String>, String> {
         self.read_sign_in(provider, account, accounts::Login::url)
@@ -449,22 +425,38 @@ impl HarnessHost {
         ))
     }
 
-    /// Where a Claude account keeps its login (`CLAUDE_CONFIG_DIR`), for a session that the
-    /// harness beside this one runs; a path, never a credential. The CLI's login has none,
-    /// nor the default account while it runs on that login, as a task of this harness does.
+    /// Where an account keeps its login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`), for a session that the harness beside this one runs; a path, never a credential. The
+    /// CLI's login has none, nor the default account while it runs on that login, as a task of
+    /// this harness does.
     pub fn engine_account_home(
         &self,
         engine: EngineChoice,
         account: &AccountId,
     ) -> Result<Option<std::path::PathBuf>, String> {
         use orcharness_kernel_engine_claude::{auth, ClaudeConfig};
-        if engine.provider() != "claude" {
-            return Err("only a Claude account has a folder to run on".into());
+        let provider = engine.provider();
+        if !matches!(provider, "claude" | "chatgpt" | "grok") {
+            return Err("only a Claude, ChatGPT or Grok account has a folder to run on".into());
         }
         let data_dir = &self.ready_ref()?.data_dir;
         (engine.accounts()?.require)(data_dir, account)?;
         if account.is_cli() {
             return Ok(None);
+        }
+        if provider == "grok" {
+            return accounts::grok::home_to_run_on(data_dir, account);
+        }
+        if provider == "chatgpt" {
+            use orcharness_kernel_engine_codex::CodexConfig;
+            let own = CodexConfig::isolated(data_dir).on_account(data_dir, account.as_str());
+            if own.on_cli_login().is_none() {
+                return Ok(Some(own.codex_home));
+            }
+            // Codex says who runs there.
+            let program = engine.program(data_dir);
+            let config = crate::engines::codex_account_config(data_dir, account, program.as_ref())?;
+            let runs = config.resolve_login().map_err(|e| e.to_string())?;
+            return Ok((!runs.on_cli).then_some(runs.codex_home));
         }
         let config = ClaudeConfig::for_account(data_dir, account);
         if config.on_cli_login().is_some()
@@ -555,7 +547,7 @@ impl HarnessHost {
 
     /// Takes the account for its removal. A sign-in holding it is cancelled, then
     /// waited for: its guard drops only once Claude Code's login process has
-    /// exited (`login_detached_as` kills and waits for it), so the folder is no
+    /// exited (`login_detached` kills and waits for it), so the folder is no
     /// longer written. A sign-out is not interrupted. Past `wait`, the sign-in
     /// that would not stop keeps the account and the removal says so.
     fn reserve_removal(
@@ -819,7 +811,7 @@ mod tests {
     }
 
     fn sign_in() -> Arc<accounts::Login> {
-        Arc::new(accounts::Login::new().0)
+        Arc::new(accounts::Login::default())
     }
 
     /// The RPC of a machine run each call on its own thread: a sign-in may arrive
@@ -899,7 +891,7 @@ mod tests {
         let signing_in = std::sync::atomic::AtomicBool::new(true);
         std::thread::scope(|scope| {
             let held = host.reserve_sign_in("claude", &id, &login).unwrap();
-            // Plays `login_detached_as`: it sees the cancel at its next poll,
+            // Plays `login_detached`: it sees the cancel at its next poll,
             // then waits for its process before its guard drops.
             scope.spawn(|| {
                 while !login.is_cancelled() {

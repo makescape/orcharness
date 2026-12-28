@@ -1,13 +1,12 @@
 //! Sign-in delegated to `claude auth` in the isolated `CLAUDE_CONFIG_DIR`:
 //! Claude Code runs the OAuth flow and keeps the tokens (macOS keychain):
-//! orcharness never reads them (the CLI's access token aside: [`crate::accounts`]).
+//! orcharness never reads them, nor the code of the sign-in page.
 //! Quotas come from `engine::probe`.
 use super::ClaudeConfig;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// How long a window-driven sign-in may wait for the browser.
@@ -36,7 +35,8 @@ pub struct Status {
 }
 
 impl Status {
-    /// A local binding for the CLI subscription, without recording its address or organization.
+    /// A digest of the subscription, without its address or organization: what a session opened
+    /// on the CLI's borrowed login journaled until 28/12/2026 (`accountBinding`).
     pub(crate) fn session_identity(&self) -> Option<String> {
         use sha2::{Digest, Sha256};
 
@@ -207,49 +207,6 @@ pub fn cli_status(config: &ClaudeConfig) -> Result<Status, AuthError> {
     status(&config.on_the_host())
 }
 
-/// Asks the CLI's own Claude Code, on the host and in its own configuration, to renew
-/// its login: `claude auth status --text` renews a token within 5 minutes of its expiry
-/// without a model call (measured with 2.1.334; `--json` renews nothing). A single-use
-/// refresh token must have a single user: orcharness never renews it itself.
-pub(crate) fn renew_cli_login(config: &ClaudeConfig) -> Result<(), AuthError> {
-    let mut command = config
-        .on_the_host()
-        .base_command()
-        .map_err(AuthError::Spawn)?;
-    // Decided on its exit status alone: nothing it writes is read, so nothing of it (the
-    // renewed token is in no environment to mask) can reach an error or a log.
-    let mut child = command
-        .args(["auth", "status", "--text"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(AuthError::Spawn)?;
-    let deadline = Instant::now() + config.request_timeout;
-    let exit = loop {
-        if let Some(exit) = child.try_wait().map_err(AuthError::Spawn)? {
-            break exit;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AuthError::Timeout {
-                command: "status".into(),
-                seconds: config.request_timeout.as_secs(),
-            });
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    if exit.success() {
-        Ok(())
-    } else {
-        Err(AuthError::Failed {
-            command: "status".into(),
-            detail: format!("Claude Code did not renew the sign-in ({exit})"),
-        })
-    }
-}
-
 /// Interactive: Claude Code opens the browser and may ask for a code in the
 /// terminal, so stdio is inherited. `console` bills the Anthropic Console
 /// (API) instead of the Claude subscription. The caller reads the status after it.
@@ -277,27 +234,16 @@ fn sign_in_url(line: &str) -> Option<&str> {
     line[start..].split_whitespace().next()
 }
 
-/// Sign-in without a terminal, for the desktop window. Claude Code opens the
-/// browser itself; `on_url` gets the link it prints for when it could not, and
-/// `codes` carries the code that link's page shows, typed in the window.
+/// Sign-in without a terminal, for the desktop window. Claude Code opens the browser, which
+/// answers it on this machine; `on_url` gets the link it prints for when it could not. That
+/// link's page ends on a code, which is Claude Code's to ask for, in a terminal
+/// ([`crate::accounts::terminal_sign_in`]): none goes through here. `email` fills the page in
+/// (`--email`), for an account added beside others: Claude decides.
 pub fn login_detached(
-    config: &ClaudeConfig,
-    timeout: Duration,
-    cancelled: &AtomicBool,
-    codes: &Receiver<String>,
-    on_url: impl Fn(&str) + Send + 'static,
-) -> Result<Status, AuthError> {
-    login_detached_as(config, None, timeout, cancelled, codes, on_url)
-}
-
-/// Same, with the sign-in page filled in with `email` (`--email`), for an account
-/// added beside others. The address only prefills the page: Claude decides.
-pub fn login_detached_as(
     config: &ClaudeConfig,
     email: Option<&str>,
     timeout: Duration,
     cancelled: &AtomicBool,
-    codes: &Receiver<String>,
     on_url: impl Fn(&str) + Send + 'static,
 ) -> Result<Status, AuthError> {
     if config.account.is_cli() {
@@ -309,6 +255,7 @@ pub fn login_detached_as(
         command.arg("--email").arg(email);
     }
     command
+        // Kept open until it ends, as a terminal would be; nothing is written there.
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -319,7 +266,7 @@ pub fn login_detached_as(
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().map_err(AuthError::Spawn)?;
-    let mut stdin = child.stdin.take();
+    let _stdin = child.stdin.take();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -355,9 +302,6 @@ pub fn login_detached_as(
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
-        }
-        if let (Ok(code), Some(pipe)) = (codes.try_recv(), stdin.as_mut()) {
-            let _ = writeln!(pipe, "{code}").and_then(|()| pipe.flush());
         }
         std::thread::sleep(Duration::from_millis(100));
     };

@@ -1336,10 +1336,10 @@ fn a_message_carries_files_the_fast_tier_and_an_account_that_a_restart_remembers
     let work = trial.0.join("accounts/work");
     fs::create_dir_all(&work).unwrap();
     let mut daemon = trial.start();
-    assert_eq!(
-        daemon.call("harness_status", Value::Null)["composerProtocol"],
-        1
-    );
+    let status = daemon.call("harness_status", Value::Null);
+    assert_eq!(status["composerProtocol"], 1);
+    let engines = json!(["claude-bash", "codex", "grok"]);
+    assert_eq!(status["accountEngines"], engines);
     daemon.call("subscribe", Value::Null);
     let seen = |turn: usize| -> Value {
         let seen = fs::read_to_string(trial.0.join("seen.jsonl")).unwrap();
@@ -1428,6 +1428,132 @@ fn a_message_carries_files_the_fast_tier_and_an_account_that_a_restart_remembers
     let gone = json!({"account": "old", "accountHome": trial.0.join("accounts/old")});
     let gone = daemon.reply("harness_send", message("No", gone));
     assert!(gone["error"].as_str().unwrap().contains("gone"), "{gone}");
+}
+
+/// Codex runs on an account of the client in that account's home, where it reads and renews the
+/// login itself; all it keeps of the session elsewhere is the session's own. The CLI's login is
+/// reached by a link. A deleted session leaves nothing in the account, and no other's goes.
+#[test]
+fn a_codex_session_runs_on_the_home_of_an_account_and_leaves_nothing_there() {
+    let trial = Trial::new(json!({}));
+    trial.install("codex", "fake_codex.py");
+    let work = trial.0.join("accounts/work");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(trial.0.join("home/.codex")).unwrap();
+    fs::write(trial.0.join("home/.codex/auth.json"), "{}").unwrap();
+    fs::write(trial.0.join("options.json"), r#"{"keep": true}"#).unwrap();
+    fs::write(trial.0.join("scenario.json"), r#"[{"answer": "Done"}]"#).unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let message = |task: &str, more: Value| {
+        let mut params = json!({"taskId": task, "repo": trial.project(), "engine": "codex",
+            "placement": "folder", "permissionMode": "plan", "consigne": "Hello"});
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        params
+    };
+    let on_work = json!({"account": "work", "accountHome": work});
+    // The runs of `app-server`, oldest first.
+    let runs = || -> Vec<Value> {
+        let log = fs::read_to_string(trial.0.join("codex.log")).unwrap();
+        let rows = log.lines().map(|row| serde_json::from_str(row).unwrap());
+        rows.filter(|row: &Value| row.get("argv").is_some())
+            .collect()
+    };
+    let says = |run: &Value, setting: &str| {
+        let args = run["argv"].as_array().unwrap();
+        args.iter()
+            .any(|arg| arg.as_str().unwrap().starts_with(setting))
+    };
+    let kept = || -> usize {
+        fs::read_dir(work.join("sessions/2026/12/28")).map_or(0, |found| found.count())
+    };
+
+    for task in ["one", "two"] {
+        daemon.call("harness_start", message(task, on_work.clone()));
+        let (status, _) = daemon.finish_turn(task);
+        assert!(status["error"].is_null(), "{status}");
+        let run = runs().pop().unwrap();
+        assert_eq!(run["home"], json!(work));
+        let store = if cfg!(target_os = "macos") {
+            "keyring"
+        } else {
+            "file"
+        };
+        assert!(
+            says(&run, &format!("cli_auth_credentials_store=\"{store}\"")),
+            "{run}"
+        );
+        let data = trial.data();
+        let own = format!("sqlite_home=\"{}", data.to_str().unwrap());
+        assert!(says(&run, &own), "{run}");
+    }
+    assert!(!work.join("auth.json").exists() && kept() == 4);
+    let journal = daemon.call("harness_journal", json!({"taskId": "one"}));
+    let created = journal
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "task.created");
+    assert_eq!(created.unwrap()["payload"]["account"], "work");
+
+    // Back to the CLI's login: another thread, in the session's folder, on a link to that login.
+    daemon.call("harness_send", message("one", json!({"account": "cli"})));
+    let (_, entries) = daemon.finish_turn("one");
+    let text = entries.iter().map(Value::to_string).collect::<String>();
+    assert!(text.contains("codex:work>codex:cli"), "{text}");
+    let run = runs().pop().unwrap();
+    let own = PathBuf::from(run["home"].as_str().unwrap());
+    assert!(own.starts_with(trial.data()) && says(&run, "cli_auth_credentials_store=\"file\""));
+    for name in ["auth.json", "auth.lock"] {
+        let login = trial.0.join("home/.codex").join(name);
+        assert_eq!(fs::read_link(own.join(name)).unwrap(), login);
+    }
+
+    daemon.call("harness_delete", json!({"taskId": "one"}));
+    assert_eq!(kept(), 2, "the other session keeps its own");
+    daemon.call("harness_delete", json!({"taskId": "two"}));
+    assert_eq!(kept(), 0);
+    assert!(work.is_dir() && trial.0.join("home/.codex/auth.json").is_file());
+}
+
+/// Grok reads and renews the login where it is: in the home of an account of the client, else in
+/// the CLI's own. Nothing of it is linked nor copied into the folder of the run.
+#[test]
+fn a_grok_session_is_given_the_login_of_an_account_where_it_is() {
+    let trial = Trial::new(json!({}));
+    trial.grok();
+    let work = trial.0.join("accounts/work");
+    fs::create_dir_all(&work).unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let message = |more: Value| {
+        let mut params = json!({"taskId": "g", "repo": trial.project(), "engine": "grok",
+            "placement": "folder", "permissionMode": "auto", "consigne": "Hello"});
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        params
+    };
+    let on_work = json!({"account": "work", "accountHome": work});
+    daemon.call("harness_start", message(on_work.clone()));
+    let (status, _) = daemon.finish_turn("g");
+    let error = status["error"].as_str().unwrap_or_default();
+    assert!(error.contains("signed out"), "{status}");
+
+    fs::write(work.join("auth.json"), "{}").unwrap();
+    for (more, login) in [
+        (on_work, work.join("auth.json")),
+        (
+            json!({"account": "cli"}),
+            trial.0.join("home/.grok/auth.json"),
+        ),
+    ] {
+        daemon.call("harness_send", message(more));
+        let (status, _) = daemon.finish_turn("g");
+        assert!(status["error"].is_null(), "{status}");
+        let given = fs::read_to_string(trial.0.join("grok-auth.log")).unwrap();
+        assert_eq!(given.lines().last(), login.to_str());
+    }
 }
 
 /// A used-up subscription says so in `turn.failed`, as Kernel does; another failure does not.

@@ -279,7 +279,50 @@ struct Native {
     web_search: bool,
 }
 
-fn codex(home: Option<&Path>, catalog: Option<&Path>, native: Native) -> Result<Wire, String> {
+/// Where the login of an account of the client is: Orcharness Kernel signs it in with this store
+/// (`CodexConfig::isolated`), which Codex names after its `CODEX_HOME` in the macOS keychain.
+const ACCOUNT_STORE: &str = if cfg!(target_os = "macos") {
+    "keyring"
+} else {
+    "file"
+};
+/// The accounts whose homes hold conversations of a session, in its Codex folder.
+const ACCOUNT_HOMES: &str = "account-homes.json";
+
+/// What Codex runs on.
+struct CodexHome {
+    /// `CODEX_HOME`: the login, and the conversations.
+    home: PathBuf,
+    /// The folder of the session, or of the run: all the rest. `None`: a question, no thread.
+    own: Option<PathBuf>,
+    store: &'static str,
+}
+
+impl CodexHome {
+    /// The home of an account of the client, where Codex reads and renews its login itself.
+    fn account(home: &Path, own: Option<PathBuf>) -> Self {
+        Self {
+            home: home.to_owned(),
+            own,
+            store: ACCOUNT_STORE,
+        }
+    }
+
+    fn set(&self, program: &mut Command) {
+        program.env("CODEX_HOME", &self.home).args([
+            "-c",
+            &format!("cli_auth_credentials_store={}", json!(self.store)),
+        ]);
+        // The database of an account's home would keep the first words of each conversation.
+        if let Some(own) = self.own.as_ref().filter(|own| **own != self.home) {
+            for key in ["sqlite_home", "log_dir"] {
+                program.args(["-c", &format!("{key}={}", json!(own))]);
+            }
+        }
+    }
+}
+
+fn codex(home: Option<&CodexHome>, catalog: Option<&Path>, native: Native) -> Result<Wire, String> {
     let mut program = command("codex");
     program.args([
         "app-server",
@@ -328,9 +371,7 @@ fn codex(home: Option<&Path>, catalog: Option<&Path>, native: Native) -> Result<
         program.args(["--disable", "multi_agent"]);
     }
     if let Some(home) = home {
-        program
-            .env("CODEX_HOME", home)
-            .args(["-c", "cli_auth_credentials_store=\"file\""]);
+        home.set(&mut program);
     }
     if let Some(catalog) = catalog {
         program.args(["-c", &format!("model_catalog_json={}", json!(catalog))]);
@@ -367,9 +408,11 @@ pub fn codex_account() -> Result<bool, String> {
     codex_connected(&mut codex(None, None, Native::default())?)
 }
 
-/// The account Codex is signed in with, as a conversation names its own.
-pub fn codex_owner() -> Option<crate::conversation::Owner> {
-    let mut wire = codex(None, None, Native::default()).ok()?;
+/// The account Codex is signed in with, as a conversation names its own: the client's in
+/// `account`, else its CLI's.
+pub fn codex_owner(account: Option<&Path>) -> Option<crate::conversation::Owner> {
+    let home = account.map(|home| CodexHome::account(home, None));
+    let mut wire = codex(home.as_ref(), None, Native::default()).ok()?;
     let read = wire
         .call("account/read", json!({"refreshToken": false}))
         .ok()?;
@@ -427,7 +470,7 @@ pub fn grok_account() -> Result<bool, String> {
 
 pub struct Codex;
 
-fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
+fn codex_home(h: &Harness) -> Result<CodexHome, String> {
     let directory = if h.cfg.session.is_some() {
         h.cfg
             .journal
@@ -436,32 +479,114 @@ fn isolated_codex_home(h: &Harness) -> Result<std::path::PathBuf, String> {
     } else {
         &h.engine_dir
     };
-    let home = directory.join("codex");
-    std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
-    let auth_link = home.join("auth.json");
-    if !auth_link.exists() {
-        let source = credentials("codex").ok_or("Codex OAuth needs HOME")?;
-        if !source.is_file() {
-            return Err("Codex OAuth unavailable. Sign in using codex login.".into());
-        }
-        os::link(&source, &auth_link).map_err(|error| error.to_string())?;
+    let own = directory.join("codex");
+    std::fs::create_dir_all(&own).map_err(|error| error.to_string())?;
+    if let Some(account) = &h.cfg.account_home {
+        // Before Codex writes there: what the session leaves in it goes with the session.
+        note_account_home(&own, account).map_err(|error| error.to_string())?;
+        return Ok(CodexHome::account(account, Some(own)));
     }
-    Ok(home)
+    let login = credentials("codex").ok_or("Codex OAuth needs HOME")?;
+    if !login.is_file() {
+        return Err("Codex OAuth unavailable. Sign in using codex login.".into());
+    }
+    // Codex saves a renewed login through the link, under the lock the user's own Codex takes.
+    let lock = login.with_file_name("auth.lock");
+    for (target, link) in [
+        (login, own.join("auth.json")),
+        (lock, own.join("auth.lock")),
+    ] {
+        if std::fs::read_link(&link).is_ok_and(|found| found == target) {
+            continue;
+        }
+        match std::fs::remove_file(&link) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.to_string());
+            }
+            _ => os::link(&target, &link).map_err(|error| error.to_string())?,
+        }
+    }
+    Ok(CodexHome {
+        home: own.clone(),
+        own: Some(own),
+        store: "file",
+    })
+}
+
+fn account_homes(own: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match std::fs::read(own.join(ACCOUNT_HOMES)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn note_account_home(own: &Path, account: &Path) -> std::io::Result<()> {
+    let mut homes = account_homes(own)?;
+    if homes.iter().any(|home| home == account) {
+        return Ok(());
+    }
+    homes.push(account.to_owned());
+    std::fs::write(own.join(ACCOUNT_HOMES), serde_json::to_vec(&homes)?)
+}
+
+/// Removes what Codex kept of the session of `runs` in the homes of the accounts it ran on: its
+/// conversations and its sub-agents', which all name the session's own working directory.
+pub fn forget_codex(runs: &Path) -> std::io::Result<()> {
+    let own = runs.join("codex");
+    let homes = account_homes(&own)?;
+    if homes.is_empty() {
+        return Ok(());
+    }
+    let mut works = vec![own.join("workspace")];
+    works.extend(works[0].canonicalize());
+    for home in homes {
+        for kept in ["sessions", "archived_sessions"] {
+            forget_threads(&home.join(kept), &works, 4)?;
+        }
+    }
+    Ok(())
+}
+
+/// `depth`: `sessions/<year>/<month>/<day>/rollout-<time>-<thread>.jsonl`.
+fn forget_threads(folder: &Path, works: &[PathBuf], depth: usize) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let (path, kind) = (entry.path(), entry.file_type()?);
+        if kind.is_dir() && depth > 1 {
+            forget_threads(&path, works, depth - 1)?;
+        } else if kind.is_file() && thread_folder(&path).is_some_and(|cwd| works.contains(&cwd)) {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The working directory a conversation of Codex names on its first line.
+fn thread_folder(rollout: &Path) -> Option<PathBuf> {
+    // The line holds the model's base instructions too.
+    let file = std::fs::File::open(rollout).ok()?.take(4 << 20);
+    let mut first = Vec::new();
+    BufReader::new(file).read_until(b'\n', &mut first).ok()?;
+    let first: Value = serde_json::from_slice(&first).ok()?;
+    Some(first["payload"]["cwd"].as_str()?.into())
 }
 
 /// The catalog with only our tool modes, and the size of each model's own base
 /// instructions, which Codex sends around the harness's prompt.
 fn codex_bash_catalog(
-    home: &Path,
+    home: &CodexHome,
+    own: &Path,
     subagents: bool,
 ) -> Result<(std::path::PathBuf, Value, Vec<String>), String> {
-    let raw = os::detach(
-        command("codex")
-            .env("CODEX_HOME", home)
-            .args(["debug", "models"]),
-    )
-    .output()
-    .map_err(|error| error.to_string())?;
+    let mut models = command("codex");
+    models.args(["debug", "models"]);
+    home.set(&mut models);
+    let raw = (os::detach(&mut models).output()).map_err(|error| error.to_string())?;
     let mut catalog: Value = serde_json::from_slice(&raw.stdout)
         .map_err(|_| "Codex native model catalog is unreadable")?;
     let models = catalog["models"]
@@ -488,7 +613,7 @@ fn codex_bash_catalog(
             model.remove("apply_patch_tool_type");
         }
     }
-    let path = home.join("orcharness-bash-models.json");
+    let path = own.join("orcharness-bash-models.json");
     std::fs::write(&path, catalog.to_string()).map_err(|error| error.to_string())?;
     Ok((path, Value::Object(instructions), parents))
 }
@@ -554,14 +679,11 @@ fn codex_delta(total: &Value, before: &Value) -> Value {
 const CODEX_CHILD_TOOLS: &str = "multi_agent_v2_dynamic_tools";
 
 /// Whether the installed Codex knows `CODEX_CHILD_TOOLS`.
-fn codex_has_children(home: &Path) -> bool {
-    let output = os::detach(
-        command("codex")
-            .env("CODEX_HOME", home)
-            .args(["features", "list"]),
-    )
-    .output();
-    output.is_ok_and(|output| {
+fn codex_has_children(home: &CodexHome) -> bool {
+    let mut features = command("codex");
+    features.args(["features", "list"]);
+    home.set(&mut features);
+    os::detach(&mut features).output().is_ok_and(|output| {
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .any(|line| line.split_whitespace().next() == Some(CODEX_CHILD_TOOLS))
@@ -715,22 +837,30 @@ impl Backend for Codex {
         if h.cfg.max_turns == 0 {
             return Ok("max_turns".into());
         }
-        let home = isolated_codex_home(h)?;
+        let home = codex_home(h)?;
+        let own = home
+            .own
+            .as_deref()
+            .ok_or("Codex has no folder of its own")?;
         let mut native = Native {
             subagents: h.cfg.subagents && codex_has_children(&home),
             web_search: h.cfg.web_search,
         };
-        let (catalog, instructions, parents) = codex_bash_catalog(&home, native.subagents)?;
+        let (catalog, instructions, parents) = codex_bash_catalog(&home, own, native.subagents)?;
         // The default model is Codex's choice, among its recent ones.
         native.subagents &= h.cfg.model.is_empty() || parents.contains(&h.cfg.model);
-        let cwd = home.join("workspace");
+        let cwd = own.join("workspace");
         std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
         let mut wire = codex(Some(&home), Some(&catalog), native)?;
         if !active_mcp(&mut wire)?.is_empty() {
             return Err("Codex could not disable the native MCP servers".into());
         }
         if !codex_connected(&mut wire)? {
-            return Err("Codex OAuth unavailable. Sign in using codex login.".into());
+            return Err(match &h.cfg.account_home {
+                Some(_) => "Codex account signed out. Sign it in again.",
+                None => "Codex OAuth unavailable. Sign in using codex login.",
+            }
+            .into());
         }
         let saved = h.cfg.session.as_ref().and_then(|id| {
             h.cfg
@@ -1212,14 +1342,22 @@ impl Backend for Grok {
         if h.cfg.max_turns == 0 {
             return Ok("max_turns".into());
         }
-        let account = credentials("grok").ok_or("Grok OAuth needs HOME")?;
-        if !account.is_file() {
-            return Err("Grok OAuth unavailable. Sign in using grok login --oauth.".into());
+        // The CLI opens the login itself, and renews it where it is, under the lock it keeps
+        // beside: an account of the client's, else its own.
+        let login = match &h.cfg.account_home {
+            Some(account) => account.join("auth.json"),
+            None => credentials("grok").ok_or("Grok OAuth needs HOME")?,
+        };
+        if !login.is_file() {
+            return Err(match &h.cfg.account_home {
+                Some(_) => "Grok account signed out. Sign it in again.",
+                None => "Grok OAuth unavailable. Sign in using grok login --oauth.",
+            }
+            .into());
         }
+        // The rest is the run's: no inherited tools nor user configuration.
         let grok_data = h.engine_dir.join("grok");
         std::fs::create_dir(&grok_data).map_err(|error| error.to_string())?;
-        // The CLI opens the login itself, with no inherited tools or user configuration.
-        os::link(&account, &grok_data.join("auth.json")).map_err(|error| error.to_string())?;
         let profile = h.engine_dir.join("grok-agent.md");
         std::fs::write(&profile, GROK_PROFILE).map_err(|error| error.to_string())?;
         let system_file = h.engine_dir.join("grok-system.md");
@@ -1278,6 +1416,7 @@ impl Backend for Grok {
             let mut program = command("grok");
             program
                 .env("GROK_HOME", &grok_data)
+                .env("GROK_AUTH_PATH", &login)
                 .current_dir(&h.engine_dir);
             program.envs(GROK_ENV);
             program

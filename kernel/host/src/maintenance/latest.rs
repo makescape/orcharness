@@ -214,6 +214,8 @@ pub(crate) fn sources(
             NativeInstaller::OpenCode => {
                 std::iter::once(Source::OpenCode).chain(default()).collect()
             }
+            // Its latest version is said by `grok update` alone.
+            NativeInstaller::Grok => Vec::new(),
         },
         Owner::Npm { package, .. }
         | Owner::Bun { package, .. }

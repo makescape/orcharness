@@ -79,10 +79,19 @@ pub(super) fn connect(
     agent: &'static AcpAgent,
     at: Connection<'_>,
 ) -> Result<Box<dyn Engine>, String> {
-    let mut config = config(agent, at.data_dir, at.program.as_ref())?;
+    let config = config(agent, at.data_dir, at.program.as_ref())?;
+    connect_with(config, at)
+}
+
+/// The agent of `config`, for the task of `at`.
+pub(super) fn connect_with(
+    mut config: AcpConfig,
+    at: Connection<'_>,
+) -> Result<Box<dyn Engine>, String> {
+    let apart = config.apart();
     config.capabilities = at.capabilities;
     config.sandbox = at.sandbox.map(|mut sandbox| {
-        if agent.found.is_some() {
+        if apart {
             // Its own tools are not known: the project is the kernel's to read.
             sandbox.readable.retain(|path| path != at.worktree);
             sandbox.denied.push(at.worktree.to_path_buf());

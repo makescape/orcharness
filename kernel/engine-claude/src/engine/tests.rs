@@ -41,7 +41,6 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         session_cost_usd: None,
         context_read: false,
         auth_failed: false,
-        cli_renewal_failed: None,
         model: None,
         catalog_models: BTreeMap::new(),
         foreground_model: None,

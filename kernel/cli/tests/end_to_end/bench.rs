@@ -572,6 +572,8 @@ fn codex_status_fingerprints_the_borrowed_account_without_printing_identifiers()
             .env("CODEX_HOME", &codex)
             .env("ORCHARNESS_KERNEL_CODEX", &program)
             .env("ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT", &salt)
+            // Codex says whose login it runs on.
+            .env("FAKE_OWNER", format!("{identity}/synthetic-user"))
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

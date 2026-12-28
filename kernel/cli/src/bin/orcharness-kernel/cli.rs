@@ -70,7 +70,7 @@ pub struct Options {
     pub codex_login_file: Option<PathBuf>,
     /// Its values, taken once at start ([`Options::take_bench_secrets`]).
     #[cfg(feature = "tbench")]
-    pub codex_login: Option<orcharness_kernel::codex::auth::CliLogin>,
+    pub codex_login: Option<orcharness_kernel::codex::auth::GivenLogin>,
     pub cases: Option<PathBuf>,
     pub engine: Option<String>,
     pub engines: Option<String>,
@@ -628,7 +628,7 @@ impl Options {
                     let field = |key: &str| {
                         Some(login.get(key)?.as_str()?.trim().to_owned()).filter(|v| !v.is_empty())
                     };
-                    Some(orcharness_kernel::codex::auth::CliLogin {
+                    Some(orcharness_kernel::codex::auth::GivenLogin {
                         access_token: field("access_token")?,
                         account_id: field("account_id")?,
                     })
@@ -1036,6 +1036,7 @@ mod tests {
     /// never falls back on it.
     #[test]
     fn only_the_default_account_of_a_run_falls_back_on_the_cli_login() {
+        use orcharness_kernel::claude::accounts::CLI_UNCONFINABLE;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_str().unwrap();
         let home = dir.path().join("home");
@@ -1047,10 +1048,18 @@ mod tests {
             (&["--account", "cli"][..], false),
             (&["--claude-home", home][..], false),
         ] {
-            let mut args = vec!["--data", data, "run"];
-            args.extend_from_slice(asked);
-            let config = parse(&args).unwrap().claude().unwrap();
-            assert_eq!(config.on_cli_login().is_some(), expected, "{asked:?}");
+            // Where the engine sandbox cannot hold that login, only without it.
+            for sandbox in ["engine.sandbox=off", "engine.sandbox=on"] {
+                let mut args = vec!["--data", data, "--flag", sandbox, "run"];
+                args.extend_from_slice(asked);
+                let config = parse(&args).unwrap().claude().unwrap();
+                let expected = expected && !(CLI_UNCONFINABLE && config.sandbox.is_some());
+                assert_eq!(
+                    config.on_cli_login().is_some(),
+                    expected,
+                    "{asked:?}, {sandbox}"
+                );
+            }
         }
     }
 

@@ -242,6 +242,10 @@ impl AcpEngine {
         self.bridge.dir()
     }
 
+    fn is_grok(&self) -> bool {
+        self.config.agent.id == crate::grok::GROK.id
+    }
+
     fn kind(&self, what: &str) -> String {
         format!("{}.{what}", self.config.agent.id)
     }
@@ -274,15 +278,19 @@ impl AcpEngine {
             .clone()
             .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
         // One of the machine would read the project with tools of its own.
-        let cwd = match self.config.agent.found {
-            Some(_) => {
+        let cwd = match self.config.apart() {
+            true => {
                 let empty = self.config.work_dir.join("workspace");
                 std::fs::create_dir_all(&empty).map_err(err)?;
                 empty
             }
-            None => cwd,
+            false => cwd,
         };
-        Ok(json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] }))
+        let mut params = json!({ "cwd": cwd, "mcpServers": [self.bridge.server()] });
+        if self.is_grok() {
+            params["_meta"] = json!({ "yoloMode": true });
+        }
+        Ok(params)
     }
 
     /// `session/load` of `id`, now: its history replays as updates before the answer,
@@ -334,7 +342,10 @@ impl AcpEngine {
         self.opened.push(EngineStep::Event {
             kind: self.kind("init"),
             payload: json!({
-                "agentInfo": self.init["agentInfo"],
+                "agentInfo": match self.is_grok() {
+                    true => crate::grok::info(&self.init),
+                    false => self.init["agentInfo"].clone(),
+                },
                 "protocolVersion": self.init["protocolVersion"],
                 "agentCapabilities": self.init["agentCapabilities"],
                 "sessionId": id,
@@ -356,11 +367,19 @@ impl AcpEngine {
                 { "type": "text", "text": self.config.instructions() },
             ] });
             self.instructions_sent = true;
+        } else if self.is_grok() {
+            params["_meta"] = crate::grok::session_meta(&self.config.instructions());
+            self.instructions_sent = true;
         }
         let answer = self
             .process()?
             .request("session/new", params, timeout)
-            .map_err(err)?;
+            .map_err(|error| match error.to_string() {
+                refused if refused.contains("Authentication required") => {
+                    EngineError(format!("Sign in to {} to continue", self.config.agent.name))
+                }
+                other => EngineError(other),
+            })?;
         let id = answer["sessionId"]
             .as_str()
             .ok_or_else(|| EngineError("session/new: sessionId missing".into()))?
@@ -467,6 +486,7 @@ impl Engine for AcpEngine {
     /// changes, from the next turn.
     fn set_model(&mut self, choice: &ModelChoice) -> Result<(), EngineError> {
         self.config.model = choice.model.clone().filter(|m| m != DEFAULT_MODEL);
+        self.config.effort = choice.effort.clone().filter(|_| self.is_grok());
         Ok(())
     }
 
@@ -579,13 +599,13 @@ impl Engine for AcpEngine {
             .process
             .as_mut()
             .expect("an open session has a process");
-        if let Err(error) = session.model.apply(
-            process,
-            &session.id,
-            self.config.model.as_deref(),
-            self.config.agent.name,
-            self.config.request_timeout,
-        ) {
+        let (agent, timeout) = (self.config.agent.name, self.config.request_timeout);
+        let (model, effort) = (self.config.model.as_deref(), self.config.effort.as_deref());
+        let choice = &mut session.model;
+        let applied = choice
+            .apply(process, &session.id, model, agent, timeout)
+            .and_then(|()| choice.apply_effort(process, &session.id, effort, agent, timeout));
+        if let Err(error) = applied {
             self.model_refused = error.refused;
             return Err(error.error);
         }
@@ -657,6 +677,7 @@ impl Engine for AcpEngine {
         let model = self.session.as_ref()?.model.active()?;
         Some(ModelChoice {
             model: Some(model.to_owned()),
+            effort: self.config.effort.clone(),
             ..ModelChoice::default()
         })
     }

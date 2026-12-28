@@ -18,11 +18,10 @@ const MASKED: &str = "***";
 /// every text of theirs is masked, the names below aside. An MCP server added holds its
 /// headers, environment and command arguments, any of which may be a key; a return address
 /// pasted after an OAuth sign-in holds its `code` and `state`.
-const SECRET_METHODS: [&str; 6] = [
+const SECRET_METHODS: [&str; 5] = [
     "harness_side_question",
     "harness_provider_instance_add",
     "harness_provider_endpoint_add",
-    "harness_login_code",
     "harness_mcp_add",
     "harness_mcp_login_paste",
 ];
@@ -419,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn an_api_key_and_a_sign_in_code_never_reach_the_trace() {
+    fn an_api_key_never_reaches_the_trace() {
         let mut key = json!({ "id": 3, "method": "harness_provider_instance_add", "params": {
             "driver": "openrouter", "label": "OpenRouter", "auth": "api-key",
             "endpoint": "openrouter", "apiKey": "sk-or-v1-secret", "later": "also secret",
@@ -430,13 +429,6 @@ mod tests {
             json!({ "driver": "openrouter", "label": "OpenRouter", "auth": "api-key",
                 "endpoint": "openrouter", "apiKey": "***", "later": "***" })
         );
-        let mut code = json!({ "id": 4, "method": "harness_login_code",
-            "params": { "provider": "claude", "code": "abc#def" } });
-        mask(&mut code);
-        assert_eq!(
-            code["params"],
-            json!({ "provider": "claude", "code": "***" })
-        );
         // Whatever the call, at any depth; a number of tokens is no secret.
         let mut answer = json!({ "id": 5, "result": { "contextTokens": 1200, "email": "a@b.c",
             "accounts": [{ "accessToken": "eyJ", "plan": "max" }] } });
@@ -446,8 +438,8 @@ mod tests {
             json!({ "contextTokens": 1200, "email": "a@b.c",
                 "accounts": [{ "accessToken": "***", "plan": "max" }] })
         );
-        let text = format!("{key}{code}{answer}");
-        assert!(!text.contains("sk-or") && !text.contains("abc#def") && !text.contains("eyJ"));
+        let text = format!("{key}{answer}");
+        assert!(!text.contains("sk-or") && !text.contains("eyJ"));
     }
 
     /// The lines of an MCP server added and of its OAuth sign-in, as the trace writes them:

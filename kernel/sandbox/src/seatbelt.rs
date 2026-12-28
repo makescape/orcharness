@@ -342,7 +342,7 @@ pub fn seatbelt_policy(profile: &SandboxProfile) -> Result<String, SandboxError>
     if !siblings.is_empty() {
         let names = siblings
             .iter()
-            .map(|p| format!("(regex #\"^{}(\\.[^/]+)?$\")", regex_escape(p)))
+            .map(|p| format!("(regex #\"^{}([.-][^/]+)?$\")", regex_escape(p)))
             .collect::<Vec<_>>()
             .join(" ");
         policy += &format!("(allow file-read* file-write* {names})\n");
@@ -739,7 +739,7 @@ mod tests {
         let home = orcharness_kernel_platform::canonicalize(&home).unwrap();
         let home = home.to_str().unwrap();
         let rule = format!(
-            "(allow file-read* file-write* (regex #\"^{}/\\.claude\\.json(\\.[^/]+)?$\"))",
+            "(allow file-read* file-write* (regex #\"^{}/\\.claude\\.json([.-][^/]+)?$\"))",
             regex_escape(home)
         );
         let at = policy.find(&rule).unwrap_or_else(|| panic!("{policy}"));

@@ -7,9 +7,9 @@
 
 **Claude** follows the t3code model (decision of 05/11/2026): the user signs in within orcharness, Claude Code
 keeps its login in a `CLAUDE_CONFIG_DIR`, and reads and renews it itself. orcharness never reads, passes or renews
-a token of these accounts, and makes no inference using this account. The one exception is the CLI account under the
-engine sandbox on Linux and Windows (decision of 02/12/2026, below): orcharness reads that login's current access
-token from the CLI's own file at each start and passes it to Claude Code, never stores it, never renews it itself. No direct API calls with the Claude Code identity.
+a token, and makes no inference using this account. No direct API calls with the Claude Code identity. The same rule
+holds for Codex and Grok, in Kernel and in Bash (DEV-INS-325, 28/12/2026): **the official program signs in, keeps its
+login and renews it; orcharness names it the folder, never opens it**.
 The account and quotas are read from the control protocol, without inference: `initialize` (`account`) and `get_usage`
 (`rate_limits`, as in T3 Code), in `engine/account.rs` of `orcharness-kernel-engine-claude`; the journal (`engine.claude.rate_limit`,
 which carries the account) is the fallback. A session refuses to start without a sign-in: `claude auth status` says so
@@ -60,50 +60,17 @@ Under Seatbelt with `engine.sandbox`, the profile opens `~/.claude` and `~/.clau
 else from HOME, because Claude Code saves it by taking a lock `~/.claude.json.lock` and renaming a
 `~/.claude.json.tmp.<pid>.<hex>` (measured on 07/11/2026 with 2.1.319: without them, its lock is refused and the save
 is lost, without the turn failing). On Linux and Windows with `engine.sandbox`, enabled by default since 08/11/2026
-(DEV-ESC-85, `permission-modes.md`), neither Landlock nor an AppContainer grants that family of names, so the CLI
-account runs as Codex's does (`with_cli_login`, 02/12/2026; `CLI_UNSANDBOXABLE`, which refused it there, is removed):
-Claude Code runs in orcharness's `claude-cli` (`CLAUDE_CONFIG_DIR`, HOME and transcripts there) and receives only the
-CLI's current access token, read from `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`) at each start, in
-`CLAUDE_CODE_OAUTH_TOKEN` (`accounts::CLI_TOKEN_ONLY`, `CLI_TOKEN_ENV`). Never the refresh token (the parser skips it),
-never a copy of the file: a temporary config dir with a link to it was rejected, since Claude Code rewrites its
-credentials by rename and would fork the single-use refresh token away from the user's CLI. Within 5 minutes of its
-expiry (`RENEW_MARGIN`, Claude Code's own window: it renews no sooner), the token is renewed first by the official CLI,
-outside the sandbox, in the user's own configuration: `claude auth status --text` renews it without a model call
-(measured with 2.1.334 on 02/12/2026; `--json` renews nothing), then the file is read again. Still expiring, the start
-is refused with `CLI_RENEW_FAILED` ("ouvre Claude Code une fois pour renouveler la connexion"); orcharness never
-renews it itself. The CLI's login is always read on the host (`auth::cli_status`, `--json`, no renewal). The token
-is read when Claude Code starts, and Claude Code 2.1.334 asks its host for a new one only for its desktop and IDE
-entrypoints (`CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH`). A renewal by any Claude Code of the machine revokes the token a
-running engine holds, and the API then answers 401 (`authentication_failed`, "OAuth token revoked"). Since 08/12/2026
-the engine reads the CLI's file again whenever the host asks `Engine::exited`, between turns: twice before each turn
-(`ready`, then `run_turn`) and after a failed one (`cli_token_stale`, same `cli_access_token` path, so a token within
-`RENEW_MARGIN` is renewed by the CLI first). A renewal that failed is kept with its error and its time: for
-`RENEWAL_RETRY` (5 s) the checks do nothing more, neither a second attempt nor a restart onto a token still about to
-expire (the restarted engine would try once more), so the two checks of one message, milliseconds apart, wait for one
-renewal at most. The check after a failed turn and the next message's first check are apart by the user: that one tries
-again. A check that finds a usable token clears the failure. A process whose token
-is no longer the current one (compared in memory with what its environment carries, never shown) is stopped as a cap
-with `CLI_TOKEN_STALE`. With token-only confinement and a verified CLI identity, Orcharness keeps the
-conversation in a private account directory under `claude-cli`. The host restarts on the renewed
-token and resumes the same session ID. It verifies the CLI identity and the current token again
-before launching a native session. If the identity changed, the host withholds both native history
-and its recap until the original CLI sign-in is restored or the operator explicitly switches accounts.
-The journal keeps a local account binding derived from the status, with no address or token. The
-existing secret policy still prevents native resume after a task saw a secret. A turn refused
-because its process was already using an old token fails with `CLI_TOKEN_STALE` ("la connexion de Claude Code a été
-renouvelée sur la machine pendant que Claude tournait encore avec l’ancienne"), never as signed out. That diagnostic
-promises nothing: the host's own restart notice says what follows, and the `orcharness` CLI command, which keeps
-its engine and stops at the first failure, restarts nothing. To word it, the failed turn never renews: it runs while a
-result is handled, an interrupt's drain included. It only reads the CLI's file (`cli_current_token`) and compares: a
-different usable token there says `CLI_TOKEN_STALE`, even after a failed renewal (the CLI renewed since; the next check
-clears the failure). Otherwise, after a failed renewal, it reports that renewal's error (`CLI_RENEW_FAILED` and its
-instruction), which also covers an expired token left unchanged in the file. The failed turn is not replayed. "no Claude account
-signed in" (`NOT_LOGGED_IN`) and `CLI_NOT_LOGGED_IN` stay for a login that is really gone, with no renewal failure
-kept; an unusable CLI login says `CLI_SIGNED_OUT` or `CLI_RENEW_FAILED`. A Linux daemon test with
-a fake CLI verifies renewal, native resume, credential isolation and refusal when the subscription
-changes (`kernel/host/tests/claude_resume.rs`). Windows is covered by the same token-only rule.
-On macOS
-nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
+(DEV-ESC-85, `permission-modes.md`), neither Landlock nor an AppContainer grants that family of names: **the CLI account
+starts nothing there** (`CLI_UNCONFINABLE`, DEV-INS-325, 28/12/2026). It stays listed with its reason
+(`CLI_UNCONFINABLE_REASON`): sign in once to an account of the app. From 02/12 to 28/12/2026 orcharness read the CLI's
+current access token there and passed it to Claude Code; Anthropic's terms leave the credentials of a subscription to its
+own programs ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)), so that path is removed with
+its renewals, its private transcripts and its account binding. A task it left behind restarts from its recap.
+On macOS nothing changes (keychain, Seatbelt grant above). The SSH machine (`host`) runs it as on macOS, without a profile.
+
+A sign-in takes no code from a client either: `harness_login_code` is gone. Claude Code opens the browser itself; where
+none answers, the account's view gives the command to run in a terminal of that machine (`signInCommand`,
+`accounts::terminal_sign_in`), and Claude Code asks for the page's code there.
 
 The **default account falls back on the CLI login** while it has none of its own, as Codex's does (`cli_fallback`,
 `ClaudeConfig::on_cli_login`, 02/12/2026, as t3code and Synara detect an existing login): when `claude auth status`
@@ -117,90 +84,65 @@ refused with `NOT_LOGGED_IN`); the CLI's runs, with or without `--account defaul
 API key, an OpenRouter gateway or a home named with `--claude-home` never falls back. With neither signed in the start
 is refused with `NOT_LOGGED_IN`, which names `claude auth login` beside orcharness's own sign-in. The listing already leaves a signed-out default account out beside the CLI account
 (`shown`), which is then the first one. `orcharness-kernel login --engine claude` without `--account` says "Already logged in
-through Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`: the
-token readable and fresh, or renewed by the CLI); otherwise it says why and signs in orcharness's own account
-(`--account default` does so anyway). `orcharness-kernel status` says "via Claude Code (login du CLI)". The same for Codex:
-the CLI's runs take `codex-home`, else `~/.codex/auth.json` (`with_cli_login`), whose login is read, and renewed by the
-CLI, only once `codex-home` says it has none; `orcharness-kernel login` says "Already logged in to ChatGPT through the Codex CLI"
-once the login is usable as a start would find it (`cli_login_usable`), and its sign-in and sign-out only ever touch
-`codex-home` (`kernel/cli/tests/cli_login.rs`). Errors never carry the borrowed token: secret values are masked in Claude Code's stderr before it is cut short
+through Claude Code" instead of starting a sign-in, only once the start path's own check passes (`cli_login_usable`);
+otherwise it says why and signs in orcharness's own account (`--account default` does so anyway). `orcharness-kernel
+status` says "via Claude Code (login du CLI)". The same for Codex: the CLI's runs take `codex-home`, else the login of the
+Codex CLI (`with_cli_login`) once `codex-home` says it has none; `orcharness-kernel login` says "Already logged in to
+ChatGPT through the Codex CLI" once Codex itself answers so, and its sign-in and sign-out only ever touch
+`codex-home` (`kernel/cli/tests/cli_login.rs`). Secret values are masked in Claude Code's stderr before it is cut short
 (`stream::Masker`, values cut between two reads included), errors keep a short redacted tail
-(`engine_exit::masked_tail`), and a renewal is decided on its exit status alone, its output never read.
+(`engine_exit::masked_tail`).
 
 **Outside the sandbox** (Linux, macOS and Windows alike, unless said; never a model call). The user's official CLIs acting
-on their own login, by design, as Codex's renewal always was:
+on their own login, by design:
 - `claude auth status --json` in the CLI's own configuration (`auth::cli_status`): reads whether the CLI's Claude Code is
   signed in, for the listing, `status`, `login` and the sign-in check of the CLI account; renews nothing (measured).
-- `claude auth status --text` in the CLI's own configuration (`auth::renew_cli_login`): only within 5 minutes of the
-  CLI's access token expiry, when a sandboxed engine is about to start on it or, between turns, when the host checks
-  a running one (`Engine::exited`; a failed renewal is not tried again within `RENEWAL_RETRY`) (Linux and Windows);
-  never while a turn runs. It renews without a model call (measured with 2.1.334). The lightest command found that renews.
-- `codex app-server` in the CLI's own `~/.codex` with `account/read {refreshToken: true}` (`CodexConfig::renew_cli_login`):
-  only within 5 minutes of the Codex CLI's access token expiry, and only once `codex-home` said it has no login.
-  `codex login status` renews nothing (measured with 0.171.0 on 02/12/2026, `last_refresh` moved past Codex's 8-day
-  window), the only lighter command measured.
 - `claude auth login` itself, into orcharness's isolated account folder, on Linux and Windows (`linux.md`), and
   the CLI binary's Codex sign-in on Windows (an AppContainer receives no localhost callback).
 - `codex app-server` on a orcharness account's own home in the machine host (`orcharness-kernel-host`, so
   `orcharness-kerneld` and the app), on every platform: the window's sign-in and sign-out (`harness_login`,
   `harness_logout`) and its account reads (`harness_account`). `codex_config` builds it from `CodexConfig::isolated`,
   which sets no engine profile (`sandbox: None`).
+- `grok login --device-auth`, `grok logout` and `grok agent stdio` in the home of a Grok account, to sign it in and out and
+  to ask who is signed in and where the plan's limit stands (`kernel/engine-acp/src/grok.rs`); no session, no model.
 - `<program> --version`, to choose and show the installed programs.
 Everything else stays in the sandbox: from the CLI binary, the status reads of orcharness's own accounts and Codex's
 app-server for its own home, its sign-in included (Linux and macOS); and every engine.
 
-**Grok subscription** (DEV-TOAUTH-2 to 5, 12/12/2026)
+**Grok subscription** (DEV-TOAUTH-2 to 5, 12/12/2026; official program since 28/12/2026, DEV-INS-325)
 
-Kernel runs the existing direct chat-completions driver against the fixed Grok CLI
-proxy. It reuses the provider-instance model of
-[T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-grok.md)
-and the device flow and proxy contract in
-[Hermes](https://github.com/NousResearch/hermes-agent/blob/main/hermes_cli/auth_xai.py).
-T3 uses the Cursor SDK for Grok Build. Here the task still runs through the
-Kernel tool and permission boundary. Bash retains its own Grok CLI driver.
+Kernel runs xAI's own program over the Agent Client Protocol (`grok agent stdio`, which xAI documents for other
+applications), in `kernel/engine-acp/src/grok.rs`. The direct driver of 12/12, which kept the tokens and called the CLI's
+proxy with its headers, is removed. Bash runs the same program without a session (`bash/src/native.rs`).
 
-| Route considered | Isolation and RPC | Maintenance and account support |
-|---|---|---|
-| OpenCode ACP | Uses the existing agent profile and provider terminal. OpenCode owns the connection. | Low driver cost. No mapping between a Grok CLI subscription and the managed or borrowed accounts of Kernel. |
-| Grok CLI as a new Kernel engine | Would require a tested engine profile and a tool protocol that delegates every action to Kernel. Compatibility with that profile is unproven. | A second subprocess contract for login, tools, streaming and cancellation. The Bash adapter has a different tool contract. |
-| Direct driver (selected) | Only the host sees the credential. The daemon offers `harness_account`, `harness_login`, device-code reads and cancellation alongside Codex and Claude. | Reuses the tool loop, streaming and reporting. Maintains the device flow, proxy headers and a versioned model list. No key field, custom endpoint or optional API billing. |
+What keeps its model on the kernel, as the contract test checks it with the real program and a fake xAI on the loopback
+(`kernel/engine-acp/tests/grok.rs`, `ORCHARNESS_KERNEL_GROK`, validated with 1.0.116):
 
-With CLI 1.0.106 the developer model listing succeeded, but the older
-`grok-build` model returned HTTP 404 on the proxy. The default reported by
-`grok models`, `grok-4.7-build-fast`, completed a short signed-in stream on
-`https://cli-chat-proxy.grok.com/v1/chat/completions`. The catalog in
-`kernel/host/src/engines/openrouter/grok.rs` uses that CLI's four names.
-This result establishes the default model only. Recheck the list and headers
-when the CLI changes.
+- An agent profile leaves it `search_tool` and `use_tool`, which reach the kernel's MCP server alone. Both `tools` and
+  `disallowedTools` are needed: a name it does not know in `tools` brings its whole set back.
+- The profile is on the command line (`--agent-profile`). Given with the session, it is lost by `session/load`, and the
+  model gets its own shell back.
+- `GROK_CLAUDE_*_ENABLED=0`, `GROK_CURSOR_*_ENABLED=0` and a `HOME` of its own: otherwise it starts the MCP servers and the
+  hooks the user set up for Claude Code and Cursor.
+- Its session opens in an empty folder and its sandbox denies the project. `yoloMode` turns off its own judge of the calls:
+  the kernel's cards decide.
+- Any other tool, or any other MCP server, ends the session (`grok::strayed`). So any version of the program runs.
 
-- `grok-cli` borrows the current valid OIDC credential in `~/.grok/auth.json`.
-  The official CLI owns renewal. The host checks the issuer, client, expiry
-  and file permissions and reads only the access value into the request.
-  If it expires, reconnect the CLI or explicitly sign in with a device code.
-- `grok` uses its managed login first. Only the absence of that login permits
-  CLI fallback. A broken or quarantined grant stops there. A named account
-  always uses its own directory. Removing an account removes its metadata and
-  credentials while retaining its lock inode.
-- `harness_account` also reads the plan's usage limit, from the route behind the CLI's `/usage`
-  (`GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, measured on CLI 1.0.106, not documented by xAI),
-  with the account's own login: the period and the share used, never the balances (`accounts/grok/quota.rs`). A weekly
-  period is the window `seven_day`. Starting a session or listing models asks no limit, and one that
-  cannot be read leaves the account connected with the reason in `error`.
-- The context windows and efforts of the models come from the catalog the CLI keeps (`~/.grok/models_cache.json`).
-  Without the CLI, or when it misses one of the models, the harness reads the same route itself
-  (`GET https://cli-chat-proxy.grok.com/v1/models`) with the account's login and keeps the answer a day in
-  `grok-home/models.json` (`accounts/grok/catalog.rs`). An older copy serves when xAI does not answer.
-- Choose `loginMethod: "device"` for provider `grok`. The daemon discovers
-  the token endpoint from the pinned issuer, publishes a verification page
-  and a one-time code together, and polls until success, cancellation or expiry.
-  It stores each grant atomically under `grok-home/<account>/` (0700 directory,
-  0600 file on Unix). The data directory is excluded from task access. A reset
-  clears these accounts and leaves the borrowed CLI account untouched.
-- The host serializes managed renewal across processes, re-reads the grant
-  after locking and renews before expiry. A 401 before streaming permits
-  one additional attempt with a replacement credential. An invalid grant
-  discards the refresh credential and requires sign-in. Redirects and custom
-  proxies are disabled. The host never sends a refresh token to the model.
+Accounts:
+
+- Each has a folder, `grok-home/<account>/agent/` (0700), with its `GROK_HOME` in `home/`. The program signs in there by
+  device code (`grok login --device-auth`); the daemon shows xAI's page and its code, and nothing else.
+- `grok-cli` is the login of the machine's CLI, named to the program where that CLI keeps it (`GROK_AUTH_PATH`): it renews
+  it there, under the lock beside it. Seatbelt opens `~/.grok/auth.json` and its siblings alone. Landlock cannot, so on
+  Linux under `engine.sandbox` that account is refused with its reason, as Claude's and Codex's are.
+- `grok` uses its own login first. Only the absence of that login permits the CLI's. A named account never changes.
+- `_x.ai/auth/info` and `_x.ai/billing` say who is signed in and the plan's window (`accounts/grok/quota.rs`): not
+  documented by xAI, read when the account is shown, never at a start. An unread limit leaves the account connected.
+- An account signed in before 28/12 asks to be signed in again; its former `credentials.json` goes at that moment, or when
+  the account is signed out or removed.
+
+Gone with the direct driver: the choice of a context window and of a compaction threshold (the program compacts by
+itself), and Grok on a machine without the program. Kernel's Grok does not run on Windows, as no ACP agent does.
 
 **ChatGPT sign-in** (DEV-TOAUTH-6, 11/12/2026)
 
@@ -239,13 +181,16 @@ with `failed to load CLI auth from keyring … Operation not permitted`, and rea
 Windows (AppContainer). Linux uses `file` since 02/12/2026: a login an earlier build left in the keyring is not
 migrated, since the sandbox could never use it; sign that account in again.
 
-On file-backed ChatGPT accounts the CLI owns the private credential file. The daemon
-checks the file after sign-in and restricts it to the user (0600 on Unix). The Kernel
-turn uses a separate `engine/` home with ephemeral credentials. Only the access token
-and account ID cross the app-server connection. The refresh token stays with Codex in
-the parent home, outside the turn's grants. The official CLI refresh runs on the host.
-Orcharness serializes refreshes across processes, rechecks the credential after locking
-and refuses a different account. This lock coordinates Orcharness callers only.
+Codex alone reads and renews a login, in the `CODEX_HOME` of its account: every turn runs there, whatever the store
+(DEV-INS-325, 28/12/2026; from 12/12 a turn on a file-backed account ran in a separate home and was given its access
+token). The daemon checks after a sign-in that the file is there, and restricts it to the user (0600 on Unix).
+The login of the machine's own CLI is reached from `codex-cli`, a home of orcharness's that links to `auth.json` and
+`auth.lock` of the CLI (`CodexConfig::on_cli_login`): Codex saves through the link, in place up to 0.166 and by a rename
+beside the real file from 0.167, under the lock the user's own Codex takes. Seatbelt opens those files and
+their siblings by name (`writable_siblings`), nothing else of `~/.codex`. Landlock grants a folder or nothing, and Windows
+makes no such link for a plain user: there the CLI account is refused with its reason (`cli_unconfinable`), under
+`engine.sandbox` on Linux and always on Windows. An access token given by hand to a benchmark
+(`--codex-login-file`) is the only one that ever crosses the app-server connection.
 Two identities: with the managed `default` account signed in as A in the keyring and the Codex CLI signed in as B,
 the account's home now looks signed out, so its runs fall back on the CLI's login (`with_cli_login`) and use B, and
 `orcharness-kernel login` alone says "Already logged in to ChatGPT through the Codex CLI". To get A back, sign the managed account
@@ -272,10 +217,8 @@ account's native run walks up the same real home and was not changed. The `bench
 (`claudeAccount`). The binary is found as in T3 Code: connection
 shell PATH (`orcharness-kernel-platform/src/shell_path.rs`), shell wrappers ignored, npm `.cmd` shim followed to the `.exe`.
 
-**Codex** uses `codex-home` first, otherwise the CLI login (`~/.codex/auth.json`) through `with_cli_login()`: only the
-access token passes to the sandboxed engine, via `chatgptAuthTokens` on app-server. Never copy this file or the refresh
-token into the sandbox, and never spend it instead of the CLI: it is single-use; renewal goes through the official CLI,
-outside the sandbox and in its own folder.
+**Codex** uses `codex-home` first, otherwise the login of the Codex CLI through `with_cli_login()`, in a home linked to
+it (above). orcharness never copies nor opens that file, and never renews the login instead of Codex.
 During a turn, an `account/rateLimits/updated` window past one of Claude Code's early-warning thresholds (2.1.333: the
 five-hour window at 90 % within its first 72 %; the weekly one at 75 %, 50 % or 25 % within its first 60 %, 35 % or
 15 %) journals `engine.codex.rate_limits` once per threshold and reset (`windows`: `limit` as `codex-secondary`,

@@ -45,21 +45,13 @@ pub fn login_claude(options: &Options) -> Result<(), String> {
     if options.account.is_none() {
         if let Some(cli) = config.on_cli_login() {
             if let Ok(status) = claude::auth::cli_status(&cli) {
-                // As a start would find it: its token readable, or renewed by the CLI.
-                match claude::accounts::cli_login_usable(&cli) {
-                    Ok(()) if status.logged_in => {
-                        println!(
-                            "Already logged in through Claude Code ({}): orcharness uses this login. \
-                             For a separate account: orcharness-kernel login --engine claude --account default",
-                            claude_account(&status)
-                        );
-                        return Ok(());
-                    }
-                    Err(reason) if status.logged_in => println!(
-                        "{}: {reason}. Logging in a orcharness account instead.",
-                        paint(AMBER, "Claude Code's login cannot be used")
-                    ),
-                    _ => {}
+                if status.logged_in {
+                    println!(
+                        "Already logged in through Claude Code ({}): orcharness uses this login. \
+                         For a separate account: orcharness-kernel login --engine claude --account default",
+                        claude_account(&status)
+                    );
+                    return Ok(());
                 }
             }
         }
@@ -120,7 +112,8 @@ pub fn login(options: &Options) -> Result<(), String> {
         config.sandbox = None;
     }
     // orcharness's own home is signed in, never the CLI's login.
-    let cli_home = config.cli_home.take();
+    let on_cli = config.on_cli_login().filter(|_| !named);
+    config.cli_home = None;
     let mut server = config.connect().map_err(|e| e.to_string())?;
     let current = auth::account(&mut server).map_err(|e| e.to_string())?;
     if current.is_chatgpt() {
@@ -132,23 +125,20 @@ pub fn login(options: &Options) -> Result<(), String> {
         return Ok(());
     }
     // As a start decides: a home with any login of its own (an API key included) runs on
-    // it, and the CLI's login is not even read.
-    let cli_home = cli_home.filter(|_| current.kind.is_none() && !named);
-    if let Some(home) = cli_home.filter(|home| auth::read_cli_login(home).is_some()) {
-        // As a start would find it: renewed by the CLI first when about to expire.
-        let cli = orcharness_kernel::codex::CodexConfig {
-            cli_home: Some(home.clone()),
-            ..config.clone()
-        };
-        if cli.cli_login_usable() {
+    // it, and the CLI's is not even asked for.
+    if let Some(cli) = on_cli.filter(|_| current.kind.is_none()) {
+        let signed_in = cli
+            .connect()
+            .and_then(|mut server| auth::account(&mut server))
+            .is_ok_and(|account| account.is_chatgpt());
+        if signed_in {
             println!(
-                "Already logged in to ChatGPT through the Codex CLI ({}): orcharness uses this login.",
-                home.join("auth.json").display()
+                "Already logged in to ChatGPT through the Codex CLI: orcharness uses this login."
             );
             return Ok(());
         }
         println!(
-            "{}: its session expired and was not renewed (run `codex` once to renew it). Logging in a orcharness account instead.",
+            "{}. Logging in a orcharness account instead.",
             paint(AMBER, "The Codex CLI's login cannot be used")
         );
     }
@@ -191,6 +181,7 @@ pub fn logout(options: &Options) -> Result<(), String> {
     let mut config = options.codex()?;
     // Only orcharness's own home: the CLI's login belongs to the CLI.
     config.cli_home = None;
+    config.on_cli = false;
     let mut server = config.connect().map_err(|e| e.to_string())?;
     auth::logout(&mut server).map_err(|e| e.to_string())?;
     println!("Logged out.");
@@ -236,11 +227,6 @@ fn codex_status(options: &Options) -> Result<(), String> {
     let salt = std::env::var("ORCHARNESS_KERNEL_BENCH_ACCOUNT_SALT")
         .ok()
         .filter(|value| value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit()));
-    let cli_account_id = || {
-        let home = config.cli_home.as_deref()?;
-        auth::read_cli_login(home).map(|login| login.account_id)
-    };
-    let before = salt.as_ref().and_then(|_| cli_account_id());
     println!("Codex:     CODEX_HOME {}", config.codex_home.display());
     match config.connect() {
         Err(e) => println!("ChatGPT:   {}", paint(RED, &e.to_string())),
@@ -269,10 +255,12 @@ fn codex_status(options: &Options) -> Result<(), String> {
                     }
                     Err(e) => println!("Quotas:    {e}"),
                 }
-                let stable_id = before.filter(|id| {
-                    server.borrows_cli_login() && cli_account_id().as_ref() == Some(id)
-                });
-                if let Some((salt, id)) = salt.zip(stable_id) {
+                let id = salt
+                    .as_ref()
+                    .filter(|_| server.borrows_cli_login())
+                    .and_then(|_| auth::owner(&mut server).ok().flatten())
+                    .map(|owner| owner.account);
+                if let Some((salt, id)) = salt.zip(id) {
                     use sha2::{Digest, Sha256};
                     let digest = Sha256::new().chain_update(salt).chain_update(id).finalize();
                     println!("Account fingerprint: {digest:x}");

@@ -78,9 +78,7 @@ warns about an engine exit that is not a cap (`engine.exited`) and a refused res
 `claude -p`): a task closed then reopened on a new daemon gets `--resume` with its journaled session, the same system
 prompt and no recap, its earlier cost not charged again, and its transcript removed with it; an engine dead during a
 turn restarts with `--resume` (`resume: "native"`); a refused resume, a checkpoint restore and an engine switch start
-from the recap. In the Linux test with a borrowed CLI login, a token with fewer than five minutes
-remaining is renewed by the CLI on the host. The next sandboxed process loads the same session and keeps
-its history. When the CLI changes its subscription, the next turn is refused before sending that history.
+from the recap.
 `orcharness-kernel-host` (`engine_restart/tests.rs`, scripted ACP agent `fake_acp.py`, which writes its pid to `<log>.pid`,
 dies at `initialize` while `<log>.broken` exists, and `FAKE_TURN=crash` dies during the first turn): agent killed between
 turns, then next turn succeeds on a restarted agent that read the summary; agent that dies on every startup, three failed
@@ -281,23 +279,14 @@ category, such as the `reasoning_extraction` refusals of the harness v2 bench (0
 `model_refusal_no_fallback`. So the flag also sets `CLAUDE_CODE_REFUSAL_FALLBACK_CATCH_ALL=1`, Claude Code's catch-all
 route to the same fallback model, and the switch covers every category. Which model that route arms depends on the
 login: Claude Code arms `claude-opus-5`, but on a first-party login without the scope `user:profile` it walks the Opus
-line-up down to `claude-opus-4-8`. On Linux and Windows the CLI's login reaches a sandboxed Claude Code as its access
-token alone (`accounts::CLI_TOKEN_ONLY`), and with a token alone Claude Code assumes `user:inference` only. So, with the
-flag on, orcharness also passes that login's real scopes in `CLAUDE_CODE_OAUTH_SCOPES`, read from the same entry as
-the token (none if the entry lists none), and the run falls back to the model the CLI itself would use. This is tied to
-the flag on purpose: Claude Code gates other behaviours on `user:profile`, and they are not inventoried yet. Whatever the flag,
-the login's plan and rate-limit tier go with the token (`CLAUDE_CODE_SUBSCRIPTION_TYPE`, `CLAUDE_CODE_RATE_LIMIT_TIER`,
-from `subscriptionType` and `rateLimitTier` of the same entry, a plain word only): without them Claude Code 2.1.340 ran
-Sonnet 5.5 as its default on a Max login whose own CLI, and the catalog this process lists, run Opus 5.5 (09/12/2026,
-#204; test `the_token_carries_its_login_s_plan_and_tier_on_both_transports`). The CLI's `--claude-refusal-fallback` asks for
+line-up down to `claude-opus-4-8`. A login Claude Code keeps itself has its
+own scopes and plan: orcharness passes neither, nor any token (DEV-INS-325, 28/12/2026). The CLI's `--claude-refusal-fallback` asks for
 the same thing, and the bench's report shows the value the engine got. Harbor's Claude Code agent leaves the
 fallback on, and Unharnessed's published Terminal-Bench run shows "Claude Opus 5.5 → Claude Opus 5" on tasks Opus 5.5
 refused (21/11/2026); a score measured with it on must say so. Tests:
 `the_refusal_fallback_flag_leaves_claude_code_its_fallback`,
 `the_refusal_fallback_flag_reaches_claude_code_through_the_sdk_bridge`,
-`the_engine_and_the_bench_record_agree_on_the_refusal_fallback`,
-`with_the_refusal_fallback_the_token_carries_its_login_s_scopes_on_both_transports`,
-`without_the_fallback_or_without_scopes_no_scopes_are_passed`.
+`the_engine_and_the_bench_record_agree_on_the_refusal_fallback`.
 
 With the fallback on, a refusal the fallback model repeats (`model_refusal_no_fallback`,
 `Engine::refused_by_every_model`) starts a new session instead of failing the turn. Such a refusal follows what the
