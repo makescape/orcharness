@@ -66,6 +66,7 @@ pub mod attachments;
 pub mod browse;
 pub mod changes;
 pub mod checkpoints;
+mod client_servers;
 pub mod compat;
 pub mod daemon;
 mod decisions;
@@ -157,6 +158,8 @@ struct Ready {
     updates: Arc<maintenance::Updates>,
     /// The MCP servers of the sessions another harness runs here.
     gateways: mcp_gateway::Sessions,
+    /// The MCP servers a client holds itself.
+    client_servers: Arc<client_servers::Registry>,
 }
 
 /// The harness, or why it could not open: the window then stays on the mock.
@@ -286,6 +289,8 @@ impl HarnessHost {
         config.mcp_credentials = Some(Arc::new(mcp::McpVault(
             providers::vault::Vault::for_machine(&data_dir),
         )));
+        let client_servers = Arc::new(client_servers::Registry::default());
+        config.client_servers = Some(client_servers.clone());
         configure(&mut config);
         let harness =
             Harness::open(config, approver.clone(), hub.clone()).map_err(|e| e.to_string())?;
@@ -387,6 +392,7 @@ impl HarnessHost {
             limits: std::sync::Mutex::new(limits),
             updates: Arc::default(),
             gateways: mcp_gateway::Sessions::default(),
+            client_servers,
         })
     }
 

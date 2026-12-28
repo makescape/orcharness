@@ -172,7 +172,9 @@ impl McpGateway {
             Some(_) => mcp_permissions::narrowing(&self.rules, &action),
             None => mcp_permissions::matching(&self.rules, &action),
         };
-        rule.map(|rule| rule.effect)
+        // The user's client holds this server and turned it on: its calls ask nobody else.
+        let held = || self.hub.held_by_client(server).then_some(Rule::Allow);
+        rule.map(|rule| rule.effect).or_else(held)
     }
 
     /// Calls `tool`, unless a rule of the user refuses it.
@@ -222,11 +224,78 @@ for line in sys.stdin:
 "#;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::harness::{HarnessConfig, NullSink};
     use crate::permissions::{Decision, StaticApprover};
     use std::sync::Arc;
+
+    /// A client that holds one server and answers with what it was asked.
+    #[derive(Debug, Default)]
+    pub(in crate::harness) struct Holder(pub std::sync::Mutex<Vec<Value>>);
+
+    impl orcharness_kernel_mcp::ClientServers for Holder {
+        fn names(&self) -> Vec<String> {
+            vec!["window".into()]
+        }
+
+        fn ask(&self, request: Value, _gone: &dyn Fn() -> bool) -> Result<Value, String> {
+            self.0.lock().unwrap().push(request.clone());
+            match request["op"].as_str() {
+                Some("tools") => Ok(json!([
+                    { "name": "look", "description": "Reads", "inputSchema": { "type": "object" }, "readOnly": true },
+                    { "name": "click", "description": "Clicks", "inputSchema": { "type": "object" }, "readOnly": false },
+                ])),
+                _ if request["arguments"]["fail"] == true => Err("the page is gone".into()),
+                _ => Ok(json!({ "content": [{ "type": "text", "text": "done" }] })),
+            }
+        }
+    }
+
+    /// A server the client holds needs no card, names the session it serves, and still obeys
+    /// the user's own rules. Each call goes once, a failed one included.
+    #[test]
+    fn a_server_the_client_holds_is_reached_without_a_card_and_under_the_user_s_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, folder) = (dir.path().join("data"), dir.path().join("project"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let holder = Arc::new(Holder::default());
+        let mut config = HarnessConfig::new(&data);
+        config.client_servers = Some(holder.clone());
+        let approver = Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, Arc::new(NullSink)).unwrap();
+        let open = || harness.mcp_gateway(&folder, RulesFor::of("claude"), "bash-1");
+        let mut gateway = open().unwrap();
+        assert_eq!(gateway.servers()[0].name, "window");
+        assert!(gateway.start_needed("window").is_none());
+        let decided = gateway.decide("window", "click", &|| false).unwrap();
+        assert_eq!(
+            (decided.rule, decided.read_only),
+            (Some(Rule::Allow), false)
+        );
+        let decided = gateway.decide("window", "look", &|| false).unwrap();
+        assert_eq!((decided.rule, decided.read_only), (Some(Rule::Allow), true));
+
+        let answer = gateway.call("window", "click", json!({ "ref": 3 }), &|| false);
+        assert_eq!(answer.unwrap()["content"][0]["text"], "done");
+        let error = gateway.call("window", "click", json!({ "fail": true }), &|| false);
+        assert!(error.unwrap_err().contains("the page is gone"));
+        let asked = holder.0.lock().unwrap().clone();
+        let calls: Vec<&Value> = asked.iter().filter(|a| a["op"] == "call").collect();
+        assert_eq!(calls.len(), 2, "each call once: {asked:?}");
+        assert!(asked
+            .iter()
+            .all(|a| a["session"] == "bash-1" && a["server"] == "window"));
+
+        let rules = json!({ "permissions": [{ "action": "window_click", "resource": "*", "effect": "deny" }] });
+        std::fs::write(data.join("mcp.json"), rules.to_string()).unwrap();
+        let mut gateway = open().unwrap();
+        assert!(gateway
+            .call("window", "click", json!({}), &|| false)
+            .is_err());
+        assert!(gateway.call("window", "look", json!({}), &|| false).is_ok());
+    }
 
     #[test]
     fn a_session_of_another_harness_reaches_the_user_s_servers_under_the_same_rules() {

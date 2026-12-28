@@ -194,6 +194,9 @@ pub struct HarnessConfig {
     /// `orcharness-kernel-host`. `None` (the CLI, the bench): no login, and a server that
     /// answers 401 is `needs_auth`.
     pub mcp_credentials: Option<std::sync::Arc<dyn orcharness_kernel_mcp::CredentialStore>>,
+    /// The MCP servers a client of the host holds itself, offered to every session but
+    /// mission workers.
+    pub client_servers: Option<std::sync::Arc<dyn orcharness_kernel_mcp::ClientServers>>,
     /// The Client ID Metadata Document orcharness publishes for OAuth, used as the
     /// `client_id` where an authorization server takes one; `None` until one is hosted.
     pub mcp_client_metadata_url: Option<String>,
@@ -382,6 +385,7 @@ impl HarnessConfig {
             mcp_servers: Vec::new(),
             mcp_tls: orcharness_kernel_mcp::Tls::default(),
             mcp_credentials: None,
+            client_servers: None,
             mcp_client_metadata_url: None,
             declared_mcp: false,
             mcp_variables: super::McpVariables::default(),

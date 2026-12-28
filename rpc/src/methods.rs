@@ -16,6 +16,11 @@ pub const SERVER_SHUTDOWN_FOR_UPDATE: &str = "server_shutdown_for_update";
 /// [`METHODS`] as this daemon serves them (`[{name, startsWork}]`), so that a
 /// window that does not compile this table knows which calls start work.
 pub const SERVER_METHODS: &str = "server_methods";
+/// This connection holds MCP servers itself (`{servers: [name…]}`, none when empty): each
+/// request for one comes as an `mcpRequest` event. Served by the daemon, for a connection.
+pub const MCP_SERVE: &str = "harness_mcp_serve";
+/// The answer to an `mcpRequest` (`{id, result}` or `{id, error}`).
+pub const MCP_REPLY: &str = "harness_mcp_reply";
 /// Start a new provider conversation on the same thread. An older host must refuse this call.
 pub const SEND_FRESH: &str = "harness_send_fresh";
 /// Stop only the observed running turn. An older host must refuse the method.

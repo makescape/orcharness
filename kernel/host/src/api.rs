@@ -25,6 +25,8 @@ pub struct StatusView {
     pub review_protocol: u32,
     /// Version of blocking questions and their answer protocol.
     pub question_protocol: u32,
+    /// A connection can hold MCP servers itself (`harness_mcp_serve`).
+    pub client_servers_protocol: u32,
     /// Version of isolated, non-persisted questions, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_question_protocol: Option<u32>,

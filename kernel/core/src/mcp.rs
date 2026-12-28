@@ -12,7 +12,7 @@ pub use orcharness_kernel_mcp::finish_cleanups;
 pub use orcharness_kernel_mcp::valid_name as valid_server_name;
 /// Remote servers' OAuth and statuses, for a host that keeps credentials and shows
 /// them to a client.
-pub use orcharness_kernel_mcp::{CredentialStore, LoginState, Registration, Status};
+pub use orcharness_kernel_mcp::{ClientServers, CredentialStore, LoginState, Registration, Status};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

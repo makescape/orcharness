@@ -300,6 +300,18 @@ impl Daemon {
                     result
                 })
             }
+            // It holds servers for as long as it is connected.
+            orcharness_rpc::methods::MCP_SERVE => self.host.ready_ref().and_then(|ready| {
+                let sink = out.clone();
+                let send = move |event| sink.send(&Event { event });
+                ready
+                    .client_servers
+                    .serve(request.params, send, disconnected)
+            }),
+            orcharness_rpc::methods::MCP_REPLY => self
+                .host
+                .ready_ref()
+                .and_then(|ready| ready.client_servers.reply(request.params)),
             SERVER_SHUTDOWN => self.shutdown(out, request.id, false),
             SERVER_SHUTDOWN_FOR_UPDATE => self.shutdown(out, request.id, true),
             "harness_factory_reset" => return self.factory_reset(out, request, client),

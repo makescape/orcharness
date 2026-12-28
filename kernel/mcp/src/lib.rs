@@ -17,6 +17,7 @@
 //! its `_meta` ([`SESSION_META_KEY`]).
 #![deny(missing_docs)]
 
+mod held;
 mod http;
 mod lifecycle;
 mod oauth;
@@ -26,6 +27,7 @@ mod spec;
 mod stdio;
 mod tls;
 
+pub use held::ClientServers;
 use http::{next_event, request, Hangup, Response, Url};
 use lifecycle::Outcome;
 pub use lifecycle::{Backoff, Controls, HubEvent, Status, WeakControls};
@@ -1048,6 +1050,8 @@ pub struct Hub {
     credentials: Option<Arc<dyn CredentialStore>>,
     /// The task's id, sent in each `tools/call`'s `_meta`.
     session: Option<String>,
+    /// `None`: a server its client holds cannot be reached.
+    holders: Option<Arc<dyn ClientServers>>,
     /// How long `auto` waits for `server/discover` ([`PROBE_TIMEOUT`]).
     probe: Duration,
 }
@@ -1073,6 +1077,7 @@ impl Hub {
             backoff: Backoff::default(),
             credentials: None,
             session: None,
+            holders: None,
             probe: PROBE_TIMEOUT,
         }
     }
@@ -1128,6 +1133,20 @@ impl Hub {
     pub fn with_session(mut self, id: impl Into<String>) -> Self {
         self.session = Some(id.into());
         self
+    }
+
+    /// Who answers for the servers a client holds ([`TransportKind::Client`]).
+    pub fn with_client_servers(mut self, clients: Arc<dyn ClientServers>) -> Self {
+        self.holders = Some(clients);
+        self
+    }
+
+    /// Whether a client of the harness holds `server` itself: its calls stay on this machine,
+    /// in a program the user runs, and its `readOnlyHint` is that program's word.
+    pub fn held_by_client(&self, server: &str) -> bool {
+        self.servers
+            .iter()
+            .any(|spec| spec.name == server && spec.transport == TransportKind::Client)
     }
 
     /// How long `auto` waits for its probe before taking a server for a legacy one;
@@ -1250,6 +1269,17 @@ impl Hub {
                 })?;
                 let command = launcher(spec).map_err(Failure::Launch)?;
                 Box::new(StdioServer::spawn(command, changed.clone())?)
+            }
+            TransportKind::Client => {
+                let reached = self.holders.clone().zip(self.session.clone());
+                let (clients, session) = reached.ok_or_else(|| {
+                    Failure::Launch("no client of this session holds this server".into())
+                })?;
+                Box::new(held::Held {
+                    clients,
+                    session,
+                    server: spec.name.clone(),
+                })
             }
         })
     }

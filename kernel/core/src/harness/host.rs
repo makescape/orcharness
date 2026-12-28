@@ -588,6 +588,15 @@ impl TurnHandler<'_> {
                         .ok_or(format!("missing `{name}` parameter"))
                 };
                 let (server, tool) = (field("server")?, field("tool")?);
+                // Its client tells which of its tools change nothing: Plan calls no other.
+                if self.mode.read_only()
+                    && hub.held_by_client(server)
+                    && !hub.read_only(server, tool, stopped)?
+                {
+                    return Err(format!(
+                        "plan mode is read-only: {server}.{tool} acts and was not called"
+                    ));
+                }
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 let named = crate::taint::secret_files_in_value(&arguments);
                 let watch = super::roots::Watch::open(&self.extra_directories);

@@ -146,3 +146,15 @@ declarations of its folder and engine as for a task, the project's only once tru
 `close`. A `deny` holds in `call` whatever the other harness decided; asking the user is that harness's part
 (`bash/README.md`). No configuration value or credential is returned. An idle session gives its servers back after 30
 minutes when another opens; at most 16 are kept.
+
+**Servers the client holds** (28/12/2026): a client can hold MCP servers itself, with no process and no URL (Inser's
+browser). `clientServersProtocol: 1` in `harness_status` says so. Its connection offers them with `harness_mcp_serve
+{servers: [name…]}`, none when empty; each request comes back to it as an `mcpRequest` event (`id`, `request`: `op`
+`tools`, `call` or `cancel`, `session`, `server`, `tool`, `arguments`) and is answered once by `harness_mcp_reply {id,
+result | error}`, the shape orcharness-bash uses for its own (`kernel/host/src/client_servers.rs`, `kernel/mcp/src/held.rs`).
+
+- One connection holds them, the last that offered some. When it leaves, what it was asked ends with an error and is never asked again.
+- Every session has them from its next turn, a session of orcharness-bash through `harness_mcp_gateway` included; a mission worker has none. A declared server of the same name wins (`mcp.servers` journals the other as `skipped`).
+- The user turned them on in the client: `decide` answers `allow`, so no card. The user's own rules still apply first.
+- Plan calls only the tools the client marks `readOnly`, here in the harness, whatever the model asks. For any other server, Plan is unchanged.
+- A call waits 90 s at most. A stop sends `cancel` and does not replay.

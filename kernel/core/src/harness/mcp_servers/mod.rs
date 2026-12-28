@@ -815,6 +815,9 @@ impl Harness {
         if let Some(store) = &self.config.mcp_credentials {
             hub = hub.with_credentials(store.clone());
         }
+        if let Some(clients) = &self.config.client_servers {
+            hub = hub.with_client_servers(clients.clone());
+        }
         hub.controls().keep_off(off);
         if let Some(task) = task {
             hub = hub.with_session(task);
@@ -1086,6 +1089,30 @@ impl Harness {
                 file: None,
                 spec: spec.clone(),
             });
+        }
+        // What the user's client holds: a declared server of the same name wins, and a
+        // mission worker, which nobody watches, gets none.
+        let held = self.config.client_servers.as_ref().filter(|_| !no_stdio);
+        for name in held.map(|clients| clients.names()).unwrap_or_default() {
+            if names.contains(&name) {
+                skip(
+                    &name,
+                    "client",
+                    "a server of this name is already declared".into(),
+                );
+                continue;
+            }
+            match ServerSpec::client(&name) {
+                Ok(spec) => {
+                    names.insert(name);
+                    servers.push(Found {
+                        source: "client".into(),
+                        file: None,
+                        spec,
+                    });
+                }
+                Err(reason) => skip(&name, "client", reason),
+            }
         }
         Ok(Declaration {
             servers,

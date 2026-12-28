@@ -761,6 +761,8 @@ permission rules. Servers run outside the sandbox, so each call is decided first
 | Plan | refused | called if the server marks the tool read-only | the same card, read-only tools only |
 | YOLO | refused | called | called |
 
+An image of a result is written to the run's own temporary folder and printed as `[image: <path>]`, which `view_media` opens.
+
 A server that can run the project's code starts only once the user allowed that start (`bash.mcp.start`, once, YOLO asks
 nothing): see [mcp-servers.md](../docs/agents/mcp-servers.md#the-start-of-a-server-that-can-run-the-projects-code).
 

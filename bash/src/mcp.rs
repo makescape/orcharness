@@ -108,12 +108,34 @@ fn line(tool: &Value) -> String {
     )
 }
 
-/// The text of a result as it is, anything else as JSON; a tool's own error ends with status 1.
+/// An image of a result, written where bash writes its own temporary files: its bytes would be
+/// noise in the output, and `view_media` shows the file. `None` leaves the block as it is.
+fn image(block: &Value) -> Option<PathBuf> {
+    let kind = block["mimeType"].as_str()?.strip_prefix("image/")?;
+    let known = ["png", "jpeg", "gif", "webp"];
+    let extension = known.into_iter().find(|known| *known == kind)?;
+    let bytes = crate::media::decode(block["data"].as_str()?)?;
+    let dir = std::env::temp_dir();
+    // A new file each time: an image already shown is never replaced.
+    (0..1000).find_map(|n| {
+        let path = dir.join(format!("mcp-{}-{n}.{extension}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).ok()?;
+        file.write_all(&bytes).ok()?;
+        Some(path)
+    })
+}
+
+/// The text of a result as it is, an image as the path of its file, anything else as JSON; a
+/// tool's own error ends with status 1.
 fn result(value: &Value) -> Result<String, String> {
     let mut out = String::new();
     for block in value["content"].as_array().into_iter().flatten() {
         match (block["type"].as_str(), block["text"].as_str()) {
             (Some("text"), Some(text)) => out.push_str(text),
+            (Some("image"), _) => match image(block) {
+                Some(path) => out.push_str(&format!("[image: {}]", path.display())),
+                None => out.push_str(&block.to_string()),
+            },
             _ => out.push_str(&block.to_string()),
         }
         out.push('\n');
@@ -261,6 +283,29 @@ mod tests {
         assert_eq!(result(&structured).unwrap(), "{\"n\":1}\n");
         let failed = json!({"isError": true, "content": [{"type": "text", "text": "no"}]});
         assert_eq!(result(&failed).unwrap_err(), "no");
+    }
+
+    #[test]
+    fn an_image_becomes_a_file_the_model_can_view() {
+        let block = json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="});
+        let shown = result(&json!({"content": [block.clone(), block]})).unwrap();
+        let paths: Vec<&str> = shown
+            .lines()
+            .map(|line| line.strip_prefix("[image: ").unwrap().trim_end_matches(']'))
+            .collect();
+        assert_ne!(paths[0], paths[1], "each image keeps its own file");
+        for path in paths {
+            assert!(path.ends_with(".png"));
+            assert_eq!(std::fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
+            std::fs::remove_file(path).unwrap();
+        }
+        // Not an image it knows: shown as it came.
+        let odd = json!({"type": "image", "mimeType": "image/../x", "data": "AA=="});
+        assert!(
+            result(&json!({"content": [odd]}))
+                .unwrap()
+                .contains("image/../x")
+        );
     }
 
     #[test]

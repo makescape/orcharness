@@ -4047,3 +4047,45 @@ fn what_the_agent_wrote_in_a_projects_server_runs_only_once_its_start_is_allowed
     assert_eq!(asked.cards.lock().unwrap().len(), 2);
     harness.close_task(full).unwrap();
 }
+
+/// A server the client holds is there without any declaration, and its tools go without a
+/// card. Plan calls those that change nothing, and never another.
+#[test]
+fn a_server_the_client_holds_acts_in_auto_and_only_reads_in_plan() {
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    for (mode, clicks) in [(PermissionMode::Auto, 1), (PermissionMode::Plan, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let holder = Arc::new(super::gateway::tests::Holder::default());
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.declared_mcp = true;
+        config.client_servers = Some(holder.clone());
+        let refusing = Arc::new(crate::permissions::StaticApprover(Decision::Deny {
+            reason: "no card is expected".into(),
+        }));
+        let harness = Harness::open(config, refusing, Arc::new(NullSink)).unwrap();
+        let mut task = harness
+            .create_task_with(&repo, "held", "HEAD", mode, None)
+            .unwrap();
+        assert!(harness.attach_mcp(&mut task).unwrap());
+        let cell = "print('READ', tools.window.look())\ntry:\n    print('CLICK', tools.window.click())\nexcept Exception as error:\n    print('REFUSED', error)";
+        let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+        harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+        let asked = holder.0.lock().unwrap().clone();
+        let called = |tool: &str| {
+            let calls = asked
+                .iter()
+                .filter(|a| a["op"] == "call" && a["tool"] == tool);
+            calls.count()
+        };
+        assert_eq!(
+            (called("look"), called("click")),
+            (1, clicks),
+            "{mode:?}: {asked:?}"
+        );
+        assert!(asked.iter().all(|a| a["session"] == task.id.as_str()));
+        harness.close_task(task).unwrap();
+    }
+}

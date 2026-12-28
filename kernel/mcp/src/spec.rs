@@ -18,6 +18,8 @@ pub enum TransportKind {
     StreamableHttp,
     /// Local child process exchanging one JSON-RPC message per line.
     Stdio,
+    /// The client of the harness answers itself, over its own connection ([`crate::ClientServers`]).
+    Client,
 }
 
 /// A server given on the command line: `name=sse:URL`, `name=http:URL` (URL in
@@ -249,6 +251,32 @@ impl ServerSpec {
             protocol: None,
             oauth: None,
             credential_scope: "cli".into(),
+        })
+    }
+
+    /// A server the client of the harness holds: never declared in a file, never signed in to.
+    pub fn client(name: &str) -> Result<Self, String> {
+        if !valid_name(name) {
+            return Err(format!("invalid server name \"{name}\""));
+        }
+        Ok(Self {
+            name: name.into(),
+            transport: TransportKind::Client,
+            url: None,
+            command: None,
+            headers: Vec::new(),
+            env: Vec::new(),
+            secrets: Vec::new(),
+            cwd: None,
+            timeouts: PhaseTimeouts {
+                // A page may take its time; nothing of it outlives a turn's patience.
+                execution: Some(Duration::from_secs(90)),
+                ..PhaseTimeouts::default()
+            },
+            codemode: None,
+            protocol: Some(Protocol::Legacy),
+            oauth: Some(OAuth::Off),
+            credential_scope: "client".into(),
         })
     }
 
