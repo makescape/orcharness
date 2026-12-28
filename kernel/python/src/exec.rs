@@ -2,8 +2,8 @@
 
 use crate::limits::After;
 use crate::{
-    Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig, KernelError,
-    KillDiagnostic, LimitsReport, Outcome, AUDIT_PREFIX, CELL_OUTPUT_LIMIT,
+    cell_commands, Breach, Event, ExecHandler, ExecOutcome, InterruptHandle, Kernel, KernelConfig,
+    KernelError, KillDiagnostic, LimitsReport, Outcome, AUDIT_PREFIX, CELL_OUTPUT_LIMIT,
 };
 use orcharness_kernel_frames::{
     self as protocol, ExecStatus, FrameError, FromKernel, Stream, ToKernel,
@@ -160,6 +160,7 @@ impl Kernel {
         if let Some(network) = &self.network {
             network.cell(true);
         }
+        let since = cell_commands::after(self.cell_ended);
         let sent = self.send_cell(id, code, handler);
         if !matches!(sent, Ok(true)) {
             if let Some(network) = &self.network {
@@ -181,6 +182,13 @@ impl Kernel {
             watch.cell_started(id);
         }
         let result = self.wait_result(id, started, config, handler);
+        // A killed kernel took them along.
+        if self.alive && (self.overran == id || self.interrupted.load(Ordering::SeqCst) == id) {
+            if let Some(commands) = &self.commands {
+                commands.stop(since);
+            }
+        }
+        self.cell_ended = cell_commands::now();
         if let Some(network) = &mut self.network {
             network.cell(false);
             // With the output of the cell or command concerned: a program that a proxy
@@ -382,6 +390,7 @@ impl Kernel {
                         over_cpu = Some(breach);
                         if !interrupted {
                             interrupted = true;
+                            self.overran = id;
                             self.send(&ToKernel::Interrupt { id })?;
                             deadline = Instant::now() + config.interrupt_grace;
                         }
@@ -433,6 +442,7 @@ impl Kernel {
                 }
                 Err(RecvTimeoutError::Timeout) if !interrupted => {
                     interrupted = true;
+                    self.overran = id;
                     self.send(&ToKernel::Interrupt { id })?;
                     deadline = Instant::now() + config.interrupt_grace;
                 }

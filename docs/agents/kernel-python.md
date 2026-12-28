@@ -199,6 +199,25 @@ The kernel's own fatal errors keep reaching the harness's stderr tail: `faulthan
 original fd 2. A `Fatal Python error` line that the interpreter writes itself goes to the pipe and may be lost with
 the process; the traceback `faulthandler` adds does not. Windows: the same code, not run there yet.
 
+### What a stopped cell leaves running (DEV-INS-327)
+
+An interrupt, the user's Stop or a cell past its time, raises `KeyboardInterrupt` in Python and nothing else.
+Until 28/12/2026 only `subprocess.run([...])` ended its command: `Popen(...).wait()`, `communicate()` and
+`run("a; b", shell=True)` left theirs running, though the prompt says that every process the cell started is
+killed. The host now ends them (`cell_commands.rs`).
+
+- **When**: once the interrupted cell has returned. Earlier, the cell would go on to its next line with its
+  command gone. SIGTERM first, SIGKILL after 500 ms.
+- **Which**: the processes of the kernel's groups that started since the cell did.
+- **Spared**: a program of an earlier cell and what it starts meanwhile, a program in its own session
+  (`start_new_session=True`), and everything a cell that ended by itself leaves.
+- **`os.system`** ignores the interrupt while it waits: the kernel is killed after `interrupt_grace`, its
+  commands with it, and the variables are lost, as before.
+- **Windows**: nothing is ended there, only the kernel's own end closes its job.
+- Tests: `a_stopped_cell_takes_its_commands_along_however_it_started_them`,
+  `a_cell_past_its_time_takes_its_commands_along`,
+  `a_stop_spares_the_programs_of_earlier_cells_and_those_detached`.
+
 ### Retained cell output
 
 The `kernel.keep_outputs` flag lets a later cell read the full captured stdout and stderr when the model receives

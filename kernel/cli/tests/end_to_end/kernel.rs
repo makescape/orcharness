@@ -397,6 +397,152 @@ time.sleep(15)",
     }
 }
 
+/// A command that writes to `name` every 50 ms for as long as it runs.
+#[cfg(unix)]
+fn beat(name: &str) -> String {
+    format!("while :; do echo x >> {name}; sleep 0.05; done")
+}
+
+/// Whether the command of [`beat`] still runs; it must have started.
+#[cfg(unix)]
+fn beats(env: &Sandbox, name: &str) -> bool {
+    let size = || {
+        std::fs::metadata(env.worktree.join(name))
+            .unwrap_or_else(|error| panic!("{name} never started: {error}"))
+            .len()
+    };
+    let before = size();
+    std::thread::sleep(Duration::from_millis(400));
+    size() > before
+}
+
+/// Runs `code`, stopped as by the user once `ready` is written.
+#[cfg(unix)]
+fn stopped_once(kernel: &mut KernelSupervisor, code: &str, ready: PathBuf) -> kernel::ExecOutcome {
+    let interrupter = kernel.interrupter();
+    let stop = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(interrupter.interrupt());
+    });
+    let result = kernel.exec(code, &mut Recorder::default()).unwrap();
+    stop.join().unwrap();
+    result
+}
+
+/// DEV-INS-327: Python's `KeyboardInterrupt` ends the cell, not the command it waits for.
+#[cfg(unix)]
+#[test]
+fn a_stopped_cell_takes_its_commands_along_however_it_started_them() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let mut out = Recorder::default();
+    kernel
+        .exec("import subprocess, time\nkept = 42", &mut out)
+        .unwrap();
+    for (name, start) in [
+        ("list", "subprocess.run(['/bin/sh', '-c', B])"),
+        (
+            "compound",
+            "subprocess.run('(' + B + '); echo next', shell=True, capture_output=True)",
+        ),
+        ("wait", "subprocess.Popen(['/bin/sh', '-c', B]).wait()"),
+        (
+            "communicate",
+            "subprocess.Popen(B, shell=True, stdout=subprocess.PIPE).communicate()",
+        ),
+        ("left", "subprocess.Popen(B, shell=True); time.sleep(15)"),
+        (
+            "nested",
+            "subprocess.Popen('(' + B + ') & wait', shell=True).wait()",
+        ),
+        (
+            "deaf",
+            "subprocess.Popen(\"trap '' TERM INT; \" + B, shell=True).wait()",
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let code = format!("B = {:?}\n{start}", beat(name));
+        let result = stopped_once(&mut kernel, &code, env.worktree.join(name));
+        assert_eq!(result.status, Outcome::Interrupted, "{name}: {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+        assert!(!beats(&env, name), "{name} still runs");
+    }
+    let kept = kernel.exec("kept", &mut out).unwrap();
+    assert_eq!(kept.value.as_deref(), Some("42"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cell_past_its_time_takes_its_commands_along() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(1));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let code = format!(
+        "import subprocess\nsubprocess.Popen({:?}, shell=True).wait()",
+        beat("late")
+    );
+    let result = kernel.exec(&code, &mut Recorder::default()).unwrap();
+    assert_eq!(result.status, Outcome::Interrupted, "{result:?}");
+    assert!(!beats(&env, "late"));
+}
+
+/// What outlives a stop: a server of an earlier cell with what it starts meanwhile, a
+/// program in a session of its own, and whatever a cell that ended by itself left.
+#[cfg(unix)]
+#[test]
+fn a_stop_spares_the_programs_of_earlier_cells_and_those_detached() {
+    let Some(python) = python() else { return };
+    let env = sandbox(python, Duration::from_secs(20));
+    let mut kernel = KernelSupervisor::new(env.config.clone());
+    kernel.ensure_started().unwrap();
+    let mut out = Recorder::default();
+    // It starts `worker` only once told to, during the cell to be stopped.
+    let server = format!(
+        "({}) & while [ ! -e go ]; do sleep 0.05; done; ({}) & wait",
+        beat("server"),
+        beat("worker")
+    );
+    let first = kernel
+        .exec(
+            &format!("import subprocess, time\nserver = subprocess.Popen({server:?}, shell=True)"),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(first.status, Outcome::Ok, "{first:?}");
+    let code = format!(
+        "open('go', 'w').close()
+try:
+    subprocess.Popen({:?}, shell=True, start_new_session=True)
+except (PermissionError, subprocess.SubprocessError):
+    open('no-session', 'w').close()  # Linux without namespaces refuses `setsid`.
+while not __import__('os').path.exists('worker'): time.sleep(0.05)
+subprocess.Popen({:?}, shell=True).wait()",
+        beat("detached"),
+        beat("command")
+    );
+    let result = stopped_once(&mut kernel, &code, env.worktree.join("command"));
+    assert_eq!(result.status, Outcome::Interrupted, "{result:?}");
+    assert!(!beats(&env, "command"));
+    assert!(beats(&env, "server"));
+    assert!(beats(&env, "worker"));
+    if !env.worktree.join("no-session").exists() {
+        assert!(beats(&env, "detached"));
+        // Out of the kernel's group: nothing here would end it with the test.
+        std::fs::remove_file(env.worktree.join("detached")).unwrap();
+        let _ = Command::new("pkill")
+            .args(["-f", &beat("detached")])
+            .status();
+    }
+}
+
 #[test]
 fn runaway_cells_are_interrupted_then_killed_and_state_loss_is_reported() {
     let Some(python) = python() else { return };

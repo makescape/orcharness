@@ -3,6 +3,7 @@
 //! restart budget.
 #![deny(missing_docs)]
 
+mod cell_commands;
 mod exec;
 mod home;
 mod limits;
@@ -308,6 +309,12 @@ pub struct Kernel {
     alive: bool,
     /// `None` without caps.
     watch: Option<limits::Watch>,
+    /// `None` until it is ready.
+    commands: Option<cell_commands::CellCommands>,
+    /// The last cell the harness itself interrupted, for its time or its CPU.
+    overran: u64,
+    /// When the last cell ended, on the clock of [`cell_commands::now`].
+    cell_ended: u64,
     /// How the caps are held, for `kernel.started`.
     limits: LimitsReport,
     /// The cap this kernel was stopped for: its restart is not a crash.

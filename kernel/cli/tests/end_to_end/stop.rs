@@ -852,6 +852,81 @@ fn a_user_stop_leaves_a_background_command_of_an_earlier_turn_running() {
     harness.close_task(task).unwrap();
 }
 
+/// DEV-INS-327: the commands the stopped turn started end with it, waited for or not, and
+/// none starts the agent again. The next message tells the model how they ended.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_user_stop_ends_the_background_commands_of_its_turn_and_none_wakes_the_task() {
+    let Some(python) = crate::support::python() else {
+        return;
+    };
+    let dir = tempdir();
+    let repo = repo(dir.path());
+    let harness = open(dir.path(), |config| config.python = Some(python));
+    let mut task = harness
+        .create_task_with(&repo, "stop-jobs", "HEAD", PermissionMode::Full, None)
+        .unwrap();
+    let control = task.turn_control();
+    let interrupter = task.interrupter();
+    let folder = task.worktree.path.clone();
+    let beat = |name: &str| format!("while :; do echo x >> {name}; sleep 0.05; done");
+    {
+        let _admitted = control.admit();
+        let code = format!(
+            "over = orcharness.run('echo ok')\nover.wait()\norcharness.run({:?})\norcharness.run({:?}).wait()",
+            beat("aside"),
+            beat("waited")
+        );
+        let ready = folder.clone();
+        let stopping = control.clone();
+        let stop = std::thread::spawn(move || {
+            let deadline = Instant::now() + LIFETIME;
+            while !(ready.join("aside").exists() && ready.join("waited").exists()) {
+                assert!(Instant::now() < deadline, "the commands did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // As the host does: the stop first, then the cell.
+            assert!(stopping.stop_admitted(USER_STOP));
+            interrupter.interrupt();
+        });
+        let mut engine = ScriptedEngine::from_cells(&[&code]);
+        let ran = harness.run_turn(&mut task, "Lance les tests", &mut engine);
+        stop.join().unwrap();
+        assert!(matches!(ran, Err(HarnessError::Stopped(_))), "{ran:?}");
+    }
+    let size = |name: &str| std::fs::metadata(folder.join(name)).unwrap().len();
+    let before = (size("aside"), size("waited"));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!((size("aside"), size("waited")), before, "still running");
+
+    let events = harness.journal().task_events("stop-jobs").unwrap();
+    let ended: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "kernel.job_finished")
+        .map(|event| event.payload["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(ended, ["succeeded", "interrupted", "interrupted"]);
+    // Their end is in the journal before the turn's checkpoint and its end.
+    let at = |kind: &str| events.iter().rposition(|event| event.kind == kind).unwrap();
+    assert!(at("kernel.job_finished") < at("checkpoint.created"));
+    assert!(at("checkpoint.created") < at("turn.failed"));
+    assert!(!harness.rlm_wake_pending("stop-jobs").unwrap());
+    assert!(!harness.admit_mail_turn("stop-jobs").unwrap());
+
+    let _admitted = control.admit();
+    let mut engine = ScriptedEngine::new(vec![EngineStep::Say { text: "Vu.".into() }]);
+    harness
+        .run_turn(&mut task, "Continue", &mut engine)
+        .unwrap();
+    let events = harness.journal().task_events("stop-jobs").unwrap();
+    let told = events
+        .iter()
+        .rfind(|event| event.kind == "turn.started")
+        .unwrap();
+    assert_eq!(told.payload["rlmJobs"], json!(["1-2", "1-3"]));
+    harness.close_task(task).unwrap();
+}
+
 /// The user's Stop during a cell ends the cell by its SIGINT and keeps the kernel: the next
 /// turn's cell is in the same process and still sees a variable of an earlier turn, no kernel
 /// was started again, and the stopped cell's result never reached the model.

@@ -1,5 +1,6 @@
 //! Starting the kernel process: script, sandbox command, environment, fd 3/4 channel.
 
+use crate::cell_commands::CellCommands;
 use crate::limits::Setup;
 use crate::network::Access;
 use crate::python::{kernel_path, python_prefix, system_path};
@@ -206,6 +207,9 @@ impl Kernel {
             next_exec: 0,
             alive: true,
             watch: None,
+            commands: None,
+            overran: 0,
+            cell_ended: 0,
             limits: Default::default(),
             stopped_for: None,
             python_version: String::new(),
@@ -240,6 +244,7 @@ impl Kernel {
                 let (watch, limits) = setup.watch(pid, watcher);
                 kernel.watch = watch;
                 kernel.limits = limits;
+                kernel.commands = Some(CellCommands::of(pid));
                 Ok(kernel)
             }
             Ok(Event::Frame(other)) => {

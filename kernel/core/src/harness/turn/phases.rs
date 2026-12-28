@@ -239,6 +239,10 @@ impl Harness {
                 return Err(error.with_limit_checkpoint(super::super::LimitCheckpoint::Pending));
             }
         }
+        // Before the checkpoint, which then holds what they last wrote.
+        if stopped.is_some() {
+            self.stop_turn_jobs(task)?;
+        }
         let turn = task.turn;
         let checkpoint = task.worktree.checkpoint(
             &format!("orcharness {} · turn {turn}", task.id),

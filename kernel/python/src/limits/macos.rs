@@ -43,30 +43,35 @@ impl GroupMeter {
     }
 
     fn members(&self) -> Vec<libc::pid_t> {
-        let mut pids: Vec<libc::pid_t> = vec![0; 64];
-        loop {
-            let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
-            // SAFETY: the buffer holds `size` bytes; the call writes at most that.
-            let bytes = unsafe {
-                libc::proc_listpids(
-                    PROC_PGRP_ONLY,
-                    self.pgid as u32,
-                    pids.as_mut_ptr() as *mut c_void,
-                    size,
-                )
-            };
-            if bytes <= 0 {
-                return Vec::new();
-            }
-            let count = bytes as usize / size_of::<libc::pid_t>();
-            // A full buffer may have cut the list: ask again with more room.
-            if count < pids.len() {
-                pids.truncate(count);
-                pids.retain(|pid| *pid > 0);
-                return pids;
-            }
-            pids = vec![0; pids.len() * 4];
+        group_members(self.pgid)
+    }
+}
+
+/// The processes of a group, zombies included.
+pub(crate) fn group_members(pgid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut pids: Vec<libc::pid_t> = vec![0; 64];
+    loop {
+        let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+        // SAFETY: the buffer holds `size` bytes; the call writes at most that.
+        let bytes = unsafe {
+            libc::proc_listpids(
+                PROC_PGRP_ONLY,
+                pgid as u32,
+                pids.as_mut_ptr() as *mut c_void,
+                size,
+            )
+        };
+        if bytes <= 0 {
+            return Vec::new();
         }
+        let count = bytes as usize / size_of::<libc::pid_t>();
+        // A full buffer may have cut the list: ask again with more room.
+        if count < pids.len() {
+            pids.truncate(count);
+            pids.retain(|pid| *pid > 0);
+            return pids;
+        }
+        pids = vec![0; pids.len() * 4];
     }
 }
 

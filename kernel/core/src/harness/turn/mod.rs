@@ -571,6 +571,8 @@ impl Harness {
                 if accepted {
                     self.settle_stopped_usage(task, engine, &error.to_string(), "main")?;
                 }
+                // Those a stop outside the turn's own loop left.
+                self.stop_turn_jobs(task)?;
                 if engine.uses_native_tools() {
                     if !accepted {
                         engine.abandon_turn(&error.to_string());

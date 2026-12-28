@@ -55,6 +55,7 @@ impl Harness {
                 "turn.prompt_accepted",
                 "turn.finished",
                 "turn.started",
+                "turn.failed",
                 "turn.queued_by_user",
                 "turn.redo_expired",
                 "mail.wake",
@@ -183,12 +184,22 @@ pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
             .flatten()
         }))
         .collect();
+    // The user stopped that turn: its commands do not start the agent again. The next
+    // message tells their end.
+    let stopped: HashSet<_> = events
+        .iter()
+        .filter(|event| {
+            automatic && event.kind == "turn.failed" && event.payload["reason"] == "interrupted"
+        })
+        .filter_map(|event| event.turn)
+        .collect();
     let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
     events
         .iter()
         .filter(|event| {
             event.kind == "kernel.job_finished"
                 && edits.keeps(event)
+                && !event.turn.is_some_and(|turn| stopped.contains(&turn))
                 && event.payload["id"]
                     .as_str()
                     .is_some_and(|id| !seen.contains(id))

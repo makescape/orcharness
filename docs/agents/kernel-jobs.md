@@ -65,7 +65,9 @@ cleanup is the kernel's own). Windows waits for AppContainer validation and the 
 **Ending.** After the command exits, the runner drains any remaining output for up to 200 ms, even if a descendant
 keeps the pipe open. The harness then kills the remaining processes in the job group.
 Close, a mode change (profile change), Git restore, rebase and task revocation cancel running
-commands. A cancelled or timed-out command first gets SIGTERM, sent to its kernel's process group, and up to 3 s to clean
+commands. Stopping a turn (DEV-INS-327, 28/12/2026) cancels those that turn started, waited for or not, before its
+checkpoint; those of earlier turns go on. Interrupting only the cell cancels none, and neither does a turn that ends
+at a limit. A cancelled or timed-out command first gets SIGTERM, sent to its kernel's process group, and up to 3 s to clean
 up (git's `index.lock`, a half-written file); then the group is killed, 4 s after the stop at the latest. Reopen reconciles unfinished entries to interrupted without replaying them. On macOS, cleanup
 covers the process group; a program that deliberately calls `setsid` can orcharness it while remaining sandboxed. Linux
 Landlock uses the normal PID-namespace launcher, which also bounds detached descendants.
@@ -84,7 +86,8 @@ in French and came even after a cell that had waited).
 
 **Wakes.** An idle session takes a turn by itself when its commands end: on by default for the task's own commands,
 turned off by `harness_wake_set {taskId, on: false}`. The host groups completions under the existing wake admission
-and ceiling, without enabling the durable queue of human turns. Queued human turns take priority, and a human turn
+and ceiling, without enabling the durable queue of human turns. The commands of a turn the user stopped start none,
+even one that had ended just before: the next message tells them (`a_user_stop_ends_the_background_commands_of_its_turn_and_none_wakes_the_task`). Queued human turns take priority, and a human turn
 hears of finished commands too. The one-shot CLI `run` waits after its last consigne for commands left running, at
 most `--background-wait` minutes (30 by default, 0 for none), and gives the model a turn when they end (up to 20 such
 turns, completions within a minute grouped); past the wait, closing the task stops what still runs.

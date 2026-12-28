@@ -178,10 +178,14 @@ impl Drop for Jobs {
 
 impl Jobs {
     fn stop(&mut self) {
-        for job in &self.entries {
+        self.stop_where(|_| true);
+    }
+
+    fn stop_where(&mut self, ends: impl Fn(&Job) -> bool) {
+        for job in self.entries.iter().filter(|job| ends(job)) {
             job.cancel.store(true, Ordering::Release);
         }
-        for job in &mut self.entries {
+        for job in self.entries.iter_mut().filter(|job| ends(job)) {
             job.finish();
         }
     }
@@ -731,6 +735,17 @@ impl Harness {
 
     pub(in crate::harness) fn stop_rlm_jobs(&self, task: &mut Task) -> Result<(), HarnessError> {
         task.rlm.jobs.stop();
+        self.collect_rlm_jobs(task).map(drop)
+    }
+
+    /// A stopped turn takes along the background commands it started (DEV-INS-327); those of
+    /// earlier turns go on. Nothing for a turn that ends any other way.
+    pub(in crate::harness) fn stop_turn_jobs(&self, task: &mut Task) -> Result<(), HarnessError> {
+        if task.turn_control.turn_stopped().is_none() {
+            return Ok(());
+        }
+        let turn = task.turn;
+        task.rlm.jobs.stop_where(|job| job.turn == turn);
         self.collect_rlm_jobs(task).map(drop)
     }
 

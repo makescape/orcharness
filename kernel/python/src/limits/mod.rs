@@ -22,6 +22,8 @@ mod watch;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::group_members;
 pub(crate) use watch::Watch;
 
 use serde::Serialize;
