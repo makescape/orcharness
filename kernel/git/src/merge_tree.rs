@@ -15,10 +15,11 @@
 
 use crate::checkpoint::IDENTITY;
 use crate::command::failed;
+use crate::frozen::Git;
 use crate::GitError;
 use std::ffi::OsString;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// The first Git with `merge-tree --write-tree` (2.38, October 2022).
 pub(crate) const MERGE_TREE_MIN_GIT: (u32, u32) = (2, 38);
@@ -53,7 +54,7 @@ impl BaseBy {
 /// How the merge base reaches the Git `make` runs, or what that Git printed
 /// when it is older than [`MERGE_TREE_MIN_GIT`] or unreadable.
 pub(crate) fn base_by(
-    make: &dyn Fn() -> Result<Command, GitError>,
+    make: &dyn Fn() -> Result<Git, GitError>,
 ) -> Result<Result<BaseBy, String>, GitError> {
     let printed = text(run(make()?, &["version"], None)?)?;
     Ok(parse_version(&printed)
@@ -137,7 +138,7 @@ pub(crate) struct WrittenTree {
 /// made by `make` (where the caller chose, with orcharness's filter settings).
 /// Written to the object store only. Any exit but 0 and 1 is an error.
 pub(crate) fn write_tree(
-    make: &dyn Fn() -> Result<Command, GitError>,
+    make: &dyn Fn() -> Result<Git, GitError>,
     by: BaseBy,
     overrides: &[String],
     base: &str,
@@ -180,7 +181,7 @@ pub(crate) fn write_tree(
 }
 
 fn merge_tree(
-    mut command: Command,
+    mut command: Git,
     overrides: &[String],
     base: Option<&str>,
     ours: &str,
@@ -226,7 +227,7 @@ fn merge_tree(
 }
 
 /// `command` with `args`, `stdin` given or closed; its raw output, or the error.
-fn run(mut command: Command, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, GitError> {
+fn run(mut command: Git, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, GitError> {
     command
         .args(args)
         .stdin(if stdin.is_some() {
@@ -266,7 +267,7 @@ fn text(stdout: Vec<u8>) -> Result<String, GitError> {
 /// followed by `:<path>`) into the same line naming `to`. A path whose blob has
 /// no such line keeps its blob; the new tree is written through a private index.
 fn relabel_tree(
-    make: &dyn Fn() -> Result<Command, GitError>,
+    make: &dyn Fn() -> Result<Git, GitError>,
     tree: &str,
     paths: &[String],
     labels: &[(u8, &str, &str)],
@@ -279,7 +280,7 @@ fn relabel_tree(
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     ));
-    let with_index = || -> Result<Command, GitError> {
+    let with_index = || -> Result<Git, GitError> {
         let mut command = make()?;
         command
             .env("GIT_INDEX_FILE", &index)

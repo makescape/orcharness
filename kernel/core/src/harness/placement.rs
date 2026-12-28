@@ -64,6 +64,20 @@ pub struct FolderInfo {
     /// Reason a worktree is not offered for this folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<FolderReason>,
+    /// Sessions worked in place there (`in-place`), and a new one that asks for a worktree
+    /// gets a copy of the repository all the same. The placement above stays the default one.
+    #[serde(
+        rename = "worktreeOnRequest",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub worktree_on_request: bool,
+    /// Sessions worked in place there, and one that asks for a worktree is refused: why.
+    #[serde(rename = "worktreeRefused", skip_serializing_if = "Option::is_none")]
+    pub worktree_refused: Option<FolderReason>,
+    /// For worktree placement, whether the coordinator can get a Git worktree rather
+    /// than a protected copy. Worker protocol, engine and mode are checked separately.
+    #[serde(rename = "workerWorktree", skip_serializing_if = "Option::is_none")]
+    pub worker_worktree: Option<bool>,
 }
 
 /// Whether `folder` is there to work in. Only its absence is `Ok(false)`: a

@@ -16,6 +16,35 @@ pub const SERVER_SHUTDOWN_FOR_UPDATE: &str = "server_shutdown_for_update";
 /// [`METHODS`] as this daemon serves them (`[{name, startsWork}]`), so that a
 /// window that does not compile this table knows which calls start work.
 pub const SERVER_METHODS: &str = "server_methods";
+/// Start a new provider conversation on the same thread. An older host must refuse this call.
+pub const SEND_FRESH: &str = "harness_send_fresh";
+/// Stop only the observed running turn. An older host must refuse the method.
+pub const STOP_TURN: &str = "harness_stop_turn";
+/// Reopen a closed in-place task only after the observed last turn.
+pub const RESUME_AFTER_TURN: &str = "harness_resume_after_turn";
+/// The worktrees that deleted sessions left ([`crate::kept_copies`]). Orcharness Bash alone serves
+/// it, under `keptCopiesProtocol`: [`METHODS`] holds what the Kernel serves, no more.
+pub const KEPT_COPIES: &str = "harness_kept_copies";
+/// Bash alone: open a new managed checkout with an explicit project proof.
+pub const START_MANAGED_WORKTREE: &str = "harness_start_managed_worktree";
+/// Bash alone: explicitly resume a released checkout under its release receipt.
+pub const RESUME_MANAGED_WORKTREE: &str = "harness_resume_managed_worktree";
+/// Bash alone: inspect this checkout without releasing or changing it.
+pub const MANAGED_WORKTREE_CHECK: &str = "harness_managed_worktree_check";
+/// Bash alone: read a measured turn, without asserting a Git checkpoint.
+pub const TURN_CHANGES: &str = "harness_turn_changes";
+/// Bash alone: explicitly retain or forget one measured turn on the local host.
+pub const SET_TURN_RETENTION: &str = "harness_set_turn_retention";
+/// Bash alone: read the visible turns and an edit receipt under `conversationHistoryProtocol`.
+pub const CONVERSATION_HISTORY: &str = "harness_conversation_history";
+/// Bash alone: remove one named turn, keeping all project files.
+pub const UNDO_CONVERSATION_TURN: &str = "harness_undo_conversation_turn";
+/// Bash alone: put one removed turn back, keeping all project files.
+pub const REDO_CONVERSATION_TURN: &str = "harness_redo_conversation_turn";
+/// Bash alone: continue after a reply in a new conversation sharing the project.
+pub const FORK_CONVERSATION: &str = "harness_fork_conversation";
+/// Bash alone: check the reservation of a new conversation by its original key.
+pub const CONVERSATION_FORK_RECEIPT: &str = "harness_conversation_fork_receipt";
 
 /// [`METHODS`] as [`SERVER_METHODS`] answers them.
 pub fn declared() -> serde_json::Value {
@@ -86,6 +115,11 @@ pub const METHODS: &[Method] = &[
     reads("harness_transcript"),
     reads("harness_sessions"),
     reads("harness_changes"),
+    // The folders of a session with rights by folder, and what the task did in one of them
+    // taken back ([`crate::roots`]).
+    reads("harness_session_roots"),
+    works("harness_root_restore"),
+    reads("harness_worktree_proof"),
     reads("harness_read_file"),
     reads("harness_list_dir"),
     reads("harness_journal"),
@@ -94,11 +128,19 @@ pub const METHODS: &[Method] = &[
     works("harness_project_rule_revoke"),
     // The life of a task.
     works("harness_start"),
+    // What became of a key given to `harness_start`: admitted or not, and by which task.
+    reads("harness_start_admission"),
+    // Whether `nativeImport` of `harness_start` would go on in a conversation of the CLI.
+    reads("harness_native_import_check"),
     // Sets a new task up before its first message, which `harness_start` then brings
     // (30/11/2026); an older harness lacks it.
     works("harness_prepare"),
     works("harness_resume"),
+    works("harness_resume_after_turn"),
     works("harness_send"),
+    // What became of a key given to `harness_send` or `harness_resume`: taken or not.
+    reads("harness_send_admission"),
+    works("harness_send_fresh"),
     works("harness_steer"),
     works("harness_side_question"),
     works("harness_plan_decide"),
@@ -117,10 +159,13 @@ pub const METHODS: &[Method] = &[
     works("harness_interrupt_agent"),
     // Stops the running turn and keeps the session (29/11/2026); an older harness lacks it.
     reads("harness_stop"),
+    reads("harness_stop_turn"),
     reads("harness_close"),
     works("harness_delete"),
     works("harness_answer"),
     works("harness_answer_question"),
+    // The question a closed session is still waiting on (25/12/2026).
+    reads("harness_question_left"),
     works("harness_apply_changes"),
     reads("harness_worktree_release_preview"),
     works("harness_worktree_release"),
@@ -128,10 +173,15 @@ pub const METHODS: &[Method] = &[
     works("harness_restore_checkpoint"),
     works("harness_undo_turn"),
     works("harness_redo_turn"),
+    // Where the undo and redo of a task stand, and the receipt of one whose answer was lost.
+    reads("harness_turn_history"),
+    reads("harness_turn_attachments"),
     works("harness_compact"),
     works("harness_session_title_set"),
     works("harness_session_archive_set"),
     works("harness_fork_task"),
+    // What became of a variant (`variantId` of `harness_fork_task`) whose answer was lost.
+    reads("harness_fork_receipt"),
     // Engine accounts, and the pinned Codex a machine may lack.
     reads("harness_account"),
     works("harness_install_codex"),
@@ -289,7 +339,9 @@ mod tests {
             // Since 30/11/2026: it creates a worktree and starts an engine's process.
             "harness_prepare",
             "harness_resume",
+            RESUME_AFTER_TURN,
             "harness_send",
+            SEND_FRESH,
             "harness_steer",
             "harness_side_question",
             "harness_plan_decide",
@@ -309,6 +361,7 @@ mod tests {
             "harness_restore_checkpoint",
             "harness_undo_turn",
             "harness_redo_turn",
+            "harness_root_restore",
             "harness_compact",
             "harness_session_title_set",
             "harness_session_archive_set",

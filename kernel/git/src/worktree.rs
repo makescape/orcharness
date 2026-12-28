@@ -1,10 +1,13 @@
 //! Detached worktrees, and folders worked in place with orcharness's own repository.
 
 use crate::checkpoint::add_all;
-use crate::command::{git, git_direct, register_separate, resolved, SEPARATE};
+use crate::command::{
+    command, command_direct, git, git_direct, register_separate, resolved, SEPARATE,
+};
+use crate::entries::fed;
+use crate::submodules::{self, SHALLOW};
 use crate::GitError;
 use serde::Serialize;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Task ids end up in paths and ref names: `[a-z0-9-]{1,64}`, no leading dash.
@@ -39,6 +42,26 @@ pub const GENERATED_FOLDERS: &[&str] = &[
     ".cache",
 ];
 
+/// No conversion in the private history of a folder: its blobs are the bytes of the files, for
+/// a turn taken back to give them back as they were. The folder's own rules on line endings
+/// (`.gitattributes`, `core.autocrlf`) come after this file. Its filters stay.
+const RAW_BYTES: &str = "# orcharness: the bytes of the files, as they are\n\
+    * -text !eol -ident !working-tree-encoding\n";
+
+/// Writes [`RAW_BYTES`] in a private history. One made without it forgets its index, whose
+/// entries would keep the converted blobs of files that did not change since.
+fn keep_bytes(git_dir: &Path) -> Result<(), GitError> {
+    let file = git_dir.join("info").join("attributes");
+    if std::fs::read_to_string(&file).is_ok_and(|text| text == RAW_BYTES) {
+        return Ok(());
+    }
+    match std::fs::remove_file(git_dir.join("index")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(GitError::Spawn(e)),
+        _ => {}
+    }
+    std::fs::write(file, RAW_BYTES).map_err(GitError::Spawn)
+}
+
 /// Leaves [`GENERATED_FOLDERS`] out of the private history of the folder at `path`: its own
 /// exclude file (orcharness's, never the folder's), and the index of a history that kept
 /// them before, so that `git add -A` stops updating them. Run before each base snapshot.
@@ -51,7 +74,8 @@ fn exclude_generated(path: &Path, git_dir: &Path) -> Result<(), GitError> {
         exclude.push_str("/\n");
     }
     std::fs::write(info.join("exclude"), exclude).map_err(GitError::Spawn)?;
-    let mut args: Vec<String> = ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--"]
+    // `-f`, of the index alone here: git would otherwise enter a submodule to see its changes.
+    let mut args: Vec<String> = ["rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--"]
         .map(String::from)
         .into();
     args.extend(
@@ -64,7 +88,7 @@ fn exclude_generated(path: &Path, git_dir: &Path) -> Result<(), GitError> {
 
 /// The git dir of the linked worktree `path`, read from `repo` alone: the entry
 /// of `worktrees/` whose `gitdir` file names `path`. Nothing inside `path` is read.
-fn linked_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
+pub(crate) fn linked_git_dir(repo: &Path, path: &Path) -> Result<PathBuf, GitError> {
     let common = resolved(git_direct(
         repo,
         ["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -223,7 +247,7 @@ pub struct Includes {
 #[cfg(unix)]
 pub(crate) fn path_of_bytes(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(OsStr::from_bytes(bytes))
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
 }
 
 #[cfg(not(unix))]
@@ -293,17 +317,7 @@ impl Worktree {
             Some(name) => commit(name)?,
             None => base.clone(),
         };
-        git_direct(
-            &repo,
-            [
-                OsStr::new("worktree"),
-                "add".as_ref(),
-                "--detach".as_ref(),
-                path.as_os_str(),
-                checkout.as_ref(),
-            ],
-            &[],
-        )?;
+        command_direct(&repo)?.add_worktree(path, &checkout)?;
         let registered = (|| {
             let path = orcharness_kernel_platform::canonicalize(path).map_err(GitError::Spawn)?;
             register_separate(&path, linked_git_dir(&repo, &path)?, false)?;
@@ -375,6 +389,7 @@ impl Worktree {
         register_separate(&path, git_dir.clone(), true)?;
         git(&path, ["init", "-q"], &[])?;
         exclude_generated(&path, &git_dir)?;
+        keep_bytes(&git_dir)?;
         add_all(&path, &[])?;
         git(
             &path,
@@ -424,6 +439,7 @@ impl Worktree {
         {
             let _baseline = IN_PLACE.lock().unwrap_or_else(|p| p.into_inner());
             exclude_generated(&path, &git_dir)?;
+            keep_bytes(&git_dir)?;
         }
         let base = git(
             &path,
@@ -440,6 +456,15 @@ impl Worktree {
             path,
             base,
             checkpoint_ref: format!("refs/orcharness/checkpoints/{task_id}"),
+        })
+    }
+
+    /// Whether the checkpoints of this task keep the bytes of the files as they are: those of
+    /// a folder worked in place do, a worktree's hold what git would commit.
+    pub fn keeps_bytes(&self) -> bool {
+        crate::command::own_git_dir(&self.path).is_some_and(|git_dir| {
+            std::fs::read_to_string(git_dir.join("info").join("attributes"))
+                .is_ok_and(|text| text == RAW_BYTES)
         })
     }
 
@@ -482,15 +507,23 @@ impl Worktree {
                 "--untracked-files=all",
                 "--ignored=matching",
                 "--no-renames",
-                "--ignore-submodules=none",
+                SHALLOW,
             ],
             &env,
         )?;
         // The first status column compares the checkpoint to HEAD. Only the
         // second column (the actual files) matters here, as do ?? and !!.
-        Ok(!status
+        if status
             .split('\0')
-            .any(|entry| entry.as_bytes().get(1).is_some_and(|b| *b != b' ')))
+            .any(|entry| entry.as_bytes().get(1).is_some_and(|b| *b != b' '))
+        {
+            return Ok(false);
+        }
+        // A checkout leaves the folder of a submodule empty, whatever is in this one.
+        let mut listing = command(&self.path)?;
+        listing.envs(env);
+        let entries = fed(listing, &["ls-files", "--stage", "-z"], b"")?;
+        Ok(submodules::held(&self.path, &admin, &entries).is_empty())
     }
 
     /// Keep a pristine task's base reachable when it has not needed a checkpoint ref yet.

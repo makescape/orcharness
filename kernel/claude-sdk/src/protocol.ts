@@ -4,7 +4,8 @@ import packageJson from '../package.json'
 
 // 4: Orcharness bridge options use the --orcharness-sdk- prefix.
 // 7: `--tools WebSearch`, for a sub-agent.
-export const VERSION = 7
+// 8: `--orcharness-sdk-resume` with `--orcharness-sdk-session` forks: a file is gone on with in that session.
+export const VERSION = 8
 export const SDK_VERSION = z.string().regex(/^\d+\.\d+\.\d+$/)
   .parse(packageJson.dependencies['@anthropic-ai/claude-agent-sdk'])
 
@@ -57,7 +58,10 @@ export function argumentsFor(args: string[]) {
   const tools = values.get('--tools')
   if (tools !== '' && tools !== WEB_SEARCH) throw new Error('Built-in tools must be disabled')
   // A kept session is not one orcharness compacts: only the harness's compaction turns Claude Code's off.
-  return { executable, values, search: tools === WEB_SEARCH, persistent: !args.includes('--no-session-persistence'),
+  return { executable, values, search: tools === WEB_SEARCH,
+    // A conversation read from a file, gone on with in a new session that keeps its own.
+    fork: values.has('--orcharness-sdk-resume') && values.has('--orcharness-sdk-session'),
+    persistent: !args.includes('--no-session-persistence'),
     harnessCompaction: args.includes('--orcharness-sdk-harness-compaction') }
 }
 

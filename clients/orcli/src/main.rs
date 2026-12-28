@@ -7,6 +7,7 @@
 //! - [`print`]: one turn without the interface (`-p`)
 #[macro_use]
 mod i18n;
+mod checkout;
 mod choices;
 mod client;
 mod completions;

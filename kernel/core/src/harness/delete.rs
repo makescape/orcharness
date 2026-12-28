@@ -2,9 +2,11 @@
 //! data directory, in the journal or in its repository, but the numbers of its usage
 //! (`usage.retained`: tokens and cost per slot, no content). What is removed is
 //! named from the data directory, never taken whole from the journal: a task
-//! run in the user's folder leaves that folder alone. The tasks of one folder
+//! run in the user's folder leaves that folder alone, but for the copy the harness made for
+//! it (`checkpoints/copy.rs`), if it holds nothing more. The tasks of one folder
 //! share a private history: it goes with the last of them.
-use super::task::{mark_worked, FOLDER_HISTORY};
+use super::checkpoints::{Copy, CopyKept, KeptCopy};
+use super::task::{mark_worked, unmark_worked, FOLDER_HISTORY};
 use super::{Harness, HarnessError};
 use orcharness_kernel_git as git;
 use orcharness_kernel_store::journal::Event;
@@ -22,6 +24,12 @@ impl Harness {
     /// The caller stops the task first. The journal goes last: a deletion that
     /// failed halfway can be asked again, and asking twice changes nothing.
     pub fn delete_task(&self, task_id: &str) -> Result<(), HarnessError> {
+        self.delete_task_and_copy(task_id).map(drop)
+    }
+
+    /// [`Self::delete_task`], which gives back the copy it left: the one the harness made of
+    /// the user's folder, when it holds more than it started with.
+    pub fn delete_task_and_copy(&self, task_id: &str) -> Result<Option<KeptCopy>, HarnessError> {
         git::validate_task_id(task_id)?;
         #[cfg(feature = "orchestration")]
         self.guard_mission_deletion(task_id)?;
@@ -58,10 +66,12 @@ impl Harness {
             Err(reason) => return Err(HarnessError::Apply(reason.into())),
             Ok(None) => {}
         }
+        let _exclusive = self.exclude_worktree_readers(task_id)?;
         self.delete_runtime(task_id)?;
         self.delete_native_sessions(task_id, &events)?;
         self.forget_secrets(task_id);
         self.projects().remove(task_id);
+        self.rooted().remove(task_id);
         self.proxies().remove(task_id);
         let data = &self.config.data_dir;
         let worktree = data.join("worktrees").join(task_id);
@@ -73,6 +83,19 @@ impl Harness {
         if let Some(repo) = repo {
             git::remove_task(&repo, &worktree, task_id)?;
         }
+        let copy = created.and_then(|e| Copy::of_task(&e.payload));
+        let kept = match (&copy, created.and_then(history_name)) {
+            // Used by another session: it stays, as the history below does.
+            (Some(copy), Some(name)) if self.history_in_use(&name, task_id)? => {
+                Some(copy.kept(CopyKept::Shared))
+            }
+            (Some(copy), _) => {
+                // One moved aside by a release goes back first, or goes for good.
+                self.settle_copy_release(task_id, copy)?;
+                copy.remove(task_id)?
+            }
+            (None, _) => None,
+        };
         if let Some(name) = created.and_then(history_name) {
             let history = data.join("repos").join(&name);
             if history.is_dir() {
@@ -87,15 +110,22 @@ impl Harness {
                     remove_dir(&history)?;
                 }
             }
+            if copy.is_some() && kept.is_none() {
+                // Only this session worked there, and the folder is gone.
+                unmark_worked(data, &history)?;
+            }
         }
         self.grants().forget(task_id);
         for dir in [
             worktree,
+            super::release::aside_path(data, task_id),
             // A task run in place in a container keeps its own, unjournaled.
             data.join("repos").join(task_id),
             data.join("scratch").join(task_id),
             data.join("index").join("cookies").join(task_id),
             data.join("runtime-context").join(task_id),
+            self.adopted_folder(task_id),
+            data.join(super::roots::BLOBS).join(task_id),
             self.kernel_state_dir(task_id),
         ] {
             remove_dir(&dir)?;
@@ -110,7 +140,7 @@ impl Harness {
         self.journal.delete_task_retaining(task_id, |events| {
             super::usage_summary::rollup(task_id, events)
         })?;
-        Ok(())
+        Ok(kept)
     }
 
     /// Whether another task of the journal keeps its checkpoints in this history.

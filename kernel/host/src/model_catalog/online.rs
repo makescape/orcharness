@@ -1,21 +1,34 @@
 //! Refreshing a public model catalog (models.dev or OpenRouter) in the background, with its
 //! ETag, and keeping the last good copy in the data directory.
 use super::*;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Longest wait for a connection, then for each piece of an answer.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest download, however steadily it trickles.
+const LONGEST: Duration = Duration::from_secs(300);
+/// How often a download looks whether the host stops.
+const STOP_CHECK: Duration = Duration::from_millis(50);
 
 enum Fetched {
     Document(Value, Option<String>),
     Unchanged,
+    /// The host stops: the attempt does not count.
+    Stopped,
 }
 
-pub(super) fn refresh(data_dir: &Path, source: Source) {
+pub(super) fn refresh(
+    data_dir: &Path,
+    source: Source,
+    address: &dyn Fn(Source) -> String,
+    stopped: &dyn Fn() -> bool,
+) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
-    refresh_with(data_dir, source, now, |etag| fetch(source, etag));
+    let address = address(source);
+    refresh_with(data_dir, source, now, |etag| fetch(&address, etag, stopped));
 }
 
 fn refresh_with(
@@ -40,9 +53,11 @@ fn refresh_with(
         }
         state.refreshing = true;
         state.cached.checked_at_ms = now;
-        Some(state.cached.clone())
+        Some((state.cached.clone(), at))
     });
-    let Some(mut cached) = claimed else { return };
+    let Some((mut cached, last_checked)) = claimed else {
+        return;
+    };
     // Persist the claim before requesting: relaunching offline cannot retry endlessly.
     if let Err(error) = save(data_dir, source, &cached) {
         eprintln!(
@@ -64,6 +79,7 @@ fn refresh_with(
             cached.error = None;
         }
         Ok(Fetched::Unchanged) => cached.error = None,
+        Ok(Fetched::Stopped) => cached.checked_at_ms = last_checked,
         Err(error) => {
             eprintln!("[orcharness] catalog {} kept: {error}", source.file());
             cached.error = Some(error);
@@ -81,19 +97,44 @@ fn refresh_with(
     });
 }
 
-fn fetch(source: Source, etag: Option<&str>) -> Result<Fetched, String> {
-    let client = reqwest::blocking::Client::builder()
-        .https_only(true)
+/// Reads a catalog, or gives up as soon as `stopped` says so: a factory reset joins this job
+/// before it moves the data, and no server may hold it.
+fn fetch(address: &str, etag: Option<&str>, stopped: &dyn Fn() -> bool) -> Result<Fetched, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let fetched = runtime.block_on(async {
+        tokio::select! {
+            fetched = download(address, etag) => fetched,
+            () = async {
+                while !stopped() {
+                    tokio::time::sleep(STOP_CHECK).await;
+                }
+            } => Ok(Fetched::Stopped),
+        }
+    });
+    // A name lookup given up can still be ending on a thread of its own: not waited for.
+    runtime.shutdown_background();
+    fetched
+}
+
+async fn download(address: &str, etag: Option<&str>) -> Result<Fetched, String> {
+    let said = |e: reqwest::Error| e.without_url().to_string();
+    let client = reqwest::Client::builder()
+        // The addresses of `Source` are https; a test serves its own on this machine.
+        .https_only(!(cfg!(test) && address.starts_with("http://127.0.0.1:")))
         .connect_timeout(TIMEOUT)
-        .timeout(TIMEOUT)
+        .read_timeout(TIMEOUT)
+        .timeout(LONGEST)
         .user_agent("orcharness-desktop")
         .build()
         .map_err(|e| e.to_string())?;
-    let mut request = client.get(source.url());
+    let mut request = client.get(address);
     if let Some(etag) = etag {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
-    let response = request.send().map_err(|e| e.without_url().to_string())?;
+    let response = request.send().await.map_err(said)?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         return if etag.is_some() {
             Ok(Fetched::Unchanged)
@@ -101,21 +142,18 @@ fn fetch(source: Source, etag: Option<&str>) -> Result<Fetched, String> {
             Err("HTTP 304 without a sent ETag".into())
         };
     }
-    let response = response
-        .error_for_status()
-        .map_err(|e| e.without_url().to_string())?;
+    let mut response = response.error_for_status().map_err(said)?;
     let etag = response
         .headers()
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let mut bytes = Vec::new();
-    response
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("catalog over 32 MiB".into());
+    while let Some(chunk) = response.chunk().await.map_err(said)? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("catalog over 32 MiB".into());
+        }
     }
     serde_json::from_slice(&bytes)
         .map(|document| Fetched::Document(document, etag))
@@ -127,17 +165,122 @@ fn save(data_dir: &Path, source: Source, cached: &Cached) -> std::io::Result<()>
     let parent = target.parent().expect("catalog directory");
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(temp.as_file_mut(), cached)?;
-    temp.flush()?;
+    write(temp.as_file_mut(), cached)?;
     temp.as_file().sync_all()?;
     temp.persist(&target).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Through a buffer: the serializer writes token by token, nearly two million times for the
+/// catalog of models.dev.
+fn write(out: impl Write, cached: &Cached) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(out);
+    serde_json::to_writer(&mut out, cached)?;
+    out.flush()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    /// A catalog server that takes requests and never ends an answer: silent, or stopped
+    /// after the first bytes of the document.
+    fn stalled(begins: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request);
+                if begins {
+                    let head = "HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n{\"test\":";
+                    stream.write_all(head.as_bytes()).unwrap();
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                open.push(stream);
+            }
+        });
+        (address, asked)
+    }
+
+    /// A factory reset stops the jobs of the machine and joins them before it moves the data:
+    /// a server that does not answer must not hold it (30 s at most, all jobs together).
+    #[test]
+    fn a_download_under_way_ends_when_the_machine_stops() {
+        for begins in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (address, asked) = stalled(begins);
+            // Due, whatever the date of the embedded catalog.
+            with_state(dir.path(), Source::ModelsDev, |state| {
+                state.cached.checked_at_ms = 0
+            });
+            let machine = crate::reset::gate::machine(dir.path());
+            let data = dir.path().to_owned();
+            machine
+                .spawn("model-catalog", move |machine| {
+                    keep_fresh(&data, &machine, &|_| address.clone());
+                })
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while asked.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "the catalog was never asked for");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            machine.stop();
+            let stopping = Instant::now();
+            machine
+                .join(stopping + Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("begins {begins}: {error}"));
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                1,
+                "no other source is asked for"
+            );
+            // Not a failed attempt: the next launch asks again, the same day.
+            let saved: Cached = serde_json::from_slice(
+                &std::fs::read(path(dir.path(), Source::ModelsDev)).unwrap(),
+            )
+            .unwrap();
+            assert!(saved.error.is_none(), "{:?}", saved.error);
+            assert_eq!(saved.checked_at_ms, 0);
+        }
+    }
+
+    /// One write to the file per token took seconds for the six megabytes of a catalog, three
+    /// times at a first launch, which a reset waited for too.
+    #[test]
+    fn a_catalog_is_written_in_blocks() {
+        struct Counted(usize, usize);
+        impl Write for Counted {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                self.1 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cached = with_state(dir.path(), Source::ModelsDev, |state| state.cached.clone());
+        let mut file = Counted(0, 0);
+        write(&mut file, &cached).unwrap();
+        assert!(file.1 > 1_000_000, "the embedded catalog: {} bytes", file.1);
+        assert!(
+            file.0 <= file.1 / 4096,
+            "{} writes for {} bytes",
+            file.0,
+            file.1
+        );
+    }
 
     fn catalog(id: &str) -> Value {
         json!({"test": {"id": "test", "models": {id: {"id": id, "name": id}}}})

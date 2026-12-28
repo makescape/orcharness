@@ -46,6 +46,7 @@ impl Fake {
         std::env::remove_var("FAKE_SIGNED_IN");
         std::env::remove_var("FAKE_TOOLS");
         std::env::remove_var("FAKE_CODE");
+        std::env::remove_var("FAKE_STEER_LATE");
         std::env::remove_var("FAKE_CUT_FOLLOWUP");
         std::env::remove_var("FAKE_CALLS");
         std::env::remove_var("FAKE_CUTS");
@@ -61,6 +62,7 @@ impl Fake {
         std::env::remove_var("FAKE_LIFETIME");
         std::env::remove_var("FAKE_MODE_FAIL");
         std::env::remove_var("FAKE_RESUME_FAIL");
+        std::env::remove_var("FAKE_ORG");
         std::env::set_var(
             "FAKE_CLAUDE_VERSION",
             orcharness_kernel_engine_claude::CLAUDE_VERSION,
@@ -1022,6 +1024,153 @@ fn a_cut_response_continues_through_the_sdk_bridge() {
         .filter(|e| e.kind == "runtime.turn_continued")
         .count();
     assert_eq!(continued, 1);
+}
+
+/// The kinds of `task`'s events that speak of steering, in their order.
+fn steering_events(harness: &Harness, task: &str) -> Vec<String> {
+    let events = harness.journal().task_events(task).unwrap();
+    let kinds = events.into_iter().map(|event| event.kind);
+    kinds.filter(|k| k.starts_with("turn.steer")).collect()
+}
+
+/// Runs a turn whose cell sleeps, and gives it `messages` while it does.
+fn steered_during_the_cell(
+    harness: &Harness,
+    task: &mut orcharness_kernel_core::Task,
+    engine: &mut ClaudeEngine,
+    messages: &[&str],
+    then: impl FnOnce() + Send,
+) -> Result<(), orcharness_kernel_core::HarnessError> {
+    use orcharness_kernel_core::engine::SteeringResult;
+    let steering = task.turn_control().steering();
+    let (id, turn) = (task.id.clone(), task.turn() + 1);
+    std::thread::scope(|scope| {
+        let client = scope.spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            let runs = || {
+                let events = harness.journal().task_events(&id).unwrap();
+                events
+                    .iter()
+                    .any(|e| e.turn == Some(turn) && e.kind == "kernel.exec")
+            };
+            while !runs() {
+                assert!(std::time::Instant::now() < until, "the cell never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for text in messages {
+                let asked = std::time::Instant::now();
+                let result = steering.submit(turn, (*text).into());
+                assert_eq!(result, SteeringResult::Steered);
+                assert!(asked.elapsed() < Duration::from_secs(2));
+            }
+            then();
+        });
+        let ran = harness.run_turn(task, "List", engine).map(drop);
+        client.join().unwrap();
+        ran
+    })
+}
+
+/// The whole path, Claude Code aside (the Agent SDK bridge is the real one): messages given
+/// while a cell runs reach Claude Code at once, and its model reads them with the cell's
+/// result. A turn that is stopped cancels its own, and the next turn does not get it.
+#[test]
+fn messages_given_during_a_long_cell_reach_claude_code_while_it_runs() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tool"),
+        ("FAKE_CODE", "import time; time.sleep(4); print('slept')"),
+    ]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-steer";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let texts = ["In German.", "And short."];
+    steered_during_the_cell(&harness, &mut task, &mut engine, &texts, || {}).unwrap();
+    let log = fake.log();
+    let at = |found: &dyn Fn(&Value) -> bool| log.iter().position(found).unwrap();
+    let arrived = at(&|e| e["received"]["message"]["content"] == "And short.");
+    let answered = at(&|e| e["tool_answer"].to_string().contains("slept"));
+    let read = at(&|e| e["steer_read"] == serde_json::json!(texts));
+    assert!(arrived < answered && answered < read, "{log:?}");
+    assert_eq!(log[arrived]["received"]["priority"], "next");
+    let confirmed = ["turn.steer_confirmed"; 2];
+    let offered = ["turn.steer_requested", "turn.steered"].repeat(2);
+    assert_eq!(
+        steering_events(&harness, id),
+        [offered.as_slice(), &confirmed].concat()
+    );
+    assert_eq!(task.turn(), 1);
+
+    let control = task.turn_control();
+    let admitted = control.admit();
+    let stop = || assert!(control.stop_admitted("stopped by the user"));
+    let ran = steered_during_the_cell(&harness, &mut task, &mut engine, &["Translate it"], stop);
+    drop(admitted);
+    assert!(ran.is_err());
+    let events = steering_events(&harness, id);
+    assert_eq!(events.last().unwrap(), "turn.steer_unconfirmed");
+    let log = fake.log();
+    assert!(log.iter().any(|e| !e["steer_cancelled"].is_null()));
+    harness.run_turn(&mut task, "Go on", &mut engine).unwrap();
+    let log = fake.log();
+    let reads = log.iter().filter(|e| !e["steer_read"].is_null()).count();
+    assert_eq!(reads, 1, "each message is read once");
+    assert!(!log.iter().any(|e| !e["steer_turn"].is_null()));
+    harness.close_task(task).unwrap();
+}
+
+/// Claude Code keeps a message for after its answer: that second provider turn stays the
+/// same turn here, whose end confirms the message.
+#[test]
+fn a_message_claude_code_answers_after_its_turn_stays_in_the_same_turn() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(mut fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tool"),
+        ("FAKE_STEER_LATE", "1"),
+        ("FAKE_CODE", "import time; time.sleep(3)"),
+    ]) else {
+        return;
+    };
+    if !through_the_bridge(&mut fake) {
+        return;
+    }
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let id = "claude-steer-late";
+    let mut task = harness.create_task(&repo, id, "HEAD").unwrap();
+    let mut engine = ClaudeEngine::connect(fake.config.clone(), Duration::from_secs(60)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let texts = ["In German.", "And short."];
+    steered_during_the_cell(&harness, &mut task, &mut engine, &texts, || {}).unwrap();
+    let turns: Vec<_> = fake
+        .log()
+        .into_iter()
+        .filter_map(|e| e["steer_turn"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(turns, texts);
+    assert_eq!(task.turn(), 1);
+    let events = harness.journal().task_events(id).unwrap();
+    let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count("turn.started"), 1);
+    assert_eq!(count("turn.steer_confirmed"), 2);
+    assert_eq!(count("turn.steer_unconfirmed"), 0);
+    harness.close_task(task).unwrap();
 }
 
 /// The stream cut is detected with or without visible thinking, before the watchdog fires.

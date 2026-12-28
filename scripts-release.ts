@@ -11,6 +11,8 @@
 //
 //   orcharness-kernel-<target>.tar.gz   the package (scripts-package.ts)
 //   orcharness-kernel-<target>.json     its harness.json, so a client reads the RPC protocol first
+//   orcharness-server-<target>.tar.gz   on Linux, the package of a machine reached over SSH (`--server`)
+//   orcharness-server-<target>.json     its harness.json
 //   SHA256SUMS                        every asset above, merged with what the release already has
 //
 // `prepare` checks and stages already built native archives without a build or a network call.
@@ -30,6 +32,13 @@ export const assetNames = (target: string) => ({
   archive: `orcharness-kernel-${target}.tar.gz`,
   manifest: `orcharness-kernel-${target}.json`,
 })
+/** The same for the package a client installs on a machine it reaches over SSH. */
+export const serverAssetNames = (target: string) => ({
+  archive: `orcharness-server-${target}.tar.gz`,
+  manifest: `orcharness-server-${target}.json`,
+})
+/** The target the release ships a server for. */
+export const SERVER_TARGET = 'x86_64-unknown-linux-gnu'
 export const SUMS = 'SHA256SUMS'
 export const ARCHIVE_LIMIT = 512 * 1024 * 1024
 export const NOTES_KEPT = 20
@@ -132,7 +141,14 @@ function sha256(path: string): string {
   return new Bun.CryptoHasher('sha256').update(readFileSync(path)).digest('hex')
 }
 
-type Package = { archive: string; manifest: string; target: string; size: number; digest: string }
+type Package = { archive: string; manifest: string; server: boolean; target: string; size: number; digest: string }
+const packageNames = (pkg: Pick<Package, 'server' | 'target'>) => (pkg.server ? serverAssetNames : assetNames)(pkg.target)
+
+/** Refuses two packages that would take one asset name. */
+function refuseDuplicates(packages: Pick<Package, 'server' | 'target'>[]) {
+  const names = packages.map(pkg => packageNames(pkg).archive)
+  if (new Set(names).size !== names.length) throw new Error(`two archives for one target: ${names.join(', ')}`)
+}
 
 /** Verify the embedded manifest and its payload before computing release checksums. */
 export function readPackage(archive: string, build: string, protocol: number): Package {
@@ -147,7 +163,8 @@ export function readPackage(archive: string, build: string, protocol: number): P
     launch?: { protocol?: number; program?: string; args?: string[] }
     files?: Record<string, { sha256: string; executable: boolean }>
   } | null
-  if (read?.id !== 'orcharness' || read.format !== 1 || typeof read.target !== 'string' || !/^\w+(?:-\w+)+$/.test(read.target)) {
+  const server = read?.id === 'orcharness-server'
+  if (!read || (read.id !== 'orcharness' && !server) || read.format !== 1 || typeof read.target !== 'string' || !/^\w+(?:-\w+)+$/.test(read.target)) {
     throw new Error(`${archive}: invalid Orcharness manifest`)
   }
   if (read.version !== build) {
@@ -158,11 +175,12 @@ export function readPackage(archive: string, build: string, protocol: number): P
   }
 
   const target = read.target
+  if (server && !target.includes('-linux-')) throw new Error(`${archive}: the server package runs on Linux, not on ${target}`)
   const windows = target.includes('windows')
   const suffix = windows ? '.exe' : ''
-  const program = `bin/orcharness-kerneld${suffix}`
+  const program = `bin/${server ? 'orcharness-kernel-server' : 'orcharness-kerneld'}${suffix}`
   const args = read.launch?.args ?? []
-  const expectedArgs = windows ? ['--stdio'] : []
+  const expectedArgs = windows ? ['--stdio'] : server ? ['attach'] : []
   if (read.launch?.protocol !== 1 || read.launch.program !== program || !Array.isArray(args) ||
       args.length !== expectedArgs.length || args.some((arg, index) => arg !== expectedArgs[index])) {
     throw new Error(`${archive}: invalid launch configuration for ${target}`)
@@ -179,7 +197,7 @@ export function readPackage(archive: string, build: string, protocol: number): P
   const files = read.files ?? {}
   // macOS and Linux packages ship the Bash harness, but not those of older tags (Linux since 0.4.1, macOS since
   // 0.6.0). The Windows package ships the Kernel only: orcharness-bash has no Windows sandbox.
-  if (!windows && (/^0\.[01]\./.test(build) || Object.hasOwn(files, 'bin/orcharness-bash'))) expectedFiles['bin/orcharness-bash'] = true
+  if (server || (!windows && (/^0\.[01]\./.test(build) || Object.hasOwn(files, 'bin/orcharness-bash')))) expectedFiles['bin/orcharness-bash'] = true
   const paths = Object.keys(expectedFiles)
   const entries = tar('-tzf').toString('utf8').trimEnd().split(/\r?\n/).sort()
   if (Object.keys(files).length !== paths.length || entries.join('\n') !== ['harness.json', ...paths].sort().join('\n')) {
@@ -194,7 +212,7 @@ export function readPackage(archive: string, build: string, protocol: number): P
       throw new Error(`${archive}: SHA-256 mismatch for ${path}`)
     }
   }
-  return { archive, manifest, target, size: stat.size, digest }
+  return { archive, manifest, server, target, size: stat.size, digest }
 }
 
 function tagCommit(tag: string): string {
@@ -270,7 +288,7 @@ function writeAssets(packages: Package[], out: string, existingSums: string): st
   const assets: string[] = []
   const digests: Record<string, string> = {}
   for (const pkg of packages) {
-    const names = assetNames(pkg.target)
+    const names = packageNames(pkg)
     const archive = join(out, names.archive)
     const manifest = join(out, names.manifest)
     copyFileSync(pkg.archive, archive)
@@ -279,7 +297,7 @@ function writeAssets(packages: Package[], out: string, existingSums: string): st
     assets.push(archive, manifest)
     digests[names.archive] = pkg.digest
     digests[names.manifest] = sha256(manifest)
-    say(`${pkg.target}: ${pkg.size} bytes, sha256 ${pkg.digest}`)
+    say(`${names.archive}: ${pkg.size} bytes, sha256 ${pkg.digest}`)
   }
   const sums = join(out, SUMS)
   writeFileSync(sums, mergeSums(existingSums, digests))
@@ -294,8 +312,7 @@ function prepare([tag, flag, directory, ...archives]: string[]) {
   const build = `${tag.slice(1)}+${commit.slice(0, 7)}`
   const protocol = tagProtocol(commit)
   const packages = archives.map(archive => readPackage(resolve(archive), build, protocol))
-  const targets = packages.map(pkg => pkg.target)
-  if (new Set(targets).size !== targets.length) throw new Error(`two archives for one target: ${targets.join(', ')}`)
+  refuseDuplicates(packages)
 
   const out = resolve(directory)
   mkdirSync(dirname(out), { recursive: true })
@@ -380,8 +397,7 @@ async function publish(args: string[], dryRun: boolean) {
   // Before any build: an archive of another build stops here.
   const protocol = tagProtocol(commit)
   const added = adds.map(archive => readPackage(archive, build, protocol))
-  const targets = [hostTarget(), ...added.map(pkg => pkg.target)]
-  if (new Set(targets).size !== targets.length) throw new Error(`two archives for one target: ${targets.join(', ')}`)
+  refuseDuplicates([{ server: false, target: hostTarget() }, ...added])
 
   const out = join(root, 'dist', 'release', tag)
   const work = mkdtempSync(join(tmpdir(), `orcharness-release-${tag}-`))

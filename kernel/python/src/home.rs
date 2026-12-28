@@ -13,9 +13,31 @@ pub struct DirectoryGrant {
     path: PathBuf,
     device: u64,
     inode: u64,
+    /// Read-only to every process of the task: only the host writes there, one approved
+    /// file at a time. Absent from the journal otherwise, so that a version which does not
+    /// know it refuses the session instead of opening the folder for writing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    asked: bool,
 }
 
 impl DirectoryGrant {
+    /// The same folder, readable but written by the host alone.
+    #[must_use]
+    pub fn asked(mut self) -> Self {
+        self.asked = true;
+        self
+    }
+
+    /// Whether a write there takes a decision of its own ([`Self::asked`]).
+    pub fn is_asked(&self) -> bool {
+        self.asked
+    }
+
+    /// The device and inode seen at admission.
+    pub fn identity(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
+
     /// Capture the directory itself, resolving aliases once at admission.
     pub fn capture(path: &Path) -> io::Result<Self> {
         if !path.is_absolute() {
@@ -37,6 +59,7 @@ impl DirectoryGrant {
                 path,
                 device: meta.dev(),
                 inode: meta.ino(),
+                asked: false,
             })
         }
         #[cfg(not(unix))]
@@ -52,7 +75,8 @@ impl DirectoryGrant {
 
     /// Reject removed or replaced directories, including symlink substitutions.
     pub fn verify(&self) -> io::Result<()> {
-        if Self::capture(&self.path)? != *self {
+        let now = Self::capture(&self.path)?;
+        if (now.path, now.device, now.inode) != (self.path.clone(), self.device, self.inode) {
             return Err(io::Error::other("extra directory changed since admission"));
         }
         Ok(())

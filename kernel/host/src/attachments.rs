@@ -4,7 +4,7 @@
 //! repository is not touched.
 use base64::Engine as _;
 use orcharness_kernel_core::engine::ModelChoice;
-use orcharness_kernel_core::harness::{write_attachment, write_attachment_new};
+use orcharness_kernel_core::harness::{write_attachment, write_attachment_new, EditorAttachment};
 use orcharness_kernel_core::output_schema::{OutputSchema, MAX_OUTPUT_SCHEMA_BYTES};
 use orcharness_kernel_core::permissions::PermissionMode;
 use sha2::{Digest, Sha256};
@@ -13,6 +13,8 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) mod returned;
 
 const DIR: &str = ".orcharness-attachments";
 static BATCHES: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +42,11 @@ pub struct Attachment {
 pub(crate) struct RequestIdentity {
     pub key_digest: String,
     pub request_digest: String,
+    /// The last turn the client saw: the message is refused if there is another one now.
+    pub expected_turn: Option<u32>,
+    /// What the operator decides with it, journaled on its admission
+    /// (`orcharness_kernel_core::harness::DecisionSubject`); `None`: a message.
+    pub decision: Option<serde_json::Value>,
 }
 
 /// One turn as it waits for its task's thread, the only one that knows the worktree.
@@ -322,8 +329,15 @@ impl Turn {
     }
     /// Writes the files and returns the text sent to the engine.
     pub fn into_prompt(self, worktree: &Path) -> Result<String, String> {
+        self.prepare_prompt(worktree).map(|(prompt, _)| prompt)
+    }
+
+    pub(crate) fn prepare_prompt(
+        self,
+        worktree: &Path,
+    ) -> Result<(String, Vec<EditorAttachment>), String> {
         if self.attachments.is_empty() {
-            return Ok(self.consigne);
+            return Ok((self.consigne, Vec::new()));
         }
         let paths = store(worktree, &self.attachments)
             .map_err(|e| format!("attachments not written: {e}"))?;
@@ -334,11 +348,23 @@ impl Turn {
             .collect::<Vec<_>>()
             .join("\n");
         let consigne = self.consigne.trim_end();
-        Ok(if consigne.is_empty() {
+        let prompt = if consigne.is_empty() {
             format!("Look at the files attached by the user, in the task folder:\n{list}")
         } else {
             format!("{consigne}\n\nFiles attached by the user, in the task folder:\n{list}")
-        })
+        };
+        let files = self
+            .attachments
+            .into_iter()
+            .zip(paths)
+            .map(|(file, path)| EditorAttachment {
+                name: file.name,
+                path,
+                size: file.bytes.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&file.bytes)),
+            })
+            .collect();
+        Ok((prompt, files))
     }
 }
 
@@ -489,14 +515,14 @@ pub(crate) mod tests {
     use std::fs;
     use std::process::Command;
 
-    fn input(name: &str, content: &str) -> AttachmentInput {
+    pub(super) fn input(name: &str, content: &str) -> AttachmentInput {
         AttachmentInput {
             name: name.into(),
             content: content.into(),
         }
     }
 
-    fn turn(consigne: &str, inputs: Vec<AttachmentInput>) -> Turn {
+    pub(super) fn turn(consigne: &str, inputs: Vec<AttachmentInput>) -> Turn {
         Turn {
             runtime: None,
             review: None,

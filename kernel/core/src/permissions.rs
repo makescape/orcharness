@@ -101,6 +101,11 @@ pub struct Card {
     /// window that shows the cards of every session says whose this one is. Never journaled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// In a session with rights by folder, the folder this request writes in: an approval
+    /// must name it back. Absent when the request writes in none of them, and in any other
+    /// session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<crate::harness::RootName>,
 }
 
 /// A service call under an identity whose value the machine's vault does not hold. The

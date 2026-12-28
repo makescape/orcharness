@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Paths listed at most, files and folders together: a larger folder is cut.
 const MOST: usize = 20_000;
@@ -262,9 +262,7 @@ fn paths_within(folder: &Path, most: usize) -> Vec<String> {
 /// What `git ls-files` lists: the files tracked and those not ignored. `None` outside a
 /// repository, or without git.
 fn tracked(folder: &Path, most: usize) -> Option<Vec<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(folder)
+    let output = crate::checkout::git(folder)
         .args([
             "ls-files",
             "--cached",
@@ -327,6 +325,7 @@ fn walked(folder: &Path, most: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn explicit_paths_use_both_separators_and_match_the_last_segment() {
@@ -449,6 +448,29 @@ mod tests {
             paths(directory.path()),
             [".gitignore", "free.txt", "tracked.txt"]
         );
+    }
+
+    /// An agent can make the repository of the folder, whose settings name a program that git
+    /// asks which files changed.
+    #[test]
+    fn the_list_starts_no_monitor_the_repository_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, ran) = (dir.path().join("folder"), dir.path().join("ran"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "").unwrap();
+        let monitor = format!("touch '{}'; false", ran.display());
+        let git = |args: &[&str]| {
+            let done = Command::new("git").current_dir(&folder).args(args).output();
+            assert!(done.unwrap().status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["add", "a.txt"]);
+        git(&["config", "core.fsmonitor", &monitor]);
+        assert_eq!(paths(&folder), ["a.txt"]);
+        assert!(!ran.exists());
+        // Git alone starts it.
+        git(&["ls-files", "--others"]);
+        assert!(ran.exists());
     }
 
     // Git can report byte paths even on filesystems such as APFS that cannot create them.

@@ -22,6 +22,8 @@ script.json:
                                      withdrawn (`control_cancel_request`) at once;
                                      with "input": more tool input fields (async_after);
                                      with "late": a third frame of that id after the call;
+                                     `{apply:N}` in the command: the N-th `git apply` command that
+                                     the harness gave so far, in an answer or a prompt;
                                      with "snapshot": log the harness journal that many
                                      seconds after the call is sent
                 {"child": "..."}     a sub-agent starts and calls `bash`; nothing waits for its answer
@@ -31,7 +33,11 @@ script.json:
                                      "input": its arguments
                 {"text": "..."}      a final answer; with "slow": that many seconds between
                                      its two frames
+                {"agent": {..}}           a call of its own `Agent` tool with this input: asks the
+                    `PreToolUse` hooks first, then makes the worktree an `isolation` asks for in the
+                    project, as Claude Code does; `agent_meanwhile` of a command: while it runs
                 {"wait_interrupt": true}  wait (10 s at most) for the host's interrupt
+                {"wait_steer": true} wait (10 s at most) for a message sent during the turn
                 {"hang": true}       silent from here, process alive; with "ping": a
                                      `keep_alive` every that many seconds; with "snapshot":
                                      log the harness journal after that many seconds; with
@@ -61,14 +67,25 @@ script.json:
   steps2        the steps of every later user message of the process, and of every message of a
                 resumed one (--resume) (default: none)
   steps_next    the steps of the first message of every later process of the trial (default: steps)
+  steer         what becomes of a message sent during a turn (`priority: next`): "fold" (default), the
+                turn reads it, and its result names it; "queue": the turn ends without it, says that
+                one waits, and answers it in a turn of its own (`steps_steer`); "race": the same,
+                but its result says that none waits, read too late; "lost": as "race", and nothing
+                follows; "old": a Claude Code whose results name no message
+
+  auth          what `auth status` says (default: signed in, no more)
 
 system/init and the result carry the --session-id or --resume value as session_id (default S1).
+With --fork-session, --resume names a file: the session of --session-id starts from it, logged as
+{"forked": file, "history": [its user messages]}, or the process ends as Claude Code does when a
+conversation is not there (`unloadable`, a file next to this one, makes every one so).
 
 The system prompt of --system-prompt-file is logged as {"system": ...}.
 """
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -100,6 +117,15 @@ SERVED = ["mcp__lean__bash"] + [tool for tool in ALLOWED if tool != "mcp__lean__
 SESSION = next((ARGV[i + 1] for i, a in enumerate(ARGV) if a in ("--session-id", "--resume")), "S1")
 prompts = [0]
 children = []
+hooks = {}
+STEER = SCRIPT.get("steer", "fold")
+# The messages sent during a turn: (uuid, text), those no turn has read yet, and that one came.
+queued = []
+steered = threading.Event()
+# The messages the turn has read, by uuid.
+read = []
+# What the model was told to run to integrate a sub-agent's copy.
+applies = []
 
 
 def process_number():
@@ -115,7 +141,7 @@ PROCESS = 0 if TITLE else process_number()
 
 
 if ARGV[:2] == ["auth", "status"]:
-    print(json.dumps({"loggedIn": True}))
+    print(json.dumps(SCRIPT.get("auth", {"loggedIn": True})))
     sys.exit(0)
 if "-p" in ARGV:
     with open(os.path.join(HERE, "seen.jsonl"), "a") as f:
@@ -248,7 +274,27 @@ def snapshot_later(seconds):
 def call(name, arguments):
     answer = mcp({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                   "params": {"name": name, "arguments": arguments}})
-    log({"tool_answer": answer["response"]["mcp_response"]})
+    reply = answer["response"]["mcp_response"]
+    log({"tool_answer": reply})
+    for block in reply["result"]["content"]:
+        applies.extend(re.findall(r"`((?:GIT_CEILING_DIRECTORIES=\S+ )?git apply [^`]+)`", block.get("text", "")))
+
+
+def agent(given):
+    """As Claude Code 2.1.358: the hooks that match `Agent`, then the call."""
+    for matcher in hooks.get("PreToolUse", []):
+        if re.fullmatch(matcher.get("matcher") or ".*", "Agent"):
+            for callback in matcher["hookCallbackIds"]:
+                answer = ask({"subtype": "hook_callback", "callback_id": callback, "tool_use_id": "ta",
+                              "input": {"hook_event_name": "PreToolUse", "tool_name": "Agent", "tool_input": given}})
+                answer = answer["response"]
+                log({"hook_answer": answer})
+                if answer.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
+                    return
+    if given.get("isolation") == "worktree":
+        import subprocess
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "worktree-agent-1", ".claude/worktrees/agent-1"], check=True)
+    log({"agent_ran": given})
 
 
 def start_child(command):
@@ -267,8 +313,20 @@ def start_child(command):
     threading.Thread(target=lambda: log({"child_answer": mcp(request)}), daemon=True).start()
 
 
+def echoes():
+    """As Claude Code 2.1.346: the messages a result answers, and how many wait."""
+    if not read or STEER == "old":
+        return {}
+    if STEER == "fold":
+        while queued:
+            read.append(queued.pop(0)[0])
+    waits = len(queued) if STEER == "queue" else 0
+    return {"user_message_uuid": read[-1], "user_message_uuids": list(read), "queued_turn_count": waits}
+
+
 def result(subtype="success", **extra):
     usage = SCRIPT.get("result_usage", totals)
+    extra = {**echoes(), **extra}
     send({"type": "result", "subtype": subtype, "is_error": subtype != "success", "session_id": SESSION,
           "num_turns": requests[0], "total_cost_usd": 0.01, "usage": usage,
           "modelUsage": SCRIPT.get("model_usage", per_model if len(per_model) > 1
@@ -277,21 +335,42 @@ def result(subtype="success", **extra):
           **SCRIPT.get("result_extra", {}), **extra})
 
 
-def turn(prompt):
+def turn(prompt, message):
     """A broken scenario ends the process: the test fails instead of waiting."""
     try:
+        read[:] = [message] if message else []
         play(prompt)
+        while queued and STEER in ("queue", "race"):
+            message, text = queued.pop(0)
+            interrupted.clear()
+            read[:] = [message]
+            play(text, SCRIPT.get("steps_steer", []))
     except Exception as e:  # noqa: BLE001
         log({"fake_error": repr(e)})
         os._exit(1)
 
 
-def play(prompt):
+if "--fork-session" in ARGV:
+    SOURCE = ARGV[ARGV.index("--resume") + 1]
+    if os.path.exists(os.path.join(HERE, "unloadable")):
+        sys.stderr.write(f"No conversation found with session ID: {SESSION}\n")
+        send({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+              "session_id": SESSION, "errors": [f"No conversation found with session ID: {SESSION}"]})
+        sys.exit(1)
+    rows = [json.loads(line) for line in open(SOURCE)]
+    log({"forked": SOURCE, "session": SESSION,
+         "history": [row["message"]["content"] for row in rows if row.get("type") == "user"]})
+
+
+def play(prompt, steps=None):
     log({"prompt": prompt})
+    applies.extend(re.findall(r"`((?:GIT_CEILING_DIRECTORIES=\S+ )?git apply [^`]+)`", prompt))
     prompts[0] += 1
-    interrupted.clear()
-    first = prompts[0] == 1 and "--resume" not in ARGV
+    first = prompts[0] == 1 and ("--resume" not in ARGV or "--fork-session" in ARGV)
+    given = steps
     steps = SCRIPT["steps"] if first else SCRIPT.get("steps2", [])
+    if given is not None:
+        steps = given
     if first and PROCESS > 1:
         steps = SCRIPT.get("steps_next", steps)
     if not SCRIPT.get("no_init"):
@@ -306,6 +385,8 @@ def play(prompt):
     for step in steps:
         if step.get("wait_interrupt"):
             interrupted.wait(10)
+        if step.get("wait_steer"):
+            steered.wait(10)
         if interrupted.is_set():
             break
         # Claude Code checks --max-turns before sending the next request.
@@ -314,7 +395,8 @@ def play(prompt):
             result("error_max_turns")
             return
         if "command" in step:
-            arguments = {"command": step["command"], "description": "step", **step.get("input", {})}
+            command = re.sub(r"\{apply:(\d+)\}", lambda m: applies[int(m[1]) - 1] if applies else "true", step["command"])
+            arguments = {"command": command, "description": "step", **step.get("input", {})}
             frame = assistant([{"type": "tool_use", "id": "tu", "name": "mcp__lean__bash", "input": arguments}], 20)
             # Auto mode: its classifier allows the call unless the step says otherwise.
             judged = step.get("classifier", "allow") if MODE == "auto" else "ask"
@@ -339,6 +421,8 @@ def play(prompt):
                     continue
             if "snapshot" in step:
                 snapshot_later(step["snapshot"])
+            if "agent_meanwhile" in step:
+                threading.Timer(0.5, agent, [step["agent_meanwhile"]]).start()
             call("bash", arguments)
             if "late" in step:
                 late(frame, step["late"], 70)
@@ -381,6 +465,8 @@ def play(prompt):
             for rid in ("qa", "qb"):
                 waiting[rid][0].wait(30)
                 log({"overlap_answer": rid, "response": waiting.pop(rid)[1]})
+        elif "agent" in step:
+            agent(step["agent"])
         elif "child" in step:
             start_child(step["child"])
         elif "touch" in step:
@@ -400,14 +486,12 @@ def play(prompt):
 def on_request(request_id, request):
     if request["subtype"] == "initialize":
         log({"initialize": request})
+        hooks.update(request.get("hooks") or {})
         if SCRIPT.get("hang_init"):
             return
         if request.get("sdkMcpServers"):
             log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                         "params": {"protocolVersion": "2025-11-25"}})})
-    if request["subtype"] == "interrupt":
-        log({"interrupt": True})
-        interrupted.set()
     send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
                                                    "response": {}}})
     if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
@@ -434,11 +518,23 @@ def main():
             log({"deaf": True})
             threading.Event().wait()
         elif message["type"] == "control_request":
+            # As it is read, before the next line: Claude Code reads its lines one after the other.
+            if message["request"]["subtype"] == "interrupt":
+                log({"interrupt": True})
+                if message["request"].get("cancel_queued"):
+                    log({"cancelled": len(queued)})
+                    queued.clear()
+                interrupted.set()
             threading.Thread(target=on_request, args=(message["request_id"], message["request"]),
                              daemon=True).start()
         elif message["type"] == "user":
             text = "\n".join(b["text"] for b in message["message"]["content"])
-            threading.Thread(target=turn, args=(text,), daemon=True).start()
+            if message.get("priority") == "next":
+                queued.append((message["uuid"], text))
+                steered.set()
+                continue
+            interrupted.clear()
+            threading.Thread(target=turn, args=(text, message.get("uuid")), daemon=True).start()
     log({"stdin_closed": True})
     os._exit(0)
 
@@ -446,6 +542,8 @@ def main():
 if __name__ == "__main__":
     if TITLE:
         log({"title_prompt": sys.stdin.read(), "argv": ARGV, "pid": os.getpid(),
+             "automatic_memory_disabled": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == "1",
+             "native_rules_disabled": os.environ.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS") == "1",
              "empty_cwd": not os.listdir(), "account_home": os.environ.get("CLAUDE_CONFIG_DIR")})
         if SCRIPT["title"] == "hang":
             threading.Event().wait()

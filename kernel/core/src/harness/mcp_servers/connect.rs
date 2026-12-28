@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 /// Logins kept after they ended, for a client that asks how one went.
 const ENDED_LOGINS_KEPT: Duration = Duration::from_secs(10 * 60);
+/// Longest wait for a cancelled login to say it ended.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
 /// The MCP connections of open tasks and the logins under way.
 #[derive(Default)]
@@ -360,8 +362,13 @@ impl Harness {
             started.login.cancel();
             Ok(())
         })?;
-        // The login's thread writes its end within its next pass.
-        std::thread::sleep(Duration::from_millis(60));
+        // The login's thread writes its end within its next pass, later on a busy machine.
+        let limit = Instant::now() + CANCEL_WAIT;
+        while self.with_login(id, |started| Ok(started.login.state()))? == LoginState::Waiting
+            && Instant::now() < limit
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         self.mcp_login_status(id)
     }
 

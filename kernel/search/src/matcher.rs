@@ -29,6 +29,10 @@ impl Matcher {
             pattern = format!(r"\b(?:{pattern})\b");
         }
         let regex = RegexBuilder::new(&pattern)
+            // The whole-file fast path must see the same line anchors as
+            // the individual lines below, including a CRLF terminator.
+            .multi_line(true)
+            .crlf(true)
             .case_insensitive(request.ignore_case)
             .size_limit(REGEX_SIZE_LIMIT)
             .build()
@@ -66,7 +70,12 @@ impl Matcher {
             .collect();
         if matched.is_empty() {
             // The match spans lines (`\n` in the pattern): report its first line.
-            let at = self.regex.find(text)?.start();
+            let span = self.regex.find(text)?;
+            // A zero-width match after a final newline has no line to report.
+            if !span.as_bytes().contains(&b'\n') {
+                return None;
+            }
+            let at = span.start();
             let line = text[..at].iter().filter(|b| **b == b'\n').count();
             return Some((
                 vec![Line {
@@ -160,6 +169,31 @@ mod tests {
         assert_eq!((n, numbers(&lines)), (2, vec![(2, true), (5, true)]));
         assert!(m.lines(b"rien\n", 0, 0, 10).is_none());
         assert!(m.lines(text, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn line_anchors_find_a_complete_line_in_the_middle_or_at_eof() {
+        let m = matcher(|r| r.pattern = "^CHANVRE$".into());
+        for text in [
+            b"LIN\nCHANVRE\n".as_slice(),
+            b"LIN\nCHANVRE",
+            b"LIN\r\nCHANVRE\r\nCHANVRE CLAIR\r\n",
+        ] {
+            let (lines, n) = m.lines(text, 1, 0, 3).unwrap();
+            assert_eq!((n, numbers(&lines)), (1, vec![(1, false), (2, true)]));
+            assert_eq!(lines[1].text, "CHANVRE");
+        }
+        assert!(m.lines(b"LIN\nXCHANVRE\nCHANVRE X\n", 0, 0, 3).is_none());
+    }
+
+    #[test]
+    fn a_final_newline_does_not_create_a_matching_empty_line() {
+        for pattern in ["^$", "(?m)^$"] {
+            let m = matcher(|r| r.pattern = pattern.into());
+            assert!(m.lines(b"LIN\n", 0, 0, 10).is_none());
+            let (lines, n) = m.lines(b"LIN\n\nCHANVRE\n", 0, 0, 10).unwrap();
+            assert_eq!((n, numbers(&lines)), (1, vec![(2, true)]));
+        }
     }
 
     #[test]

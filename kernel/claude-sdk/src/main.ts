@@ -79,6 +79,7 @@ async function initialize() {
     strictMcpConfig: true, settingSources: [], settings: { disableAllHooks: true, ...(args.harnessCompaction ? { autoCompactEnabled: false, precomputeCompactionEnabled: false, idleCompaction: false } : {}) },
     includePartialMessages: true, persistSession: args.persistent,
     resume: args.values.get('--orcharness-sdk-resume'),
+    forkSession: args.fork,
     sessionId: args.values.get('--orcharness-sdk-session'),
     model: args.values.get('--model'),
     // Without the display flag Claude Code sends thinking blocks empty, and with them what the

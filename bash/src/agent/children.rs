@@ -49,6 +49,8 @@ pub(crate) struct Children {
     requests: HashMap<String, [u64; 4]>,
     /// Input, output, cache read, cache written.
     tokens: [u64; 4],
+    /// Told of each, so that a client asking for the end of one is answered.
+    control: Option<Arc<control::Control>>,
 }
 
 /// Runs the children's commands, one session each.
@@ -152,6 +154,9 @@ impl Children {
         let child = &self.list[key];
         let row = json!({"role": "agent", "step": "started", "opens": opens, "engine": self.engine,
             "title": child.title, "model": child.model, "effort": effort});
+        if let Some(control) = &self.control {
+            control.agent(&child.stamp, None);
+        }
         self.write(row, &child.stamp);
     }
 
@@ -237,6 +242,9 @@ impl Children {
         child.running = false;
         let (text, stamp) = (why.unwrap_or(&child.answer), child.stamp.clone());
         let row = json!({"role": "agent", "step": "finished", "ok": ok, "text": text});
+        if let Some(control) = &self.control {
+            control.agent_ended(&stamp);
+        }
         self.write(row, &stamp);
         self.settle();
     }
@@ -291,6 +299,7 @@ impl Children {
             stopped: false,
             requests: HashMap::new(),
             tokens: [0; 4],
+            control: None,
         };
         (children, received)
     }
@@ -358,6 +367,7 @@ impl<'a> Harness<'a> {
             stopped: false,
             requests: HashMap::new(),
             tokens: [0; 4],
+            control: self.control.clone(),
         };
         let base = self.lane(Value::Null)?;
         let ran = Arc::default();
@@ -393,6 +403,8 @@ impl<'a> Harness<'a> {
             report: None,
             batches: Arc::clone(&self.batches),
             token: self.token.clone(),
+            control: None,
+            left: None,
         })
     }
 }

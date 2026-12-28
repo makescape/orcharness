@@ -1,35 +1,173 @@
-<!-- Moved verbatim from AGENTS.md on 2026-11-08; the short English rule lives in AGENTS.md. -->
+# Machines reached over SSH
 
-## Environments and connections
-
-A session runs on Ce PC or on a machine connected over SSH, as in T3 Code and Orca (decision of 06/11/2026): **the harness runs on the remote machine, the PC keeps only the interface**. The choice is made at creation (`EnvironmentMenu` in the title bar, "Exécuter sur" (Run on) in the Nouvelle session composer, same `selected` state from `connections.ts`) and applies for the entire life of the session (`HarnessBinding.host`). The harness is in `kernel/host` (workspace `harness/`), without any UI dependency; the client app's harness commands are only its adapter.
-`orcharness-kernel-server` (bin from the same crate, feature `server`, `bun run build:server`, built in workspace `harness/`, static musl for Linux x64 and arm64 through `cargo zigbuild`, with `zig` on PATH) runs as a daemon on the machine: socket `~/.orcharness/server.sock`, data `~/.orcharness/data`, build in `~/.orcharness/runtime/<sha256>/`. `attach`, launched by `ssh`, starts it if needed and connects stdin and stdout to the socket: no open port, SSH login is the only authentication, and **a disconnect does not kill agents**. One daemon per machine (lock `~/.orcharness/server.lock`); `server_shutdown` reserves shutdown before checking that no session is working (`Gate`: every call that starts work is refused then) and exits only after its response is written; each client has its own queue and writer thread (`Outbox`), and a slow client is disconnected instead of blocking turns. An RPC method that starts work is added to `STARTS_WORK` (`orcharness_kernel_host::daemon`, shared with `orcharness-kerneld`). The app keeps one `ssh` process per machine (`connections/links.rs` of the client app, `Links`) and communicates in JSON lines: same command and field names as local calls (`orcharness_kernel_host::rpc`), so `onHost` and `onTask` in `platform/harness.ts` route a call by `taskHosts`. A new session command is also added to `rpc::dispatch`.
-After a connection, `attachHost` rereads state and transcripts, and reloads those of threads already open itself, because at startup their first read starts before the connection: the machine journal is authoritative. While the machine is not connected, this first failure is not an error: the thread displays in gray "Connexion à … le fil s’affiche dès qu’elle répond" (Connecting to … the thread will appear when it responds) ("… n’est pas connectée" (… is not connected) after a failed link), and the red error "Transcription illisible" (Transcript unreadable) is reserved for a connected machine that does not return its journal (09/11/2026; previously, every restart showed this error for two seconds, with an unnecessary suggestion to reload). `importHostSessions` (`host-sessions.ts`) also reads `task.created` and `turn.started` there through `harness_journal` and adds to the sidebar sessions unknown to this window (launched from another PC, or before a local store loss), without a new RPC. The machine's version is the one in its folder; another build replaces it only when no session is working there. Since DEV-ESC-90 (08/11/2026), a newer build is never downgraded, and an older build with agents working remains in place instead of making the connection fail: Réglages → Connexions then offers "Mettre à jour orcharness-kernel-server" (Update orcharness-kernel-server; `connection_server`, `connection_update_server`), refused while they are working; details in `release.md`.
-Addresses are in `localStorage`, scoped to an origin, and sessions in SQLite: `ensureConnected` puts every machine with sessions back in the list. `desktop:dev` keeps port 5198 while it is free (5199 remains for the browser server), because another port is another origin, without connections or preferences.
-The client app bundles both binaries; during development, it takes them from `target/<cible>/release/` (`connections/links.rs`, `server_candidates`).
-
-**The machine's sandbox** (DEV-ESC-86, 08/11/2026): `orcharness-kernel-server` chooses at daemon startup, before any thread (`orcharness_kernel_sandbox::settle_server_backend`), the Landlock backend if the machine has it (ABI 4, with user namespaces, made by the launcher or through `/usr/bin/bwrap`, or, without them, the partial confinement of ABI 6; same probe as the Linux app, `linux.md`), the binary serving as launcher for its children (`run_launcher_if_asked` at the start of `main`): kernel confined as in the Linux app. Otherwise it falls back to the `host` backend in `orcharness-kernel-sandbox` (feature `host`, never in the app or CLI), which launches children with the account's rights, as in T3 Code and Orca, and retains the reason Landlock was refused (`host_reason`); `ORCHARNESS_KERNEL_SANDBOX=host` in the daemon environment forces this fallback, `none` refuses everything. Under `host`, a kernel inherits the daemon's environment without its engine variables (`is_engine_variable`: provider keys, `ORCHARNESS*`), in every mode as in Full access (29/11/2026; before, Ask and Auto kept them; test `a_kernel_the_container_or_host_confines_gets_no_engine_variable` in `orcharness-kernel-python`, on the function that builds the environment, since no macOS backend reaches this branch). The choice is written to `~/.orcharness/server.log` ("(sandbox: landlock)" or "(sandbox: host, <reason>)"), to `task.created.sandbox` of each task, and returned by `harness_status` (`sandbox`, and `sandboxReason` under `host` or a partial Landlock, whose log line is "(sandbox: landlock, <reason>)"). "Machine distante" (Remote machine) is no longer read by the backend: refused ChatGPT login and an ACP agent's connection terminal follow `HOST_BUILD` (`rpc::REMOTE`).
-
-- **Under `host`**, Plan and `delegate` promise a read-only kernel, which cannot be guaranteed there: they are refused (`rpc::refuse_plan`, which names the reason, and `delegates` false in `session.rs`, both based on `host_reason`). **Under Landlock**, they are allowed as in the Linux app. The [kernel instructions](permission-modes.md#what-the-model-reads-about-its-kernel-dev-esc-101) name the `host` backend and explain that `run_code` uses the account's rights. The harness imposes no direct network restriction there. Reachability and authentication depend on the machine and account.
-- **Engine sandbox**: it follows `engine_sandboxed` (DEV-ESC-85) without exception for `orcharness-kernel-server`: enabled by default under Landlock, absent under `host`. So the same rules as the Linux app apply: the Claude CLI Account runs with its access token alone (`engine-accounts.md`), and OpenCode (a kernel engine over ACP) where the machine's launcher cannot give it a network namespace (`loopback_unsandboxable`, see `linux.md`); turning `engine.sandbox` off in the machine's `~/.orcharness/data/flags.json` makes that driver work there, while the kernel remains confined.
-- **Console**: on every connection, `readSandbox` (`connections.ts`) reads the machine's `harness_status` before marking it connected and keeps `sandboxes[target]`; `sandboxedOn(host, sandboxes)` determines Plan (`modesOn`), the "Dans le sandbox de …" (In …'s sandbox) caption in the permissions menu, the Nouvelle session status line and the Environnement menu note; Réglages → Connexions displays the sandbox or "Hors sandbox" (Outside the sandbox) with the reason. An older `orcharness-kernel-server` returns `host` without a reason, and a machine not yet read counts as outside the sandbox: the previous behavior.
-- **Trial** (08/11/2026, OrbStack Linux 7.2 aarch64, `rust:1` image, user 1000): static musl `orcharness-kernel-server` (`cargo build --release --target aarch64-unknown-linux-musl`, `musl-gcc` in the container, `ldd`: "not a dynamic executable") copied to `~/.orcharness/runtime/esc86/`, driven by `attach` with JSON lines, scripted ACP agent instead of OpenCode (`FAKE_TURN=code`), `engine.sandbox` disabled. With `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`: "(sandbox: landlock)", `$HOME` canary read as `FileNotFoundError` in Auto and Plan, writing in the folder allowed in Auto and `PermissionError` in Plan. With Docker's seccomp profile: `host` fallback with the Linux app's reason ("user namespace refused … in Docker, --security-opt seccomp=unconfined"), canary readable, Plan refused. Automated: `tests/orcharness_kernel_server.rs` in `orcharness-kernel-host` (Linux, `cargo test -p orcharness-kernel-host --features server --test orcharness_kernel_server`), run in Docker with both configurations, and the `orcharness_kernel_server_keeps_the_machine_sandbox_and_falls_back_to_host_only_with_a_reason` unit test in `orcharness-kernel-sandbox`. Not measured: a real SSH machine, Codex and Claude Code under the engine sandbox on a remote machine.
+A session can run on another machine: **the harness runs there, the client keeps only the interface**
+(decision of 06/11/2026, as T3 Code and Orca do). `orcharness-kernel-server` is that harness. This repository holds
+the server, its package and one client, `orcli --ssh`. Installing the package on a machine and choosing the machine in
+an interface belong to the application that does it.
 
 ```
-# construire (root), puis jouer en utilisateur 1000 ; retirer les deux --security-opt pour le repli host
-docker run --rm -v "$PWD":/w:ro -v orcharness-cargo-home:/usr/local/cargo/registry -v orcharness-linux-target:/target \
-  -e CARGO_TARGET_DIR=/target -w /w/harness rust:1 \
+ client's machine                          machine reached over SSH (Linux)
++------------------+   ssh <host> ...    +-----------------------------------------------+
+| orcli, Inser     |   server attach     | attach  <-->  ~/.orcharness/server.sock       |
+| JSON lines on    | <=================> |                    |                          |
+| stdin and stdout |   (no open port)    | daemon: journal, engines, kernels, accounts   |
++------------------+                     | ~/.orcharness/data, server.log, server.lock   |
+                                         +-----------------------------------------------+
+```
+
+## The server
+
+`kernel/host/src/bin/orcharness-kernel-server.rs`, a binary of `orcharness-kernel-host` behind its Cargo feature
+`server`. Its commands:
+
+| Command | What it does |
+| --- | --- |
+| `attach` | Connects stdin and stdout to the daemon's socket, and first starts the daemon when none answers (10 s at most). The one command a client runs through `ssh`. |
+| `daemon` | The daemon itself. `attach` starts it in a process group of its own, its output appended to `~/.orcharness/server.log`. |
+| `--version` | `orcharness-kernel-server <build id>`, such as `orcharness-kernel-server 0.1.6+abc1234`. |
+| `version` | The build id alone. |
+| `--rpc-protocol` | The RPC protocol, in any position, as `orcharness-kerneld` answers it. |
+
+- The last three read and write nothing: a client can run them on a file it has just copied.
+- The build id is compiled in (`ORCHARNESS_KERNEL_BUILD_ID`, `daemon::local::build_id`) and equals the `version` of the
+  package's manifest. A binary built without it says its version, size and date. Until 0.1.5 the server named its build
+  after the folder it was in, so it answered `bin` from a package: a daemon that answers a build id the client does not
+  know is another build, whatever it says.
+- One daemon per account: `server.lock` in `~/.orcharness` (mode 0700), socket mode 0600.
+- **A disconnect does not stop the agents.** `attach` ends with its connection, the daemon goes on, and the next
+  `attach` finds it. The daemon's journal is authoritative: a client that comes back reads `subscribe`, then
+  `harness_transcript`.
+- Each client has its own queue and writer thread. A client that falls too far behind is disconnected rather than
+  slowing the turns.
+- The RPC is the local one, as JSON lines (`rpc/`, `orcharness_kernel_host::rpc`). A method that starts work is declared
+  as such in `rpc/src/methods.rs` (`STARTS_WORK`), so that a stop in progress refuses it.
+- `harness_browse` lists the folders of the machine, for a client that lets the user choose a project there.
+- A factory reset is refused.
+
+## The package
+
+`orcharness-server-<target>.tar.gz`, built on Linux by `bun scripts-package.ts --server --archive` and released for
+`x86_64-unknown-linux-gnu` with the other assets ([release](release.md#the-server-package)). It holds `harness.json`
+(manifest id `orcharness-server`), `bin/orcharness-kernel-server`, `bin/orcharness-bash`, the Claude bridge
+`bin/orcharness-kernel-claude-sdk` with its `bin/bridge.json`, and the licences. The server finds the bridge beside
+itself: keep the folder whole.
+
+What a client does before it starts the server on a machine:
+
+1. Check that the machine is Linux x86_64 (`uname -sm`). The binaries need glibc 2.35 (Ubuntu 22.04, Debian 12): on an
+   older one, or on musl (Alpine), the loader refuses them and `--version` fails.
+2. Check the archive against `SHA256SUMS`, or against the digest it pins, before copying it.
+3. Extract it into a new folder, one per build, for example `~/.orcharness/runtime/<build id>/`, then check each file
+   against `harness.json`: SHA-256, and the executable bit where the manifest says so. Never replace the files of a
+   build in place: the running daemon starts its kernels through its own executable.
+4. Run `bin/orcharness-kernel-server --version` and `--rpc-protocol` there: the build id must be the manifest's
+   `version`, the protocol the client's.
+5. Run `launch.program` with `launch.args` (`attach`) through `ssh`, by its absolute path, and call `harness_status`,
+   then `server_version`, before anything else. **The daemon that answers may be an older one**, started from another
+   folder: `attach` never replaces it.
+
+`harness_status` gives `rpcProtocol`, `available` with `reason`, `sandbox` with `sandboxReason`, `engineSandbox`,
+`python` (`null` when the machine has no Python 3, which the kernels need) and `dataDir`. Its `version` is the
+workspace version; only `server_version` gives the build id.
+
+**Updating.** When `server_version` is not the build just installed, call `server_shutdown_for_update`. It is refused
+while a session works on the machine, and the older daemon then goes on: keep using it if it speaks the client's
+protocol, and ask again later. Once it accepts, the daemon answers, removes its socket and exits, and the next `attach`
+from the new folder starts the new build. Do not replace a newer build by an older one.
+
+`orcharness-bash` in the package is the minimal harness, a program of its own: the server does not start it. A client
+reaches it as it does the Kernel, with `bin/orcharness-bash attach --data <its own folder>` through `ssh`
+(`~/.orcharness/bash`, never the Kernel's `data`): one private daemon that outlives the connection, the same
+`server_version` and `server_shutdown_for_update`, and `idempotencyKey` on `harness_send`
+([details](../../bash/README.md#reach-a-machine-over-ssh)). On Linux it needs `bubblewrap`: without it,
+`harness_status` says `available: false` with `sandboxReason`, and nothing runs.
+
+## Authentication
+
+SSH is the only way in, and the SSH login the only credential: no port is opened, and the socket belongs to the
+account. The client uses the user's own OpenSSH, with their configuration, keys and known hosts. The destination comes
+from the user: pass it after `--`, or refuse one that starts with `-`, so that it is never read as an option.
+
+`orcli --ssh <host>` is the reference client (`connect_ssh` in `clients/orcli/src/daemon.rs`). It runs
+`ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=15
+-o ServerAliveCountMax=3 -- <host> orcharness-kernel-server attach`, and refuses a server of another RPC protocol before
+any other call. It never asks for a password nor accepts a new host key, installs nothing, and expects
+`orcharness-kernel-server` on the `PATH` of a non-interactive login.
+
+## The machine's sandbox
+
+The daemon chooses its backend once, when it starts (`orcharness_kernel_sandbox::settle_server_backend`):
+
+| The machine | `sandbox` | `sandboxReason` | What holds |
+| --- | --- | --- | --- |
+| Landlock and user namespaces | `landlock` | none | The full confinement of [Linux](linux.md) |
+| Landlock ABI 6 without user namespaces | `landlock` | what is lost, and why | The [partial confinement](linux.md#without-user-namespaces-partial-confinement) |
+| Neither | `host` | why Landlock was refused | Nothing: the kernels run with the rights of the account |
+
+The server is its own sandbox launcher, so nothing else is installed. `ORCHARNESS_KERNEL_SANDBOX=host` in the daemon's
+environment forces the fallback, and `none` refuses every launch. The choice is in `server.log`, in `harness_status`
+and in the `task.created` event of each task. The `host` backend exists only in a build with the feature `server`: the
+desktop daemon and the CLI fail closed instead, and `orcharness-kerneld` refuses to start in a build that has it. This
+is why the two are never built in one Cargo call, where features are unified.
+
+Under `host`:
+
+- Plan mode is refused with the reason, and `delegate` is not offered: both promise a read-only kernel, which nothing
+  enforces there. Extra directories are not offered either.
+- The engines run without a sandbox. Under `landlock` they follow the `engine.sandbox` flag, on by default, as on any
+  Linux machine; the machine's own `~/.orcharness/data/flags.json` turns it off.
+- A kernel inherits the daemon's environment without its engine variables (provider keys, `ORCHARNESS*`).
+
+A client says which of the three cases a machine is in before the user starts a session there.
+
+## Engines and accounts
+
+Engines, accounts and MCP servers are those of the machine: nothing of an account passes through the client's machine,
+neither token nor file.
+
+- **Programs.** They are looked up along the `PATH` of the account's login shell ([engine programs](engine-programs.md)).
+  Claude Code is the user's own installation. Codex and OpenCode can also be installed by the harness
+  (`harness_install_codex`, `harness_engine_install`).
+- **Claude.** `harness_login` holds the sign-in on the machine, `harness_login_url` gives the page the client opens, and
+  `harness_login_code` sends back the code the user pastes.
+- **ChatGPT and Grok.** `harness_login` needs `loginMethod: "device"`: a browser sign-in would answer on the machine's
+  own `localhost`. `harness_login_device_code` gives the page and the code to type. An existing Codex login on the
+  machine is used as it is.
+- **ACP agents.** `harness_engine_login_terminal` returns a script to run once in a terminal of the machine
+  (`ssh -t`).
+- **Several accounts.** `harness_engine_account_*` manages those of the machine ([engine accounts](engine-accounts.md)).
+
+## Tests
+
+`kernel/host/tests/orcharness_kernel_server.rs` drives the binary from the outside, with a scripted agent and no model:
+the version flags, `attach` and the daemon that outlives it, the sandbox or its fallback, Plan, and the terminal
+sign-in. It runs on Linux only, in the `SSH server tests` job of the
+[native workflow](../../.github/workflows/native-release.yml), which also attaches to the packaged server before it is
+released. From a Mac, build as root, then run as another user:
+
+```sh
+docker run --rm -v "$PWD":/w:ro -v orcharness-cargo:/usr/local/cargo/registry -v orcharness-target:/target \
+  -e CARGO_TARGET_DIR=/target -w /w rust:1 \
   cargo test --locked -p orcharness-kernel-host --features server --test orcharness_kernel_server --no-run
+# The path of the executable that the command above prints. Without the two --security-opt, Docker refuses the
+# namespaces: the tests then check the partial confinement, or `host` on a kernel without Landlock ABI 6.
 docker run --rm --user 1000:1000 -e HOME=/tmp -e ORCHARNESS_KERNEL_CONTRACT_REQUIRED=1 \
   --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
-  -v "$PWD":/w:ro -v orcharness-linux-target:/target:ro -w /w/harness rust:1 \
-  sh -c 'for t in /target/debug/deps/orcharness_kernel_server-*; do [ -x "$t" ] || continue; "$t" --test-threads=1 || exit 1; done'
+  -v "$PWD":/w:ro -v orcharness-target:/target:ro -w /w rust:1 \
+  /target/debug/deps/orcharness_kernel_server-<hash> --test-threads=1
 ```
 
-Engines and accounts live on the machine: Réglages → Connexions reads them through `harness_account` and installs pinned Codex (`PACKAGES` includes Linux); `with_cli_login` reuses `~/.codex/auth.json` there, and Claude Code is installed manually there, at the chosen version. Under the `acp` dev feature, OpenCode is configured there as on Ce PC (`AgentCard` routed to the machine): install a validated version, providers declared in its configuration, remove a connection, and connect in a terminal on the PC through the user's `ssh -t` ("Agents ACP"). An OpenCode session runs there (measured 08/11/2026 in a Linux container, `orcharness-kernel-server` driven through its JSON lines, before DEV-ESC-86, therefore under `host`: a full turn, cell, `hello.txt` written and checkpoint, the model seeing only `kernel_run_code`): without engine or kernel sandbox, the named-pipe MCP bridge and OpenCode server on loopback work as is, and `kernel_delegate` is not offered (`delegates` false).
+## Not covered
 
-A remote project is selected in the `RemoteFolderPicker` dialog: recents per machine (`remoteRecents`) and `harness_browse` (`browse.rs`, RPC only: on Ce PC, the native picker does this), which returns folder names only and marks git repositories. With an older server, the entered absolute path remains usable.
+- Machines that are not Linux x86_64 have no released package. `scripts-package.ts --server` builds one on another
+  Linux architecture. macOS and Windows machines are not supported.
+- Not measured: a session of Claude Code or Codex under the engine sandbox on a real SSH machine.
+- OpenCode as the harness installs it needs glibc.
 
-Everything goes through the user's `ssh`. Without a password, `BatchMode`; a `needsLogin` opens `ConnectionDialog`, the password stays in memory on the Rust side during launch and is sent through `SSH_ASKPASS` (`answer_askpass`, at the start of `main`: the app calls itself). An `unknownHost` shows fingerprints (`ssh-keyscan`, `ssh-keygen -l`) before `accept-new`. A changed host key remains a failure. An address is passed as an `ssh` argument: `is_target` and `isConnectionTarget` refuse anything that could be read as an option. After a disconnect: 3 spaced attempts, only if the connection has succeeded before; at launch, one attempt without prompting per machine with sessions: repeated failures can block an SSH host's port. Not yet: macOS and Windows machines (`server_target`), ChatGPT login from the app on the machine, Sandbox and Plan for a remote machine, OpenCode on a musl machine (Alpine) or x64 without AVX2: the installed package is linked to glibc (checked by `ldd`), and its `-musl` and `-baseline` packages from 2.2.6 are not in `PACKAGES`.
+## History
 
-Claude signs in on the machine from Réglages → Connexions, as in Orca (`claude-pasted-code-login.ts`) and Hermes (request from 06/11/2026): without a browser, `claude auth login` there displays a `code=true` link and waits for a code. `harness_login` holds this login on the machine, `harness_login_url` returns the link, opened on the PC by `harness_open_sign_in` (Claude pages only), and `harness_login_code` sends the code there. None of the account passes through the PC, neither token nor file. An RPC lasts at most 5 minutes (`CALL_LIMIT`), and the app then cancels the login. A machine has its own Claude accounts (request from 07/11/2026): Réglages → Connexions lists them (`HostAccounts`) and adds, renames, removes and connects each through the same RPCs as Ce PC (`harness_engine_account_*` with `engine`, `harness_login` with `account`); `refreshHostAccounts` then rereads the list offered by the session machine's `ModelPicker` (`useEngineAccountsOn`). Their quotas are not read: Forfait et usage reste à Ce PC. ChatGPT responds on the machine's `localhost`, out of reach: it remains the CLI's responsibility (`with_cli_login`).
+- Until December 2026 this page described the connections of a previous desktop app, which left the repository with its
+  screens. Its server was a static musl binary in `~/.orcharness/runtime/<sha256>/`.
+- 08/11/2026 (DEV-ESC-86): the server keeps the machine's Landlock instead of always running on `host`. Tried with a
+  scripted agent on Linux 7.2 (aarch64, container): a canary in the home was hidden in Auto and Plan, and with Docker's
+  own seccomp profile the server fell back to `host` and refused Plan. That machine now gets the partial confinement.

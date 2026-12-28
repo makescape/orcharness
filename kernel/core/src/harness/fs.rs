@@ -152,47 +152,7 @@ fn open_checked(
 }
 
 #[cfg(unix)]
-fn c_parts(relative: &str) -> std::io::Result<Vec<std::ffi::CString>> {
-    use std::os::unix::ffi::OsStrExt;
-    Path::new(relative)
-        .components()
-        .map(|c| match c {
-            Component::Normal(name) => {
-                std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)
-            }
-            _ => Err(std::io::Error::other("path component refused")),
-        })
-        .collect()
-}
-
-/// The directory `dirs` under `root`, each component opened with `O_NOFOLLOW`.
-#[cfg(unix)]
-fn dir_beneath(root: &Path, dirs: &[std::ffi::CString]) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    let root =
-        std::ffi::CString::new(root.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: every fd is wrapped in OwnedFd right after a successful call.
-    unsafe {
-        let fd = libc::open(
-            root.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        );
-        if fd < 0 {
-            return Err(errno());
-        }
-        let mut dir = OwnedFd::from_raw_fd(fd);
-        for name in dirs {
-            let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags);
-            if fd < 0 {
-                return Err(errno());
-            }
-            dir = OwnedFd::from_raw_fd(fd);
-        }
-        Ok(dir)
-    }
-}
+pub(in crate::harness) use crate::folder_file::{c_parts, dir_beneath};
 
 /// `readdir` says an error only through errno: clear it before each call.
 #[cfg(unix)]

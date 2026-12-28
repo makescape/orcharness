@@ -77,6 +77,8 @@ const FAKE_VARS: &[&str] = &[
     "FAKE_FOR",
     "FAKE_CALL_AT_INTERRUPT",
     "FAKE_ECHO_LOGIN",
+    "FAKE_OWNER",
+    "FAKE_INJECT_FAIL",
 ];
 
 // The fake is configured through process env vars: run these tests one at a time.
@@ -347,6 +349,143 @@ fn steering_sends_text_to_the_same_codex_thread_and_turn() {
             "input": [{"type":"text", "text":"Focus on the tests."}],
         })
     );
+}
+
+/// The kinds of `task`'s events that speak of steering, in their order.
+fn steering_events(harness: &Harness, task: &str) -> Vec<String> {
+    let events = harness.journal().task_events(task).unwrap();
+    let kinds = events.into_iter().map(|event| event.kind);
+    kinds.filter(|k| k.starts_with("turn.steer")).collect()
+}
+
+fn wait_for_event(harness: &Harness, task: &str, kind: &str, times: usize) {
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let seen = || {
+        let events = harness.journal().task_events(task).unwrap();
+        events.iter().filter(|event| event.kind == kind).count()
+    };
+    while seen() < times {
+        assert!(std::time::Instant::now() < until, "no {kind} in {task}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The whole path, app-server aside: messages given while a cell runs reach the running
+/// turn at once, and its model reads them with the cell's result. A turn that is stopped
+/// drops its own, and the next turn does not get it.
+#[test]
+fn messages_given_during_a_long_cell_reach_codex_while_it_runs() {
+    use orcharness_kernel_core::engine::{Engine, SteeringResult};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[
+        ("FAKE_SIGNED_IN", "1"),
+        ("FAKE_TURN", "tools"),
+        ("FAKE_CODE", "import time; time.sleep(4); print('slept')"),
+    ]) else {
+        return;
+    };
+    let repo = repo(fake.dir.path());
+    let harness = harness(&fake);
+    let mut task = harness.create_task(&repo, "codex-steer", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(30)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let steering = task.turn_control().steering();
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            wait_for_event(&harness, "codex-steer", "kernel.started", 1);
+            ["In German.", "And short."].map(|text| {
+                let asked = std::time::Instant::now();
+                let result = steering.submit(1, text.into());
+                assert!(asked.elapsed() < Duration::from_secs(2));
+                result
+            })
+        });
+        harness.run_turn(&mut task, "List", &mut engine).unwrap();
+        assert_eq!(client.join().unwrap(), [SteeringResult::Steered; 2]);
+    });
+    let log = fake.log();
+    let at = |found: &dyn Fn(&Value) -> bool| log.iter().position(found).unwrap();
+    let steered = at(&|e| e["received"]["method"] == "turn/steer");
+    let answered = at(&|e| e["tool_answers"].to_string().contains("slept"));
+    let read = at(&|e| e["steer_read"] == serde_json::json!(["In German.", "And short."]));
+    assert!(steered < answered && answered < read, "{log:?}");
+    assert_eq!(log[read]["with"], "call-U1-1");
+    assert_eq!(
+        steering_events(&harness, "codex-steer"),
+        [
+            "turn.steer_requested",
+            "turn.steered",
+            "turn.steer_requested",
+            "turn.steered",
+            "turn.steer_confirmed",
+            "turn.steer_confirmed",
+        ]
+    );
+
+    let control = task.turn_control();
+    std::thread::scope(|scope| {
+        let _admitted = control.admit();
+        let client = scope.spawn(|| {
+            wait_for_event(&harness, "codex-steer", "tool.requested", 2);
+            let result = steering.submit(2, "Translate it".into());
+            assert!(control.stop_admitted("stopped by the user"));
+            result
+        });
+        assert!(harness.run_turn(&mut task, "List", &mut engine).is_err());
+        assert_eq!(client.join().unwrap(), SteeringResult::Steered);
+    });
+    let events = steering_events(&harness, "codex-steer");
+    assert_eq!(events.last().unwrap(), "turn.steer_unconfirmed");
+    assert!(fake
+        .log()
+        .iter()
+        .any(|e| e["steer_dropped"] == serde_json::json!(["Translate it"])));
+
+    // A line kept past its turn: Codex says that nothing runs.
+    std::env::set_var("FAKE_CODE", "'quick'");
+    harness.run_turn(&mut task, "Go on", &mut engine).unwrap();
+    assert!(engine.steering_line().is_none(), "no turn runs");
+    let log = fake.log();
+    let starts: Vec<_> = log
+        .iter()
+        .filter(|e| e["received"]["method"] == "turn/start")
+        .collect();
+    assert_eq!(starts.len(), 3);
+    assert!(!starts[2].to_string().contains("Translate it"));
+    let reads = log.iter().filter(|e| !e["steer_read"].is_null()).count();
+    assert_eq!(reads, 1, "each message is read once");
+    harness.close_task(task).unwrap();
+}
+
+/// The turn ends while a message leaves for it: refused, so the client keeps it.
+#[test]
+fn a_message_for_a_codex_turn_that_just_ended_is_refused() {
+    use orcharness_kernel_core::engine::{Engine, EngineStep, SteeringResult, ToolResult};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tools")]) else {
+        return;
+    };
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(10)).unwrap();
+    engine.set_cwd(fake.dir.path().to_path_buf());
+    engine.start_turn("List").unwrap();
+    let mut last = None;
+    let line = loop {
+        if let EngineStep::UseTool { id, .. } = engine.next(last.take()).unwrap() {
+            let line = engine.steering_line().unwrap();
+            last = Some(ToolResult::Completed {
+                id,
+                output: serde_json::json!({ "status": "ok", "stdout": "done" }),
+                images: Vec::new(),
+            });
+            break line;
+        }
+    };
+    while !matches!(engine.next(last.take()).unwrap(), EngineStep::Done) {}
+    assert_eq!(line("Too late"), SteeringResult::Rejected);
+    assert!(!fake.log().iter().any(|e| !e["steer_read"].is_null()));
 }
 
 #[test]
@@ -2147,4 +2286,238 @@ fn codex_gets_an_explicit_refusal_when_no_client_answers_a_question() {
         |e| e.kind == "question.unanswered" && e.payload["reason"] == reply["error"]["message"]
     ));
     assert!(!events.iter().any(|e| e.kind == "question.answered"));
+}
+
+/// A conversation of the machine's own Codex, as the harness keeps it, and an engine to go on
+/// in it that was told what the task did since.
+struct Imported {
+    fake: Fake,
+    copy: PathBuf,
+}
+
+impl Imported {
+    fn new(env: &[(&str, &str)], rows: &[Value]) -> Option<Self> {
+        let mut env = env.to_vec();
+        env.push(("FAKE_SIGNED_IN", "1"));
+        let mut fake = Fake::new(&env)?;
+        fake.config.extra_instructions = Some("RECAP: the task said more since.".into());
+        let copy = fake.dir.path().join("copy.jsonl");
+        std::fs::write(
+            &copy,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        Some(Self { fake, copy })
+    }
+
+    fn engine(&self) -> (CodexEngine, Result<(), String>) {
+        use orcharness_kernel_core::conversation::Owner;
+        use orcharness_kernel_core::engine::{AdoptedConversation, Engine};
+        let owner = Owner {
+            account: "workspace".into(),
+            group: "person".into(),
+        };
+        let mut engine =
+            CodexEngine::connect(self.fake.config.clone(), Duration::from_secs(10)).unwrap();
+        engine.set_cwd(self.fake.dir.path().to_owned());
+        let adopted = engine.adopt_conversation(AdoptedConversation {
+            copy: &self.copy,
+            session: None,
+            account: &owner.binding("codex"),
+        });
+        (engine, adopted.map_err(|error| error.0))
+    }
+}
+
+/// The parameters of every request `method` the engine sent, in order.
+fn params(fake: &Fake, method: &str) -> Vec<Value> {
+    let sent = sent(fake, method).into_iter();
+    sent.map(|frame| frame["params"].clone()).collect()
+}
+
+fn held(role: &str, text: &str) -> Value {
+    serde_json::json!({"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]})
+}
+
+fn item(payload: &Value) -> Value {
+    serde_json::json!({"type": "response_item", "payload": payload})
+}
+
+fn tokens(total: u64) -> Value {
+    serde_json::json!({"type": "event_msg", "payload": {"type": "token_count",
+        "info": {"last_token_usage": {"total_tokens": total}}}})
+}
+
+/// Plays the running turn until it ends, without running its tools.
+fn play(engine: &mut CodexEngine) {
+    use orcharness_kernel_core::engine::{Engine, EngineStep, ToolResult};
+    let mut answer = None;
+    loop {
+        match engine.next(answer.take()).unwrap() {
+            EngineStep::UseTool { id, .. } => {
+                answer = Some(ToolResult::Completed {
+                    id,
+                    output: serde_json::json!({"status": "ok"}),
+                    images: Vec::new(),
+                });
+            }
+            EngineStep::Done => return,
+            _ => {}
+        }
+    }
+}
+
+const OWNED: (&str, &str) = ("FAKE_OWNER", "workspace/person");
+
+#[test]
+fn a_codex_conversation_comes_before_the_first_message_of_each_thread() {
+    use orcharness_kernel_core::engine::{Engine, ADOPTED_NOTE};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let conversation = [
+        held("user", "Keep the word APRICOT."),
+        held("assistant", "Kept."),
+    ];
+    let rows = [
+        item(&held("developer", "rules of the CLI")),
+        item(&conversation[0]),
+        item(&conversation[1]),
+    ];
+    let Some(imported) = Imported::new(&[OWNED], &rows) else {
+        return;
+    };
+    let (mut engine, adopted) = imported.engine();
+    adopted.unwrap();
+    engine.start_turn("Which word?").unwrap();
+    play(&mut engine);
+    engine.start_turn("And now?").unwrap();
+    play(&mut engine);
+    // Its context starts over: the conversation is still all there.
+    engine.reset_context().unwrap();
+    engine.start_turn("Once more?").unwrap();
+    play(&mut engine);
+
+    let fake = &imported.fake;
+    let starts = params(fake, "thread/start");
+    assert_eq!(starts.len(), 2);
+    for start in &starts {
+        assert_eq!(start["experimentalRawEvents"], true);
+        assert_eq!(start["dynamicTools"][0]["name"], "run_code");
+        assert_eq!(start["ephemeral"], true);
+        // What came after the conversation is read after it, not with the rules.
+        let rules = start["developerInstructions"].as_str().unwrap();
+        assert!(!rules.contains("RECAP"), "{rules}");
+    }
+    let given = params(fake, "thread/inject_items");
+    assert_eq!(given.len(), 2);
+    for (thread, given) in ["T1", "T2"].into_iter().zip(&given) {
+        assert_eq!(given["threadId"], thread);
+        let items = given["items"].as_array().unwrap();
+        assert_eq!(items[..2], conversation);
+        assert_eq!((items.len(), &items[2]["role"]), (3, &"developer".into()));
+        let since = items[2]["content"][0]["text"].as_str().unwrap();
+        // The recap may say that an earlier conversation is gone: never this one.
+        assert!(
+            since.starts_with("The conversation above is whole"),
+            "{since}"
+        );
+        assert!(
+            since.ends_with("RECAP: the task said more since."),
+            "{since}"
+        );
+    }
+    let said: Vec<_> = params(fake, "turn/start")
+        .iter()
+        .map(|turn| turn["input"][0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    let noted = |text: &str| format!("{ADOPTED_NOTE}\n\n{text}");
+    assert_eq!(
+        said,
+        [noted("Which word?"), "And now?".into(), noted("Once more?")]
+    );
+    assert!(sent(fake, "thread/resume").is_empty() && sent(fake, "thread/fork").is_empty());
+}
+
+#[test]
+fn a_codex_conversation_is_refused_before_any_message_when_it_cannot_go_on() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let whole = [item(&held("user", "Keep the word APRICOT."))];
+    let later = [item(&serde_json::json!({"type": "ghost"}))];
+    for (env, rows, reason) in [
+        (
+            &[("FAKE_OWNER", "workspace/another")][..],
+            &whole,
+            "another ChatGPT account",
+        ),
+        // As 0.164.0 answers, with no borrowed token to say who it is.
+        (
+            &[("FAKE_OWNER", "workspace")],
+            &whole,
+            "another ChatGPT account",
+        ),
+        (&[], &whole, "another ChatGPT account"),
+        (
+            &[OWNED, ("FAKE_INJECT_FAIL", "1")],
+            &whole,
+            "not a valid response item",
+        ),
+        (&[OWNED], &later, "would lose"),
+    ] {
+        let Some(imported) = Imported::new(env, rows) else {
+            return;
+        };
+        let (engine, adopted) = imported.engine();
+        let error = adopted.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(engine.thread_id(), None, "{reason}");
+        assert!(sent(&imported.fake, "turn/start").is_empty());
+    }
+}
+
+#[test]
+fn a_codex_conversation_keeps_to_the_context_its_model_reads() {
+    use orcharness_kernel_core::engine::{Engine, ModelChoice, ModelContext};
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = [
+        item(&held("user", "Keep the word APRICOT.")),
+        tokens(300_000),
+    ];
+    let Some(imported) = Imported::new(&[OWNED], &rows) else {
+        return;
+    };
+    let (mut engine, adopted) = imported.engine();
+    adopted.unwrap();
+    let mut choice = ModelChoice {
+        model: Some("gpt-test".into()),
+        ..Default::default()
+    };
+    engine.set_model(&choice).unwrap();
+    let error = engine.start_turn("Which word?").unwrap_err().0;
+    assert!(
+        error.contains("300000 tokens") && error.contains("258400"),
+        "{error}"
+    );
+    assert!(
+        sent(&imported.fake, "turn/start").is_empty(),
+        "nothing was sent"
+    );
+    // The larger context of the same model takes it, on a thread opened with it.
+    choice.model_context = ModelContext {
+        window: Some(872_000),
+        ..Default::default()
+    };
+    assert!(!engine.needs_context_restart(&choice));
+    engine.set_model(&choice).unwrap();
+    engine.start_turn("Which word?").unwrap();
+    play(&mut engine);
+    let starts = params(&imported.fake, "thread/start");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["config"]["model_context_window"], 872_000);
+    assert_eq!(
+        params(&imported.fake, "thread/inject_items")[1]["threadId"],
+        "T2"
+    );
+    assert_eq!(params(&imported.fake, "turn/start")[0]["threadId"], "T2");
+    // Once it was said something, its limits are those of the thread again.
+    choice.model_context.window = Some(272_000);
+    assert!(engine.needs_context_restart(&choice));
 }

@@ -60,6 +60,12 @@ pub struct StatusView {
     pub retention: orcharness_rpc::session::SessionRetentionCapabilities,
     /// Checkpoint-backed turn undo and redo.
     pub turn_edit_protocol: u32,
+    /// Undo and redo of the turn the client names; absent from older hosts.
+    #[serde(flatten)]
+    pub turn_history: orcharness_rpc::turn_history::TurnHistoryCapabilities,
+    /// A new session from a message of another; absent from older hosts.
+    #[serde(flatten)]
+    pub variant_fork: orcharness_rpc::variant_fork::VariantForkCapabilities,
     /// Manual compaction of an idle runtime context, when built.
     pub compaction_protocol: u32,
     /// Durable session listings, titles and archive state.
@@ -67,6 +73,21 @@ pub struct StatusView {
     /// Keyed send and resume admissions; absent from older hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_protocol: Option<u32>,
+    /// Starts admitted once under the client's key; absent from older hosts.
+    #[serde(flatten)]
+    pub start_admission: orcharness_rpc::admission::StartAdmissionCapabilities,
+    /// Messages bound to the turn their client saw; absent from older hosts.
+    #[serde(flatten)]
+    pub send_admission: orcharness_rpc::admission::SendAdmissionCapabilities,
+    /// Conversations of a CLI that a start can go on in; absent from older hosts.
+    #[serde(flatten)]
+    pub native_import: orcharness_rpc::native_import::NativeImportCapabilities,
+    /// Decisions on a closed session (`dormantDecisionProtocol`).
+    #[serde(flatten)]
+    pub dormant_decision: orcharness_rpc::session::DormantDecisionCapabilities,
+    /// Worktrees released against a preview; absent from older hosts.
+    #[serde(flatten)]
+    pub worktree_release: orcharness_rpc::worktree_release::WorktreeReleaseCapabilities,
     /// Durable pause, resume and stop controls for an orchestration plan.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_control_protocol: Option<u32>,
@@ -80,8 +101,16 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_digest_protocol: Option<u32>,
     /// `harness_goal_set`, `harness_goal_control`, `harness_goal_get` (`runtime.goal`).
+    /// Version 2 reopens a closed session to set or resume its goal, takes `idempotencyKey`
+    /// and `attended`, and reports `costUsd`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_protocol: Option<u32>,
+    /// Version 1 accepts `expectedGoalId` on goal controls to reject a stale target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_identity_protocol: Option<u32>,
+    /// Version 1 accepts a bounded `goal` in a keyed `harness_start` with an empty prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_goal_protocol: Option<u32>,
     /// `harness_prepare`: a session set up before its first message. Absent from an
     /// older host, which answers that call "unknown method".
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +123,26 @@ pub struct StatusView {
     /// `engine` and sends on the session's engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_switch_protocol: Option<u32>,
+    /// Version 1 accepts a guarded, keyed plain message on a fresh Claude SDK conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_context_protocol: Option<u32>,
+    /// Version 1 proves a keyed start's first command, even when it ran no turn.
+    /// A Kernel-isolated first turn in a separate checkout without workers can
+    /// be stopped with the same proof as an in-place turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_turn_protocol: Option<u32>,
+    /// Version 1 accepts a scheduledTimeLimit object containing the admitted start's
+    /// idempotencyKey on harness_stop_turn. Only that start's first turn is eligible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_time_limit_protocol: Option<u32>,
+    /// Version 1 accepts a targeted stop for a persistent in-place Kernel turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_turn_protocol: Option<u32>,
+    /// Version 1 accepts an attended Auto message for a verified closed in-place task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_after_turn_protocol: Option<u32>,
+    /// Mask known host identifiers in tool results. The window can have a different environment.
+    pub host_identity_masked: bool,
     /// The version of the wire this machine speaks (`orcharness_rpc::PROTOCOL_VERSION`).
     /// Absent from an older machine. orcli refuses a daemon that announces another version,
     /// or none.
@@ -328,20 +377,106 @@ pub struct JournalEventView {
     pub turn: Option<u32>,
     /// Discriminator for the event payload.
     pub kind: String,
-    /// Journal payload, abbreviated when its JSON exceeds the display limit.
+    /// Journal payload, abbreviated when its JSON exceeds the display limit. A proposed plan
+    /// stays whole.
     pub payload: serde_json::Value,
 }
 
 /// Longest payload sent to the window, in characters of JSON.
 const MAX_PAYLOAD: usize = 4 * 1024;
+/// What a cut payload still says: which admission it is, what it decided and in which mode. A
+/// decision carries the text of its plan.
+const KEPT_WHEN_CUT: [&str; 3] = ["admissionId", "decision", "permissionMode"];
+
+// A variant's recap may precede both paths in the serialized payload. Keep
+// the complete placement or none of it. Only the displayed prefix shrinks.
+fn keep_creation_paths(payload: &serde_json::Value, cut: &mut serde_json::Value) {
+    let (Some(repo), Some(copy), Some(in_place)) = (
+        payload["repo"].as_str(),
+        payload["worktree"].as_str(),
+        payload["inPlace"].as_bool(),
+    ) else {
+        return;
+    };
+    if repo.is_empty()
+        || copy.is_empty()
+        || in_place != (repo == copy)
+        || repo.chars().chain(copy.chars()).take(MAX_PAYLOAD).count() == MAX_PAYLOAD
+    {
+        return;
+    }
+    let mut projection = serde_json::json!({
+        "repo": repo, "worktree": copy, "inPlace": in_place,
+        "sessionPathsComplete": true, "truncated": ""
+    });
+    for key in KEPT_WHEN_CUT {
+        if let Some(value) = cut.get(key) {
+            projection[key] = value.clone();
+        }
+    }
+    let Some(mut left) = MAX_PAYLOAD.checked_sub(projection.to_string().chars().count()) else {
+        return;
+    };
+    // A variant can live inside a Git worktree while its checkpoints are
+    // private. Preserve that distinction, including an explicit null. Never
+    // shorten a path or sacrifice the placement if it does not fit.
+    if let Some(history) = payload.get("gitDir").filter(|v| {
+        v.is_null()
+            || (in_place
+                && v.as_str()
+                    .is_some_and(|s| !s.is_empty() && s.chars().take(left + 1).count() <= left))
+    }) {
+        projection["gitDir"] = history.clone();
+        if let Some(rest) = MAX_PAYLOAD.checked_sub(projection.to_string().chars().count()) {
+            left = rest;
+        } else {
+            projection.as_object_mut().unwrap().remove("gitDir");
+        }
+    }
+    // The prefix is already JSON. Only quotes and backslashes need a
+    // second escape when the prefix itself is encoded as a JSON string.
+    let prefix = cut["truncated"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .scan(left, |remaining, c| {
+            *remaining = remaining.checked_sub(if matches!(c, '"' | '\\') { 2 } else { 1 })?;
+            Some(c)
+        })
+        .collect::<String>();
+    projection["truncated"] = serde_json::Value::String(prefix);
+    *cut = projection;
+}
 
 impl From<orcharness_kernel_store::journal::Event> for JournalEventView {
     fn from(event: orcharness_kernel_store::journal::Event) -> Self {
         let text = event.payload.to_string();
-        let payload = if text.chars().count() > MAX_PAYLOAD {
-            serde_json::json!({ "truncated": text.chars().take(MAX_PAYLOAD).collect::<String>() })
-        } else {
+        // A proposed plan is decided on its exact text, which the kernel bounds.
+        let whole = event.kind == "plan.proposed" || text.chars().count() <= MAX_PAYLOAD;
+        let payload = if whole {
             event.payload
+        } else {
+            let mut cut = serde_json::json!({
+                "truncated": text.chars().take(MAX_PAYLOAD).collect::<String>()
+            });
+            for name in KEPT_WHEN_CUT {
+                if let Some(value) = event.payload.get(name).filter(|value| !value.is_null()) {
+                    cut[name] = value.clone();
+                }
+            }
+            if event.kind == "task.created" {
+                keep_creation_paths(&event.payload, &mut cut);
+            }
+            // A long prompt still needs to match its admission. Only the digest
+            // generated by the host belongs here, never a key or tool-supplied data.
+            if let Some(digest) = event.payload["idempotencyKeyDigest"].as_str().filter(|s| {
+                event.kind == "turn.queued_by_user"
+                    && s.len() == 64
+                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                cut["idempotencyKeyDigest"] = serde_json::Value::String(digest.to_owned());
+            }
+            cut
         };
         Self {
             seq: event.seq,
@@ -439,5 +574,159 @@ mod tests {
         ));
         assert!(answer("maybe", "once", None).is_err());
         assert!(answer("allow", "forever", None).is_err());
+    }
+
+    #[test]
+    fn a_long_creation_keeps_exact_paths_within_the_display_budget() {
+        let project = "/épices.worktrees/kernel-desk-test/à lire";
+        for folder in [project, "/local/worktrees/desk-test"] {
+            let payload = serde_json::json!({
+                "forkedFrom": {"recap": "\"é\\\n".repeat(1600)},
+                "repo": project, "worktree": folder, "inPlace": project == folder,
+                "permissionMode": "ask", "worker": null,
+            });
+            let text = payload.to_string();
+            let cut = creation_view("task.created", payload);
+            assert_eq!(cut["sessionPathsComplete"], true);
+            assert_eq!(cut["repo"], project);
+            assert_eq!(cut["worktree"], folder);
+            assert_eq!(cut["inPlace"], project == folder);
+            assert_eq!(cut["permissionMode"], "ask");
+            let prefix = cut["truncated"].as_str().unwrap();
+            assert!(!prefix.is_empty() && text.starts_with(prefix));
+            assert!(cut.to_string().chars().count() <= MAX_PAYLOAD);
+            assert!(cut.get("forkedFrom").is_none() && cut.get("worker").is_none());
+        }
+    }
+
+    fn creation_view(kind: &str, payload: serde_json::Value) -> serde_json::Value {
+        JournalEventView::from(orcharness_kernel_store::journal::Event {
+            seq: 854,
+            ts_ms: 1,
+            task_id: "desk-test".into(),
+            turn: None,
+            kind: kind.into(),
+            payload,
+        })
+        .payload
+    }
+
+    #[test]
+    fn a_long_creation_preserves_the_private_history_of_the_variant() {
+        let project = "/épices.worktrees/kernel-desk-test/à lire";
+        let history = "/profile/repos/folder-0123456789abcdef";
+        let cut = |git_dir: serde_json::Value| {
+            creation_view(
+                "task.created",
+                serde_json::json!({
+                    "forkedFrom": {"recap": "\"é\\\n".repeat(1600), "gitDir": "/unrelated"},
+                    "repo": project, "worktree": project, "inPlace": true,
+                    "gitDir": git_dir,
+                }),
+            )
+        };
+        for value in [serde_json::json!(history), serde_json::Value::Null] {
+            let projection = cut(value.clone());
+            assert_eq!(projection.get("gitDir"), Some(&value));
+            assert_eq!(projection["sessionPathsComplete"], true);
+            assert_eq!(projection["repo"], project);
+            assert!(projection.to_string().chars().count() <= MAX_PAYLOAD);
+        }
+        for value in [
+            serde_json::json!("x".repeat(MAX_PAYLOAD)),
+            serde_json::json!({"gitDir": history}),
+            serde_json::json!(""),
+        ] {
+            let projection = cut(value);
+            assert!(projection.get("gitDir").is_none());
+            assert_eq!(projection["sessionPathsComplete"], true);
+            assert_eq!(projection["worktree"], project);
+            assert!(projection.to_string().chars().count() <= MAX_PAYLOAD);
+        }
+    }
+
+    #[test]
+    fn creation_paths_are_an_atomic_projection_of_top_level_fields_only() {
+        let short = serde_json::json!({"repo":"/source", "worktree":"/copy", "inPlace":false});
+        assert_eq!(creation_view("task.created", short.clone()), short);
+        for (kind, mut payload) in [
+            ("tool.output", short.clone()),
+            ("task.created", serde_json::json!({"nested": short})),
+            (
+                "task.created",
+                serde_json::json!({"repo":"/source", "inPlace":true}),
+            ),
+            (
+                "task.created",
+                serde_json::json!({"repo":"/p","worktree":"/p","inPlace":"true"}),
+            ),
+            (
+                "task.created",
+                serde_json::json!({"repo":"/p","worktree":"/q","inPlace":true}),
+            ),
+            (
+                "task.created",
+                serde_json::json!({"repo":"/p","worktree":"a".repeat(MAX_PAYLOAD),"inPlace":false}),
+            ),
+        ] {
+            payload["forkedFrom"] = serde_json::json!({"recap":"é".repeat(5978)});
+            let cut = creation_view(kind, payload);
+            assert!(cut["truncated"].is_string());
+            for key in ["repo", "worktree", "inPlace", "sessionPathsComplete"] {
+                assert!(cut.get(key).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_queued_message_still_identifies_its_admission_key() {
+        let payload = |kind: &str| {
+            JournalEventView::from(orcharness_kernel_store::journal::Event {
+                seq: 1,
+                ts_ms: 1,
+                task_id: "t".into(),
+                turn: None,
+                kind: kind.into(),
+                payload: serde_json::json!({
+                    "admissionId": "aa", "consigne": "é".repeat(MAX_PAYLOAD),
+                    "idempotencyKeyDigest": "a".repeat(64), "idempotencyKey": "never"
+                }),
+            })
+            .payload
+        };
+        let cut = payload("turn.queued_by_user");
+        assert_eq!(cut["idempotencyKeyDigest"], "a".repeat(64));
+        assert!(cut["truncated"].is_string() && cut.get("consigne").is_none());
+        assert!(cut.get("idempotencyKey").is_none());
+        assert!(payload("tool.output").get("idempotencyKeyDigest").is_none());
+    }
+
+    #[test]
+    fn a_long_plan_stays_whole_and_its_decision_readable() {
+        let view = |kind: &str, payload| {
+            JournalEventView::from(orcharness_kernel_store::journal::Event {
+                seq: 1,
+                ts_ms: 1,
+                task_id: "t".into(),
+                turn: None,
+                kind: kind.into(),
+                payload,
+            })
+            .payload
+        };
+        let long = "é".repeat(MAX_PAYLOAD);
+        let plan = serde_json::json!({"planId": "plan-1", "text": long});
+        assert_eq!(view("plan.proposed", plan.clone()), plan);
+        let decided = serde_json::json!({
+            "admissionId": "aa", "consigne": long, "decision": {"plan": "plan-1"},
+            "model": null, "permissionMode": "auto",
+        });
+        let cut = view("turn.queued_by_user", decided);
+        assert_eq!(cut["decision"]["plan"], "plan-1");
+        assert_eq!(cut["admissionId"], "aa");
+        assert_eq!(cut["permissionMode"], "auto");
+        assert!(cut["truncated"].is_string() && cut.get("consigne").is_none());
+        let other = view("tool.output", serde_json::json!({"text": long}));
+        assert_eq!(other.as_object().unwrap().len(), 1);
     }
 }

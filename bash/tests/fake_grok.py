@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """A scripted `grok` (headless, one request per process). Next to it, optional:
+`grok-command`: the command it asks for first;
 `hang`: start a child, write both pids to `pids`, then hang (Stop must end both);
 `at-exit`: after its answer, append to `exits.jsonl` where it ran (process group,
 session, terminal, the runner's), run the user's Claude Code `SessionEnd` hooks as
@@ -47,11 +48,13 @@ catalog.write_text(json.dumps({"models": {"grok-fixture": {"info": {
 }}}}))
 print(json.dumps({"type": "system", "apiKeySource": "oauth", "tools": [],
                   "mcp_servers": [], "model": "grok-fixture"}))
+command = here / "grok-command"
+command = command.read_text() if command.exists() else "printf 'GROK_OK\\n' > grok.txt"
 print(json.dumps({"type": "result", "uuid": "second" if continued else "first",
     "usage": {"input_tokens": 7003 if continued else 1000, "output_tokens": 35},
     "structured_output": {
     "answer": "GROK_OK" if continued else "",
-    "command": "" if continued else "printf 'GROK_OK\\n' > grok.txt",
+    "command": "" if continued else command,
     "description": "" if continued else "Write the witness",
 }}))
 

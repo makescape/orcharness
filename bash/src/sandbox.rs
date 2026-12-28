@@ -109,6 +109,14 @@ pub fn exposed(path: &Path) -> bool {
     })
 }
 
+/// The roots of user data that the platform's sandbox closes before it opens a session's own.
+pub fn closed_roots() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return crate::seatbelt::denied_roots();
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
 /// Set on each `docker exec`: whoever stops the run (bench/orcharness_bash_agent.py)
 /// finds the commands still running in the container by it, and kills them.
 const EXEC_MARKER: &str = "ORCHARNESS_BASH_EXEC=1";
@@ -419,8 +427,9 @@ pub fn quote(s: &str) -> String {
 }
 
 /// This binary's own commands in the sandbox, and the variable that asks init for each.
-const COMMANDS: [(&str, &str); 2] = [
+const COMMANDS: [(&str, &str); 3] = [
     ("mcp", crate::mcp::ENABLED),
+    ("put", crate::folders::ENABLED),
     ("docker", crate::docker::ENABLED),
 ];
 
@@ -468,6 +477,12 @@ pub struct Sandbox {
     /// A folder of the session that keeps the package managers' caches from one turn to the
     /// next: each turn has a new `$HOME`, and its downloads came again (`--cache`).
     pub cache: Option<PathBuf>,
+    /// What the sub-agents did in their copies of the repository (`copies`), read-only.
+    pub copies: Option<PathBuf>,
+    /// The additional folders of the session (`folders`), read-only, and what they keep from it:
+    /// their `.env` files and the sockets of the host's services.
+    folders: Vec<PathBuf>,
+    folder_guards: Vec<PathBuf>,
     loopback_by_proxy: bool,
     /// Gives the session the `docker` command, for the host's Docker.
     pub docker: bool,
@@ -766,6 +781,19 @@ fn install(scripts: &[(&str, String)], env: &mut Vec<(String, String)>) -> std::
     Ok(())
 }
 
+/// The script of one of this binary's own commands, `exe` quoted. That of `docker` marks it as
+/// working (`JOB`) before all the rest, under the pid it then leaves to the binary: on a busy
+/// machine, this one may take seconds to start, and the time limit would fall in them.
+fn own_command(exe: &str, name: &str) -> String {
+    let run = format!("exec {exe} {name} \"$@\"");
+    match name {
+        "docker" => {
+            format!("[ -z \"${JOB}\" ] || {{ echo >\"${JOB}.docker.$$\"; }} 2>/dev/null\n{run}")
+        }
+        _ => run,
+    }
+}
+
 /// `5432,3000`, as `--taken-ports` and `TAKEN_PORTS` carry them.
 pub fn ports(list: &str) -> Result<Vec<u16>, String> {
     list.split(',')
@@ -845,7 +873,7 @@ pub fn init(args: &[String]) -> Result<(), String> {
         .iter()
         .filter(|(_, v)| std::env::var_os(v).is_some());
     let own: Vec<_> = enabled
-        .map(|(name, _)| (*name, format!("exec {exe} {name} \"$@\"")))
+        .map(|(name, _)| (*name, own_command(&exe, name)))
         .chain(platform)
         .collect();
     install(&own, &mut env).map_err(|e| format!("own commands: {e}"))?;
@@ -942,6 +970,9 @@ impl Sandbox {
             mcp: false,
             loopback: Err("the ports in use were not read".into()),
             cache: None,
+            copies: None,
+            folders: Vec::new(),
+            folder_guards: Vec::new(),
             loopback_by_proxy,
             docker: false,
             guards: match backend.isolated() {
@@ -975,6 +1006,15 @@ impl Sandbox {
         })
     }
 
+    /// Lets the session read `folders`, less the user's keys and the host's sockets there.
+    pub fn open_folders(&mut self, folders: &[PathBuf]) {
+        self.folders = folders.to_vec();
+        for folder in folders {
+            self.folder_guards.extend(crate::guards::keys(folder));
+            find_sockets(folder, &mut self.folder_guards);
+        }
+    }
+
     /// The same sandbox with a session and jobs of its own, for a sub-agent (native backends).
     pub fn sibling(&self) -> Self {
         Sandbox {
@@ -982,6 +1022,9 @@ impl Sandbox {
             mcp: self.mcp,
             loopback: self.loopback.clone(),
             cache: self.cache.clone(),
+            copies: self.copies.clone(),
+            folders: self.folders.clone(),
+            folder_guards: self.folder_guards.clone(),
             loopback_by_proxy: self.loopback_by_proxy,
             docker: self.docker,
             guards: self.guards.shared(),
@@ -1007,6 +1050,25 @@ impl Sandbox {
             private: self.private.clone(),
             last_group: None,
         }
+    }
+
+    /// The same rules on another folder than the run's: a copy of its repository (`copies`), which
+    /// is then all that the commands write. `credential`: the proxy's for it, which gives no
+    /// Docker (`proxy::Approvals::apart`): that would write in the run's folder.
+    pub fn move_to(&mut self, workdir: &Path, skills_dir: &Path, credential: String) {
+        self.sockets
+            .retain(|socket| !socket.starts_with(&self.workdir));
+        self.guards = Guards::open(workdir, None);
+        self.repository = crate::guards::linked_repository(workdir);
+        (self.workdir, self.skills_dir) = (workdir.into(), skills_dir.into());
+        (self.credential, self.docker) = (credential, false);
+        self.session = None;
+    }
+
+    /// Ends all that it runs, before what it wrote is read.
+    pub fn quit(&mut self) {
+        self.end_background(true);
+        self.session = None;
     }
 
     /// Closes a port that the run itself listens on since: the next command gets a new session.
@@ -1131,7 +1193,7 @@ impl Sandbox {
 
     /// What tells init which commands of this binary to install.
     fn commands(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        let given = [self.mcp, self.docker];
+        let given = [self.mcp, !self.folders.is_empty(), self.docker];
         let enabled = COMMANDS.iter().zip(given).filter(|(_, given)| *given);
         enabled.map(|((_, variable), _)| (*variable, "1"))
     }
@@ -1210,8 +1272,21 @@ impl Sandbox {
         if let Some(repository) = &self.repository {
             cmd.arg("--ro-bind-try").args([repository, repository]);
         }
+        for folder in &self.folders {
+            cmd.arg("--ro-bind-try").args([folder, folder]);
+        }
+        for held in self
+            .folder_guards
+            .iter()
+            .filter(|p| crate::guards::exists(p))
+        {
+            cmd.args(["--ro-bind", "/dev/null"]).arg(held);
+        }
         if let Some(cache) = &self.cache {
             cmd.arg("--bind").args([cache, cache]);
+        }
+        if let Some(copies) = &self.copies {
+            cmd.arg("--ro-bind-try").args([copies, copies]);
         }
         // bwrap would create the mount point of one that is gone.
         for (path, secret) in self
@@ -1285,7 +1360,8 @@ impl Sandbox {
         let private = self.private.as_ref().expect("Seatbelt private directory");
         let (tmp, home) = (private.join("tmp"), private.join("home"));
         let mut guards = self.guards.list.clone();
-        guards.extend(self.sockets.iter().map(|socket| (socket.clone(), true)));
+        let held = self.sockets.iter().chain(&self.folder_guards);
+        guards.extend(held.map(|path| (path.clone(), true)));
         let relay = self.relay.expect("Seatbelt relay");
         // A program that had the relay's port when the list was read has left it since.
         let taken = self.loopback.as_ref().ok().filter(|_| !self.read_only);
@@ -1293,13 +1369,15 @@ impl Sandbox {
             let others = taken.iter().copied().filter(|&port| port != relay);
             others.collect::<Vec<u16>>()
         });
-        let profile = crate::seatbelt::profile(&crate::seatbelt::Grants {
+        let mut cmd = crate::seatbelt::session(&crate::seatbelt::Grants {
             workdir: &self.workdir,
             skills: &self.skills_dir,
             read_only: self.read_only,
             tmp: &tmp,
             home: &home,
             cache: self.cache.as_deref(),
+            copies: self.copies.as_deref(),
+            folders: &self.folders,
             outputs: self.outputs.as_deref(),
             exe: &exe,
             port: relay,
@@ -1308,7 +1386,6 @@ impl Sandbox {
             repository: self.repository.as_deref(),
         })
         .map_err(std::io::Error::other)?;
-        let mut cmd = crate::seatbelt::command(&profile, &exe);
         cmd.arg("sandbox-init")
             .arg(format!("127.0.0.1:{relay}"))
             .arg(&self.workdir)
@@ -1660,6 +1737,50 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(!still_socket(&path));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `docker` is not cut by the time limit from its first instant, however long this binary
+    /// takes to start: on a busy machine that is seconds, and the limit may fall in them.
+    #[test]
+    fn a_docker_command_still_starting_at_the_time_limit_is_not_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("slow");
+        // It does not mark itself: only the script before it does.
+        let text = "#!/bin/sh\necho >\"$0.$1\"\nsleep 9\necho \"$1 ran\"\n";
+        std::fs::write(&slow, text).unwrap();
+        crate::os::set_executable(&slow).unwrap();
+        for (name, ends) in [("docker", "docker ran\n"), ("mcp", "")] {
+            let script = dir.path().join(name);
+            let body = own_command(&quote(&slow.to_string_lossy()), name);
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            crate::os::set_executable(&script).unwrap();
+            let out = dir.path().join(format!("{name}.txt"));
+            let command = format!("{} >{}", script.display(), out.display());
+            let mut sb = host();
+            sb.outputs = Some(dir.path().to_path_buf());
+            // The limit's clock does not run while a card is open: until the program starts,
+            // whatever the machine does meanwhile.
+            let waits = proxy::Waits::new(dir.path().join(proxy::WAITED));
+            let began = dir.path().join(format!("slow.{name}"));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let group = std::thread::scope(|scope| {
+                let card = waits.open();
+                let running = scope.spawn(|| sb.exec_background(&command, 1, 2, 64).unwrap());
+                while !began.exists() {
+                    assert!(Instant::now() < deadline, "{name} never started");
+                    waits.count();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(card);
+                let (_, job) = running.join().unwrap();
+                job.expect("in the background").0
+            });
+            while alive(group) {
+                assert!(Instant::now() < deadline, "{name} never ended");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), ends, "{name}");
+        }
     }
 
     fn host() -> Sandbox {

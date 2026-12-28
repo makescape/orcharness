@@ -2,7 +2,8 @@
 //! secrets out of the environment by re-executing itself with them on a pipe, starts the
 //! egress proxy and the sandbox, then hands the task to the chosen backend (`claude` or `api`).
 //! The `sandbox-init` entry is the same binary running inside the sandbox (bubblewrap
-//! on Linux, Seatbelt on macOS). `--data <dir>` serves the local RPC (`daemon.rs`).
+//! on Linux, Seatbelt on macOS). `--data <dir>` serves the local RPC (`daemon.rs`), which
+//! `attach --data <dir>` reaches, and starts when needed, for a client that comes over SSH.
 //! What differs between operating systems is in `os.rs`.
 #![deny(missing_docs)]
 
@@ -18,10 +19,20 @@ mod claude;
 #[path = "../../shared/claude_title.rs"]
 mod claude_title;
 mod context;
+#[path = "../../shared/native_import.rs"]
+mod conversation;
+mod copies;
 mod daemon;
 mod docker;
 mod engines;
+#[path = "../../shared/folder_file.rs"]
+#[allow(dead_code)] // The Kernel alone removes folders and sweeps what a stop left.
+mod folder_file;
+#[path = "../../shared/folder_watch.rs"]
+mod folder_watch;
+mod folders;
 mod guards;
+mod import;
 mod mcp;
 mod media;
 mod meter;
@@ -30,12 +41,18 @@ mod opencode;
 mod os;
 mod proxy;
 mod refusal;
+#[path = "../../shared/root_ledger.rs"]
+mod root_ledger;
 mod rules;
 mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;
+#[path = "../../shared/secret_names.rs"]
+mod secret_names;
 mod skills;
 mod tools;
+#[path = "../../shared/write_preview.rs"]
+mod write_preview;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -46,6 +63,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "usage: orcharness-bash run (--task <text> | --task-file <file>) --workdir <dir> [options]
        orcharness-bash login <claude|codex|grok|opencode> [device]
        orcharness-bash --data <dir> [--stdio]
+       orcharness-bash attach --data <dir>
        orcharness-bash --version
 
 options:
@@ -112,6 +130,7 @@ options:
   --npm-registry          allow CONNECT only to the public npm registry on port 443
   --session-id <uuid>     create a persistent session for Claude, Codex or Grok
   --resume <uuid>         continue that session in this new process (excludes --session-id)
+  --import <file>         claude and codex: the new session goes on from this copy of a conversation
   --stop-file <path>      the Stop: once the file exists, the running command is killed (bwrap or Docker), the
                           turn interrupted, a `stop` line journaled and the file removed
   --then <text>           claude only: a second user message, sent once the first turn has ended
@@ -303,6 +322,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         taken_ports: None,
         mcp_socket: None,
         mcp_servers: Vec::new(),
+        folders: Vec::new(),
+        control_socket: None,
+        admitted: false,
+        copies: None,
+        project: None,
         created: None,
         package_cache: None,
         user_rules: false,
@@ -311,6 +335,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         policy: Arc::default(),
         session: None,
         resume: false,
+        import: None,
         stop_file: None,
         then: None,
         refusal_fallback: false,
@@ -361,6 +386,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--subagents" => {
                 cfg.subagents = true;
+                continue;
+            }
+            "--admitted" => {
+                cfg.admitted = true;
                 continue;
             }
             "--delegate" => {
@@ -529,12 +558,16 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 cfg.resume = flag == "--resume";
             }
             "--session-id" | "--resume" => return Err(format!("{flag}: expected a UUID")),
+            "--import" => cfg.import = Some(PathBuf::from(value)),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(value)),
             "--approval-socket" => cfg.approval_socket = Some(PathBuf::from(value)),
             "--taken-ports" => cfg.taken_ports = Some(sandbox::ports(value)?),
             "--mcp-socket" => cfg.mcp_socket = Some(PathBuf::from(value)),
+            "--control-socket" => cfg.control_socket = Some(PathBuf::from(value)),
+            "--copies" => cfg.copies = Some(PathBuf::from(value)),
             "--created" => cfg.created = Some(PathBuf::from(value)),
             "--cache" => cfg.package_cache = Some(PathBuf::from(value)),
+            "--folder" => cfg.folders.push(PathBuf::from(value)),
             "--mcp-servers" => {
                 cfg.mcp_servers = value.split(',').map(str::to_owned).collect();
             }
@@ -804,6 +837,26 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         }
         cfg.package_cache = Some(real);
     }
+    // Read-only by the sandbox alone: without one, a command would write there.
+    if !cfg.folders.is_empty() && !cfg.sandbox.isolated() {
+        return Err("--folder needs the machine's own sandbox".into());
+    }
+    for folder in &mut cfg.folders {
+        let real = folder.canonicalize();
+        *folder = real.map_err(|e| format!("--folder {}: {e}", folder.display()))?;
+        if folder.starts_with(&cfg.workdir) || cfg.workdir.starts_with(&*folder) {
+            return Err(format!(
+                "--folder {}: it is the project's",
+                folder.display()
+            ));
+        }
+    }
+    // Read in the sandbox, by the path the model is given.
+    if let Some(copies) = &mut cfg.copies {
+        let real = copies.canonicalize();
+        *copies = real.map_err(|e| format!("--copies {}: {e}", copies.display()))?;
+        changes::settings::keep_in(copies.clone());
+    }
     for home in homes.iter().filter(|_| cfg.sandbox.isolated()) {
         // The CLI homes and credentials, including legacy files behind symlinks.
         let login = home.join(".claude");
@@ -831,6 +884,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ];
         if let Some(cache) = &cfg.package_cache {
             user.push(("--cache", cache));
+        }
+        if let Some(copies) = &cfg.copies {
+            user.push(("--copies", copies));
         }
         // Seatbelt reads the whole system but the denied roots: a login store
         // outside them (linked out of the home) is exposed wherever it lies.
@@ -908,7 +964,7 @@ fn main() -> ExitCode {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("--harness-id" | "--rpc-protocol" | "--version" | "--data")
+        Some("--harness-id" | "--rpc-protocol" | "--version" | "--data" | "--stdio" | "attach")
     ) {
         return match daemon::entry(&args) {
             Ok(()) => ExitCode::SUCCESS,
@@ -949,6 +1005,18 @@ fn main() -> ExitCode {
             }
             Err(error) => {
                 eprintln!("mcp: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("put") {
+        return match folders::command(&args[1..]) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("put: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -1011,6 +1079,7 @@ fn main() -> ExitCode {
         #[cfg(not(feature = "api"))]
         agent::BackendKind::Api => unreachable!("refused by parse: {base_url}"),
     };
+    acp::keep_run(&cfg);
     if std::env::var_os(daemon::WATCH_PARENT).is_some() {
         os::follow_parent(cfg.stop_file.as_deref());
     }

@@ -143,8 +143,9 @@ impl CacheMiss {
 }
 
 /// What resets every conversation of a task: its context changed on purpose (a
-/// compaction, a rebuilt or resumed context) or its engine is another process.
-pub const RESETS: [&str; 6] = [
+/// compaction, a rebuilt or resumed context, a turn taken back) or its engine is another process.
+pub const RESETS: [&str; 7] = [
+    "checkpoint.restored",
     "runtime.reconstructed",
     "runtime.resumed",
     "task.engine_exited",
@@ -176,7 +177,8 @@ impl CacheWatch {
         kind.starts_with("engine.") || kind.ends_with(".compacted") || RESETS.contains(&kind)
     }
 
-    /// The main Claude conversation's last observed prefix, if a named model would change.
+    /// The main Claude conversation's last observed prefix, if its model would change to `to`,
+    /// named as the provider reports it.
     pub(in crate::harness) fn claude_model_change(
         &self,
         task: &str,
@@ -187,7 +189,8 @@ impl CacheWatch {
             self.previous
                 .get(&cache_key(task, session, "engine.claude.request|null"))?;
         let from = previous.model.as_deref()?;
-        (from != to && previous.cached > 0).then(|| (from.to_owned(), previous.cached))
+        (model_family(from) != model_family(to) && previous.cached > 0)
+            .then(|| (from.to_owned(), previous.cached))
     }
 
     fn reset(&mut self, task: &str) {
@@ -250,6 +253,18 @@ impl CacheWatch {
             model: request.model.map(str::to_owned),
             idle_ms: (at - before.at).max(0),
         })
+    }
+}
+
+/// A model's name without its context variant (`[1m]`) nor its date (`-20260101`): a catalog and
+/// an answer name the same model with or without them.
+fn model_family(name: &str) -> &str {
+    let base = name.split('[').next().unwrap_or(name);
+    match base.rsplit_once('-') {
+        Some((family, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => {
+            family
+        }
+        _ => base,
     }
 }
 
@@ -405,6 +420,37 @@ mod tests {
             claude(1_000, "m", 31_000, 0, 31_000),
         ]);
         assert_eq!(found[0].payload()["reason"], "prefix_changed");
+    }
+
+    /// `opus` is `claude-opus-5-6`: choosing it by its alias changes nothing. A turn taken back
+    /// starts another conversation, where no prefix is left to lose.
+    #[test]
+    fn a_change_is_told_by_the_model_not_by_its_name() {
+        let watch = |events: &[Event]| {
+            let mut watch = CacheWatch::default();
+            for event in events {
+                watch.observe(event);
+            }
+            watch
+        };
+        let ran = claude(0, "claude-opus-5-6", 11_000, 0, 10_082);
+        let opus = watch(std::slice::from_ref(&ran));
+        for same in [
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-opus-5-6-20261101",
+        ] {
+            assert_eq!(opus.claude_model_change("t", same), None, "{same}");
+        }
+        for other in ["claude-opus-5-5", "claude-sonnet-5-6"] {
+            let from = ("claude-opus-5-6".to_owned(), 10_082);
+            assert_eq!(opus.claude_model_change("t", other), Some(from), "{other}");
+        }
+        let undone = event(1, "checkpoint.restored", json!({}));
+        assert_eq!(
+            watch(&[ran, undone]).claude_model_change("t", "claude-sonnet-5-6"),
+            None
+        );
     }
 
     #[test]

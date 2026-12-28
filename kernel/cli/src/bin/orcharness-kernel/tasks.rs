@@ -38,13 +38,18 @@ pub fn delete(options: &Options, task: &str) -> Result<(), String> {
     if let Some(turn) = orcharness_kernel::harness::unfinished_turn(&events) {
         return Err(orcharness_kernel::harness::HarnessError::TurnRunning(turn).to_string());
     }
-    harness.delete_task(task).map_err(|e| e.to_string())?;
+    let kept = harness
+        .delete_task_and_copy(task)
+        .map_err(|e| e.to_string())?;
     let worktree = if created.payload["inPlace"] == true {
         ""
     } else {
         "worktree, "
     };
     println!("Task {task} deleted with its data ({worktree}temporary files, checkpoints, transcript and journal).");
+    if let Some(kept) = kept {
+        println!("Its copy {} stays: {}.", kept.path.display(), kept.why);
+    }
     Ok(())
 }
 

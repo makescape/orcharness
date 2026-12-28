@@ -5,6 +5,11 @@
 //! and stdout to that socket: SSH is the only way in and its login the only
 //! credential, and a dropped connection leaves the agents running.
 //!
+//! `--version` prints `orcharness-kernel-server <build id>`, the id a package bakes in and
+//! writes as its manifest's `version`, and `server_version` answers the same id: a client
+//! compares both with what it installed. `--rpc-protocol`, in any position, prints the RPC
+//! protocol. Neither makes `~/.orcharness` nor starts anything.
+//!
 //! The daemon itself (gate, outbox, instance lock, calls) is `orcharness_kernel_host::daemon`,
 //! shared with `orcharness-kerneld`. Unix only: on any other system the binary only says so.
 //!
@@ -14,7 +19,7 @@
 
 #[cfg(unix)]
 mod server {
-    use orcharness_kernel_host::daemon::{bind, instance, Daemon};
+    use orcharness_kernel_host::daemon::{bind, instance, local, Daemon};
     use orcharness_kernel_host::HarnessHost;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
@@ -35,14 +40,6 @@ mod server {
         root().join("server.sock")
     }
 
-    /// The directory `~/.orcharness/runtime/<version>` it was installed in names its build.
-    fn version() -> String {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.file_name()?.to_string_lossy().into_owned()))
-            .unwrap_or_default()
-    }
-
     fn daemon() -> Result<(), String> {
         // First, before any thread: it may set the variable every child inherits.
         let sandbox = orcharness_kernel_sandbox::settle_server_backend();
@@ -55,25 +52,28 @@ mod server {
         };
         let listener = bind(&path).map_err(|e| e.to_string())?;
         // The log says which sandbox this daemon chose, and why it has none or a partial one.
+        let build = local::build_id();
         let host =
             orcharness_kernel_sandbox::host_reason().map(|r| (orcharness_kernel_sandbox::HOST, r));
         let partial = orcharness_kernel_sandbox::partial_reason();
         match host.or(partial.map(|r| (orcharness_kernel_sandbox::LANDLOCK, r))) {
             Some((backend, reason)) => eprintln!(
-                "orcharness-kernel-server {}: {} (sandbox: {backend}, {reason})",
-                version(),
+                "orcharness-kernel-server {build}: {} (sandbox: {backend}, {reason})",
                 path.display(),
             ),
             None => eprintln!(
-                "orcharness-kernel-server {}: {} (sandbox: {})",
-                version(),
+                "orcharness-kernel-server {build}: {} (sandbox: {})",
                 path.display(),
                 sandbox.unwrap_or("none")
             ),
         }
-        let host = HarnessHost::open(root().join("data"));
+        let data = root().join("data");
+        let host = HarnessHost::open(data.clone());
+        if let Err(error) = orcharness_kernel_git::keep_settings_beneath(&data) {
+            eprintln!("orcharness-kernel-server: {}: {error}", data.display());
+        }
         host.prepare_python_env_in_background();
-        Daemon::new(host, version(), path).listen(listener);
+        Daemon::new(host, build, path).listen(listener);
         Ok(())
     }
 
@@ -121,13 +121,33 @@ mod server {
     pub fn main() {
         // The kernels and engines of the daemon are launched through this very binary.
         orcharness_kernel_sandbox::run_launcher_if_asked();
-        let command = std::env::args().nth(1).unwrap_or_default();
+        // Then, before `~/.orcharness` exists: what a client asks of a file it just copied.
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if local::rpc_protocol_asked(&args) {
+            local::print_rpc_protocol();
+            return;
+        }
+        match args.as_slice() {
+            [arg] if arg == "--version" => {
+                println!("orcharness-kernel-server {}", local::build_id());
+                return;
+            }
+            [arg] if arg == "version" => {
+                println!("{}", local::build_id());
+                return;
+            }
+            _ => {}
+        }
+        let command = args
+            .first()
+            .and_then(|arg| arg.to_str())
+            .unwrap_or_default();
         if command == "terminal-login" {
-            let outcome = std::env::args_os()
-                .nth(2)
+            let outcome = args
+                .get(1)
                 .ok_or_else(|| std::io::Error::other("login socket missing"))
                 .and_then(|path| {
-                    orcharness_kernel_host::engine_setup::run_terminal_login(Path::new(&path))
+                    orcharness_kernel_host::engine_setup::run_terminal_login(Path::new(path))
                 });
             if let Err(error) = outcome {
                 eprintln!("orcharness-kernel-server: {error}");
@@ -140,15 +160,11 @@ mod server {
             .and_then(|()| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)));
         let outcome = prepared
             .map_err(|e| e.to_string())
-            .and_then(|()| match command.as_str() {
+            .and_then(|()| match command {
                 "attach" => attach(),
                 "daemon" => daemon(),
-                "version" => {
-                    println!("{}", version());
-                    Ok(())
-                }
                 other => Err(format!(
-                    "unknown command: {other:?} (attach, daemon, version)"
+                    "unknown command: {other:?} (attach, daemon, version, --version, --rpc-protocol)"
                 )),
             });
         if let Err(error) = outcome {

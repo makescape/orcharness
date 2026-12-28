@@ -20,8 +20,9 @@ name = "orcharness-kernel-server"
 path = "src/bin/orcharness-kernel-server.rs"
 required-features = ["server"]
 
-# orcharness-kernel-server from the outside, on Linux (DEV-ESC-86): `cd harness && cargo test -p orcharness-kernel-host
-# --features server --test orcharness_kernel_server`, never with the app.
+# orcharness-kernel-server from the outside, on Linux (DEV-ESC-86): `cargo test -p orcharness-kernel-host
+# --features server --test orcharness_kernel_server`, never with orcharness-kerneld: Cargo unifies the features of one
+# call, and kerneld refuses to start with the `host` backend.
 [[test]]
 name = "orcharness_kernel_server"
 required-features = ["server"]

@@ -10,7 +10,10 @@ use crate::providers::{self, InstanceId};
 use crate::workers::HostWorkers;
 use orcharness_kernel_core::engine::{EngineError, NO_GIT_NOTE};
 use orcharness_kernel_core::flags::Flags;
-use orcharness_kernel_core::harness::{CheckpointRestored, Identity, Rebased, TurnEdit};
+use orcharness_kernel_core::harness::{
+    CheckpointRestored, GoalSpec, Identity, Rebased, TurnChange, TurnEdit, TurnHistoryOutcome,
+    TurnHistoryRefusal,
+};
 use orcharness_kernel_core::permissions::PermissionMode;
 use orcharness_kernel_core::{Harness, HarnessError, Task};
 use orcharness_kernel_python::Interrupter;
@@ -18,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
+pub(crate) mod fresh;
 pub(crate) mod queue;
 mod review;
 
@@ -29,9 +33,12 @@ pub type Rebase = Result<Rebased, String>;
 
 enum Command {
     Turn(Turn, TurnSource, Option<String>),
+    Fresh(Box<fresh::Request>, Sender<Result<(), String>>),
     /// Back to a checkpoint between two turns: the thread owns the task (DEV-ESC-81).
     Restore(String, Sender<Restored>),
     EditTurn(bool, Sender<Result<TurnEdit, String>>),
+    /// The turn the client names (`turnHistoryProtocol`), as `EditTurn`.
+    ChangeTurn(TurnChange, Sender<Result<TurnHistoryOutcome, String>>),
     Compact(Sender<Result<(), String>>),
     UserShell(
         String,
@@ -81,11 +88,28 @@ pub(crate) struct EngineSwitch {
     pub prompt_bytes: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum TurnSource {
     User,
+    Start {
+        goal: Option<Box<GoalSpec>>,
+        keyed: bool,
+    },
     Mail,
     Goal,
+}
+
+impl TurnSource {
+    fn first(goal: Option<GoalSpec>, keyed: bool) -> Self {
+        if keyed || goal.is_some() {
+            Self::Start {
+                goal: goal.map(Box::new),
+                keyed,
+            }
+        } else {
+            Self::User
+        }
+    }
 }
 
 /// A new task gets a worktree; a reopened one takes back the one it had; a worker's
@@ -129,6 +153,9 @@ pub struct Spec {
     pub origin: Origin,
     /// For a new task; a reopened one follows its journal.
     pub placement: Placement,
+    /// For a new task asked to work apart from `repo` where sessions work in place: the folder
+    /// of the copy it will work in (`Harness::create_task_in_copy`).
+    pub copy: Option<PathBuf>,
     /// For a new task; a reopened one follows its journal.
     pub permission_mode: PermissionMode,
     /// For a reopened task: the mode its resume request names (else its first turn's), set
@@ -151,6 +178,10 @@ pub struct Spec {
     pub mcp_disabled: Vec<String>,
     /// Explicit daemon-validated grants for a new session. Later turns use its journal.
     pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
+    /// Only for a fresh worktree reader. Reopening derives it from the journal.
+    pub worktree_reader: Option<orcharness_kernel_core::harness::WorktreeReader>,
+    /// Only for a new task that goes on in a conversation of its engine's CLI, already its own.
+    pub(crate) import: Option<crate::native_import::Import>,
 }
 
 /// The flags of a session opened by `first`: an app's, unless nobody answers that turn's
@@ -166,6 +197,25 @@ impl Spec {
     /// The provider instance the task runs on.
     pub fn instance(&self) -> &InstanceId {
         &self.bound.id
+    }
+
+    /// The task as its session first shows it, before anything of it is set up.
+    pub(crate) fn first_view(&self) -> TaskView {
+        TaskView {
+            task_id: self.task_id.clone(),
+            repo: self
+                .copy
+                .as_ref()
+                .unwrap_or(&self.repo)
+                .display()
+                .to_string(),
+            engine: self.engine.id(),
+            account: self.journaled_account(),
+            instance: self.instance().to_string(),
+            isolation: self.engine.isolation(),
+            state: TaskState::Starting,
+            error: None,
+        }
     }
 
     /// The account journaled beside the instance, for an engine with several: an older
@@ -209,11 +259,19 @@ struct Shared {
     turn_control: Mutex<Option<orcharness_kernel_core::harness::TurnControl>>,
     hub: Arc<Hub>,
     admission: Mutex<Admission>,
+    /// Reopened for a goal or a decision: what gives it back to the operator, with the reason,
+    /// should the session end before that began. Runs before the end is told: a client that
+    /// reads the goal or the plan then finds it as it stays.
+    unopened: Mutex<Option<Unopened>>,
 }
+
+type Unopened = Box<dyn FnOnce(Option<&str>) + Send>;
 
 #[derive(Default)]
 struct Admission {
     code_mode: bool,
+    /// Also refuse any card already journaled but still on its way to the UI.
+    stopping: Option<crate::approver::TurnDenial>,
     queued: usize,
     mail_queued: bool,
     between_turns: bool,
@@ -223,6 +281,9 @@ struct Admission {
     /// Prepared ahead of its first message, which has not come ([`Session::first_turn`]).
     prepared: bool,
     ephemeral: bool,
+    /// Reopened for its goal alone, and whether someone answers its cards: until the thread
+    /// is ready to ask the goal loop ([`Session::reopen_for_goal`]).
+    goal: Option<bool>,
 }
 
 impl Shared {
@@ -237,7 +298,12 @@ impl Shared {
             turn_control: Mutex::new(worker.map(Task::turn_control)),
             hub,
             admission: Mutex::default(),
+            unopened: Mutex::default(),
         }
+    }
+
+    fn unless_opened(&self, unopened: impl FnOnce(Option<&str>) + Send + 'static) {
+        *self.unopened.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(unopened));
     }
 
     fn take_turn(&self, harness: &Harness, task_id: &str, mail: bool) -> bool {
@@ -291,6 +357,25 @@ impl Shared {
         self.view.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Reopened for its goal, once: `None` for any other session, and after the first call.
+    fn take_goal(&self) -> Option<bool> {
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        let goal = admission.goal.take();
+        if goal.is_some() {
+            drop(admission);
+            self.unopened
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
+        goal
+    }
+
+    fn turns_queued(&self) -> bool {
+        let admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        admission.queued != 0
+    }
+
     /// Prepared, and still waiting for its first message.
     fn unclaimed(&self) -> bool {
         self.admission
@@ -320,6 +405,12 @@ impl Shared {
     }
 
     fn set(&self, state: TaskState, error: Option<String>) {
+        if matches!(state, TaskState::Closed | TaskState::Failed) {
+            let mut unopened = self.unopened.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(unopened) = unopened.take() {
+                unopened(error.as_deref());
+            }
+        }
         let task_id = {
             let mut view = self.view();
             view.state = state;
@@ -391,7 +482,7 @@ impl Session {
         spec: Spec,
         first: Turn,
     ) -> Result<Self, String> {
-        Self::spawn_keyed(harness, hub, spec, first, None)
+        Self::spawn_keyed(harness, hub, spec, first, None, None)
     }
 
     pub(crate) fn spawn_keyed(
@@ -400,8 +491,44 @@ impl Session {
         spec: Spec,
         first: Turn,
         identity: Option<&crate::attachments::RequestIdentity>,
+        goal: Option<GoalSpec>,
     ) -> Result<Self, String> {
-        Self::launch(harness, hub, spec, Some(first), identity, None)
+        let first = (first, TurnSource::first(goal, false));
+        Self::launch(harness, hub, spec, Some(first), identity, None, None)
+    }
+
+    /// A new session's start key covers its first command, not a queued message.
+    pub(crate) fn start(
+        harness: Arc<Harness>,
+        hub: Arc<Hub>,
+        spec: Spec,
+        first: Turn,
+        goal: Option<GoalSpec>,
+        keyed: bool,
+    ) -> Result<Self, String> {
+        if !keyed
+            && harness
+                .journal()
+                .has_start_admission(&spec.task_id)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("this task id belongs to an admitted start".into());
+        }
+        let first = (first, TurnSource::first(goal, keyed));
+        Self::launch(harness, hub, spec, Some(first), None, None, None)
+    }
+
+    /// A closed task opened again for its goal, which the caller journaled active: no message
+    /// runs, but those a stop left in the durable queue, which go first. The goal loop then
+    /// starts the turn. `attended`: as for a message. Should the session not open, the goal
+    /// pauses with the reason (`Harness::goal_unopened`).
+    pub(crate) fn reopen_for_goal(
+        harness: Arc<Harness>,
+        hub: Arc<Hub>,
+        spec: Spec,
+        attended: bool,
+    ) -> Result<Self, String> {
+        Self::launch(harness, hub, spec, None, None, None, Some(attended))
     }
 
     /// A new task set up and its engine started with no message to run: the worktree,
@@ -413,17 +540,19 @@ impl Session {
         spec: Spec,
         prepared: Prepared,
     ) -> Result<Self, String> {
-        Self::launch(harness, hub, spec, None, None, Some(prepared))
+        Self::launch(harness, hub, spec, None, None, Some(prepared), None)
     }
 
     fn launch(
         harness: Arc<Harness>,
         hub: Arc<Hub>,
         mut spec: Spec,
-        first: Option<Turn>,
+        first: Option<(Turn, TurnSource)>,
         identity: Option<&crate::attachments::RequestIdentity>,
         prepared: Option<Prepared>,
+        goal: Option<bool>,
     ) -> Result<Self, String> {
+        let (first, mut source) = first.unzip();
         let runtime = match (&first, &prepared) {
             (Some(first), _) => first.runtime.as_ref(),
             (None, Some(prepared)) => prepared.runtime.as_ref(),
@@ -433,16 +562,7 @@ impl Session {
             spec.flags = spec.flags.with_runtime(options);
         }
         spec.flags = session_flags(spec.flags, first.as_ref());
-        let view = TaskView {
-            task_id: spec.task_id.clone(),
-            repo: spec.repo.display().to_string(),
-            engine: spec.engine.id(),
-            account: spec.journaled_account(),
-            instance: spec.instance().to_string(),
-            isolation: spec.engine.isolation(),
-            state: TaskState::Starting,
-            error: None,
-        };
+        let view = spec.first_view();
         let response = serde_json::to_value(&view).map_err(|error| error.to_string())?;
         let worker = spec.worker.as_ref().map(|w| &w.task);
         let coordinator_id = match spec.origin {
@@ -492,22 +612,31 @@ impl Session {
             admission.job_wakes = !ephemeral && harness.jobs_enabled();
             admission.queued = 1;
             admission.prepared = prepared.is_some();
+            admission.goal = goal;
         }
         let queue = (!ephemeral).then(|| queue::Queue {
             harness: Arc::clone(&harness),
             dir: spec.data_dir.clone(),
         });
-        let Some(first) = first else {
-            return Self::launch_prepared(harness, shared, spec, queue, system_id, prepared);
-        };
-        let initial = match (&queue, spec.origin) {
-            (Some(queue), Origin::Reopen) if identity.is_some() => queue
+        let initial = match (first, &queue, spec.origin) {
+            (Some(first), Some(queue), Origin::Reopen) if identity.is_some() => queue
                 .reopen_keyed(&spec.task_id, first, identity.expect("checked"), &response)?
                 .into_iter()
                 .map(|(turn, id)| (turn, Some(id)))
                 .collect(),
-            (Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
-            _ => vec![(first, None)],
+            (Some(first), Some(queue), Origin::Reopen) => queue.reopen(&spec.task_id, first)?,
+            (Some(first), ..) => vec![(first, None)],
+            (None, Some(queue), Origin::Reopen) if goal.is_some() => queue
+                .recover(&spec.task_id)?
+                .into_iter()
+                .map(|(mut turn, id)| {
+                    turn.attended &= goal == Some(true);
+                    (turn, Some(id))
+                })
+                .collect(),
+            (None, ..) => {
+                return Self::launch_prepared(harness, shared, spec, queue, system_id, prepared)
+            }
         };
         // The mode the resume request names (the last turn), else the first turn's: set before
         // the engine starts, so that a session of another mode is never loaded, not even for a
@@ -526,12 +655,31 @@ impl Session {
             .unwrap_or_else(|p| p.into_inner())
             .queued = initial.len();
         for (turn, id) in initial {
+            let source = source.take().unwrap_or(TurnSource::User);
             commands
-                .send(Command::Turn(turn, TurnSource::User, id))
+                .send(Command::Turn(turn, source, id))
                 .map_err(|e| e.to_string())?;
         }
         let worker = Arc::clone(&shared);
         let task_id = spec.task_id.clone();
+        let (asked, task) = (Arc::clone(&harness), spec.task_id.clone());
+        if goal.is_some() {
+            shared.unless_opened(move |error| {
+                let error = error.unwrap_or("the session closed first");
+                if let Err(error) = asked.goal_unopened(&task, error) {
+                    eprintln!("[orcharness] goal of {task}: {error}");
+                }
+            });
+        } else if identity.is_some_and(|identity| identity.decision.is_some()) {
+            // Closed in order before its turn, the decision stays: it goes with the next
+            // opening, like a message.
+            shared.unless_opened(move |error| {
+                let Some(error) = error else { return };
+                if let Err(error) = asked.withdraw_decision(&task, error) {
+                    eprintln!("[orcharness] decision on {task}: {error}");
+                }
+            });
+        }
         let thread = std::thread::Builder::new()
             .name(format!("orcharness-task-{}", spec.task_id))
             .spawn(move || {
@@ -641,7 +789,12 @@ impl Session {
     /// when the session cannot take it (it failed, closed, or was already claimed).
     // The turn comes back whole for the cold start that follows a refusal.
     #[allow(clippy::result_large_err)]
-    pub(crate) fn first_turn(&self, turn: Turn) -> Result<TaskView, Turn> {
+    pub(crate) fn first_turn(
+        &self,
+        turn: Turn,
+        goal: Option<GoalSpec>,
+        keyed: bool,
+    ) -> Result<TaskView, Turn> {
         let mut admission = self.admission();
         let mut view = self.shared.view();
         if !admission.prepared
@@ -652,7 +805,7 @@ impl Session {
         }
         if let Err(mpsc::SendError(command)) =
             self.commands
-                .send(Command::Turn(turn, TurnSource::User, None))
+                .send(Command::Turn(turn, TurnSource::first(goal, keyed), None))
         {
             return match command {
                 Command::Turn(turn, ..) => Err(turn),
@@ -696,33 +849,13 @@ impl Session {
         call: &orcharness_rpc::session::ProposedPlanDecisionCall,
         mode: PermissionMode,
     ) -> Result<(), String> {
-        use sha2::{Digest, Sha256};
-
         let mut admission = self.admission();
         let queue = self.queue.as_ref().ok_or("durable queue unavailable")?;
-        // RPC request keys are UTF-8. A separate digest prefix reserves this key for plan decisions.
-        let mut key = Sha256::new();
-        key.update(b"\xfforcharness-plan-decision\0");
-        key.update(format!("{}\0{}", call.task_id, call.plan_id));
-        let identity = crate::attachments::RequestIdentity {
-            key_digest: format!("{:x}", key.finalize()),
-            request_digest: format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(call).map_err(|error| error.to_string())?)
-            ),
-        };
+        let identity = crate::decisions::of_plan(&queue.harness, call)?;
         if queue.lookup(&call.task_id, &identity)?.is_some() {
             return Ok(());
         }
-        let prompt = queue
-            .harness
-            .plan_decision_prompt(&call.task_id, &call.plan_id, mode, call.note.as_deref())
-            .map_err(|error| error.to_string())?;
-        let turn = Turn {
-            consigne: prompt,
-            permission_mode: Some(mode),
-            ..Turn::mail()
-        };
+        let turn = crate::decisions::plan_turn(&queue.harness, call, mode)?;
         self.admit(&mut admission, turn, false, Some(&identity))
             .map(drop)
     }
@@ -818,16 +951,20 @@ impl Session {
         Ok(true)
     }
 
-    /// A goal was set or resumed: the thread asks the goal loop between two turns.
-    pub(crate) fn advance_goal(&self) {
-        let admission = self
-            .shared
-            .admission
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !admission.closing {
-            let _ = self.commands.send(Command::Goal);
+    /// Sets or resumes the goal of the open session: `journal` records it, then the thread
+    /// asks the goal loop between two turns. Refused once closing, with nothing journaled:
+    /// no turn would follow.
+    pub(crate) fn start_goal<T>(
+        &self,
+        journal: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let admission = self.admission();
+        if admission.closing {
+            return Err("the session is closing: try again in a moment".into());
         }
+        let started = journal()?;
+        let _ = self.commands.send(Command::Goal);
+        Ok(started)
     }
 
     /// Stops the running cell and sub-agents, if any. The engine's turn itself goes on,
@@ -875,6 +1012,38 @@ impl Session {
         self.turn_control()
             .as_ref()
             .is_some_and(|control| control.stop_admitted(reason))
+    }
+
+    pub(crate) fn stop_and_interrupt(&self, reason: &str) -> bool {
+        // The stopped turn can finish as soon as its control sees the reason.
+        // Keep take_turn from starting another cell until the interrupt is sent.
+        let _admission = self.admission();
+        let stopped = self.stop_admitted_turn(reason);
+        self.interrupt() || stopped
+    }
+
+    /// Keep the next turn out until both the interruption and this turn's card
+    /// dismissals are complete. An untargeted interrupt is never a fallback.
+    pub(crate) fn stop_matching_turn(
+        &self,
+        call: &orcharness_rpc::session::StopTurn,
+        approver: &Arc<crate::approver::UiApprover>,
+        cause: crate::sessions::TargetedStop,
+    ) -> bool {
+        let mut admission = self.admission();
+        let stopped = self.turn_control().as_ref().is_some_and(|control| {
+            control.stop_started_turn(
+                call.expected_turn,
+                call.expected_started_seq,
+                cause.reason(),
+            )
+        });
+        if !stopped {
+            return false;
+        }
+        admission.stopping = Some(approver.deny_turn(&call.task_id, call.expected_turn, cause));
+        self.interrupt();
+        true
     }
 
     pub(crate) fn steering(&self) -> Option<orcharness_kernel_core::harness::Steering> {
@@ -932,6 +1101,14 @@ impl Session {
         redo: bool,
     ) -> Result<Receiver<Result<TurnEdit, String>>, String> {
         self.between_turns(|answer| Command::EditTurn(redo, answer))
+    }
+
+    /// Takes back or puts back the turn the client names, between two turns.
+    pub(crate) fn change_turn(
+        &self,
+        asked: TurnChange,
+    ) -> Result<Receiver<Result<TurnHistoryOutcome, String>>, String> {
+        self.between_turns(|answer| Command::ChangeTurn(asked, answer))
     }
 
     pub(crate) fn compact(&self) -> Result<Receiver<Result<(), String>>, String> {
@@ -1145,7 +1322,8 @@ fn run(
     warm: Option<Warm>,
 ) {
     let ephemeral = harness.journal().is_ephemeral(&spec.task_id);
-    if spec.origin == Origin::New && spec.placement == Placement::Folder {
+    // In a copy too: its history is that of a folder.
+    if spec.origin == Origin::New && (spec.placement == Placement::Folder || spec.copy.is_some()) {
         if let Err(error) = workspace::check_size(&spec.repo) {
             return shared.set(TaskState::Failed, Some(error));
         }
@@ -1159,6 +1337,24 @@ fn run(
     };
     let mut worker_notes = None;
     let opened = match spec.origin {
+        Origin::New if spec.worktree_reader.is_some() => harness
+            .create_worktree_reader(
+                &spec.repo,
+                &spec.task_id,
+                identity,
+                spec.worktree_reader.take().unwrap(),
+            )
+            .map(|task| (task, None)),
+        Origin::New if spec.copy.is_some() => harness
+            .create_task_in_copy(
+                &spec.repo,
+                &spec.task_id,
+                spec.permission_mode,
+                identity,
+                spec.system.take(),
+                std::mem::take(&mut spec.extra_directories),
+            )
+            .map(|task| (task, None)),
         Origin::New if !spec.extra_directories.is_empty() => harness
             .create_task_with_directories(
                 &spec.repo,
@@ -1212,6 +1408,12 @@ fn run(
             );
         }
     };
+    if let Some(import) = spec.import.take() {
+        if let Err(error) = import.keep(harness, &spec.task_id) {
+            let _ = harness.close_task(task);
+            return shared.set(TaskState::Failed, Some(error));
+        }
+    }
     if spec.code_mode {
         if let Err(error) = task.enable_code_mode() {
             let _ = harness.close_task(task);
@@ -1239,7 +1441,8 @@ fn run(
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.interrupter());
     // A sub-agent's kernel is read-only, which an SSH host left without sandbox (`host`)
     // cannot enforce: no `delegate` there. With Landlock, as in the Linux app.
-    let delegates = orcharness_kernel_sandbox::host_reason().is_none();
+    let delegates =
+        !task.is_worktree_reader() && orcharness_kernel_sandbox::host_reason().is_none();
     // The instance's secret values, read once for the sub-agents and masked from the
     // opening on; its engine reads them again at each start (`Launch`).
     let identity = spec
@@ -1374,7 +1577,17 @@ fn run(
     // wait before asking again (`Some(None)`: until no background command runs).
     let mut goal_prompt: Option<String> = None;
     let mut goal_wait: Option<Option<std::time::Instant>> = None;
-    if spec.origin == Origin::Reopen {
+    if let Some(attended) = shared.take_goal() {
+        // Opened for it: the user asked just now. The messages recovered ahead of it go
+        // first, and the loop asks for the goal after each.
+        task.set_attended(attended);
+        if !shared.turns_queued() {
+            goal_step(harness, &mut task, &mut goal_prompt, &mut goal_wait);
+            if goal_prompt.is_none() {
+                shared.set(TaskState::Idle, None);
+            }
+        }
+    } else if spec.origin == Origin::Reopen {
         // Never spends by itself when a session is opened again: the user resumes it.
         if let Err(error) = harness.goal_reopened(&task.id) {
             eprintln!("[orcharness] goal of {}: {error}", task.id);
@@ -1452,6 +1665,20 @@ fn run(
         };
         let (mut turn, source, admission_id) = match command {
             Ok(Command::Turn(turn, source, id)) => (turn, source, id),
+            Ok(Command::Fresh(request, answer)) => {
+                let queue = queue::Queue {
+                    harness: Arc::clone(harness),
+                    dir: spec.data_dir.clone(),
+                };
+                let accepted = request.admit_open(&queue, shared, &task, &engine);
+                let _ = answer.send(accepted.as_ref().map(|_| ()).map_err(Clone::clone));
+                let Ok(Some(id)) = accepted else { continue };
+                // Admission is durable. A failure from now on may never make the
+                // previous native session or its summary available again.
+                engine.end_conversation();
+                task.begin_fresh_context(id.clone());
+                (request.turn, TurnSource::User, Some(id))
+            }
             // Between two turns, here or nowhere: the task is this thread's. The kernel
             // stops, and the engine reads why with its next message.
             Ok(Command::Restore(checkpoint, answer)) => {
@@ -1485,6 +1712,31 @@ fn run(
                     .unwrap_or_else(|p| p.into_inner())
                     .between_turns = false;
                 let _ = answer.send(edited);
+                continue;
+            }
+            Ok(Command::ChangeTurn(asked, answer)) => {
+                let changed = if engine.execution_confirmed_stopped() {
+                    harness
+                        .change_turn(&mut task, &asked)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Ok(crate::turn_history::refused(
+                        TurnHistoryRefusal::EngineNotStopped,
+                        "the engine did not confirm that its tools stopped".into(),
+                    ))
+                };
+                if matches!(changed, Ok(TurnHistoryOutcome::Done(_))) {
+                    engine.end_conversation();
+                    goal_wait = None;
+                    goal_prompt = None;
+                    task.clear_goal_turn();
+                }
+                shared
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .between_turns = false;
+                let _ = answer.send(changed);
                 continue;
             }
             Ok(Command::UserShell(command, answer)) => {
@@ -1602,12 +1854,29 @@ fn run(
             }
             Ok(Command::Close) | Err(_) => break,
         };
+        let (source, initial_goal, keyed_start) = match source {
+            TurnSource::Start { goal, keyed } => (TurnSource::User, goal.map(|g| *g), keyed),
+            source => (source, None, false),
+        };
         if !shared.take_turn(harness, &task.id, source == TurnSource::Mail) {
             continue;
         }
         // The user's stop (`harness_stop`) holds from here to the turn's end, its
         // preparation included, and for this turn alone.
         let admitted = task.turn_control().admit();
+        // A claimed preparation and a cold start have the same boundary. Never
+        // run the command if its receipt cannot distinguish it from a later send.
+        if keyed_start {
+            if let Err(error) = harness.journal().append(
+                &task.id,
+                None,
+                "session.start_admitted",
+                serde_json::json!({}),
+            ) {
+                admission_error = Some(error.to_string());
+                break;
+            }
+        }
         // Who answers this turn's cards, as its client says; a turn the harness starts by
         // itself (mail, goal) keeps the last message's.
         if source == TurnSource::User {
@@ -1640,7 +1909,8 @@ fn run(
             .and_then(|()| engine.ready(harness, &mut task).map(drop));
         // `/goal …` (`runtime.goal`): the goal's first turn replaces this one; a control
         // runs none.
-        let run = configured.and_then(|()| goal_message(harness, &mut task, &mut turn));
+        let run =
+            configured.and_then(|()| goal_message(harness, &mut task, &mut turn, initial_goal));
         if let (Ok(false), Some(id)) = (&run, admission_id.as_deref()) {
             // Settled without a turn: never replayed from the durable queue.
             if let Err(error) =
@@ -1667,9 +1937,24 @@ fn run(
         };
         // The turn is over: a stop from now on finds none, and the goal loop below is not cut.
         drop(admitted);
+        shared
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopping = None;
         if ephemeral {
             one_shot_result = Some(error);
             break;
+        }
+        // A decision whose turn could not start leaves the session as it was: its plan or its
+        // question waits for the operator again.
+        if let (Some(id), Some(_)) = (admission_id.as_deref(), &error) {
+            let back = harness
+                .undecided_mode(&task.id, id)
+                .and_then(|mode| mode.map_or(Ok(()), |mode| harness.set_mode(&mut task, mode)));
+            if let Err(error) = back {
+                eprintln!("[orcharness] mode of {} not put back: {error}", task.id);
+            }
         }
         let error = match (admission_id.as_deref(), error) {
             (Some(id), Some(error)) => match harness.fail_queued_turn(&task.id, id, &error) {
@@ -1692,6 +1977,32 @@ fn run(
         if let Some(error) = &error {
             if let Err(journal) = harness.goal_turn_unstarted(&mut task, error) {
                 eprintln!("[orcharness] goal of {}: {journal}", task.id);
+            }
+        }
+        // The turn number advances before its checkpoint. On failure only
+        // turn.started proves dispatch was possible. Seal a command that ran no
+        // turn before going idle, taking mail or asking the goal loop again.
+        if keyed_start && (task.turn() == 0 || failed) {
+            let journal = harness.journal();
+            let sealed = journal.first_run(&task.id).and_then(|first| {
+                if first.turn_started {
+                    return Ok(());
+                }
+                journal
+                    .append(
+                        &task.id,
+                        None,
+                        "session.start_no_turn",
+                        serde_json::json!({}),
+                    )
+                    .map(drop)
+            });
+            if let Err(journal) = sealed {
+                admission_error = Some(match error {
+                    Some(error) => format!("{error} ; {journal}"),
+                    None => journal.to_string(),
+                });
+                break;
             }
         }
         shared.end_turn(error);
@@ -1721,6 +2032,18 @@ fn run(
     shared.set(TaskState::Closed, error);
 }
 
+fn switch_extra(
+    from: EngineChoice,
+    instance: &InstanceId,
+    after_turn: u32,
+    recap: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "from":from.id(), "fromInstance":instance.as_str(),
+        "inSession":true,"portable":true,"afterTurn":after_turn,"recap":recap,
+    })
+}
+
 /// Switches the open session to `switch.engine` between two turns (`harness_send` with
 /// `engine`): the task, its kernel, worktree, cards, budget and transcript stay, only the
 /// engine changes. The change is journaled first (`task.engine_changed` with `inSession`,
@@ -1745,6 +2068,9 @@ fn switch_engine(
     if from == to && from_bound.id == switch.bound.id {
         return Ok(());
     }
+    // Before the journal names another engine: the conversation would end there.
+    let instance = switch.bound.id.as_str();
+    crate::native_import::stays(harness, &task.id, to.id(), Some(instance))?;
     if engine.has_workers() {
         return Err(
             "this session has workers: close it, then resume it on the other engine".into(),
@@ -1793,12 +2119,7 @@ fn switch_engine(
             switch.bound.account.as_str(),
             switch.bound.id.as_str(),
             journaled_alias,
-            Some(serde_json::json!({
-                "inSession": true,
-                "portable": true,
-                "afterTurn": task.turn(),
-                "recap": recap,
-            })),
+            Some(switch_extra(from, &from_bound.id, task.turn(), &recap)),
         )
         .map_err(|e| e.to_string())?;
     // The new engine reads its own agent's user skills, MCP servers and rules.
@@ -1894,19 +2215,26 @@ pub(crate) fn run_with_images(
     let output_schema = turn.output_schema.take().map(|schema| *schema);
     let limits = turn.limits;
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
-    let prompt = turn.into_prompt(&task.worktree.path).map_err(EngineError)?;
+    let (prompt, files) = turn
+        .prepare_prompt(&task.worktree.path)
+        .map_err(EngineError)?;
     engine.attach_images(images)?;
     engine.set_output_schema(output_schema)?;
     let ran = if automatic {
         harness.run_automatic_turn(task, &prompt, engine)
     } else {
         task.with_turn_limits(limits.max_steps, limits.max_cost_usd, |task| {
-            harness.run_admitted_turn_with_editor_prompt(
+            harness.run_admitted_turn_with_editor_message(
                 task,
                 &prompt,
                 engine,
                 admission_id,
-                editor_prompt.as_deref(),
+                editor_prompt.as_deref().map(|text| {
+                    orcharness_kernel_core::harness::EditorMessage {
+                        text,
+                        attachments: &files,
+                    }
+                }),
             )
         })
     }
@@ -1921,33 +2249,39 @@ pub(crate) fn run_with_images(
 /// A message `/goal …` with `runtime.goal` on: `Ok(true)` runs the turn, whose consigne is
 /// then the goal's first continuation; `Ok(false)` runs none (a pause, a clear, a goal that
 /// waits). Any other message runs as it is.
-fn goal_message(harness: &Harness, task: &mut Task, turn: &mut Turn) -> Result<bool, String> {
-    use orcharness_kernel_core::harness::{GoalAction, GoalMessage, GoalSpec, GoalStep};
-    if !harness.goal_enabled() {
-        return Ok(true);
-    }
-    let Some(message) = GoalMessage::parse(&turn.consigne) else {
-        return Ok(true);
-    };
-    match message {
-        GoalMessage::Set(objective) => {
-            let spec = GoalSpec {
+fn goal_message(
+    harness: &Harness,
+    task: &mut Task,
+    turn: &mut Turn,
+    initial_goal: Option<GoalSpec>,
+) -> Result<bool, String> {
+    use orcharness_kernel_core::harness::{GoalAction, GoalMessage, GoalStep};
+    // A structured objective is always a new goal, even when its text is "pause".
+    let spec = match initial_goal {
+        Some(spec) => Some(spec),
+        None if !harness.goal_enabled() => return Ok(true),
+        None => match GoalMessage::parse(&turn.consigne) {
+            None => return Ok(true),
+            Some(GoalMessage::Set(objective)) => Some(GoalSpec {
                 objective,
                 checks: Vec::new(),
                 limits: None,
-            };
-            harness
-                .set_goal(&task.id, spec)
-                .map_err(|e| e.to_string())?;
-        }
-        GoalMessage::Control(action) => {
-            harness
-                .control_goal_said(&task.id, action, Some(&turn.consigne))
-                .map_err(|e| e.to_string())?;
-            if action != GoalAction::Resume {
-                return Ok(false);
+            }),
+            Some(GoalMessage::Control(action)) => {
+                harness
+                    .control_goal_said(&task.id, action, Some(&turn.consigne))
+                    .map_err(|e| e.to_string())?;
+                if action != GoalAction::Resume {
+                    return Ok(false);
+                }
+                None
             }
-        }
+        },
+    };
+    if let Some(spec) = spec {
+        harness
+            .set_goal(&task.id, spec)
+            .map_err(|e| e.to_string())?;
     }
     match harness.goal_next(task).map_err(|e| e.to_string())? {
         GoalStep::Continue(prompt) => {
@@ -1983,6 +2317,44 @@ mod admission_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_live_switch_before_the_first_engine_fact_names_its_running_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().into());
+        let harness = &host.ready_ref().unwrap().harness;
+        harness
+            .journal()
+            .append(
+                "prepared",
+                None,
+                "task.created",
+                serde_json::json!({"instance":"claude"}),
+            )
+            .unwrap();
+        let extra = super::switch_extra(
+            super::EngineChoice::parse("claude").unwrap(),
+            &super::InstanceId::parse("claude").unwrap(),
+            0,
+            "initial context",
+        );
+        harness
+            .record_engine_change_with(
+                "prepared",
+                "codex",
+                "default",
+                "codex",
+                super::journaled_alias,
+                Some(extra),
+            )
+            .unwrap();
+        let events = harness.journal().task_events("prepared").unwrap();
+        assert_eq!(events[1].payload["from"], "claude");
+        assert_eq!(events[1].payload["fromInstance"], "claude");
+        assert_eq!(events[1].payload["inSession"], true);
+        assert_eq!(events[1].payload["afterTurn"], 0);
+        assert_eq!(events[1].payload["recap"], "initial context");
+    }
+
     /// On native OpenCode a Stop raises no stop of the turn (the interruption alone aborts
     /// its remote turn); on a kernel-isolated session it does.
     #[cfg(all(not(windows), not(feature = "server")))]
@@ -2215,6 +2587,7 @@ mod tests {
             turn_control: Mutex::default(),
             hub: Arc::new(Hub::default()),
             admission: Mutex::default(),
+            unopened: Mutex::default(),
         };
         guarded(&shared, || panic!("boom"));
         let view = shared.view().clone();
@@ -2340,6 +2713,53 @@ mod prepared_tests {
         (session, inbox)
     }
 
+    #[test]
+    fn scheduled_time_limit_never_overwrites_a_manual_stop_or_carries_to_the_next_turn() {
+        use crate::sessions::TargetedStop::{ScheduledTimeLimit, User};
+        let control = orcharness_kernel_core::harness::TurnControl::default();
+        for (first, second, expected) in [
+            (User, ScheduledTimeLimit, "stopped by the user"),
+            (ScheduledTimeLimit, User, "scheduled time limit reached"),
+        ] {
+            let _admitted = control.admit();
+            let probe = control.stop_probe();
+            assert!(probe.check().is_ok());
+            assert!(control.stop_admitted(first.reason()));
+            assert!(control.stop_admitted(second.reason()));
+            assert!(probe.check().is_err());
+            assert_eq!(probe.take_seen().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_stop_finishes_interrupting_the_old_cell_before_the_next_turn_can_start() {
+        let (session, _inbox) = session(TaskState::Running);
+        let control = orcharness_kernel_core::harness::TurnControl::default();
+        *session.turn_control() = Some(control.clone());
+        let admitted = control.admit();
+        // Hold the interruption at its first step, after Stop reached the turn loop.
+        let hold = session.shared.agents_stop.lock().unwrap();
+        std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| session.stop_and_interrupt("stopped by the user"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while control.stop_probe().check().is_ok() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(admitted);
+            let blocked = matches!(
+                session.shared.admission.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            drop(hold);
+            assert!(stopping.join().unwrap());
+            assert!(blocked, "the next turn could receive the previous Stop");
+        });
+        assert!(session.shared.admission.try_lock().is_ok());
+        let _next = control.admit();
+        assert!(control.stop_probe().check().is_ok());
+    }
+
     /// D3': a session opened for an app runs Claude Code's classifier; one opened by an
     /// unattended turn (`orcli -p`) does not, and an explicit choice holds in both.
     #[test]
@@ -2381,7 +2801,7 @@ mod prepared_tests {
     fn the_first_message_claims_a_prepared_session_once() {
         let (session, inbox) = session(TaskState::Idle);
         assert!(session.unclaimed());
-        let view = session.first_turn(turn("first")).unwrap();
+        let view = session.first_turn(turn("first"), None, false).unwrap();
         assert_eq!(view.state, TaskState::Running);
         assert!(!session.unclaimed());
         // Queued like the first turn of a new task: no mail, no durable admission.
@@ -2392,7 +2812,7 @@ mod prepared_tests {
             _ => panic!("the first turn is queued for the thread"),
         }
         // Claimed: a second first message gets its turn back, and nothing is queued.
-        let back = session.first_turn(turn("second")).unwrap_err();
+        let back = session.first_turn(turn("second"), None, false).unwrap_err();
         assert_eq!(back.consigne, "second");
         assert!(inbox.try_recv().is_err());
     }
@@ -2400,7 +2820,7 @@ mod prepared_tests {
     #[test]
     fn a_first_message_that_comes_during_the_set_up_waits_for_it() {
         let (session, inbox) = session(TaskState::Starting);
-        let view = session.first_turn(turn("early")).unwrap();
+        let view = session.first_turn(turn("early"), None, false).unwrap();
         assert_eq!(view.state, TaskState::Starting, "as a task started cold");
         assert!(matches!(inbox.try_recv(), Ok(Command::Turn(..))));
         // The thread, set up, finds the turn queued: it does not say the task waits.
@@ -2416,7 +2836,7 @@ mod prepared_tests {
         assert_eq!(session.view().state, TaskState::Idle);
         assert!(session.shared.expire_unclaimed());
         // Expired in the critical section of the claim: the message starts cold instead.
-        let back = session.first_turn(turn("tard")).unwrap_err();
+        let back = session.first_turn(turn("tard"), None, false).unwrap_err();
         assert_eq!(back.consigne, "tard");
         assert!(inbox.try_recv().is_err());
         assert!(session.unclaimed(), "still the host's to remove");
@@ -2426,13 +2846,19 @@ mod prepared_tests {
     fn a_prepared_session_that_failed_or_closed_takes_no_message() {
         for state in [TaskState::Failed, TaskState::Closed] {
             let (session, inbox) = session(state);
-            assert!(session.first_turn(turn("x")).is_err());
+            assert!(session.first_turn(turn("x"), None, false).is_err());
             assert!(inbox.try_recv().is_err());
         }
         // Its thread gone, the turn comes back too.
         let (session, inbox) = session(TaskState::Idle);
         drop(inbox);
-        assert_eq!(session.first_turn(turn("y")).unwrap_err().consigne, "y");
+        assert_eq!(
+            session
+                .first_turn(turn("y"), None, false)
+                .unwrap_err()
+                .consigne,
+            "y"
+        );
         assert!(session.unclaimed());
     }
 }

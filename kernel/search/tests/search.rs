@@ -229,6 +229,26 @@ fn agree(search: &WorktreeSearch, step: &str) -> usize {
 }
 
 #[test]
+fn the_index_and_scan_both_find_anchored_lines_in_untracked_files() {
+    let f = fixture(3);
+    let search = f.ready(false);
+    f.write("sillon.txt", "LIN\nCHANVRE\n");
+    f.write("autre.txt", "CHANVRE\n");
+    for q in [
+        request("^CHANVRE$", |r| r.include = vec!["sillon.txt".into()]),
+        request("^CHANVRE$", |r| r.path = Some("sillon.txt".into())),
+    ] {
+        let indexed = search.grep(&q).unwrap();
+        let scanned = search.grep_scan(&q).unwrap();
+        assert_eq!(indexed.stats.engine, Engine::Index);
+        assert_eq!(indexed.matches, scanned.matches);
+        assert_eq!(indexed.lines, 1);
+        assert_eq!(indexed.matches[0].path, "sillon.txt");
+        assert_eq!(indexed.matches[0].lines[0].number, 2);
+    }
+}
+
+#[test]
 fn the_scan_sees_what_git_sees_and_never_leaves_the_worktree() {
     let f = fixture(30);
     let search = WorktreeSearch::new(&f.root);

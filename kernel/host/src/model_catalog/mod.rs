@@ -326,7 +326,7 @@ pub fn start(data_dir: &Path) {
             .name("model-catalog".into())
             .spawn(move || loop {
                 for source in [Source::ModelsDev, Source::OpenRouter] {
-                    online::refresh(&data_dir, source);
+                    online::refresh(&data_dir, source, &|source| source.url().into(), &|| false);
                 }
                 std::thread::park_timeout(std::time::Duration::from_secs(3600));
             });
@@ -345,18 +345,25 @@ pub(crate) fn start_managed(
         return Ok(());
     }
     let data_dir = data_dir.to_owned();
-    machine.spawn("model-catalog", move |machine| loop {
-        if machine.wait(std::time::Duration::ZERO) {
-            break;
-        }
-        for source in [Source::ModelsDev, Source::OpenRouter] {
-            if machine.wait(std::time::Duration::ZERO) {
-                break;
-            }
-            online::refresh(&data_dir, source);
-        }
-        if machine.wait(std::time::Duration::from_secs(3600)) {
-            break;
-        }
+    machine.spawn("model-catalog", move |machine| {
+        keep_fresh(&data_dir, &machine, &|source| source.url().into())
     })
+}
+
+/// The job of [`start_managed`], until the machine stops.
+fn keep_fresh(
+    data_dir: &Path,
+    machine: &crate::reset::gate::Machine,
+    address: &dyn Fn(Source) -> String,
+) {
+    let stopped = || machine.wait(std::time::Duration::ZERO);
+    while !stopped() {
+        for source in [Source::ModelsDev, Source::OpenRouter] {
+            if stopped() {
+                return;
+            }
+            online::refresh(data_dir, source, address, &stopped);
+        }
+        machine.wait(std::time::Duration::from_secs(3600));
+    }
 }

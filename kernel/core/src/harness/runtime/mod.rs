@@ -30,6 +30,7 @@ use std::path::PathBuf;
 /// current turn is a contiguous suffix. An edit accepted in that suffix is
 /// historical context, so preserve it even though it carries this turn's ID.
 fn runtime_history(events: &[Event], turn: u32) -> Cow<'_, [Event]> {
+    let events = super::fresh::conversation(events);
     let keeps = |event: &Event| event.turn != Some(turn) || event.kind == "runtime.context_edited";
     let end = events
         .iter()
@@ -271,6 +272,7 @@ impl Harness {
             &[
                 "engine.claude.context",
                 "engine.codex.usage",
+                "turn.queued_by_user",
                 "runtime.compacted",
                 "runtime.context_edited",
                 "checkpoint.restored",
@@ -463,6 +465,7 @@ impl Harness {
         if !task.runtime.context || !engine.supports_runtime() {
             return Ok(None);
         }
+        let events = super::fresh::conversation(events);
         let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
         let forced = idle
             || events

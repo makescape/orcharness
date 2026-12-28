@@ -6,7 +6,8 @@ One source revision covers Kernel, Bash, orcli, the Claude bridge and the shared
 The version lives in `[workspace.package]` in `Cargo.toml`. Inser always carries the same number,
 tag and release. The series runs from `0.1.5` through `0.1.999`, with no zero padding: Inser had
 already published `0.1.0` to `0.1.4`. A tag such as `v0.1.12` identifies all of those
-components. Linux and macOS include both hosts. Windows includes Kernel. Never create
+components. Linux and macOS include both hosts. Windows includes Kernel. Linux x64 also has the
+[server package](#the-server-package) of a machine reached over SSH. Never create
 a second tag to identify an individual host.
 
 The build ID adds the source revision. The RPC protocol is a separate integer.
@@ -35,9 +36,12 @@ Inser keeps its own signed distribution channel, under the same number.
 
 [Native checks](../../clients/orcli/docs/native-release-ci.md) exercise one revision on
 all three targets. Each job tests a real staged CLI and host with a simulated Codex.
+The Linux job also extracts the staged server package, checks its version and protocol, and calls it through `attach`.
+The `SSH server tests` job runs the server's own tests, and the final job waits for it too.
 The final job rejects an incomplete matrix, different commits or workflows, local
 artifacts, mismatched versions or protocols, and changed files. It produces a single
-`SHA256SUMS` covering the platform archives, manifests and installers.
+`SHA256SUMS` covering the platform archives, manifests and installers: 14 files, two of them the server's archive
+and manifest. A Linux job without them is rejected.
 Keep the per-platform receipts with the combined artifact.
 
 A signed `v0.1.X` tag starts native validation. The workflow never publishes files.
@@ -63,9 +67,11 @@ The Kernel workspace version is `version` in `[workspace.package]` of the root `
 (`kernel/claude-sdk/scripts/build.ts`) and writes it as `harnessVersion` in `kernel/claude-sdk/dist/manifest.json`.
 
 A package carries a build id, `<version>+<7-character commit>`, with `.dirty.<UTC time>` appended when there are
-uncommitted changes or untracked source files (`scripts-package.ts`). It is baked into `orcharness-kerneld` (`ORCHARNESS_KERNEL_BUILD_ID`, read by
+uncommitted changes or untracked source files (`scripts-package.ts`). It is baked into `orcharness-kerneld` and
+`orcharness-kernel-server` (`ORCHARNESS_KERNEL_BUILD_ID`, read by
 `daemon/local.rs`) and written as `version` in the package's `harness.json`, so the manifest and the running daemon
-report the same id.
+report the same id. `orcharness-kernel-server --version` prints it too; the `--version` of the other programs gives the
+workspace version alone.
 
 Packaging remaps the builder's home in Rust source paths, preserving explicit Rust flags from the environment.
 On Windows it maps both slash forms, strips the profile prefix from MSVC C and C++ source paths, and records
@@ -112,12 +118,34 @@ folder. (`packages/harness-client` is something else: the generated TypeScript c
 
 The package is built for the machine that builds it: there is no cross-compilation step.
 
+### The server package
+
+```sh
+bun run --cwd kernel/claude-sdk build
+bun scripts-package.ts --server --archive
+```
+
+On Linux only, `--server` builds what a client installs on a machine it reaches over SSH ([remote hosts](remote-hosts.md)),
+in `orcharness-server-<build id>-<target>/` and its `.tar.gz`. The layout, the checks and the manifest format are those
+of the package above, with these differences:
+
+| `harness.json` | Desktop package | Server package |
+| --- | --- | --- |
+| `id` | `orcharness` | `orcharness-server` |
+| `launch` | `bin/orcharness-kerneld` | `bin/orcharness-kernel-server` with `args: ["attach"]` |
+| `capabilities` | `factory-reset` | none |
+| `files` | `orcharness-kerneld`, `orcharness-bash`, the bridge and its `bridge.json`, three licences | the same with `orcharness-kernel-server` in place of `orcharness-kerneld` |
+
+The two packages are built by two Cargo calls. The feature `server` turns on the `host` fallback of the sandbox, Cargo
+unifies the features of one call, and an `orcharness-kerneld` built with that backend refuses to start.
+
 ## Targets
 
 The [native workflow](../../.github/workflows/native-release.yml) builds on macOS
 Apple silicon (`aarch64-apple-darwin`), Windows x64 (`x86_64-pc-windows-msvc`) and
 Linux x64 (`x86_64-unknown-linux-gnu`). Build on Ubuntu 22.04 to match the glibc 2.35
-minimum of the Inser package. Every platform uses the same source commit.
+minimum of the Inser package; the server package has the same minimum on the machine where it is installed.
+Every platform uses the same source commit.
 
 ## Continuous integration
 
@@ -197,6 +225,8 @@ downloads them (`orcli harness update`, and orcli's `install.sh`). Per target:
 | --- | --- |
 | `orcharness-kernel-<target>.tar.gz` | the package (`scripts-package.ts --archive`) |
 | `orcharness-kernel-<target>.json` | its `harness.json`, so a client reads the RPC protocol before the archive |
+| `orcharness-server-<target>.tar.gz` | on Linux x64, the [server package](#the-server-package) |
+| `orcharness-server-<target>.json` | its `harness.json` |
 | `SHA256SUMS` | the SHA-256 of every asset above, all targets of the release |
 
 orcli takes the newest stable release whose manifest speaks its RPC protocol, checks the archive against
@@ -215,7 +245,9 @@ SHA-256 digests before writing the release filenames above. The Windows manifest
 launches the daemon with `--stdio`; a Windows archive that ships `orcharness-bash` is refused. The macOS manifest
 names the Unix binaries. A macOS or Linux archive may pin `bin/orcharness-bash` (executable, its digest checked like
 the others) or, from an older tag, not ship it at all; a member the manifest does not pin is refused. Linux archives
-can be included in the same invocation and keep their existing filenames and layout.
+can be included in the same invocation and keep their existing filenames and layout. A server archive is recognized by
+its manifest `id`, takes the `orcharness-server-` names, and goes beside the desktop archive of the same target. It
+must run on Linux, launch `attach` and ship `bin/orcharness-bash`.
 
 The two native archives must be produced on an Apple Silicon Mac and an x64 Windows machine, respectively. Before
 advertising either one, use the matching orcli package on a clean installation of that OS. Verify both installers'
@@ -241,7 +273,8 @@ built elsewhere can also be added with `--add`.
 
 `bun test ./scripts-release.test.ts` checks the rules (`SHA256SUMS` merge, asset names, versions, notes), that an
 archive of another build is refused before any build, and the package layouts `prepare` accepts: Bash on macOS and
-Linux or (older tags) not, never on Windows, and a tampered, missing, unpinned or non-executable Bash binary refused.
+Linux or (older tags) not, never on Windows, a tampered, missing, unpinned or non-executable Bash binary refused, and
+the server package beside the desktop package of its target.
 
 ## Contract drift
 

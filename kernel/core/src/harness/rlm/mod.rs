@@ -144,6 +144,7 @@ fn stopped_by(limit: &serde_json::Value) -> String {
 }
 
 pub(super) fn pending_jobs(events: &[Event], automatic: bool) -> Vec<&Event> {
+    let events = super::fresh::conversation(events);
     let consumed: HashSet<_> = events
         .iter()
         .filter(|event| {

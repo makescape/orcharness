@@ -30,6 +30,17 @@ pub(super) fn model_resolutions(initialized: &Value) -> BTreeMap<String, String>
         .collect()
 }
 
+/// The model `chosen` runs on (`None`: the default one): what the catalog says of it, or the
+/// name itself when it is a model's own. Anything else is unknown.
+pub(super) fn resolved_model(
+    catalog: &BTreeMap<String, String>,
+    chosen: Option<&str>,
+) -> Option<String> {
+    let name = chosen.unwrap_or(DEFAULT_MODEL);
+    let own = || name.starts_with("claude-").then(|| name.to_owned());
+    catalog.get(name).cloned().or_else(own)
+}
+
 fn default_effort(model: &Value, levels: &[String]) -> Option<String> {
     let id = model["resolvedModel"]
         .as_str()
@@ -137,6 +148,24 @@ mod tests {
             catalog_model(&json!({ "value": "o", "displayName": "O", "supportsAutoMode": true }));
         assert!(auto.unwrap().modes.contains(&PermissionMode::Auto));
         assert!(catalog_model(&json!({ "displayName": "no value" })).is_none());
+    }
+
+    #[test]
+    fn an_alias_resolves_to_the_model_the_catalog_names() {
+        let models = model_resolutions(&json!({ "models": [
+            { "value": "default", "resolvedModel": "claude-sonnet-5-6" },
+            { "value": "opus", "resolvedModel": "claude-opus-5-6[1m]" },
+            { "value": "later" },
+        ]}));
+        let resolved = |chosen| resolved_model(&models, chosen);
+        assert_eq!(resolved(Some("opus")).unwrap(), "claude-opus-5-6[1m]");
+        assert_eq!(resolved(None).unwrap(), "claude-sonnet-5-6");
+        assert_eq!(
+            resolved(Some("claude-haiku-5-5")).unwrap(),
+            "claude-haiku-5-5"
+        );
+        assert_eq!(resolved(Some("later")), None);
+        assert_eq!(resolved_model(&BTreeMap::new(), Some("opus")), None);
     }
 
     #[test]

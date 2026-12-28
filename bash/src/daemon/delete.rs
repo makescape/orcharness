@@ -1,22 +1,28 @@
-//! `harness_delete`: what a session leaves is removed, and what belongs to the user is not.
+//! `harness_delete`: what a session leaves is removed, and what belongs to the user is not: work
+//! that only a copy holds stays, and the answer says where (`kept`).
 //!
 //! Its record goes last. A deletion that failed halfway, or that a crash cut, leaves a closed
 //! session that can be deleted again; asked twice, it changes nothing.
 
+use super::kept::Discard;
 use super::*;
+use orcharness_rpc::kept_copies::SessionCopyKind;
 use std::collections::BTreeSet;
 
 impl Daemon {
     pub(super) fn delete(&self, params: &Value) -> Answer {
         let task = task_id(params)?;
-        let state = self.state.lock().unwrap();
+        let discard = Discard::asked(params)?;
+        let state = self.unmade(self.state.lock().unwrap(), task);
         if !state.sessions.contains_key(task) {
-            return Ok(Value::Null);
+            drop(state);
+            return kept::settle(&self.data, task, discard);
         }
         let mut state = self.stopped(state, task)?;
         if (state.sessions.get(task)).is_some_and(|session| session.state == "running") {
             return Err("A new Bash turn started: stop it before deleting its session".into());
         }
+        let _reservation = managed::before_delete(&state, task, &self.data)?;
         if let Some(title) = state.titles.get(task) {
             title.cancel();
         }
@@ -31,30 +37,62 @@ impl Daemon {
             .chain(session.login.home.clone())
             .chain(state.sessions.values().filter_map(|s| s.login.home.clone()))
             .collect();
+        // Its key outlives it, and only its journal says whether its first message was sent.
+        let name = session.runs.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        if let Err(error) = state.starts.retire(&name, true) {
+            state.sessions.insert(task.to_owned(), session);
+            return Err(format!("Could not delete the Bash session: {error}"));
+        }
+        state.comparisons.forget(task);
         // A large worktree takes time: the other sessions do not wait for it.
         drop(state);
-        let removed = self.remove(&session, &homes);
+        let removed = self.remove(task, &session, &homes, discard);
         if let Err(error) = removed {
             session.state = "closed";
             let mut state = self.state.lock().unwrap();
             state.sessions.entry(task.to_owned()).or_insert(session);
+            if let Err(error) = state.starts.retire(&name, false) {
+                eprintln!("admitted starts not brought up to date: {error}");
+            }
             return Err(format!("Could not delete the Bash session: {error}"));
         }
-        Ok(Value::Null)
+        kept::settle(&self.data, task, discard)
     }
 
-    fn remove(&self, session: &Session, homes: &BTreeSet<PathBuf>) -> Result<(), String> {
+    fn remove(
+        &self,
+        task: &str,
+        session: &Session,
+        homes: &BTreeSet<PathBuf>,
+        discard: Discard,
+    ) -> Result<(), String> {
         let name = session.runs.file_name().ok_or("Missing session folder")?;
         forget_claude(session, homes).map_err(|error| error.to_string())?;
+        // First, while the session's folder can tell whose work it holds: the others stay.
+        let copies = session.runs.join(COPIES);
+        let copies = crate::copies::settle(&copies, &session.folder, discard.copies)?;
+        let mut left: Vec<_> = (copies.iter())
+            .map(|(root, held)| kept::copy(SessionCopyKind::Agent, root, held))
+            .collect();
         if session.origin.as_os_str().is_empty() {
             // The folder made for a session without a project, by its own name: whatever the
             // record says, never another one.
             remove_dir(&self.data.join(SCRATCH).join(name))?;
         } else if session.base.is_some() {
             // Kept when it holds unfinished work: the session goes, that work does not.
-            crate::changes::remove_worktree(&session.origin, &session.folder, name)?;
+            managed::check_identity(task, session, &self.data)?;
+            let (project, folder) = (&session.origin, &session.folder);
+            let stays = crate::changes::remove_worktree(project, folder, name, discard.worktree)?;
+            left.extend(stays.map(|held| kept::copy(SessionCopyKind::Session, folder, &held)));
+        }
+        if !left.is_empty() {
+            // Before the session's own record goes: from then on, only this one knows them.
+            let name = name.to_string_lossy();
+            kept::note(&self.data, &name, task, &session.origin, &left)?;
         }
         let _ = fs::remove_file(approval_socket(&session.runs, session.turns));
+        let _ = fs::remove_file(steer::socket(&session.runs, session.turns));
         remove_dir(&session.runs)
     }
 }

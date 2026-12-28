@@ -20,6 +20,7 @@ struct View {
 
 impl View {
     fn new(engine: &dyn Engine, events: &[Event]) -> Self {
+        let events = crate::harness::fresh::conversation(events);
         let edits = TurnEdits::read(events);
         let after = context::latest_compaction(events).map_or(0, |event| event.seq);
         let replacements = context::output_edits(events, &edits);
@@ -52,7 +53,9 @@ impl View {
         events
             .iter()
             .rev()
-            .find(|event| context::changes_history(&event.kind))
+            .find(|event| {
+                context::changes_history(&event.kind) || crate::harness::fresh::boundary(event)
+            })
             .map_or(0, |event| event.seq)
     }
 

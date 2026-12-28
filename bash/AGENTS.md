@@ -16,6 +16,9 @@ The repository rules of the root `AGENTS.md` apply here; these add the rules of 
   and no card of ours is shown (D3'). The user's card stays for the other engines, for a client that does not say
   so, and for a Claude account that falls back to Claude Code's `default` mode. Plan, YOLO and unattended runs
   refuse it.
+  `put` is the third (`src/folders.rs`, asked for by the owner on 28/12/2026, not by the bench): in a session a client
+  opened on several folders, it asks the daemon to write one file outside the project, on a card of its own. Without
+  additional folders, neither the command nor its section of the prompt exists.
 - Linux (Bubblewrap) and macOS (Seatbelt) are supported. What differs between platforms stays in `src/os.rs`
   and the sandbox backends (`src/sandbox.rs`, `src/seatbelt.rs`); other modules call them, not `std::os::unix`
   or `/proc`.

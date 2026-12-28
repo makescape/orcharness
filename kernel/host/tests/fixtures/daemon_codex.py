@@ -74,18 +74,31 @@ def run_turn(thread, turn, prompt):
                 agent.tools_sent = True
                 agent.send({"method": "rawResponseItem/completed", "params": {
                     "threadId": thread, "turnId": turn, "item": agent.tool_list()}})
-            plan = "Write bonjour to hello.txt."
+            # The mark may hold the rest of a long plan.
+            plan = "Write bonjour to hello.txt." + Path(os.environ["FAKE_PLAN_CASE"]).read_text()
             agent.send({"method": "item/completed", "params": {
                 "threadId": thread, "turnId": turn,
                 "item": {"type": "plan", "id": "p1", "text": plan}}})
             agent.send({"method": "turn/completed", "params": {
                 "threadId": thread, "turn": {"id": turn, "status": "completed", "items": []}}})
             return
+    context = {"threadId": thread, "turnId": turn}
+    if Path(os.environ.get("FAKE_ASK_CASE") or os.devnull).is_file() and prompt.rstrip().endswith("Ask me first"):
+        # Blocks until the operator answers, or the daemon dies.
+        agent.log({"question_answer": agent.ask("question-1", "item/tool/requestUserInput", {
+            **context, "questions": [{
+                "id": "base", "header": "Database", "question": "Which database?",
+                "options": [{"label": label, "description": label} for label in ("SQLite", "Postgres")]}]})})
+        agent.send({"method": "turn/completed", "params": {
+            "threadId": thread, "turn": {"id": turn, "status": "completed", "items": []}}})
+        return
     if scenario in ("hang_once", "structured"):
         # The scripted app-server's own: the first turn says nothing until interrupted.
         original_turn(thread, turn, prompt)
         return
-    if scenario == "wait":
+    if Path(os.environ.get("FAKE_PROTECTED_CASE") or os.devnull).is_file():
+        code = "orcharness.write_file('.env', 'MODE_TEST=1')"
+    elif scenario == "wait":
         while not Path(os.environ["FAKE_RELEASE"]).exists():
             time.sleep(0.025)
         code = "print('Libéré.')"

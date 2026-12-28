@@ -977,7 +977,7 @@ pub(crate) fn codex_account_config(
 
 /// Codex as `identity` runs it: an instance's own home with its key, never the CLI's
 /// login there; else one of its accounts.
-fn codex_identity_config(
+pub(crate) fn codex_identity_config(
     data_dir: &Path,
     identity: &EngineIdentity,
     program: Option<&Choice>,
@@ -1116,7 +1116,8 @@ fn claude_config(at: &Connection<'_>) -> Result<ClaudeConfig, String> {
     config.mode = ClaudeMode::Orcharness;
     // A task's sessions are kept, so that it goes on in its own when reopened or restarted:
     // in orcharness's folder of the account (`CLAUDE_CONFIG_DIR`), removed with the task.
-    // Never in the machine's `~/.claude`, the CLI login's own folder.
+    // Never in the machine's `~/.claude`, the CLI login's own folder, but for a task that took
+    // in a conversation of that login (`docs/agents/native-import.md`).
     config.persist_session = at.sessions;
     config.capabilities = at.capabilities.clone();
     // A session of the user's: a sub-agent keeps the full instructions.

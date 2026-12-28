@@ -2,6 +2,22 @@
 
 ## Task taint
 
+For disposable runs, set `ORCHARNESS_MASK_HOST=1` on the host process before it
+starts. The task masker also covers the literal and JSON-escaped values of
+`HOME`, `USERPROFILE`, `USER`, `LOGNAME`, `USERNAME`, `NAME`, `EMAIL`, and the
+Git author and committer names and emails from the environment, including
+short logins in file listings. The values stay in memory. A hit can taint
+the task just like other known values. The mask applies to tool output,
+including split chunks. It cannot cover identities absent from the environment,
+arbitrarily transformed text, or the user's own choice of a project or prompt.
+Keep disposable projects outside personal directories.
+The optional boolean `harness_status.hostIdentityMasked` reports the
+running host’s setting. Inser enables it when starting a new process
+unless the host explicitly sets `ORCHARNESS_MASK_HOST=0`. Standalone
+invocations keep their existing default. Attaching to a running service
+does not change its environment. A short login can also match part of
+an unrelated word.
+
 Redaction (`redact.rs` in `orcharness-kernel-store`) only knows token formats: a secret encoded in base64 or reversed gets through. orcharness
 also masks the values it knows, those in files marked secret in the task folder, in all their forms (DEV-ESC-84,
 "Known values" below), but an unknown secret still gets through. A task that may have seen a secret therefore becomes

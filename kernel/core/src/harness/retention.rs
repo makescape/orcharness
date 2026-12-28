@@ -1,8 +1,11 @@
 //! Explicit release of an inactive task's linked worktree, keeping its history.
 
+use super::checkpoints::Copy;
+use super::release::{CopyRelease, WorktreeCopy};
 use super::{Harness, HarnessError};
-use crate::harness::{apply, rebase, resume::unfinished_turn};
-use orcharness_kernel_git::{self as git, Worktree};
+use crate::harness::task::repository;
+use crate::harness::{apply, folder_history, rebase, resume::unfinished_turn};
+use orcharness_kernel_git::{self as git, Checkout, Worktree};
 use orcharness_kernel_store::journal::Event;
 use serde::Serialize;
 use serde_json::json;
@@ -65,6 +68,9 @@ impl Harness {
                 HarnessError::Reopen(format!("{task_id} is missing from the journal"))
             })?;
         let p = &created.payload;
+        if Copy::of_task(p).is_some() {
+            return self.release_task_copy(task_id, preview);
+        }
         if p["inPlace"].as_bool() == Some(true)
             || p["gitDir"].as_str().is_some_and(|s| !s.is_empty())
         {
@@ -143,6 +149,7 @@ impl Harness {
         if preview {
             return Ok(WorktreeRelease::Ready { checkpoint });
         }
+        let _exclusive = self.exclude_worktree_readers(task_id)?;
         worktree.pin_checkpoint_if_absent(&checkpoint)?;
         let payload = json!({ "checkpoint": checkpoint });
         self.record(
@@ -161,6 +168,101 @@ impl Harness {
         Ok(WorktreeRelease::Released { checkpoint })
     }
 
+    /// [`Self::release_worktree`] for a task in a copy beside the user's repository.
+    fn release_task_copy(
+        &self,
+        task_id: &str,
+        preview: bool,
+    ) -> Result<WorktreeRelease, HarnessError> {
+        let released = |checkpoint| Ok(WorktreeRelease::Released { checkpoint });
+        let state = match self.worktree_copy(task_id)? {
+            WorktreeCopy::Released(receipt) => return released(receipt.checkpoint),
+            WorktreeCopy::Unmanaged { reason, .. } => return Ok(retained(reason)),
+            WorktreeCopy::Present(state) => state,
+        };
+        if let Some((_, reason)) = state.blocker(false) {
+            return Ok(retained(reason));
+        }
+        if preview {
+            return Ok(WorktreeRelease::Ready {
+                checkpoint: state.checkpoint,
+            });
+        }
+        match self.release_copy(task_id, &state, false, "")? {
+            CopyRelease::Released(receipt) => released(receipt.checkpoint),
+            CopyRelease::Kept(_, reason) => Ok(retained(reason)),
+        }
+    }
+
+    /// Makes the copy the task works in again, if it was released: at the commit it was at, in
+    /// its place. `created`: the `task.created` of the task.
+    pub(super) fn recreate_copy(
+        &self,
+        task_id: &str,
+        created: &serde_json::Value,
+    ) -> Result<(), HarnessError> {
+        let Some(copy) = Copy::of_task(created) else {
+            return Ok(());
+        };
+        self.settle_copy_release(task_id, &copy)?;
+        let events = self.journal.task_events(task_id)?;
+        let Some(checkpoint) = released_checkpoint(&events) else {
+            return Ok(());
+        };
+        if copy.root.symlink_metadata().is_ok() {
+            if events
+                .iter()
+                .rev()
+                .find_map(|event| match event.kind.as_str() {
+                    "task.worktree_released" => Some(true),
+                    "task.worktree_release_started" => Some(false),
+                    _ => None,
+                })
+                == Some(true)
+            {
+                return Err(HarnessError::Reopen(format!(
+                    "something took the place of its released copy: move {} away",
+                    copy.root.display()
+                )));
+            }
+            // Stopped before anything moved.
+            self.record(task_id, None, "task.worktree_release_cancelled", json!({}))?;
+            return Ok(());
+        }
+        if !copy.checkout.is_dir() {
+            return Err(HarnessError::FolderGone(copy.checkout));
+        }
+        let lock = apply::project_lock(&copy.repository)?;
+        let _project = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _project_file = apply::project_file_lock(&copy.repository)?;
+        let ref_name = format!("refs/orcharness/checkpoints/{task_id}");
+        let pinned =
+            git::read_history(&copy.checkout, None, &["rev-parse", "--verify", &ref_name])?;
+        if pinned.trim() != checkpoint {
+            return Err(HarnessError::Reopen(
+                "the released worktree checkpoint changed".into(),
+            ));
+        }
+        let Ok(checkout) = Checkout::around(&copy.checkout, &copy.checkout)? else {
+            return Err(HarnessError::Reopen(
+                "the repository of its released copy changed".into(),
+            ));
+        };
+        checkout.add(&copy.root, checkpoint)?;
+        // Made by the harness, as the first one: nothing of a session's is in its `.git`.
+        let data = &self.config.data_dir;
+        if let Some(name) = folder_history(data, &copy.folder)?.file_name() {
+            repository::renew(data, &copy.folder, name)?;
+        }
+        self.record(
+            task_id,
+            None,
+            "task.worktree_recreated",
+            json!({ "checkpoint": checkpoint }),
+        )?;
+        Ok(())
+    }
+
     pub(super) fn reopen_linked_worktree(
         &self,
         task_id: &str,
@@ -169,6 +271,7 @@ impl Harness {
         base: &str,
         events: &[Event],
     ) -> Result<Worktree, HarnessError> {
+        self.settle_release(task_id)?;
         let Some(checkpoint) = released_checkpoint(events) else {
             return Ok(Worktree::reopen(repo, folder, task_id, base)?);
         };
@@ -205,12 +308,11 @@ impl Harness {
             ));
         }
         let worktree = Worktree::create_at(repo, &slot, task_id, base, Some(checkpoint))?;
-        self.record(
-            task_id,
-            None,
-            "task.worktree_recreated",
-            json!({ "checkpoint": checkpoint }),
-        )?;
+        let mut recreated = json!({ "checkpoint": checkpoint });
+        if let Ok(common) = worktree.common_dir() {
+            super::task::checkout::record(&mut recreated, &worktree, &common);
+        }
+        self.record(task_id, None, "task.worktree_recreated", recreated)?;
         Ok(worktree)
     }
 }

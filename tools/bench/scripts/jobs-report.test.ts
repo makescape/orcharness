@@ -1,9 +1,70 @@
 import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { measureJobs } from './jobs-report'
+
+test('a symlink to a WAL journal sees live commits and stays readable after the last writer closes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orcharness-jobs-report-'))
+  const journal = join(dir, 'journal #1.sqlite3')
+  const link = join(dir, 'alias.sqlite3')
+  try {
+    const writer = new Database(journal)
+    try {
+      writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
+      writer.exec('CREATE TABLE events(seq INTEGER PRIMARY KEY, task_id TEXT, turn INTEGER, kind TEXT, payload TEXT)')
+      const start = "INSERT INTO events(task_id, turn, kind, payload) VALUES ('live', 1, 'kernel.exec', '{}')"
+      writer.exec(start)
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      writer.exec(start)
+      symlinkSync(journal, link)
+      const wal = readFileSync(journal + '-wal')
+      expect(wal.length).toBeGreaterThan(0)
+      expect(measureJobs(link)[0]?.cells).toBe(2)
+      expect(readFileSync(journal + '-wal')).toEqual(wal)
+      writer.exec(start)
+      expect(measureJobs(journal)[0]?.cells).toBe(3)
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      expect(readFileSync(journal + '-wal')).toHaveLength(0)
+    } finally {
+      writer.close(true)
+    }
+    // macOS keeps the empty sidecars even after close. The Rust writer removes them.
+    rmSync(journal + '-wal', { force: true })
+    rmSync(journal + '-shm', { force: true })
+    const before = readFileSync(journal)
+    const files = readdirSync(dir).sort()
+    expect(files).not.toContain('journal #1.sqlite3-wal')
+    expect(measureJobs(link)[0]?.cells).toBe(3)
+    expect(readFileSync(journal)).toEqual(before)
+    expect(readdirSync(dir).sort()).toEqual(files)
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+})
+
+test.if(process.platform === 'darwin')('a hard link cannot trigger an immutable read past the live WAL', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orcharness-jobs-report-'))
+  const journal = join(dir, 'journal.sqlite3')
+  const other = join(dir, 'hard-link.sqlite3')
+  try {
+    const writer = new Database(journal)
+    try {
+      writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
+      writer.exec('CREATE TABLE events(seq INTEGER PRIMARY KEY, task_id TEXT, turn INTEGER, kind TEXT, payload TEXT)')
+      writer.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      writer.exec("INSERT INTO events VALUES (1, 'live', 1, 'kernel.exec', '{}')")
+      linkSync(journal, other)
+      expect(() => measureJobs(other)).toThrow()
+      expect(measureJobs(journal)[0]?.cells).toBe(1)
+    } finally {
+      writer.close(true)
+    }
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+})
 
 test('historical inline code and job replies count without reading their content into the report', () => {
   const dir = mkdtempSync(join(tmpdir(), 'orcharness-jobs-report-'))

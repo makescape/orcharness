@@ -88,9 +88,48 @@ impl std::fmt::Debug for SecretValues {
     }
 }
 
+// Opt in only on machines running disposable scenarios. No environment
+// names or values come from the worktree or a harness request.
+fn local_identity() -> Vec<String> {
+    if std::env::var("ORCHARNESS_MASK_HOST").as_deref() != Ok("1") {
+        return Vec::new();
+    }
+    let mut values: Vec<String> = [
+        "HOME",
+        "USERPROFILE",
+        "LOGNAME",
+        "USER",
+        "USERNAME",
+        "NAME",
+        "EMAIL",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok())
+    .filter(|s| !s.trim().is_empty() && s != "/")
+    .collect();
+    // A login can occur inside the home folder and the email address.
+    values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
 impl SecretValues {
     /// `found`: each file (relative path) with its values.
     pub fn new(found: &[(String, Vec<String>)]) -> Self {
+        Self::build(found, &[])
+    }
+
+    /// Also mask host identifiers in every cell, including one run before
+    /// any secret file has been read. The identity itself stays in memory.
+    pub(crate) fn for_task(found: &[(String, Vec<String>)]) -> Self {
+        Self::build(found, &local_identity())
+    }
+
+    fn build(found: &[(String, Vec<String>)], host: &[String]) -> Self {
         let mut texts: Vec<String> = Vec::new();
         let mut patterns = Vec::new();
         let mut values = 0;
@@ -102,6 +141,24 @@ impl SecretValues {
                     texts.push(text);
                 }
             }
+        }
+        let mut files: Vec<_> = found.iter().map(|(file, _)| file.clone()).collect();
+        if !host.is_empty() {
+            let index = files.len();
+            files.push("ORCHARNESS_MASK_HOST".into());
+            for value in host {
+                // A short login can be smaller than the minimum for a
+                // secret discovered in a file. It is an explicit literal.
+                patterns.push((index, Form::Raw));
+                texts.push(value.clone());
+                let escaped = serde_json::Value::String(value.clone()).to_string();
+                let escaped = &escaped[1..escaped.len() - 1];
+                if escaped != value {
+                    patterns.push((index, Form::Json));
+                    texts.push(escaped.to_owned());
+                }
+            }
+            values += host.len();
         }
         let automaton = (!texts.is_empty())
             .then(|| {
@@ -130,7 +187,7 @@ impl SecretValues {
             automaton,
             overlapping,
             patterns,
-            files: found.iter().map(|(file, _)| file.clone()).collect(),
+            files,
             sorted: texts,
             first_bytes,
             longest,

@@ -24,6 +24,8 @@ fn identity() -> RequestIdentity {
     RequestIdentity {
         key_digest: format!("{n:064x}"),
         request_digest: "f".repeat(64),
+        expected_turn: None,
+        decision: None,
     }
 }
 
@@ -183,6 +185,8 @@ fn keyed_send_is_admitted_once() {
     let identity = RequestIdentity {
         key_digest: "a".repeat(64),
         request_digest: "b".repeat(64),
+        expected_turn: None,
+        decision: None,
     };
     let turn = || {
         let mut turn = Turn::mail();
@@ -203,6 +207,8 @@ fn keyed_send_is_admitted_once() {
     let conflicting = RequestIdentity {
         key_digest: identity.key_digest.clone(),
         request_digest: "c".repeat(64),
+        expected_turn: None,
+        decision: None,
     };
     assert!(send(turn(), &conflicting)
         .unwrap_err()
@@ -218,6 +224,45 @@ fn keyed_send_is_admitted_once() {
         .filter(|event| event.kind == "turn.queued_by_user")
         .collect();
     assert_eq!(queued.len(), 1);
+}
+
+/// A message bound to a turn (`expectedTurn`) that is not the last one is not journaled; an
+/// admitted one that waits says so, and holds back another bound to the same turn.
+#[test]
+fn a_send_bound_to_a_turn_is_admitted_only_after_it() {
+    let f = Fixture::new();
+    let queue = queue::Queue {
+        harness: Arc::clone(&f.harness),
+        dir: f._dir.path().join("data"),
+    };
+    let bound = |expected| RequestIdentity {
+        expected_turn: Some(expected),
+        ..identity()
+    };
+    let mut turn = Turn::mail();
+    turn.consigne = "hello".into();
+    let admit = |identity: &RequestIdentity| queue.accept_keyed("c", &turn, identity, None);
+    let changed = orcharness_rpc::admission::EXPECTED_TURN_CHANGED;
+    assert_eq!(admit(&bound(1)).unwrap_err(), changed);
+    let first = bound(0);
+    let (id, created) = admit(&first).unwrap();
+    assert!(created);
+    // Nothing ran yet, and still the thread is not where the client saw it.
+    assert_eq!(admit(&bound(0)).unwrap_err(), changed);
+    assert_eq!(admit(&first).unwrap(), (id.clone(), false));
+    let journal = f.harness.journal();
+    journal
+        .append("c", Some(1), "turn.started", json!({ "admissionId": id }))
+        .unwrap();
+    assert_eq!(admit(&bound(0)).unwrap_err(), changed);
+    // An event that is no turn changes nothing to the turn the client saw.
+    journal
+        .append("c", None, "task.title_set", json!({ "title": "t" }))
+        .unwrap();
+    assert!(admit(&bound(1)).unwrap().1);
+    let events = journal.task_events("c").unwrap();
+    let queued = events.iter().filter(|e| e.kind == "turn.queued_by_user");
+    assert_eq!(queued.count(), 2);
 }
 
 /// While a turn runs, a keyed send under a new key is refused like an unkeyed one, and
@@ -252,6 +297,104 @@ fn a_new_keyed_send_during_a_turn_is_refused_without_admission() {
         .filter(|event| event.kind == "turn.queued_by_user")
         .count();
     assert_eq!(queued, 1);
+}
+
+#[test]
+fn fresh_context_recovery_preserves_the_original_choice_and_consumed_receipt() {
+    let f = Fixture::new();
+    let id = "desk-fresh-1";
+    let dir = f._dir.path().join("data");
+    let queue = queue::Queue {
+        harness: Arc::clone(&f.harness),
+        dir: dir.clone(),
+    };
+    let journal = f.harness.journal();
+    let created = journal.append(id, None, "task.created",
+        json!({"instance":"claude","account":"default","permissionMode":"auto","repo":dir,"worktree":dir})).unwrap();
+    journal
+        .append(
+            id,
+            None,
+            "engine.claude.isolation",
+            json!({"isolation":"kernel"}),
+        )
+        .unwrap();
+    journal
+        .append(id, Some(1), "turn.started", json!({"consigne":"OLD"}))
+        .unwrap();
+    journal
+        .append(id, Some(1), "turn.finished", json!({}))
+        .unwrap();
+    let method = orcharness_rpc::methods::SEND_FRESH;
+    let mut params = json!({
+        "taskId":id, "consigne":"NEW", "attended":true, "attachments":[], "engine":"claude",
+        "model":"haiku", "effort":"medium", "idempotencyKey":"same-request", "expectedTurn":1,
+        "expectedCreated":created.seq, "expectedCreatedMs":created.ts_ms
+    });
+    let identity = crate::rpc::request_identity(method, &params)
+        .unwrap()
+        .unwrap();
+    let mut turn = Turn::mail();
+    turn.consigne = "NEW".into();
+    turn.model =
+        crate::api::model_choice(Some("haiku".into()), Some("medium".into()), None).unwrap();
+    turn.attended = true;
+    let admit = || {
+        queue
+            .accept(
+                id,
+                &turn,
+                &identity,
+                None,
+                Some(orcharness_kernel_core::harness::FreshContext {
+                    turn: 1,
+                    created: (created.seq, created.ts_ms),
+                    account: "default",
+                    instance: "claude",
+                }),
+            )
+            .unwrap()
+    };
+    let (fresh, new) = admit();
+    assert!(new);
+    assert_eq!(admit(), (fresh.clone(), false));
+    let recovered = queue::Queue {
+        harness: reopened_harness(&dir),
+        dir: dir.clone(),
+    };
+    let mut later = Turn::mail();
+    later.consigne = "LATER".into();
+    later.attended = true;
+    later.model =
+        crate::api::model_choice(Some("sonnet".into()), Some("high".into()), None).unwrap();
+    let turns = reopen(&recovered, id, later);
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].1, fresh);
+    assert_eq!(turns[0].0.consigne, "NEW");
+    assert_eq!(turns[0].0.model, turn.model);
+    assert_eq!(turns[1].0.consigne, "LATER");
+    journal
+        .append(
+            id,
+            Some(2),
+            "turn.admission_dispatched",
+            json!({"admissionId":fresh}),
+        )
+        .unwrap();
+    let before = journal.task_events(id).unwrap();
+    let host = crate::HarnessHost::open(dir);
+    assert_eq!(
+        crate::rpc::dispatch(&host, method, params.clone()).unwrap(),
+        json!(null)
+    );
+    assert!(crate::rpc::dispatch(&host, "harness_send", params.clone())
+        .unwrap_err()
+        .contains("idempotency"));
+    params["expectedTurn"] = json!(2);
+    assert!(crate::rpc::dispatch(&host, method, params)
+        .unwrap_err()
+        .contains("idempotency"));
+    assert_eq!(journal.task_events(id).unwrap(), before);
 }
 
 #[test]
@@ -452,6 +595,8 @@ fn keyed_rpc_concurrent_requests_preserve_only_the_admitted_attachments() {
         let identity = crate::attachments::RequestIdentity {
             key_digest: "a".repeat(64),
             request_digest: "b".repeat(64),
+            expected_turn: None,
+            decision: None,
         };
         let queue = queue::Queue {
             harness: Arc::clone(&f.harness),
@@ -544,6 +689,8 @@ fn keyed_rpc_admission_storage_failure_preserves_staged_attachments() {
         let identity = crate::attachments::RequestIdentity {
             key_digest: "d".repeat(64),
             request_digest: "e".repeat(64),
+            expected_turn: None,
+            decision: None,
         };
         let admitted = queue.accept_keyed("c", &turn, &identity, None);
         let _ = finished.send(admitted);

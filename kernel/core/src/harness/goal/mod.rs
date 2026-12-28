@@ -30,9 +30,9 @@ const CLAIM_CHARS: usize = 2000;
 pub struct GoalLimits {
     /// Continuation turns the harness may start.
     pub continuations: u32,
-    /// Wall time from the goal's creation.
+    /// Time spent active in an open session.
     pub seconds: u64,
-    /// Tokens of the task spent since the goal's creation; `None`: no cap.
+    /// Tokens of turns started while active; `None`: no cap.
     #[serde(default)]
     pub tokens: Option<u64>,
 }
@@ -115,6 +115,14 @@ pub enum GoalAction {
     Clear,
 }
 
+/// Whether everything charged to a goal so far has a price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Priced {
+    Nothing,
+    All,
+    Partly,
+}
+
 /// The goal of a task as its journal says.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,16 +140,28 @@ pub struct GoalState {
     /// Operator-visible diagnostic attached to the latest state change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Count of autonomous turns admitted so far for the goal.
+    /// Count of autonomous work turns that actually started for the goal.
     pub continuations: u32,
     /// Unix milliseconds when the goal was created.
     pub created_ms: i64,
-    /// Measured token usage charged to the goal.
+    /// How long the goal has been active, in seconds: neither paused, blocked nor over, and
+    /// not while orcharness was stopped. As of the reading; it goes on while active.
+    pub elapsed_seconds: u64,
+    /// Measured token usage charged to the goal: of the turns that started while it was active.
     pub tokens_used: u64,
+    /// Equivalent API cost charged to the goal. Absent before its first usage report, and once
+    /// one of its turns used a model without a price: a partial sum would read as the whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Part of that cost is estimated.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
+    #[serde(skip)]
+    priced: Priced,
     #[serde(skip)]
     created_seq: i64,
     #[serde(skip)]
-    tokens_at_start: u64,
+    clock: Clock,
     /// A claim not yet checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -158,23 +178,152 @@ pub struct GoalState {
     wrap_up_sent: bool,
 }
 
+/// The time a goal was active, from the journal alone.
+///
+/// A stop at once (a crash, a machine that goes off) leaves no trace of when it came: the time
+/// since the last event only a session at work writes is held as unproven, then counted at the
+/// next such event, or dropped when the session opens again instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Clock {
+    /// Proven, in milliseconds.
+    counted: u64,
+    /// Since the last proof.
+    unproven: u64,
+    /// The time of the last event read while it ran; `None`: it does not run.
+    from: Option<i64>,
+}
+
+impl Clock {
+    /// A clock set back counts nothing, and what follows counts from there.
+    fn tick(&mut self, now_ms: i64) {
+        if let Some(from) = self.from.replace(now_ms) {
+            self.unproven = self
+                .unproven
+                .saturating_add(now_ms.saturating_sub(from).max(0) as u64);
+        } else {
+            self.from = None;
+        }
+    }
+
+    fn prove(&mut self) {
+        self.counted = self
+            .counted
+            .saturating_add(std::mem::take(&mut self.unproven));
+    }
+}
+
+/// What only a session at work writes: orcharness ran until then. A client can do the rest on
+/// a closed session (pause its goal, rename it), or a reopening writes it for the cut turn.
+fn at_work(event: &Event) -> bool {
+    let kind = event.kind.as_str();
+    match kind {
+        "turn.started" | "turn.finished" | "turn.failed" | "turn.admission_dispatched" => true,
+        "session.engine_ready" | "question.asked" => true,
+        "budget.usage" => event.payload["source"] != "session_title",
+        "goal.continued" | "goal.judged" | "goal.claimed" | "goal.checked" => true,
+        "goal.status" => {
+            event.turn.is_some()
+                || event.payload["wrapUp"] == true
+                || event.payload["sessionOpen"] == true
+        }
+        _ => {
+            event.turn.is_some()
+                && ["engine.", "tool.", "cell.", "kernel.", "permission."]
+                    .iter()
+                    .any(|family| kind.starts_with(family))
+        }
+    }
+}
+
 impl GoalState {
     /// The last goal of these events, `None` without one.
     pub fn fold(events: &[Event]) -> Option<Self> {
         let mut goal: Option<Self> = None;
         let mut tokens = 0;
+        let mut usd = 0.0;
+        // The session is open, as far as the journal says.
+        let mut open = true;
+        // The turn running now was started with the goal active: its usage is the goal's,
+        // even reported once the model blocked it.
+        let mut charged = false;
         for event in events {
             let p = &event.payload;
-            if event.kind == "budget.usage" {
-                if let Some(total) = p["tokens"].as_u64() {
-                    tokens = total.saturating_sub(p["titleUsage"]["tokens"].as_u64().unwrap_or(0));
+            match event.kind.as_str() {
+                "task.closed" => open = false,
+                "task.reopened" => open = true,
+                "turn.started" => {
+                    charged = goal
+                        .as_ref()
+                        .is_some_and(|g| g.status == GoalStatus::Active);
+                    // A planned continuation can be displaced by a message or cut by a crash.
+                    // The wrap-up, after a limit, still costs time and tokens.
+                    if let Some(g) = goal
+                        .as_mut()
+                        .filter(|g| p["goal"]["id"] == g.id && p["goal"]["reason"] != "wrap_up")
+                    {
+                        g.continuations = g.continuations.saturating_add(1);
+                    }
                 }
-                if let Some(goal) = goal.as_mut() {
-                    goal.tokens_used = tokens.saturating_sub(goal.tokens_at_start);
+                _ => {}
+            }
+            if let Some(goal) = goal.as_mut() {
+                goal.clock.tick(event.ts_ms);
+                if event.kind == "goal.status" && p["id"] == goal.id && p["sessionOpen"] == false {
+                    // An operator can act on a task after a crash, before task.reopened.
+                    // The gap since its last sign of work is already known to be unproven.
+                    open = false;
+                    goal.clock.unproven = 0;
+                    goal.clock.from = None;
+                } else if event.kind == "task.reopened" {
+                    // Closed in order, nothing is left to drop.
+                    goal.clock.unproven = 0;
+                } else if event.kind == "task.closed" || at_work(event) {
+                    goal.clock.prove();
+                }
+            }
+            if event.kind == "budget.usage" {
+                // The title of the session is not the goal's work, in tokens as in cost.
+                let spent = p["usd"].as_f64().map_or(0.0, |total| {
+                    let total = (total - p["titleUsage"]["usd"].as_f64().unwrap_or(0.0)).max(0.0);
+                    (total - std::mem::replace(&mut usd, total)).max(0.0)
+                });
+                let used = p["tokens"].as_u64().map_or(0, |total| {
+                    let title = p["titleUsage"]["tokens"].as_u64().unwrap_or(0);
+                    let total = total.saturating_sub(title);
+                    total.saturating_sub(std::mem::replace(&mut tokens, total))
+                });
+                if let Some(goal) = goal
+                    .as_mut()
+                    .filter(|_| charged && p["source"] != "session_title")
+                {
+                    goal.tokens_used = goal.tokens_used.saturating_add(used);
+                    let before = match goal.priced {
+                        Priced::Nothing => Some(0.0),
+                        Priced::All => goal.cost_usd,
+                        Priced::Partly => None,
+                    };
+                    // The session totals can include an unpriced or estimated earlier turn.
+                    // Old reports lack the per-report amount. An explicit null is unpriced.
+                    let added = &p["added"];
+                    let price = match added.get("usd") {
+                        Some(value) => value.as_f64(),
+                        None => (p["priced"] == true && p["usd"].is_number()).then_some(spent),
+                    };
+                    goal.cost_usd = before.zip(price).map(|(cost, price)| cost + price);
+                    goal.priced = match goal.cost_usd {
+                        Some(_) => Priced::All,
+                        None => Priced::Partly,
+                    };
+                    let estimate = added["estimated"]
+                        .as_bool()
+                        .unwrap_or(p["estimated"] == true);
+                    goal.cost_estimated =
+                        goal.cost_usd.is_some() && (goal.cost_estimated || estimate);
                 }
                 continue;
             }
             if event.kind == "goal.created" {
+                charged = false;
                 let spec: GoalSpec = serde_json::from_value(p["spec"].clone()).unwrap_or_default();
                 goal = Some(Self {
                     id: p["id"].as_str().unwrap_or_default().to_owned(),
@@ -185,9 +334,16 @@ impl GoalState {
                     reason: None,
                     continuations: 0,
                     created_ms: event.ts_ms,
+                    elapsed_seconds: 0,
                     tokens_used: 0,
+                    cost_usd: None,
+                    cost_estimated: false,
+                    priced: Priced::Nothing,
                     created_seq: event.seq,
-                    tokens_at_start: tokens,
+                    clock: Clock {
+                        from: open.then_some(event.ts_ms),
+                        ..Clock::default()
+                    },
                     claim: None,
                     judged: Vec::new(),
                     streak_start: 0,
@@ -197,14 +353,24 @@ impl GoalState {
                 });
                 continue;
             }
-            let Some(goal) = goal.as_mut().filter(|g| p["id"] == g.id.as_str()) else {
+            let Some(goal) = goal.as_mut() else {
                 continue;
             };
+            if event.kind == "task.closed" {
+                goal.clock.from = None;
+            } else if event.kind == "task.reopened" && goal.status == GoalStatus::Active {
+                goal.clock.from = Some(event.ts_ms);
+            }
+            if p["id"] != goal.id.as_str() {
+                continue;
+            }
             match event.kind.as_str() {
                 "goal.status" => {
                     if let Ok(status) = serde_json::from_value(p["status"].clone()) {
                         goal.status = status;
                     }
+                    let active = goal.status == GoalStatus::Active;
+                    goal.clock.from = (active && open).then_some(event.ts_ms);
                     goal.reason = p["reason"].as_str().map(str::to_owned);
                     if p["resumed"] == true {
                         goal.streak_start = goal.judged.len();
@@ -214,7 +380,6 @@ impl GoalState {
                         goal.wrap_up_sent = true;
                     }
                 }
-                "goal.continued" => goal.continuations = p["n"].as_u64().unwrap_or(0) as u32,
                 "goal.claimed" => goal.claim = p["summary"].as_str().map(str::to_owned),
                 "goal.checked" => {
                     goal.claim = None;
@@ -239,6 +404,9 @@ impl GoalState {
                 _ => {}
             }
         }
+        if let Some(goal) = goal.as_mut() {
+            goal.elapsed_seconds = goal.proven().as_secs();
+        }
         goal
     }
 
@@ -255,15 +423,39 @@ impl GoalState {
         self.judged.iter().any(|(t, _)| *t == turn)
     }
 
+    /// How long the goal was active, for a session open now.
     fn elapsed(&self, now_ms: i64) -> Duration {
-        Duration::from_millis(now_ms.saturating_sub(self.created_ms).max(0) as u64)
+        let mut clock = self.clock;
+        clock.tick(now_ms);
+        clock.prove();
+        Duration::from_millis(clock.counted)
+    }
+
+    /// The part of it the journal proves, whatever became of the session since.
+    fn proven(&self) -> Duration {
+        Duration::from_millis(self.clock.counted)
+    }
+
+    /// Read for a client: `open` tells whether the session is open now.
+    fn read_at(mut self, now_ms: i64, open: bool) -> Self {
+        let elapsed = if open {
+            self.elapsed(now_ms)
+        } else {
+            self.proven()
+        };
+        self.elapsed_seconds = elapsed.as_secs();
+        self
     }
 
     /// The limit spent, if one is.
     fn spent(&self, now_ms: i64) -> Option<&'static str> {
+        self.spent_after(self.elapsed(now_ms))
+    }
+
+    fn spent_after(&self, elapsed: Duration) -> Option<&'static str> {
         if self.continuations >= self.limits.continuations {
             Some("continuations")
-        } else if self.elapsed(now_ms) >= Duration::from_secs(self.limits.seconds) {
+        } else if elapsed >= Duration::from_secs(self.limits.seconds) {
             Some("time")
         } else if self
             .limits
@@ -301,6 +493,35 @@ impl GoalMessage {
             objective => Self::Set(objective.to_owned()),
         })
     }
+}
+
+/// The client request that set or resumed a goal, by the digests of its idempotency key and
+/// of its content. Journaled with what it did, so that a client which lost the answer sends
+/// the same request again without a second goal or a second turn.
+#[derive(Debug, Clone, Copy)]
+pub struct GoalKey<'a> {
+    /// SHA-256 of the caller's idempotency key.
+    pub key_digest: &'a str,
+    /// SHA-256 of the request it was first sent with.
+    pub request_digest: &'a str,
+}
+
+impl GoalKey<'_> {
+    fn journal(key: Option<Self>, payload: &mut Value) {
+        if let Some(key) = key {
+            payload["idempotencyKeyDigest"] = json!(key.key_digest);
+            payload["requestDigest"] = json!(key.request_digest);
+        }
+    }
+}
+
+/// What became of a goal request already journaled ([`Harness::goal_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalRequest {
+    /// A turn of the goal started since, or the goal moved on: nothing more to do.
+    Settled,
+    /// The goal is active and no turn of it started since: it was cut before.
+    Waiting,
 }
 
 /// What a driver does after a turn.
@@ -372,6 +593,11 @@ impl Harness {
         Ok(GoalState::fold(&self.journal.task_events(task_id)?))
     }
 
+    /// [`Self::goal`] for a client, its time as of now. `open`: the session is open.
+    pub fn goal_read(&self, task_id: &str, open: bool) -> Result<Option<GoalState>, HarnessError> {
+        Ok(self.goal(task_id)?.map(|goal| goal.read_at(now_ms(), open)))
+    }
+
     /// A session opened again: its active goal waits for the user rather than spending.
     pub fn goal_reopened(&self, task_id: &str) -> Result<(), HarnessError> {
         if !self.goal_enabled() {
@@ -395,6 +621,11 @@ impl Harness {
 
     /// A new goal for the task. Refused while another one holds it (clear it first).
     pub fn set_goal(&self, task_id: &str, spec: GoalSpec) -> Result<GoalState, HarnessError> {
+        self.set_goal_keyed(task_id, spec, None)
+    }
+
+    /// Validates the goal before admitting a new task, without writing any events.
+    pub fn check_goal(&self, spec: &GoalSpec) -> Result<(), HarnessError> {
         if !self.goal_enabled() {
             return Err(goal_error("the goal loop is disabled (runtime.goal)"));
         }
@@ -411,6 +642,18 @@ impl Harness {
                 return Err(goal_error("goal limits: positive values only"));
             }
         }
+        Ok(())
+    }
+
+    /// [`Self::set_goal`], journaled with the request that asked for it. The caller looks the
+    /// key up first ([`Self::goal_request`]).
+    pub fn set_goal_keyed(
+        &self,
+        task_id: &str,
+        spec: GoalSpec,
+        key: Option<GoalKey>,
+    ) -> Result<GoalState, HarnessError> {
+        self.check_goal(&spec)?;
         let events = self.journal.task_events(task_id)?;
         if !events.iter().any(|e| e.kind == "task.created") {
             return Err(goal_error(&format!("unknown task {task_id}")));
@@ -427,14 +670,44 @@ impl Harness {
             limits: Some(spec.limits.unwrap_or_default()),
         };
         let id = format!("g{}", events.last().map_or(0, |e| e.seq) + 1);
-        self.record(
-            task_id,
-            None,
-            "goal.created",
-            json!({"id": id, "spec": spec}),
-        )?;
+        let mut created = json!({"id": id, "spec": spec});
+        GoalKey::journal(key, &mut created);
+        self.record(task_id, None, "goal.created", created)?;
         self.goal(task_id)?
             .ok_or_else(|| goal_error("goal unreadable once created"))
+    }
+
+    /// What became of the goal request of this key, `None` when the task has none. The same
+    /// key with another request is refused.
+    pub fn goal_request(
+        &self,
+        task_id: &str,
+        key: GoalKey,
+    ) -> Result<Option<GoalRequest>, HarnessError> {
+        let events = self.journal.task_events(task_id)?;
+        let Some(asked) = events.iter().find(|e| {
+            matches!(e.kind.as_str(), "goal.created" | "goal.status")
+                && e.payload["idempotencyKeyDigest"] == key.key_digest
+        }) else {
+            return Ok(None);
+        };
+        if asked.payload["requestDigest"] != key.request_digest {
+            return Err(goal_error(
+                "the idempotency key was already used for another request",
+            ));
+        }
+        let id = &asked.payload["id"];
+        let started = events.iter().any(|e| {
+            e.seq > asked.seq && e.kind == "turn.started" && e.payload["goal"]["id"] == *id
+        });
+        let waiting = !started
+            && GoalState::fold(&events)
+                .is_some_and(|goal| *id == goal.id.as_str() && goal.status == GoalStatus::Active);
+        Ok(Some(if waiting {
+            GoalRequest::Waiting
+        } else {
+            GoalRequest::Settled
+        }))
     }
 
     /// Pause, resume or clear the task's goal. Resuming restarts its streaks; a goal whose
@@ -444,7 +717,34 @@ impl Harness {
         task_id: &str,
         action: GoalAction,
     ) -> Result<GoalState, HarnessError> {
-        self.control_goal_said(task_id, action, None)
+        self.control_goal_as(task_id, action, None, json!({}))
+    }
+
+    /// [`Self::control_goal`], journaled with the request that asked for it, as
+    /// [`Self::set_goal_keyed`]. The host knows whether the task is still running, even
+    /// after a crash that left no close event.
+    pub fn control_goal_keyed(
+        &self,
+        task_id: &str,
+        action: GoalAction,
+        key: Option<GoalKey>,
+        session_open: bool,
+    ) -> Result<GoalState, HarnessError> {
+        self.control_goal_if_current(task_id, action, key, session_open, None)
+    }
+
+    /// Like [`Self::control_goal_keyed`], with the optional target last read by the caller.
+    pub fn control_goal_if_current(
+        &self,
+        task_id: &str,
+        action: GoalAction,
+        key: Option<GoalKey>,
+        session_open: bool,
+        expected_id: Option<&str>,
+    ) -> Result<GoalState, HarnessError> {
+        let mut asked = json!({"sessionOpen": session_open});
+        GoalKey::journal(key, &mut asked);
+        self.control_goal_as(task_id, action, expected_id, asked)
     }
 
     /// [`Self::control_goal`] asked by a message (`/goal pause`): its text is journaled with
@@ -455,19 +755,48 @@ impl Harness {
         action: GoalAction,
         said: Option<&str>,
     ) -> Result<GoalState, HarnessError> {
+        let mut asked = json!({"sessionOpen": true});
+        if let Some(said) = said {
+            asked["message"] = json!(said.trim());
+        }
+        self.control_goal_as(task_id, action, None, asked)
+    }
+
+    /// The host checks a named target before restoring a closed session's folder.
+    /// The control itself checks again on the very goal whose id it journals.
+    pub fn goal_for_control(
+        &self,
+        task_id: &str,
+        expected_id: Option<&str>,
+    ) -> Result<GoalState, HarnessError> {
         if !self.goal_enabled() {
             return Err(goal_error("the goal loop is disabled (runtime.goal)"));
         }
-        let goal = self
-            .goal(task_id)?
-            .filter(|g| g.status.open())
-            .ok_or_else(|| goal_error("no goal in progress"))?;
+        let goal = self.goal(task_id)?;
+        if expected_id.is_some_and(|id| goal.as_ref().is_none_or(|g| g.id != id)) {
+            return Err(goal_error("the goal changed"));
+        }
+        goal.filter(|g| g.status.open())
+            .ok_or_else(|| goal_error("no goal in progress"))
+    }
+
+    /// `asked`: what the change is journaled with besides its status and reason.
+    fn control_goal_as(
+        &self,
+        task_id: &str,
+        action: GoalAction,
+        expected_id: Option<&str>,
+        asked: Value,
+    ) -> Result<GoalState, HarnessError> {
+        let goal = self.goal_for_control(task_id, expected_id)?;
         let (status, mut extra) = match action {
             GoalAction::Pause if goal.status == GoalStatus::Active => {
                 (GoalStatus::Paused, json!({}))
             }
             GoalAction::Pause => return Ok(goal),
-            GoalAction::Resume if goal.spent(now_ms()).is_some() => {
+            // By what is proven: this session may be closed since a stop nobody saw. Open, the
+            // goal loop asks again with the rest.
+            GoalAction::Resume if goal.spent_after(goal.proven()).is_some() => {
                 return Err(goal_error(
                     "goal limit reached: create another one to continue",
                 ))
@@ -475,8 +804,8 @@ impl Harness {
             GoalAction::Resume => (GoalStatus::Active, json!({"resumed": true})),
             GoalAction::Clear => (GoalStatus::Cleared, json!({})),
         };
-        if let Some(said) = said {
-            extra["message"] = json!(said.trim());
+        if let (Some(extra), Value::Object(asked)) = (extra.as_object_mut(), asked) {
+            extra.extend(asked);
         }
         let reason = match action {
             GoalAction::Pause => Some("paused"),
@@ -581,7 +910,9 @@ impl Harness {
                 "progress"
             };
             self.goal_judged(task, &goal, turn.turn, outcome)?;
-            let goal = self.goal(&task.id)?.unwrap_or_else(|| goal.clone());
+            let Some(goal) = self.still_active(task, &goal)? else {
+                return Ok(GoalStep::Idle);
+            };
             match outcome {
                 "waiting" => return Ok(GoalStep::Wait(None)),
                 "empty" if goal.streak("empty") >= MAX_STREAK => {
@@ -621,19 +952,6 @@ impl Harness {
             // A wait for commands ends only when none runs.
             return Ok(GoalStep::Wait(None));
         }
-        let goal = self.goal(&task.id)?.unwrap_or(goal);
-        if let Some(limit) = goal.spent(now_ms()) {
-            let reason = format!("limit reached: {limit}");
-            self.goal_status(
-                &task.id,
-                None,
-                &goal.id,
-                GoalStatus::Active,
-                Some(&reason),
-                json!({"wrapUp": true}),
-            )?;
-            return self.goal_continue(task, &goal, "wrap_up", prompts::wrap_up(&goal));
-        }
         let reason = if goal.continuations == 0 {
             "started"
         } else if last.is_none() {
@@ -642,8 +960,7 @@ impl Harness {
         } else {
             "turn_ended"
         };
-        let prompt = prompts::continuation(&goal, now_ms());
-        self.goal_continue(task, &goal, reason, prompt)
+        self.goal_continue(task, &goal, reason, prompts::continuation)
     }
 
     fn goal_judged(
@@ -662,20 +979,58 @@ impl Harness {
         Ok(())
     }
 
+    /// An operator may pause, clear or replace this goal while its turn is being
+    /// judged or its checks run. A new goal must never inherit the old one's prompt.
+    fn still_active(
+        &self,
+        task: &Task,
+        goal: &GoalState,
+    ) -> Result<Option<GoalState>, HarnessError> {
+        Ok(self
+            .goal(&task.id)?
+            .filter(|current| current.id == goal.id && current.status == GoalStatus::Active))
+    }
+
     fn goal_continue(
         &self,
         task: &mut Task,
         goal: &GoalState,
         reason: &str,
-        prompt: String,
+        prompt: impl FnOnce(&GoalState, i64) -> String,
     ) -> Result<GoalStep, HarnessError> {
+        // A failed check also asks for a work turn. All continuations share the
+        // same limits, including time spent waiting for that check to finish.
+        let Some(goal) = self.still_active(task, goal)? else {
+            return Ok(GoalStep::Idle);
+        };
+        let now = now_ms();
+        let (reason, prompt) = if let Some(limit) = goal.spent(now) {
+            self.goal_status(
+                &task.id,
+                None,
+                &goal.id,
+                GoalStatus::Active,
+                Some(&format!("limit reached: {limit}")),
+                json!({"wrapUp": true}),
+            )?;
+            ("wrap_up", prompts::wrap_up(&goal))
+        } else {
+            (reason, prompt(&goal, now))
+        };
         let n = goal.continuations + 1;
-        self.record(
+        let announced = self.record(
             &task.id,
             None,
             "goal.continued",
             json!({"id": goal.id, "n": n, "reason": reason}),
         )?;
+        // Publication can race a user action. The proposed turn has not yet been
+        // given to the driver, and only turn.started will consume its slot.
+        if self.journal.last_task_seq(&task.id)? != Some(announced.seq)
+            && self.still_active(task, &goal)?.is_none()
+        {
+            return Ok(GoalStep::Idle);
+        }
         task.goal_turn = Some(json!({"id": goal.id, "n": n, "reason": reason}));
         Ok(GoalStep::Continue(prompt))
     }
@@ -689,13 +1044,20 @@ impl Harness {
         if task.goal_turn.take().is_none() {
             return Ok(false);
         }
-        let events = self.journal.task_events(&task.id)?;
+        self.goal_unopened(&task.id, error)
+    }
+
+    /// The session opened for its goal's turn did not open (`error`: its folder is gone, its
+    /// engine does not start): the active goal pauses with the error as its reason, for the
+    /// user to resume. Whether it paused.
+    pub fn goal_unopened(&self, task_id: &str, error: &str) -> Result<bool, HarnessError> {
+        let events = self.journal.task_events(task_id)?;
         let Some(goal) = GoalState::fold(&events).filter(|g| g.status == GoalStatus::Active) else {
             return Ok(false);
         };
         let reason = format!("the turn could not start: {}", cut(error, REASON_CHARS));
         self.goal_status(
-            &task.id,
+            task_id,
             None,
             &goal.id,
             GoalStatus::Paused,

@@ -360,7 +360,7 @@ impl Harness {
                             output: String::new(),
                             skills: &skills,
                             view: &view,
-                            worktree: &task.worktree.path,
+                            worktree: &task.kernel.config.worktree,
                             read: Vec::new(),
                         };
                         let result = kernel.exec(code, &mut reader)?;

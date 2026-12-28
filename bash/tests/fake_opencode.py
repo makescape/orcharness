@@ -6,7 +6,9 @@ MCP server named in OPENCODE_CONFIG_CONTENT, and prints `--format json` events. 
 writes what it saw (arguments, environment, configuration) to observed.json next to it.
 Like OpenCode Zen, an `opencode/*` model refuses (`provider.free-limit`) a request
 whose configuration leaves no `read` tool defined. Scenario `probe` runs the command in
-probe.txt next to it, `{mcp}` replaced by the MCP server's URL.
+probe.txt next to it, `{mcp}` replaced by the MCP server's URL. With command.txt next to it, the
+command of the plain scenario is that one, asked from a session of its own that outlives an
+OpenCode killed meanwhile.
 """
 import json
 import os
@@ -90,6 +92,14 @@ def finish(message, reason, tokens, cost):
 
 
 def bash(command, description):
+    apart = (here / "command.txt").exists()
+    if apart and os.fork():
+        os.wait()
+        time.sleep(120)
+    if apart:
+        os.setsid()
+        os.close(1)
+        command = (here / "command.txt").read_text()
     reply = mcp("tools/call", {"name": "bash", "arguments": {
         "command": command, "description": description}})["result"]
     text = reply["content"][0]["text"]

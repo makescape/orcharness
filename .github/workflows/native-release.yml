@@ -106,6 +106,14 @@ jobs:
           archive=$(bun scripts-package.ts --archive --out ../native-build)
           echo "ORCHARNESS_ARCHIVE=$archive" >> "$GITHUB_ENV"
 
+      # In a Cargo call of its own: with the server's feature, the desktop daemon refuses to start.
+      - name: Build the server package for machines reached over SSH
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        working-directory: orcharness
+        run: |
+          archive=$(bun scripts-package.ts --server --archive --out ../native-build)
+          echo "ORCHARNESS_SERVER_ARCHIVE=$archive" >> "$GITHUB_ENV"
+
       - name: Build the native CLI package
         working-directory: orcharness/clients/orcli
         run: bash scripts/package-release.sh --out ../../../native-build/orcli
@@ -121,8 +129,31 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  server:
+    if: >-
+      github.repository == 'makescape/orcharness' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+        (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') ||
+        (github.event_name == 'pull_request' && github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == 'makescape/orcharness'))
+    name: SSH server tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          path: orcharness
+      - name: Run the server as a client does, with its sandbox and without
+        working-directory: orcharness
+        # A test that cannot run here (no Python 3, no Landlock) fails instead of being skipped.
+        env:
+          ORCHARNESS_KERNEL_CONTRACT_REQUIRED: '1'
+        run: cargo test --locked -p orcharness-kernel-host --features server --test orcharness_kernel_server
+
   assemble:
-    needs: native
+    needs: [native, server]
     name: Verify the shared native release
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod native_imports;
+mod start_admissions;
+pub use native_imports::{AdoptedImport, Adoption};
+pub use start_admissions::{FirstRun, StartAdmission, START_KEYS_KEPT_MS, START_KEYS_MAX};
+
 const SCHEMA_VERSION: i64 = 1;
 /// After a deletion, in its transaction: the search index is rewritten without the deleted
 /// rows, whose old segments `secure_delete` then zeroes (a plain delete only marks them).
@@ -44,6 +49,9 @@ pub enum JournalError {
     /// An idempotency key matched a different request.
     #[error("the idempotency key was already used for another request")]
     IdempotencyConflict,
+    /// A guarded admission lost a race with another journal writer.
+    #[error("the session changed before fresh context was admitted: reload the session")]
+    AdmissionChanged,
     /// The target task has no active journal stream.
     #[error("the task is still starting or was deleted")]
     TaskMissing,
@@ -275,6 +283,7 @@ impl Journal {
             Self::initialize(&mut connection)?;
         }
         let kind_index = create_kind_index(&connection);
+        start_admissions::prepare(&mut connection);
         for suffix in ["-wal", "-shm"] {
             let mut sidecar = path.as_os_str().to_owned();
             sidecar.push(suffix);
@@ -356,7 +365,20 @@ impl Journal {
         task_id: &str,
         key_digest: &str,
         request_digest: &str,
+        payload: Value,
+    ) -> Result<(Event, bool), JournalError> {
+        self.append_idempotent_turn_at(task_id, key_digest, request_digest, payload, None)
+    }
+
+    /// Check the validated task snapshot in the admission transaction. A
+    /// replay of the same request remains valid after the journal advances.
+    pub fn append_idempotent_turn_at(
+        &self,
+        task_id: &str,
+        key_digest: &str,
+        request_digest: &str,
         mut payload: Value,
+        expected_seq: Option<i64>,
     ) -> Result<(Event, bool), JournalError> {
         let mut connection = self.task_connection(Some(task_id))?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -384,6 +406,16 @@ impl Journal {
             }
             tx.commit()?;
             return Ok((event, false));
+        }
+        if let Some(expected) = expected_seq {
+            let latest: i64 = tx.query_row(
+                "SELECT MAX(seq) FROM events WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )?;
+            if latest != expected {
+                return Err(JournalError::AdmissionChanged);
+            }
         }
         redact::strip_images(&mut payload);
         redact::redact_value(&mut payload);
@@ -537,6 +569,8 @@ impl Journal {
     pub fn delete_task(&self, task_id: &str) -> Result<(), JournalError> {
         let mut connection = self.task_connection(Some(task_id))?;
         let tx = connection.transaction()?;
+        start_admissions::retire(&tx, task_id)?;
+        native_imports::retire(&tx, task_id)?;
         tx.execute(
             "DELETE FROM events_fts WHERE rowid IN (SELECT seq FROM events WHERE task_id = ?1)",
             params![task_id],
@@ -598,6 +632,8 @@ impl Journal {
             }
             None => None,
         };
+        start_admissions::retire(&tx, task_id)?;
+        native_imports::retire(&tx, task_id)?;
         tx.execute(
             "DELETE FROM events_fts WHERE rowid IN (SELECT seq FROM events WHERE task_id = ?1)",
             params![task_id],
@@ -638,6 +674,21 @@ impl Journal {
     #[doc(hidden)]
     pub fn full_task_reads_on_thread() -> usize {
         FULL_TASK_READS.with(std::cell::Cell::get)
+    }
+
+    /// The active provider conversation, without loading message or tool
+    /// bodies. A live engine from a different conversation must stop.
+    pub fn fresh_admission(&self, task_id: &str) -> Result<Option<String>, JournalError> {
+        let connection = self.task_connection(Some(task_id))?;
+        Ok(connection
+            .query_row(
+                "SELECT json_extract(payload, '$.admissionId') FROM events
+                 WHERE task_id = ?1 AND kind = 'turn.queued_by_user'
+                 AND json_type(payload, '$.freshContext') = 'true' ORDER BY seq DESC LIMIT 1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The latest event of one exact kind for a task.
@@ -1084,6 +1135,41 @@ mod tests {
             Err(JournalError::IdempotencyConflict)
         ));
         assert_eq!(first.task_events("task").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fresh_context_admission_checks_the_same_snapshot_but_replays_after_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite3");
+        let first = Journal::open(&path).unwrap();
+        let second = Journal::open(&path).unwrap();
+        let start = first.append("t", None, "task.created", json!({})).unwrap();
+        let ask = |seq| {
+            first.append_idempotent_turn_at(
+                "t",
+                "one",
+                "fresh",
+                json!({"freshContext":true, "admissionId":"a"}),
+                Some(seq),
+            )
+        };
+        let changed = second.append("t", None, "goal.set", json!({})).unwrap();
+        assert!(matches!(
+            ask(start.seq),
+            Err(JournalError::AdmissionChanged)
+        ));
+        assert!(first.fresh_admission("t").unwrap().is_none());
+        let (accepted, created) = ask(changed.seq).unwrap();
+        assert!(created);
+        second
+            .append("t", Some(2), "turn.started", json!({}))
+            .unwrap();
+        assert_eq!(ask(start.seq).unwrap(), (accepted, false));
+        assert_eq!(second.fresh_admission("t").unwrap().as_deref(), Some("a"));
+        assert!(matches!(
+            first.append_idempotent_turn("t", "one", "ordinary", json!({})),
+            Err(JournalError::IdempotencyConflict)
+        ));
     }
 
     #[test]

@@ -25,19 +25,62 @@ impl InterruptHandle {
         let Ok(mut writer) = self.writer.lock() else {
             return false;
         };
+        if self.current.load(Ordering::SeqCst) != id {
+            return false;
+        }
         let sent = protocol::write_frame(&mut *writer, &ToKernel::Interrupt { id }).is_ok();
         self.interrupted.fetch_max(id, Ordering::SeqCst);
         sent
     }
 }
 
+impl ExecOutcome {
+    fn interrupted(duration_ms: u64) -> Self {
+        Self {
+            status: Outcome::Interrupted,
+            value: None,
+            error: None,
+            duration_ms,
+            limit: None,
+            killed: None,
+        }
+    }
+}
+
 impl Kernel {
-    pub(crate) fn send(&self, message: &ToKernel) -> Result<(), FrameError> {
-        let mut writer = self
-            .writer
+    fn frame_writer(&self) -> Result<std::sync::MutexGuard<'_, std::io::PipeWriter>, FrameError> {
+        self.writer
             .lock()
-            .map_err(|_| FrameError::Io(std::io::Error::other("channel lock poisoned")))?;
-        protocol::write_frame(&mut *writer, message)
+            .map_err(|_| FrameError::Io(std::io::Error::other("channel lock poisoned")))
+    }
+
+    pub(crate) fn send(&self, message: &ToKernel) -> Result<(), FrameError> {
+        protocol::write_frame(&mut *self.frame_writer()?, message)
+    }
+
+    fn send_cell(
+        &self,
+        id: u64,
+        code: &str,
+        handler: &dyn ExecHandler,
+    ) -> Result<bool, FrameError> {
+        let frame = ToKernel::Exec {
+            id,
+            code: code.to_owned(),
+        };
+        let mut writer = self.frame_writer()?;
+        // Publish the interrupt target before the last check for a stop. A later
+        // interrupt must wait for this lock, so it cannot overtake the exec frame.
+        self.current.store(id, Ordering::SeqCst);
+        if handler.skip_cell() {
+            self.current.store(0, Ordering::SeqCst);
+            return Ok(false);
+        }
+        let sent = protocol::write_frame(&mut *writer, &frame);
+        if sent.is_err() {
+            self.current.store(0, Ordering::SeqCst);
+        }
+        sent.map(|_| true)
     }
 
     /// Current trimmed tail of the kernel process's diagnostic output.
@@ -111,26 +154,20 @@ impl Kernel {
         let started = Instant::now();
         if handler.cancelled() {
             self.kill();
-            return Ok(ExecOutcome {
-                status: Outcome::Interrupted,
-                value: None,
-                error: None,
-                duration_ms: 0,
-                limit: None,
-                killed: None,
-            });
+            return Ok(ExecOutcome::interrupted(0));
         }
         // Ready before the cell's first line: a fast first request finds its way out open.
         if let Some(network) = &self.network {
             network.cell(true);
         }
-        if let Err(error) = self.send(&ToKernel::Exec {
-            id,
-            code: code.to_owned(),
-        }) {
+        let sent = self.send_cell(id, code, handler);
+        if !matches!(sent, Ok(true)) {
             if let Some(network) = &self.network {
                 network.cell(false);
             }
+            let Err(error) = sent else {
+                return Ok(ExecOutcome::interrupted(0));
+            };
             // Stopped for a cap since `ensure_started`: the cell did not run.
             if let Some((_, breach)) = self.watch.as_ref().and_then(|w| w.stopped()) {
                 return Ok(self.over(breach, After::StoppedBefore, started));
@@ -140,7 +177,6 @@ impl Kernel {
             }
             return Err(error.into());
         }
-        self.current.store(id, Ordering::SeqCst);
         if let Some(watch) = &self.watch {
             watch.cell_started(id);
         }
@@ -206,14 +242,7 @@ impl Kernel {
         loop {
             if handler.cancelled() {
                 self.kill();
-                return Ok(ExecOutcome {
-                    status: Outcome::Interrupted,
-                    value: None,
-                    error: None,
-                    duration_ms: elapsed(),
-                    limit: None,
-                    killed: None,
-                });
+                return Ok(ExecOutcome::interrupted(elapsed()));
             }
             if !interrupted {
                 let now = waited(self);

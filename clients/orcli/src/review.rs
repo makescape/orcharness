@@ -1,9 +1,9 @@
 //! Resolve a headless review's Git scope before opening a daemon connection.
-use crate::{run_turn, say, Options};
+use crate::{checkout, run_turn, say, Options};
 use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 const REVIEW_PROMPT: &str = "Review only the scope below. Inspect the changes and relevant
 surrounding code without modifying files. Report actionable findings from most to least
@@ -33,7 +33,11 @@ pub enum Scope {
     Commit {
         commit: String,
     },
-    Uncommitted,
+    Uncommitted {
+        /// Those with changes of their own, which the commands of the root only name.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        submodules: Vec<String>,
+    },
     Custom {
         #[serde(skip)]
         instructions: String,
@@ -54,9 +58,18 @@ impl Scope {
                 "Only Git commit {commit}. Inspect with `git show --root --diff-merges=first-parent \
                  --no-ext-diff --no-textconv {commit} --`. Read surrounding code at {commit}."
             ),
-            Self::Uncommitted => "Uncommitted changes: staged (`git diff --cached --`), unstaged \
-                (`git diff --`) and untracked files (`git ls-files --others --exclude-standard`)."
-                .to_owned(),
+            Self::Uncommitted { submodules } => {
+                let mut scope = "Uncommitted changes: staged (`git diff --cached --`), unstaged \
+                    (`git diff --`) and untracked files (`git ls-files --others --exclude-standard`)."
+                    .to_owned();
+                if !submodules.is_empty() {
+                    scope += &format!(
+                        " These submodules have uncommitted changes of their own: {submodules:?}. \
+                         Run the same commands in the folder of each and review them too."
+                    );
+                }
+                scope
+            }
             Self::Custom { instructions } => instructions.clone(),
         }
     }
@@ -144,17 +157,10 @@ fn resolve(folder: &Path, target: &Target) -> Result<(PathBuf, Scope, bool), Str
             commit: commit(&root, reference)?,
         },
         Target::Uncommitted => {
-            let status = git(
-                &root,
-                &[
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=all",
-                    "--ignore-submodules=none",
-                ],
-            )?;
-            return Ok((root, Scope::Uncommitted, !status.stdout.is_empty()));
+            let found = checkout::uncommitted(&root)?;
+            let changes = found.any();
+            let submodules = found.submodules;
+            return Ok((root, Scope::Uncommitted { submodules }, changes));
         }
         Target::Custom(instructions) => Scope::Custom {
             instructions: instructions.clone(),
@@ -204,28 +210,7 @@ fn commit(root: &Path, reference: &str) -> Result<String, String> {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<Output, String> {
-    // Status can refresh the index by default. Scope validation must leave it untouched.
-    let output = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.warnAmbiguousRefs=true",
-        ])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args(args)
-        .current_dir(folder)
-        .output()
-        .map_err(|e| trf!("could not run Git: {e}", "impossible de lancer Git : {e}"))?;
-    if output.status.success() {
-        return Ok(output);
-    }
-    let error = String::from_utf8_lossy(&output.stderr);
-    if error.is_empty() {
-        let status = output.status;
-        Err(trf!("Git failed ({status})", "Git a échoué ({status})"))
-    } else {
-        Err(error.trim_end().to_owned())
-    }
+    let mut git = checkout::git(folder);
+    git.args(["-c", "core.warnAmbiguousRefs=true"]).args(args);
+    checkout::said(git.output())
 }

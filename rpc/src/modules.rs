@@ -204,6 +204,11 @@ pub struct PublishCall {
     /// The human read the diff of a tainted task and publishes it all the same.
     #[serde(default)]
     pub allow_tainted: bool,
+    /// The folder the user confirmed. Required in a session with rights by folder, where
+    /// only `primary` is published; the answer then names it too.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub root_id: Option<String>,
 }
 
 /// `harness_rebase_task`.

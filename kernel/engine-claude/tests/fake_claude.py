@@ -86,7 +86,12 @@ Sessions, as Claude Code keeps them: without `--no-session-persistence`, the ses
 holding each prompt and the running cost. `--resume <id>` goes on in it: its prompts are logged
 (`resumed`) and its cost goes on from its total, as Claude Code's `total_cost_usd` does; without
 it, the process ends at once (`No conversation found with session ID`), and `--session-id` of a
-transcript that exists ends it too (`already in use`).
+transcript that exists ends it too (`already in use`). Loading a session writes in it at once, as
+2.1.358 does, before any prompt.
+`--resume <file.jsonl>` with a session of its own (`--fork-session`, or the bridge) reads that file,
+Claude Code's own rows included, and starts the session from it (`forked`): the file is never written.
+FAKE_ORG=id        the organization `auth status` names, as `session-owner` rows do
+FAKE_CLI_HOME=dir  stands for `~/.claude` when no CLAUDE_CONFIG_DIR is given (the CLI's own login)
 """
 import json
 import os
@@ -113,6 +118,10 @@ reasoning_cut_done = False
 prompt_id = None
 queued_prompt = None
 queued_once = False
+# Messages the SDK added to the running turn (`priority: next`) that the model did not read,
+# and the ids of those it read in this turn.
+steered = []
+steers_read = []
 mode_failed = [False]
 REASONING = "PLAN-7: route the nets along the west corridor, then verify clearance."
 
@@ -234,14 +243,21 @@ session_cost = [0.0]
 
 
 def transcript_path(session):
-    home = os.environ.get("CLAUDE_CONFIG_DIR")
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("FAKE_CLI_HOME")
     if not home:
         return None
     return os.path.join(home, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.getcwd()), f"{session}.jsonl")
 
 
+# What a fork starts with, written in its own transcript with its first prompt, as Claude Code does.
+forked = []
+
+
 def keep(entry):
     if TRANSCRIPT:
+        inherited, forked[:] = list(forked), []
+        for known in inherited:
+            keep(known)
         os.makedirs(os.path.dirname(TRANSCRIPT), exist_ok=True)
         with lock, open(TRANSCRIPT, "a") as f:
             f.write(json.dumps(entry) + "\n")
@@ -271,18 +287,33 @@ def open_session(args):
 
     resume = value("--resume") or value("--orcharness-sdk-resume")
     requested = value("--session-id") or value("--orcharness-sdk-session")
-    SESSION = resume or requested or "S1"
+    fork = resume and ("--fork-session" in args or value("--orcharness-sdk-resume") and requested)
+    if resume and requested and not fork:
+        startup_failure("Error: --session-id can only be used with --continue or --resume if "
+                        "--fork-session is also specified.", "invalid_arguments")
+    SESSION = (requested or str(uuid.uuid4())) if fork else resume or requested or "S1"
     if "--no-session-persistence" in args:
         return
     TRANSCRIPT = transcript_path(SESSION)
     exists = TRANSCRIPT is not None and os.path.exists(TRANSCRIPT)
-    if resume:
+    if fork:
+        if not os.path.exists(resume) or os.environ.get("FAKE_RESUME_FAIL") == "1":
+            startup_failure(f"No conversation found with session ID: {SESSION}", "resume_target_not_found")
+        rows = [json.loads(line) for line in open(resume)]
+        history = [{"prompt": row["message"]["content"]} for row in rows if row.get("type") == "user"]
+        history += [row for row in rows if "prompt" in row]
+        costs = [row["totalCostUSD"] for row in rows if "totalCostUSD" in row]
+        session_cost[0] = costs[-1] if costs else 0.0
+        forked[:] = history
+        log({"forked": resume, "session": SESSION, "history": [e["prompt"] for e in history]})
+    elif resume:
         if not exists or os.environ.get("FAKE_RESUME_FAIL") == "1":
             startup_failure(f"No conversation found with session ID: {resume}", "resume_target_not_found")
         entries = [json.loads(line) for line in open(TRANSCRIPT)]
         costs = [e["cost"] for e in entries if "cost" in e]
         session_cost[0] = costs[-1] if costs else 0.0
         log({"resumed": resume, "history": [e["prompt"] for e in entries if "prompt" in e]})
+        keep({"loaded": True})
     elif exists:
         startup_failure(f"Error: Session ID {SESSION} is already in use.", "session_id_in_use")
 
@@ -292,11 +323,15 @@ def result(is_error=False, text="done", denials=None, model_usage=None):
         if not running.is_set():
             return  # interrupted: its result is already out
         running.clear()
+        named = {"user_message_uuids": [prompt_id, *steers_read]} if steers_read else {}
+        if steered:
+            named["queued_turn_count"] = len(steered)
+        steers_read.clear()
     # Like Claude Code: total_cost_usd is the running total of the session, 0.01 per turn here.
     session_cost[0] = round(session_cost[0] + 0.01, 6)
     keep({"cost": session_cost[0]})
     send({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "session_id": SESSION,
-          "user_message_uuid": prompt_id,
+          "user_message_uuid": prompt_id, **named,
           "permission_denials": denials or [],
           "modelUsage": model_usage,
           "num_turns": 1, "duration_ms": 5, "total_cost_usd": session_cost[0],
@@ -313,6 +348,11 @@ def interrupt(cancel_queued=False):
         if stopped:
             interrupted.set()
     log({"interrupt": "stopped" if stopped else "idle", "interrupt_at": time.monotonic()})
+    if steered and cancel_queued:
+        cancelled = [message["uuid"] for message in steered]
+        steered.clear()
+        log({"steer_cancelled": cancelled})
+        return {"still_queued": [], "cancelled": cancelled}, stopped
     global queued_prompt
     if queued_prompt is not None:
         uuid = queued_prompt["uuid"]
@@ -358,7 +398,31 @@ def start_turn(prompt, user_uuid):
     try:
         run_turn(prompt)
     except Interrupted:
-        pass
+        return
+    # What the model did not read with a tool's result gets a turn of its own.
+    while steered and not running.is_set():
+        with turn_lock:
+            message = steered.pop(0)
+            prompt_id = message["uuid"]
+            interrupted.clear()
+            running.set()
+        log({"steer_turn": message["message"]["content"]})
+        send_init(["mcp__kernel__run_code"])
+        assistant([{"type": "text", "text": "Answer to the message."}])
+        result()
+
+
+def read_steered(tool):
+    """The next request of the model, after `tool`: what the SDK added goes with it."""
+    if not steered or os.environ.get("FAKE_STEER_LATE") == "1":
+        return
+    if interrupted.wait(0.3):
+        raise Interrupted
+    with turn_lock:
+        read = [message["message"]["content"] for message in steered]
+        steers_read.extend(message["uuid"] for message in steered)
+        steered.clear()
+    log({"steer_read": read, "with": tool})
 
 
 prompts_seen = [0]
@@ -391,6 +455,19 @@ def scripted_steering(message, mode):
     if not message.get("steer"):
         prompt_id = message["uuid"]
         send_init(["mcp__kernel__run_code"])
+        return
+    if mode == "steer_two":
+        # Each message in a turn of its own, once both came.
+        steered.append(message)
+        for n, uuid in enumerate([prompt_id, *(m["uuid"] for m in steered)] if len(steered) == 2 else []):
+            send({"type": "result", "session_id": SESSION, "is_error": False,
+                  "user_message_uuid": uuid, "queued_turn_count": 2 - n,
+                  "usage": {"output_tokens": 1}})
+        return
+    if mode == "steer_unnamed":
+        send({"type": "result", "session_id": SESSION, "is_error": False,
+              "user_message_uuids": [str(uuid.uuid4()), message["uuid"]] if steered else None,
+              "usage": {"output_tokens": 1}})
         return
     first = {"type": "result", "session_id": SESSION, "user_message_uuid": prompt_id,
              "usage": {"output_tokens": 4, "cache_read_input_tokens": 2_000_000}}
@@ -744,6 +821,7 @@ def run_mode(prompt, mode, web):
         "name": "run_code", "arguments": code,
         "_meta": {"claudecode/toolUseId": "tu1"}}})
     log({"tool_answer": tool})
+    read_steered("tu1")
     text = tool["response"]["mcp_response"]["result"]["content"][0]["text"]
     answer = request(500, 40)
     blocks = [{"type": "thinking", "thinking": "the kernel answered"},
@@ -882,7 +960,11 @@ def stream():
                 pending, queued_prompt = queued_prompt, None
                 log({"released_queue": pending["uuid"]})
                 start_turn(pending["message"]["content"], pending["uuid"])
-            if mode in ("steer_queued", "steer_overloaded"):
+            if message.get("priority") == "next" and running.is_set():
+                with turn_lock:
+                    steered.append(message)
+                continue
+            if mode in ("steer_queued", "steer_overloaded", "steer_two", "steer_unnamed"):
                 scripted_steering(message, mode)
                 continue
             threading.Thread(target=start_turn, args=(message["message"]["content"], message.get("uuid")),
@@ -900,6 +982,7 @@ def main():
         print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai" if signed_in else "none",
                           "email": "kevin@example.test" if signed_in else None,
                           "subscriptionType": "max" if signed_in else None,
+                          **({"orgId": os.environ["FAKE_ORG"]} if signed_in and os.environ.get("FAKE_ORG") else {}),
                           "configDirectory": os.environ.get("CLAUDE_CONFIG_DIR")}))
         return
     if "--output-format" in args and args[args.index("--output-format") + 1] == "json":

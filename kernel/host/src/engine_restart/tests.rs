@@ -12,6 +12,55 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[test]
+fn fresh_context_does_not_forget_the_original_claude_account() {
+    use orcharness_kernel_core::engine::{Engine, EngineError, EngineStep, ToolResult};
+    use serde_json::json;
+
+    struct Identity(Option<&'static str>);
+    impl Engine for Identity {
+        fn name(&self) -> &str {
+            "identity-only"
+        }
+        fn native_session_identity(&self) -> Option<&str> {
+            self.0
+        }
+        fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
+            unreachable!()
+        }
+        fn next(&mut self, _: Option<ToolResult>) -> Result<EngineStep, EngineError> {
+            unreachable!()
+        }
+    }
+
+    let event = |seq, kind: &str, payload| Event {
+        task_id: "desk-fresh-1".into(),
+        seq,
+        turn: None,
+        ts_ms: seq,
+        kind: kind.into(),
+        payload,
+    };
+    let events = [
+        event(
+            1,
+            "engine.claude.session",
+            json!({"sessionId":"old","accountBinding":"A"}),
+        ),
+        event(
+            2,
+            "turn.queued_by_user",
+            json!({"admissionId":"1","freshContext":true}),
+        ),
+        event(3, "task.reopened", json!({"recap":""})),
+    ];
+    assert!(super::native_session(&events, "claude").is_none());
+    for changed in [None, Some("B")] {
+        assert!(super::require_original_account(&events, &Identity(changed)).is_err());
+    }
+    super::require_original_account(&events, &Identity(Some("A"))).unwrap();
+}
+
 fn repository(dir: &Path) -> PathBuf {
     let repo = dir.join("project");
     std::fs::create_dir_all(&repo).unwrap();
@@ -66,6 +115,8 @@ fn keyed_send_runs_once_and_journals_its_admission_without_mail() {
     let identity = crate::attachments::RequestIdentity {
         key_digest: "a".repeat(64),
         request_digest: "b".repeat(64),
+        expected_turn: None,
+        decision: None,
     };
     bench
         .host
@@ -1125,6 +1176,14 @@ fn a_claude_model_change_previews_the_cached_prefix_before_the_engine_changes() 
             Ok(())
         }
 
+        fn resolved_model(&self, choice: &ModelChoice) -> Option<String> {
+            match choice.model.as_deref()? {
+                "alias" => Some("m1".into()),
+                "unknown" => None,
+                name => Some(name.into()),
+            }
+        }
+
         fn start_turn(&mut self, _: &str) -> Result<(), EngineError> {
             Ok(())
         }
@@ -1180,6 +1239,12 @@ fn a_claude_model_change_previews_the_cached_prefix_before_the_engine_changes() 
     models
         .choose(&harness, &mut task, &mut engine, Some(same_model))
         .unwrap();
+    // The same model by its alias, or one the engine cannot resolve: no change is announced.
+    for name in ["alias", "unknown"] {
+        models
+            .choose(&harness, &mut task, &mut engine, choice(name))
+            .unwrap();
+    }
     models
         .choose(&harness, &mut task, &mut engine, choice("m2"))
         .unwrap();

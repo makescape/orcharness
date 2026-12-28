@@ -3,7 +3,9 @@
 use crate::agent::children::{self, Children, MOST};
 use crate::agent::{self, Backend, Config, Harness};
 use crate::os;
+use orcharness_rpc::session::SteerStatus;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -12,6 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const STARTUP: Duration = Duration::from_secs(30);
+/// What Codex gets to say whether its turn takes a message.
+const STEER: Duration = Duration::from_secs(5);
 /// One Grok request at most (one process per request).
 const WAIT: Duration = Duration::from_secs(600);
 /// Codex silent this long ends its turn: reset by each of its messages, paused while
@@ -167,7 +171,11 @@ struct Wire {
     /// Set for a turn with sub-agents: their frames stop here (`codex_child`), read even while
     /// the turn runs a command of its own.
     children: Arc<Mutex<Option<(String, Children)>>>,
+    replies: Replies,
 }
+
+/// Who waits for the answer to a request made beside the turn's loop (`codex_steer`), by its id.
+type Replies = Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>;
 
 /// The engine's input, shared with the lanes of its sub-agents.
 type Input = Arc<Mutex<ChildStdin>>;
@@ -189,11 +197,20 @@ impl Wire {
         let (send, output) = mpsc::channel();
         let children = Arc::new(Mutex::new(None::<(String, Children)>));
         let family = Arc::clone(&children);
+        let replies = Replies::default();
+        let awaited = Arc::clone(&replies);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                if value.get("method").is_none()
+                    && let Some(id) = value["id"].as_str()
+                    && let Some(asker) = awaited.lock().unwrap().remove(id)
+                {
+                    let _ = asker.send(value);
+                    continue;
+                }
                 if let Some((root, children)) = family.lock().unwrap().as_mut()
                     && codex_child(root, children, &value)
                 {
@@ -212,6 +229,7 @@ impl Wire {
             output,
             id: 0,
             children,
+            replies,
         })
     }
 
@@ -349,6 +367,19 @@ pub fn codex_account() -> Result<bool, String> {
     codex_connected(&mut codex(None, None, Native::default())?)
 }
 
+/// The account Codex is signed in with, as a conversation names its own.
+pub fn codex_owner() -> Option<crate::conversation::Owner> {
+    let mut wire = codex(None, None, Native::default()).ok()?;
+    let read = wire
+        .call("account/read", json!({"refreshToken": false}))
+        .ok()?;
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    Some(crate::conversation::Owner {
+        account: text(&read["workspaceRouting"]["chatgptAccountId"])?,
+        group: text(&read["userId"])?,
+    })
+}
+
 pub fn codex_models() -> Result<Vec<Value>, String> {
     let result = codex(None, None, Native::default())?.call("model/list", json!({"limit": 100}))?;
     Ok(result["data"]
@@ -424,11 +455,13 @@ fn codex_bash_catalog(
     home: &Path,
     subagents: bool,
 ) -> Result<(std::path::PathBuf, Value, Vec<String>), String> {
-    let raw = command("codex")
-        .env("CODEX_HOME", home)
-        .args(["debug", "models"])
-        .output()
-        .map_err(|error| error.to_string())?;
+    let raw = os::detach(
+        command("codex")
+            .env("CODEX_HOME", home)
+            .args(["debug", "models"]),
+    )
+    .output()
+    .map_err(|error| error.to_string())?;
     let mut catalog: Value = serde_json::from_slice(&raw.stdout)
         .map_err(|_| "Codex native model catalog is unreadable")?;
     let models = catalog["models"]
@@ -522,10 +555,12 @@ const CODEX_CHILD_TOOLS: &str = "multi_agent_v2_dynamic_tools";
 
 /// Whether the installed Codex knows `CODEX_CHILD_TOOLS`.
 fn codex_has_children(home: &Path) -> bool {
-    let output = command("codex")
-        .env("CODEX_HOME", home)
-        .args(["features", "list"])
-        .output();
+    let output = os::detach(
+        command("codex")
+            .env("CODEX_HOME", home)
+            .args(["features", "list"]),
+    )
+    .output();
     output.is_ok_and(|output| {
         String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -714,7 +749,12 @@ impl Backend for Codex {
         if !h.cfg.model.is_empty() {
             args["model"] = json!(h.cfg.model);
         }
-        let (method, persisted) = match saved.as_deref().map(std::fs::read_to_string).transpose() {
+        let bound = crate::daemon::guarded_thread("codex", saved.as_deref(), h.cfg.resume)?;
+        let receipt = match &bound {
+            Some(id) => Ok(Some(id.clone())),
+            None => saved.as_deref().map(std::fs::read_to_string).transpose(),
+        };
+        let (method, persisted) = match receipt {
             Ok(Some(id)) => ("thread/resume", Some(id)),
             Ok(None) => ("thread/start", None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !h.cfg.resume => {
@@ -729,6 +769,18 @@ impl Backend for Codex {
         let id = thread["thread"]["id"]
             .as_str()
             .ok_or("Codex did not open a thread")?;
+        if bound.as_deref().is_some_and(|expected| id != expected) {
+            return Err("Codex did not resume the requested conversation.".into());
+        }
+        if method == "thread/start"
+            && let Some(file) = &h.cfg.import
+        {
+            // Before its receipt: a thread cut without them is never taken for the conversation.
+            wire.call(
+                "thread/inject_items",
+                crate::import::codex_history(id, file)?,
+            )?;
+        }
         if method == "thread/start"
             && let Some(path) = &saved
         {
@@ -745,7 +797,7 @@ impl Backend for Codex {
                 .and_then(|path| std::fs::read(path).ok())
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         };
-        let text = h.first_message(method == "thread/start");
+        let text = h.first_message(method == "thread/start")?;
         let model = thread["model"].clone();
         let tier = json!(h.cfg.fast);
         h.start(
@@ -780,6 +832,10 @@ impl Backend for Codex {
                 true => codex_call(h, p).ok().flatten(),
                 false => None,
             };
+            // As the turn's own command: Codex ends with the turn.
+            if h.cfg.stopping() {
+                return;
+            }
             let reply = match result {
                 Some(result) => json!({"id": frame["id"], "result": result}),
                 None => json!({"id": frame["id"], "error":
@@ -809,6 +865,30 @@ fn codex_native_tools(native: Native, delegate: bool) -> String {
         text.push_str(" and never run native shell, edit or MCP tools.");
     }
     text
+}
+
+/// Adds `text` to the running `turn` of `thread`, and waits for Codex's word on it.
+fn codex_steer(
+    (input, replies): (&Input, &Replies),
+    (thread, turn): (&str, &str),
+    id: &str,
+    text: &str,
+) -> SteerStatus {
+    let (asker, answer) = mpsc::channel();
+    replies.lock().unwrap().insert(id.to_owned(), asker);
+    let request = json!({"id": id, "method": "turn/steer", "params": {"threadId": thread,
+        "expectedTurnId": turn, "input": [{"type": "text", "text": text}]}});
+    let sent = send(input, request);
+    let answer = sent.is_ok().then(|| answer.recv_timeout(STEER));
+    replies.lock().unwrap().remove(id);
+    match answer {
+        None => SteerStatus::Unavailable,
+        Some(Ok(reply)) if reply["result"]["turnId"] == turn => SteerStatus::Steered,
+        // An app-server from before `turn/steer`.
+        Some(Ok(reply)) if reply["error"]["code"] == -32601 => SteerStatus::Unsupported,
+        Some(Ok(reply)) if reply["error"].is_object() => SteerStatus::Rejected,
+        Some(_) => SteerStatus::Uncertain,
+    }
 }
 
 /// The message held is not the run's last: the thread tells it.
@@ -847,6 +927,13 @@ impl Turn<'_> {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        if let Some(control) = &h.control {
+            let wires = (Arc::clone(&wire.input), Arc::clone(&wire.replies));
+            let at = (id.to_owned(), turn_id.clone());
+            control.open(Box::new(move |id, text| {
+                codex_steer((&wires.0, &wires.1), (&at.0, &at.1), id, text)
+            }));
+        }
         let interrupt = |wire: &mut Wire| {
             let _ = wire.start_call("turn/interrupt", json!({"threadId": id, "turnId": turn_id}));
         };
@@ -858,7 +945,7 @@ impl Turn<'_> {
         let mut request: Option<u32> = None;
         let (silence, mut progress) = (stall(CODEX_STALL), Instant::now());
         loop {
-            if stopped(h.cfg) {
+            if h.cfg.stopping() {
                 return Ok("stopped".into());
             }
             if progress.elapsed() > silence {
@@ -895,6 +982,10 @@ impl Turn<'_> {
                         interrupt(wire);
                         return Ok("max_tool_calls".into());
                     };
+                    // Codex would ask its model again on what the Stop cut, for nothing.
+                    if h.cfg.stopping() {
+                        return Ok("stopped".into());
+                    }
                     wire.send(json!({"id": frame["id"], "result": result}))?;
                     // The command's time is not Codex's silence.
                     progress = Instant::now();
@@ -984,6 +1075,10 @@ impl Turn<'_> {
                 }
                 "turn/completed" => {
                     let clean = p["turn"]["status"] == "completed";
+                    // Codex ends no turn before it answered what it accepted during it.
+                    if let Some(control) = &h.control {
+                        control.ended(|_| clean, false);
+                    }
                     let failed = &p["turn"]["error"];
                     if !clean && let Some(refusal) = crate::refusal::codex(failed, &limits) {
                         h.write(json!({"role": "refusal", "text": failed["message"], "refusal": refusal}))?;
@@ -1004,10 +1099,6 @@ impl Turn<'_> {
 fn codex_request(h: &mut Harness) -> Option<u32> {
     let turn = h.next_turn();
     (turn <= h.cfg.max_turns).then_some(turn)
-}
-
-fn stopped(config: &Config) -> bool {
-    config.stop_file.as_ref().is_some_and(|path| path.exists())
 }
 
 const GROK_PROFILE: &str = "---\nname: orcharness-bash\ndescription: Orcharness Bash transport\n\
@@ -1169,10 +1260,14 @@ impl Backend for Grok {
         } else {
             Vec::new()
         };
-        let text = h.first_message(history.is_empty());
+        let text = h.first_message(history.is_empty())?;
         history.push(json!({"role": "user", "text": h.redactor.apply(&text)}));
         let mut cost = None::<f64>;
         for _ in 0..h.cfg.max_turns {
+            // Its last command was cut: nothing more is asked.
+            if h.cfg.stopping() {
+                return Ok("stopped".into());
+            }
             let turn = h.next_turn();
             let prompt = format!(
                 "Continue this conversation and answer its last request. \
@@ -1219,7 +1314,7 @@ impl Backend for Grok {
             let until = Instant::now() + WAIT;
             let mut model = None;
             let result = loop {
-                if stopped(h.cfg) {
+                if h.cfg.stopping() {
                     return Ok("stopped".into());
                 }
                 if Instant::now() >= until {
@@ -1297,7 +1392,7 @@ impl Backend for Grok {
                 let (reports, error) = h.delegate(&json!({"agents": agents}))?;
                 history.push(json!({"role": "agents", "error": error, "reports": reports}));
                 save_grok_context(context.as_deref(), &history)?;
-                if stopped(h.cfg) {
+                if h.cfg.stopping() {
                     return Ok("stopped".into());
                 }
                 continue;

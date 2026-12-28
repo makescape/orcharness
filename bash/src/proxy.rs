@@ -149,7 +149,7 @@ impl Policy {
 
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
         let n = c
             .iter()
@@ -193,6 +193,18 @@ impl Approvals {
         self.0.judged.swap(judged, SeqCst)
     }
 
+    /// A credential of its own for a sub-agent that writes in a copy of the repository: the same
+    /// hosts and cards, without Docker, which acts in the run's folder and beyond.
+    pub fn apart(&self) -> std::io::Result<String> {
+        let credential = crate::os::random_hex(16)?;
+        self.0
+            .apart
+            .lock()
+            .unwrap()
+            .push(authorization(&credential));
+        Ok(credential)
+    }
+
     /// Hosts and Docker are asked again; a card still open answers only its own turn.
     pub fn new_turn(&self) {
         self.0.hosts.lock().unwrap().clear();
@@ -200,6 +212,14 @@ impl Approvals {
             docker.new_turn();
         }
     }
+}
+
+/// What a client with `credential` sends.
+fn authorization(credential: &str) -> String {
+    format!(
+        "Basic {}",
+        base64(format!("{USER}:{credential}").as_bytes())
+    )
 }
 
 /// Listen on `socket` until the process exits. Returns the random credential
@@ -216,10 +236,7 @@ pub fn start(
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     let credential: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let auth = format!(
-        "Basic {}",
-        base64(format!("{USER}:{credential}").as_bytes())
-    );
+    let auth = authorization(&credential);
     let listener = UnixListener::bind(socket)?;
     let shared = Arc::new(Shared {
         policy,
@@ -238,6 +255,7 @@ pub fn start(
         }),
         events,
         auth,
+        apart: Mutex::default(),
         buffered: AtomicU64::new(0),
         active: AtomicUsize::new(0),
     });
@@ -279,6 +297,8 @@ struct Shared {
     agents: [ureq::Agent; 2],
     events: Events,
     auth: String,
+    /// Those of [`Approvals::apart`].
+    apart: Mutex<Vec<String>>,
     /// Body bytes held by all connections, at most `MAX_BUFFERED`.
     buffered: AtomicU64,
     active: AtomicUsize,
@@ -715,7 +735,12 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     };
-    if header("proxy-authorization") != Some(auth) {
+    let given = header("proxy-authorization");
+    let apart = given.is_some_and(|given| {
+        let known = shared.apart.lock().unwrap();
+        known.iter().any(|auth| auth == given)
+    });
+    if given != Some(auth) && !apart {
         let msg = "proxy credential missing: keep the http_proxy variables as given";
         let status = "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"lh\"";
         return reply(&mut client, status, msg);
@@ -833,6 +858,15 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         return reply(&mut client, "413 Content Too Large", "request body");
     }
 
+    if apart && (host == crate::docker::HOST || host == crate::folders::HOST) {
+        let reason = match host == crate::docker::HOST {
+            true => "a sub-agent that works in its own copy of the repository has no Docker",
+            false => crate::folders::APART,
+        };
+        decide(&mut client, false, reason, &[]);
+        return;
+    }
+
     if let Some(docker) = shared
         .docker
         .as_ref()
@@ -862,23 +896,32 @@ fn handle(mut client: UnixStream, shared: &Shared) {
     if let Some(socket) = shared
         .mcp_socket
         .as_ref()
-        .filter(|_| host == crate::mcp::HOST)
+        .filter(|_| host == crate::mcp::HOST || host == crate::folders::HOST)
     {
+        let put = host == crate::folders::HOST;
         if len > crate::mcp::MAX_REQUEST {
-            return reply(&mut client, "413 Content Too Large", "MCP request");
+            let what = if put { "file" } else { "MCP request" };
+            return reply(&mut client, "413 Content Too Large", what);
         }
         let mut body = Vec::new();
         let read = (&mut reader).take(len).read_to_end(&mut body);
         if read.is_err() || body.len() as u64 != len || body.contains(&b'\n') {
-            return reply(&mut client, "400 Bad Request", "invalid MCP request");
+            return reply(&mut client, "400 Bad Request", "invalid request");
         }
         let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
         let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
-        let reason = format!("mcp {} {} {}", word("op"), word("server"), word("tool"));
+        // Each name has its own requests: `put` calls no server, `mcp` writes no file.
+        if put != (asked["op"] == "write") {
+            return reply(&mut client, "400 Bad Request", "invalid request");
+        }
+        let reason = match put {
+            true => format!("put {}", word("path")),
+            false => format!("mcp {} {} {}", word("op"), word("server"), word("tool")),
+        };
         if decide(&mut client, true, reason.trim_end(), &[])
             && let Err(error) = crate::mcp::forward(socket, &body, &mut client, &shared.waits)
         {
-            reply(&mut client, "502 Bad Gateway", &format!("MCP: {error}"));
+            reply(&mut client, "502 Bad Gateway", &format!("harness: {error}"));
         }
         return;
     }

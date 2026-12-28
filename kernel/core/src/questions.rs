@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, HashSet};
 /// Selected or free-text answers keyed by the engine's question IDs.
 pub type QuestionAnswers = BTreeMap<String, Vec<String>>;
 
+/// The ordinary dismissal sent to an engine, distinct from cancelling the turn.
+pub const QUESTION_DISMISSED: &str =
+    "The user did not answer the question. Do not assume a choice was approved.";
+
 /// One pending user-answer request tied to a task turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

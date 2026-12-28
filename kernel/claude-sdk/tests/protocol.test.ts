@@ -18,6 +18,13 @@ describe('SDK transport boundaries', () => {
     }
   })
 
+  test('forks only a conversation given with the session that goes on in it', () => {
+    const base = ['--orcharness-sdk-cli', '/bin/claude', '--tools', '']
+    const [resume, session] = [['--orcharness-sdk-resume', '/data/copy.jsonl'], ['--orcharness-sdk-session', 'new']]
+    expect(argumentsFor([...base, ...resume, ...session]).fork).toBe(true)
+    for (const alone of [[], resume, session]) expect(argumentsFor([...base, ...alone]).fork).toBe(false)
+  })
+
   test('keeps a session without turning off Claude Code compaction unless the harness compacts', () => {
     const base = ['--orcharness-sdk-cli', '/bin/claude', '--tools', '']
     expect(argumentsFor(base)).toMatchObject({ persistent: true, harnessCompaction: false })

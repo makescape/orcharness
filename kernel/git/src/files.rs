@@ -2,7 +2,8 @@
 //! and untracked, minus ignored), the files changed since a commit, the tree of
 //! a commit and its blobs. Paths are relative to the worktree root; a path that
 //! is not UTF-8 is counted in `skipped`, never mangled.
-use super::{command, failed, git, git_raw, GitError};
+use super::{failed, git, git_raw, GitError};
+use crate::command::plain;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -149,7 +150,8 @@ pub fn read_blobs(
     mut each: impl FnMut(usize, Vec<u8>) -> bool,
 ) -> Result<(), GitError> {
     let args = ["cat-file", "--batch"];
-    let mut child = command(dir)?
+    // Kept for the whole reading, which starts nothing.
+    let mut child = plain(dir)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -229,7 +231,7 @@ pub fn ignored(worktree: &Path, paths: &[String]) -> Result<HashSet<String>, Git
         return Ok(HashSet::new());
     }
     let args = ["check-ignore", "-z", "--stdin"];
-    let mut child = command(worktree)?
+    let mut child = plain(worktree)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

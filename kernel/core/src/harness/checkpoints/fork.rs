@@ -4,7 +4,7 @@
 //! user worked in place is refused: the fork would work in the same folder as
 //! its source, or in a copy away from the user's folder.
 
-use super::{resolve, Known};
+use super::{resolve, Copy, Known};
 use crate::engine::DEFAULT_ACCOUNT;
 use crate::harness::placement::{remove_session_folder, session_folder};
 use crate::harness::resume::{fork_recap, journaled_account, journaled_instance, journaled_mode};
@@ -12,6 +12,7 @@ use crate::harness::taint::Taint;
 use crate::harness::task::{Identity, Start, PLACEMENT};
 use crate::harness::{Harness, HarnessError, KernelPython, Task};
 use orcharness_kernel_git::{export_tree, Worktree};
+use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,21 @@ pub struct Forked {
     /// For the engine's instructions, as for a reopened task: what the turns of
     /// the source up to the checkpoint asked and answered.
     pub recap: String,
+}
+
+/// Where a fork comes from.
+pub(super) struct Origin<'a> {
+    pub source: &'a str,
+    /// The journal of the source, whole.
+    pub events: &'a [Event],
+    /// Its `task.created`.
+    pub created: &'a Value,
+    /// The files the fork starts with.
+    pub known: &'a Known,
+    /// What the fork may have read of the source, for its taint.
+    pub read: &'a [Event],
+    /// The worktree it works in, when the source works in the user's own folder.
+    pub copy: Option<&'a Copy>,
 }
 
 impl Harness {
@@ -49,12 +65,54 @@ impl Harness {
             .ok_or_else(|| HarnessError::Fork(format!("{source} is missing from the journal")))?;
         let known = resolve(&events, checkpoint)?;
         let until = known.journal_until(&events);
-        let recap = fork_recap(&until, source, &known.named());
-        let account = journaled_account(&events);
-        let mut system = self.reopen_system(source, &created.payload)?;
+        let recap = fork_recap(
+            crate::harness::fresh::fork(&events, &until),
+            source,
+            &known.named(),
+        );
+        let origin = Origin {
+            source,
+            events: &events,
+            created: &created.payload,
+            known: &known,
+            read: &until,
+            copy: None,
+        };
+        let forked_from = json!({
+            "task": source, "checkpoint": known.commit, "turn": known.turn, "recap": recap,
+        });
+        let task = self.fork_from(origin, forked_from, task_id, python)?;
+        self.record(
+            source,
+            None,
+            "task.forked",
+            json!({ "to": task_id, "checkpoint": known.commit, "turn": known.turn }),
+        )?;
+        Ok(Forked { task, recap })
+    }
+
+    /// Makes `task_id` from what `origin` says of its source, whose journal is only read.
+    /// `forked_from` goes in its `task.created`, with the recap its engine starts from.
+    pub(super) fn fork_from(
+        &self,
+        origin: Origin<'_>,
+        forked_from: Value,
+        task_id: &str,
+        python: KernelPython,
+    ) -> Result<Task, HarnessError> {
+        let Origin {
+            source,
+            events,
+            created: p,
+            known,
+            read,
+            copy,
+        } = origin;
+        let account = journaled_account(events);
+        let mut system = self.reopen_system(source, p)?;
         if let (Some(system), Some(coordinator)) = (
             &mut system,
-            crate::harness::workers::journaled_coordinator(&created.payload),
+            crate::harness::workers::journaled_coordinator(p),
         ) {
             let events = self.journal.task_events(&coordinator)?;
             if !events.iter().any(|event| event.kind == "task.created") {
@@ -63,39 +121,51 @@ impl Harness {
             system.inherited_mode = Some(system.mode(journaled_mode(&events)));
         }
         let start = Start {
-            mode: journaled_mode(&events),
+            mode: journaled_mode(events),
             // The source's instance as journaled; none for an older one, resolved by
             // its reader from engine and account as the source's is.
             identity: Identity {
                 account: (account != DEFAULT_ACCOUNT).then(|| account.to_owned()),
-                instance: journaled_instance(&events).map(str::to_owned),
+                instance: journaled_instance(events).map(str::to_owned),
                 engine: None,
             },
-            forked_from: Some(json!({
-                "task": source, "checkpoint": known.commit, "turn": known.turn, "recap": recap,
-            })),
+            forked_from: Some(forked_from),
             // A fork answers to the user, never to the coordinator of its source.
             worker: None,
+            copy: None,
             system,
             held: Default::default(),
         };
-        let p = &created.payload;
         // The base the checkpoint was made on: a rebase may have moved it since.
-        let base = crate::harness::rebase::Bases::read(&events)
+        let base = crate::harness::rebase::Bases::read(events)
             .of(&known.commit)
             .map(str::to_owned);
         let git_dir = p["gitDir"].as_str().filter(|v| !v.is_empty());
-        let mut task = match git_dir {
-            Some(git_dir) => self.fork_folder(p, git_dir, &known, task_id, python, start)?,
-            None if p["inPlace"].as_bool() == Some(true) => {
+        let mut task = match (copy, git_dir) {
+            (Some(copy), _) => self.fork_copy(copy, task_id, python, start)?,
+            (None, Some(git_dir)) => self.fork_folder(p, git_dir, known, task_id, python, start)?,
+            (None, None) if p["inPlace"].as_bool() == Some(true) => {
                 return Err(HarnessError::Fork(
                     "a task started in place in a container cannot be forked".into(),
                 ))
             }
-            None => self.fork_worktree(p, base.as_deref(), &known, task_id, python, start)?,
+            (None, None) => {
+                self.fork_worktree(p, base.as_deref(), known, task_id, python, start)?
+            }
         };
-        task.taint = Taint::journaled(&until);
-        for taint in task.taint.sources() {
+        task.taint = Taint::journaled(read);
+        self.record_fork_taint(&task.taint, source, task_id)?;
+        Ok(task)
+    }
+
+    /// What tainted the source taints its fork, which may hold what those turns read.
+    pub(super) fn record_fork_taint(
+        &self,
+        taint: &Taint,
+        source: &str,
+        task_id: &str,
+    ) -> Result<(), HarnessError> {
+        for taint in taint.sources() {
             self.record(
                 task_id,
                 None,
@@ -103,13 +173,7 @@ impl Harness {
                 json!({ "source": taint, "toolId": null, "forkedFrom": source }),
             )?;
         }
-        self.record(
-            source,
-            None,
-            "task.forked",
-            json!({ "to": task_id, "checkpoint": known.commit, "turn": known.turn }),
-        )?;
-        Ok(Forked { task, recap })
+        Ok(())
     }
 
     /// A worktree of the source's repository at the checkpoint, its base the
@@ -156,12 +220,7 @@ impl Harness {
             .as_str()
             .map(PathBuf::from)
             .unwrap_or_default();
-        // Compare both canonical paths in the same form. On Windows the simplified
-        // canonical paths can have different prefixes when only the child is long.
-        let owned = std::fs::canonicalize(&folder).is_ok_and(|folder| {
-            std::fs::canonicalize(data.join("sessions")).is_ok_and(|root| folder.starts_with(root))
-        });
-        if !owned {
+        if !session_owned(data, &folder) {
             return Err(HarnessError::Fork(format!(
                 "{} is a folder of yours, worked in place: a fork would work there along with the \
                  original session, or in a copy far from your folder. Go back to this \
@@ -204,6 +263,16 @@ impl Harness {
         let user = self.user_rules(start.engine())?;
         self.start_in_folder(&dest, task_id, python, user, start)
     }
+}
+
+/// Whether `folder` is one the harness made for a session without a project, rather than
+/// one of the user's.
+pub(super) fn session_owned(data: &Path, folder: &Path) -> bool {
+    // Compare both canonical paths in the same form. On Windows the simplified
+    // canonical paths can have different prefixes when only the child is long.
+    std::fs::canonicalize(folder).is_ok_and(|folder| {
+        std::fs::canonicalize(data.join("sessions")).is_ok_and(|root| folder.starts_with(root))
+    })
 }
 
 #[cfg(test)]

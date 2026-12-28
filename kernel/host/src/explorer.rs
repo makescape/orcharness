@@ -129,7 +129,15 @@ fn order(a: &DirEntry, b: &DirEntry) -> std::cmp::Ordering {
 
 /// Lists a task directory after resolving it within the task's worktree.
 pub fn list_task_dir(journal: &Journal, task_id: &str, asked: &str) -> Result<TaskDir, String> {
-    list_with(journal, task_id, asked, Gitignore::global().0)
+    list_with(journal, task_id, asked, Gitignore::global().0, false)
+}
+
+pub(crate) fn list_for_index(
+    journal: &Journal,
+    task_id: &str,
+    asked: &str,
+) -> Result<TaskDir, String> {
+    list_with(journal, task_id, asked, Gitignore::global().0, true)
 }
 
 /// `global`: the user's excludes, given apart so that a test does not read them.
@@ -138,18 +146,40 @@ fn list_with(
     task_id: &str,
     asked: &str,
     global: Gitignore,
+    for_index: bool,
 ) -> Result<TaskDir, String> {
     let (worktree, repo) = task_folder(journal, task_id)?;
     let path = folder_path(asked, &[&worktree, &repo])?;
     let root = Path::new(&worktree);
-    // One more than shown: `.git` may be among them, and is left out below.
-    let (found, more) = list_beneath(root, &path, MAX_ENTRIES + 1).map_err(|e| {
-        let shown = if path.is_empty() { "." } else { path.as_str() };
-        match e.kind() {
-            ErrorKind::NotFound => format!("{shown} does not exist in the task folder"),
-            _ => format!("{shown}: {e}"),
+    // An indexer may have queued this path before an ancestor became a
+    // repository. Check each level before descending or loading its ignores.
+    // A linked checkout's marker can be a file. A cut list can miss it.
+    let mut ancestors = path.match_indices('/').map(|(i, _)| &path[..i]);
+    let (found, more) = loop {
+        let folder = if for_index { ancestors.next() } else { None };
+        let current = folder.unwrap_or(&path);
+        let listing = list_beneath(root, current, MAX_ENTRIES + 1).map_err(|e| {
+            let shown = if current.is_empty() { "." } else { current };
+            match e.kind() {
+                ErrorKind::NotFound => format!("{shown} does not exist in the task folder"),
+                _ => format!("{shown}: {e}"),
+            }
+        })?;
+        if !for_index || current.is_empty() {
+            break listing;
         }
-    })?;
+        let boundary = listing.0.iter().any(|entry| is_git_dir(&entry.name));
+        if boundary || listing.1 {
+            return Ok(TaskDir {
+                path,
+                entries: Vec::new(),
+                truncated: !boundary,
+            });
+        }
+        if folder.is_none() {
+            break listing;
+        }
+    };
     let ignores = Ignores::load(root, &path, global);
     let all_ignored = ignores.folder_ignored(&path);
     let mut entries: Vec<DirEntry> = found
@@ -200,7 +230,7 @@ mod tests {
     }
 
     fn list(journal: &Journal, asked: &str) -> Result<TaskDir, String> {
-        list_with(journal, "desk-task", asked, Gitignore::empty())
+        list_with(journal, "desk-task", asked, Gitignore::empty(), false)
     }
 
     fn names(dir: &TaskDir) -> Vec<(&str, Kind, bool)> {
@@ -208,6 +238,41 @@ mod tests {
             .iter()
             .map(|e| (e.name.as_str(), e.kind, e.ignored))
             .collect()
+    }
+
+    #[test]
+    fn automatic_discovery_stops_at_repository_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for dir in ["ordinary", "copy", "separate"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("note.txt"), "not loaded").unwrap();
+        }
+        std::fs::create_dir(root.join("separate/.git")).unwrap();
+        std::fs::write(root.join("copy/.git"), "gitdir: unavailable").unwrap();
+        let (_data, journal) = journal_with(root);
+        let index = |asked: &str| {
+            list_with(&journal, "desk-task", asked, Gitignore::empty(), true).unwrap()
+        };
+        assert_eq!(names(&index("")).len(), 3);
+        assert_eq!(names(&index("ordinary")), [("note.txt", Kind::File, false)]);
+        for dir in ["copy", "separate"] {
+            let walked = index(dir);
+            assert!(walked.entries.is_empty() && !walked.truncated);
+            assert_eq!(
+                names(&list(&journal, dir).unwrap()),
+                [("note.txt", Kind::File, false)]
+            );
+            // A directory queued during an earlier listing may since have
+            // become part of a separate repository.
+            let child = format!("{dir}/src");
+            std::fs::create_dir(root.join(&child)).unwrap();
+            std::fs::write(root.join(&child).join("inner.txt"), "not loaded").unwrap();
+            assert!(index(&child).entries.is_empty());
+            assert_eq!(names(&list(&journal, &child).unwrap()).len(), 1);
+        }
+        assert!(list(&journal, "copy/.git").is_err());
     }
 
     #[test]
@@ -311,7 +376,7 @@ mod tests {
         let (_data, journal) = journal_with(&root);
         let mut global = GitignoreBuilder::new("");
         global.add_line(None, "*.log").unwrap();
-        let top = list_with(&journal, "desk-task", "", global.build().unwrap()).unwrap();
+        let top = list_with(&journal, "desk-task", "", global.build().unwrap(), false).unwrap();
         assert_eq!(
             names(&top),
             [

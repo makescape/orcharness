@@ -129,9 +129,20 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn mode(path: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    fn assert_program_mode(path: &Path) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        // Use the same directory without reading and resetting the process-wide umask.
+        let control = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(path.with_file_name("control"))
+            .unwrap();
+        let expected = control.metadata().unwrap().permissions().mode() & 0o777;
+        let actual = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(actual, expected);
+        assert_eq!(actual & 0o700, 0o700);
     }
 
     #[test]
@@ -143,7 +154,7 @@ mod tests {
         extract_program(Archive::TarGz, &archive, "opencode", &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"#!bin");
         #[cfg(unix)]
-        assert_eq!(mode(&to), 0o755);
+        assert_program_mode(&to);
     }
 
     #[test]
@@ -183,7 +194,7 @@ mod tests {
         extract_program(Archive::Zip, &archive, "opencode", &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"program");
         #[cfg(unix)]
-        assert_eq!(mode(&to), 0o755);
+        assert_program_mode(&to);
     }
 
     #[test]

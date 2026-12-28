@@ -2,7 +2,6 @@
 //! the session that requested the grant, and authority comes from its committed events.
 use super::{Harness, HarnessError};
 use crate::permissions::{Decision, ProjectRuleMatch};
-use orcharness_kernel_git::Worktree;
 use orcharness_kernel_mcp::{Hub, TransportKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,7 +14,7 @@ pub(super) struct Candidate {
     pub rule: ProjectRuleMatch,
 }
 
-pub(super) fn candidate(worktree: &Worktree, hub: &Hub, input: &Value) -> Option<Candidate> {
+pub(super) fn candidate(project: PathBuf, hub: &Hub, input: &Value) -> Option<Candidate> {
     if input
         .get("arguments")
         .is_some_and(|args| !args.as_object().is_some_and(|map| map.is_empty()))
@@ -38,7 +37,7 @@ pub(super) fn candidate(worktree: &Worktree, hub: &Hub, input: &Value) -> Option
         return None;
     }
     Some(Candidate {
-        project: super::trust::project_of(worktree).ok()?,
+        project,
         rule: ProjectRuleMatch {
             server: server.into(),
             tool: tool.into(),

@@ -468,10 +468,9 @@ sends the running cell a real SIGINT (`message-queue.md`).
 
 **Where a stop is seen.** Before 29/11/2026, only between two steps of the turn loop: while an engine sent nothing, the
 loop waited in `Engine::next` until the next frame or the engine's own timeout (900 s, or the 6 minutes, now 300 s, of
-Claude's stall watchdog). Since then, **once the engine has shown that its provider took the turn's prompt**
-(`Engine::prompt_accepted`: Claude Code's first text, thinking or tool frame; an ACP agent's first content, tool call or
-permission request; for Codex, `turn/start` answered), its own receive loop looks at the stop, and only at the stop,
-at least every `STOP_POLL` (1 s, `engine.rs`): `Engine::watch_stop`, armed by the turn before its start. Seeing it, the
+Claude's stall watchdog). The turn now arms `Engine::watch_stop` before it starts. During a silent wait, the engine
+checks for a stop at least every `STOP_POLL` (1 s, `engine.rs`). Codex begins after the answer to `turn/start`,
+Kernel ACP after sending `session/prompt`, and Claude Code during initialization. On seeing a stop, the
 engine returns an error holding the stop's reason, before any further frame is read and before a pending tool's result
 is sent. The probe it asks (`StopProbe::check`) keeps the reason it handed out, and the turn loop reads that kept reason
 (`StopProbe::take_seen`) after each step, whatever the step returned: the decision never compares the error's text with
@@ -509,10 +508,16 @@ the stop never lets the prompt go (`a_stop_answered_by_a_late_initialize_still_s
 the wait for `set_permission_mode` leaves the mode Claude Code runs in unknown, since it applies a mode before it
 confirms it: the next prompt sends its mode again, whatever the engine had applied before
 (`a_stop_during_set_permission_mode_makes_the_next_turn_send_its_mode_again`).
-Seen once the prompt is sent, the engine interrupts the request itself, since the harness settles nothing for a turn
-whose prompt was not taken, and keeps its session as above. Every other engine is unchanged: no probe, guard
-or early exit before acceptance, the frame that says the prompt was taken is always read, and an engine mute before
-its first frame is not cut by a stop: it ends at its next frame or at its own timeout.
+Once the prompt is sent, Claude Code interrupts the request itself and keeps its session as above.
+
+**Kernel ACP before the first reply** (DEV-INS-278). The driver polls for a stop while it waits for the first
+provider frame, including an OpenCode inference that has sent no output. Sending the prompt alone proves no
+acceptance. A stop at this point leaves `prompt_accepted` false and cannot confirm the selected model or
+acknowledge mail. The main turn still goes through `finish_runtime_turn`, which settles the interrupted inference,
+attempts `session/cancel` for the pending session and stops the agent before checkpointing. Without final metering,
+`budget.inference_settled` reports `complete: false`. The provider may already have processed or charged the request.
+The stop keeps the recorded session identity for normal recovery and never resends the prompt. A terminal reply
+already read by the driver keeps its own result and any usage. The separate native ACP driver is unchanged.
 
 Sub-agents (`delegate`) see the parent's stop and interruption in their engine's waits, under the same rule, decided
 the same way on the reason their probe kept. They also
@@ -572,10 +577,12 @@ interrupt was not confirmed, it hides the capped exit whose reason repeats it, a
 *How.* The session's thread opens an admission (`TurnControl::admit`, an `AdmittedTurn` guard) when it takes a turn,
 before its preparation (an engine started again, a model set), and drops it once the turn's result is known, before
 the goal loop is asked. `Host::stop` raises the admitted turn's stop (`stop_admitted`, kept only while that admission is
-open and dropped with it), then calls `Host::interrupt` as it is: the cell the SIGINT ends finds the stop already
-raised, and its result never reaches the model. The stop does not kill the kernel: the cell ends by that SIGINT, and the
-kernel and its variables stay for the next turn. **Two readers only** see the admitted turn's stop
-(`TurnControl::turn_stopped`): the turn loop, at each of its steps, and the engine's receive loop (`stop_probe`).
+open and dropped with it), then interrupts the cell under the session lock that guards taking the next turn.
+The turn loop, the engine's receive loop (`stop_probe`) and the cell dispatcher read `TurnControl::turn_stopped`.
+The dispatcher publishes its interrupt target and checks for a stop under the frame writer lock. A stop during
+preparation skips that cell. A later interrupt follows the exec frame and names its exact ID. Python remembers
+it if the cell is still queued, or delivers SIGINT if the cell is running. An interrupt for a finished cell
+does nothing. The kernel and its variables stay for the next turn.
 Everything else still reads the stop for good alone (`TurnControl::stopped`, as before): a cell's host calls, the
 kernel's cancellation, sub-agents, `wait`, the line for an engine's place, web, plans, workers and background
 commands behave under a user's Stop exactly as under the interruption that comes with it on `hotfix/QoL`; the turn
@@ -591,7 +598,7 @@ not examined again for it (agy is on standby, built only with the cargo feature 
   another task's start can hold) ends the turn admitted by then, the next queued one if the first has ended. The
   desktop app holds its own queue before it calls.
 - The stop is scoped to that admission: it cannot end a later turn; with no admission open it keeps nothing.
-- A cell it ends (by the SIGINT of its interruption) gets no reply in that turn: the engine is not given its result,
+- A cell it skips or interrupts gets no reply in that turn: the engine is not given its result,
   so the model cannot go on from it. The kernel with its variables stays. The journal keeps the result
   (`status: interrupted`): a context rebuilt from the journal (`runtime.context`) shows it in the next turn as
   recorded and not to be replayed, as it shows any interrupted cell.
@@ -601,12 +608,10 @@ The first reason holds: a second Stop of the same turn does not change it. Each 
 though: a second SIGINT can reach a cell still unwinding from the first and cut its cleanup short. The stop for good of the present callers is
 untouched, and is not lifted by an admission.
 
-*Known limits: the interruption that comes with a stop is `harness_interrupt`'s, unchanged, with the same races at a
-turn boundary.*
-- It is raised after the stop and outside the admission's lock: if the stopped turn ends and a queued turn starts in
-  between, that next turn's pending card can be refused, its workers stopped, and its cell can receive the SIGINT
-  (including a SIGINT left pending in a reused kernel); the desktop app holds its own queue on Stop, so this needs a
-  turn queued in the host.
+*Known limits of the interruption that comes with a stop.*
+- The sweep of cards and workers follows the interruption outside the session's admission lock. If the stopped
+  turn ends and a queued turn starts in between, that next turn's pending card can be refused and its workers
+  stopped. The desktop app holds its own queue on Stop, so this needs a turn queued in the host.
 - A permission card registered just after the sweep stays up until answered or its 15 minutes; the turn ends then.
 - A Stop during the preparation of a turn ends that turn, but its interruption flags are reset as the turn starts, as
   today: what reads them afterwards goes on.
@@ -625,8 +630,7 @@ turn boundary.*
   (in line for its engine's place, or while its engine is started again) ends as a turn that never began, as it does
   for a stop for good: `turn.failed` with `reason: interrupted`, no checkpoint of its own. What a
   background command wrote meanwhile is in the next checkpoint.
-- A stop that arrives while the kernel starts or a cell is being prepared finds no cell to interrupt: that cell then
-  runs, to its end or its limit, and the turn ends after it. On `hotfix/QoL` the cell ran too, and the turn went on.
+- A stop during startup still waits for the kernel's startup and the cell's preparation to return.
 - What a withheld reply carried and the journal had already acknowledged is not given again: a background command's
   completion notice (above).
 
@@ -689,8 +693,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
   message fails at once, and resume refuses the session still open. Unchanged by `harness_stop`, which does not use that
   stop (`a_stop_for_good_outlives_the_admitted_turn`).
 - `harness_stop`, besides the limits of its interruption above (read in the code, not tested unless named):
-  - before the provider accepted the prompt nothing changes: an engine mute before its first frame ends at its next
-    frame or its own timeout;
+  - a Kernel ACP prompt already sent can be stopped before its first reply. A stop during ACP setup can still
+    wait for the control request in progress;
   - a Stop raised after a message was accepted but before the session's thread admits it finds no turn: that turn then
     runs. The window is usually milliseconds; it is longer while the thread finishes something between two turns (a
     goal check, the collection of background commands). The stop of a running turn never
@@ -728,8 +732,8 @@ result provided" (`agent-loop.ts`, `transform-messages.ts`). Unharnessed stops t
 - Claude Code's recovery of a request cut by the output limit or the stall watchdog, after acceptance too
   (`recover_request`: the interrupt's receipt, then the result, up to the request timeout, 30 s, within the turn's
   deadline);
-- any wait before the engine shows the provider took the prompt (above): the start of an ACP session, and the first
-  answer of every engine but Claude Code;
+- ACP initialization, session creation or loading, model or mode selection, and the native ACP driver's wait
+  for its first provider frame;
 - a synchronous write to a child that stopped reading its stdin (a tool result to Claude Code or an ACP agent; none);
 - Codex's requests (`thread/start`, `turn/start`: 30 s each) and its login refresh;
 - the engine's start by the host before the first turn, and its restart at a later message (`LiveEngine::start` and

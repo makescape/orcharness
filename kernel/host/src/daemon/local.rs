@@ -243,6 +243,15 @@ fn sandbox_label() -> String {
     }
 }
 
+/// The host of the only daemon on `data`.
+fn opened(data: &Path) -> crate::HarnessHost {
+    let host = crate::HarnessHost::open(data.to_path_buf());
+    if let Err(error) = orcharness_kernel_git::keep_settings_beneath(data) {
+        eprintln!("orcharness-kerneld: {}: {error}", data.display());
+    }
+    host
+}
+
 /// The daemon of whoever started it, on its standard streams, until stdin ends.
 fn serve_stdio(data: &Path) -> Result<(), String> {
     // First, before any thread or child: none may read a call or write among the answers.
@@ -258,7 +267,7 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
         build_id(),
         sandbox_label()
     );
-    let host = crate::HarnessHost::open(data.to_path_buf());
+    let host = opened(data);
     host.prepare_python_env_in_background();
     let result = super::Daemon::without_socket(host, build_id()).serve_stdio(input, output);
     crate::reset::gate::release_on_exit();
@@ -287,7 +296,7 @@ fn serve(data: &Path) -> Result<(), String> {
         path.display(),
         sandbox_label()
     );
-    let host = crate::HarnessHost::open(data.to_path_buf());
+    let host = opened(data);
     host.prepare_python_env_in_background();
     watch_pid();
     super::Daemon::new(host, build_id(), path).listen(listener);

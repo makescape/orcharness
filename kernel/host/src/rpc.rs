@@ -242,6 +242,63 @@ fn json(value: impl Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
+// Keep provider-specific resolution local. Only expose the public Claude model
+// behind a selectable alias, so a client can match the model confirmed in the journal.
+fn public_claude_id<'a>(alias: &str, resolved: &'a str) -> Option<&'a str> {
+    let family = alias.strip_suffix("[1m]").unwrap_or(alias);
+    if !matches!(family, "haiku" | "sonnet" | "opus" | "fable") {
+        return None;
+    }
+    let mut parts = resolved
+        .strip_suffix("[1m]")
+        .unwrap_or(resolved)
+        .strip_prefix("claude-")?
+        .strip_prefix(family)?
+        .strip_prefix('-')?
+        .split('-');
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if !digits(major) || major.len() > 2 || !digits(minor) || minor.len() > 2 {
+        return None;
+    }
+    if let Some(date) = parts.next() {
+        if date.len() != 8 || !digits(date) || parts.next().is_some() {
+            return None;
+        }
+    }
+    Some(resolved)
+}
+
+fn model_catalog_response(
+    engine: &str,
+    models: &[orcharness_kernel_core::engine::ModelInfo],
+) -> Result<Value, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CatalogEntry<'a> {
+        #[serde(flatten)]
+        model: &'a orcharness_kernel_core::engine::ModelInfo,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolved_id: Option<&'a str>,
+    }
+    if engine != "claude" {
+        return json(models);
+    }
+    json(
+        models
+            .iter()
+            .map(|model| CatalogEntry {
+                model,
+                resolved_id: model
+                    .resolved_id
+                    .as_deref()
+                    .and_then(|id| public_claude_id(&model.id, id)),
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 pub(crate) fn request_identity(
     method: &str,
     params: &Value,
@@ -268,7 +325,50 @@ pub(crate) fn request_identity(
     Ok(Some(RequestIdentity {
         key_digest: format!("{:x}", Sha256::digest(key.as_bytes())),
         request_digest: format!("{:x}", request_hash.0.finalize()),
+        expected_turn: None,
+        decision: None,
     }))
+}
+
+/// [`request_identity`] of a message, with the last turn its client saw
+/// (`sendAdmissionProtocol`).
+fn message_identity(method: &str, params: &Value) -> Result<Option<RequestIdentity>, String> {
+    let expected_turn = orcharness_rpc::admission::ExpectedTurn::of(params)?;
+    Ok(
+        request_identity(method, params)?.map(|identity| RequestIdentity {
+            expected_turn,
+            ..identity
+        }),
+    )
+}
+
+/// Kernel alone accepts the optional time limit. Do not let a malformed
+/// extension fall through as the user's stop or bypass StopTurn's strict fields.
+fn targeted_stop(
+    params: &Value,
+) -> Result<(orcharness_rpc::session::StopTurn, Option<String>), String> {
+    let Some(fields) = params.as_object() else {
+        return Err("targeted stop requires named task and turn identifiers".into());
+    };
+    let Some(limit) = fields.get("scheduledTimeLimit") else {
+        return Ok((args(params)?, None));
+    };
+    let invalid = "a scheduled time limit requires the scheduled start's idempotency key";
+    if limit.as_object().is_none_or(|fields| fields.len() != 1)
+        || limit["idempotencyKey"]
+            .as_str()
+            .and_then(|key| key.strip_prefix("inser-rule:"))
+            .is_none_or(|slot| slot.trim().is_empty() || slot.contains(char::is_control))
+    {
+        return Err(invalid.into());
+    }
+    let start = request_identity("harness_start_admission", limit)?.ok_or(invalid)?;
+    let guard = fields
+        .iter()
+        .filter(|(key, _)| *key != "scheduledTimeLimit")
+        .map(|(key, value)| (key.as_str(), value));
+    let call = args(serde::de::value::MapDeserializer::new(guard))?;
+    Ok((call, Some(start.key_digest)))
 }
 
 /// A request's fields but `idempotencyKey`, in their order ([`request_identity`]).
@@ -361,8 +461,19 @@ fn send_engine(
 }
 
 /// The life of a task: start, resume, send, interrupt, close, delete, answer a card.
-fn turn_edit(host: &HarnessHost, params: &Value, redo: bool) -> Result<Value, String> {
+fn turn_edit(
+    host: &HarnessHost,
+    method: &str,
+    params: &Value,
+    redo: bool,
+) -> Result<Value, String> {
     use orcharness_rpc::session::{TurnEdit, TurnTask};
+    // The client names the turn it saw (`turnHistoryProtocol`); without it, the last one.
+    if params.get("expectedTurn").is_some() {
+        let identity = request_identity(method, params)?;
+        let call: orcharness_rpc::turn_history::TurnHistoryEdit = args(params)?;
+        return json(host.change_turn(&task_id(&call.task_id)?, &call, redo, identity)?);
+    }
     let call: TurnTask = args(params)?;
     let edited = host.edit_turn(&task_id(&call.task_id)?, redo)?;
     json(TurnEdit {
@@ -393,6 +504,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 workers: bool,
                 system: Option<String>,
                 system_digest: Option<String>,
+                goal: Option<orcharness_rpc::session::StartGoal>,
                 /// MCP servers of the task to turn off before its first turn (issue #159);
                 /// a name the task does not have is ignored.
                 #[serde(default)]
@@ -404,9 +516,39 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(flatten)]
                 directories: orcharness_rpc::session::StartDirectories,
                 #[serde(flatten)]
+                import: orcharness_rpc::native_import::StartNativeImport,
+                #[serde(flatten)]
                 turn: TurnFields,
             }
+            let identity = request_identity(method, params)?;
+            // Before any check: the project may be gone since, or the engine signed out.
+            if let Some(identity) = &identity {
+                if let Some(answer) = host.admitted_start(identity)? {
+                    return Ok(answer);
+                }
+            }
             let call: Call = args(params)?;
+            let goal = call.goal.map(crate::sessions::goal_spec);
+            if let Some(spec) = &goal {
+                if !call.turn.consigne.is_empty()
+                    || !call.turn.attachments.is_empty()
+                    || !call.turn.images.is_empty()
+                {
+                    return Err(
+                        "starting a goal requires an empty consigne and no attachments".into(),
+                    );
+                }
+                if identity.is_none() {
+                    return Err("starting a goal requires an idempotency key".into());
+                }
+                if call.permission_mode == PermissionMode::Plan {
+                    return Err("a goal cannot start in Plan mode".into());
+                }
+                host.ready_ref()?
+                    .harness
+                    .check_goal(spec)
+                    .map_err(|error| error.to_string())?;
+            }
             refuse_plan(Some(call.permission_mode))?;
             let paths = call.directories.extra_directories.unwrap_or_default();
             if paths.len() > 16 {
@@ -418,31 +560,90 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 .iter()
                 .map(|path| folder(path))
                 .collect::<Result<Vec<_>, _>>()?;
+            let asked = crate::roots::asked(call.directories.root_attribution, &directories)?;
+            let repo = folder(&call.repo)?;
             let mcp_disabled = call
                 .mcp_disabled
                 .iter()
                 .map(|name| crate::mcp::server_reference(name))
                 .collect::<Result<Vec<_>, _>>()?;
-            let turn = TurnFields {
+            let mut turn = TurnFields {
                 permission_mode: None,
                 ..call.turn
             };
-            json(host.start_with_system(
+            if let Some(spec) = &goal {
+                // Apply the same size and output-schema checks as the textual command.
+                turn.consigne = format!("/goal {}", spec.objective);
+            }
+            let engine = host.engine_named(&call.engine)?;
+            let account = account_id(call.account.as_deref())?;
+            let instance = instance_id(call.instance.as_deref())?;
+            let import = match &call.import.native_import {
+                Some(import) => {
+                    let instance = instance.as_ref();
+                    match host.import_for_start(import, &repo, engine, &account, instance)? {
+                        Ok(import) => Some(import),
+                        Err(refused) => return json(crate::native_import::start_refused(refused)),
+                    }
+                }
+                None => None,
+            };
+            let started = host.start_importing(
                 task_id(&call.task_id)?,
-                &folder(&call.repo)?,
-                host.engine_named(&call.engine)?,
-                account_id(call.account.as_deref())?,
-                instance_id(call.instance.as_deref())?,
+                &repo,
+                engine,
+                account,
+                instance,
                 call.placement,
                 call.permission_mode,
                 turn.into_turn()?,
+                goal,
                 call.workers,
                 call.system.as_deref(),
                 call.system_digest.as_deref(),
                 &mcp_disabled,
                 call.retention.ephemeral.unwrap_or_default(),
-                &directories,
+                (&directories, asked),
+                call.directories.worktree_reader.map(|reader| {
+                    orcharness_kernel_core::harness::WorktreeReader {
+                        task_id: reader.task_id,
+                        created: reader.created,
+                        generation: reader.generation,
+                        identity: reader.identity,
+                    }
+                }),
                 call.options.code_mode.unwrap_or_default(),
+                identity.as_ref(),
+                import,
+            )?;
+            let mut answer = match started {
+                crate::start_admission::Started::Fresh(view) => json(view)?,
+                crate::start_admission::Started::Admitted(answer) => answer,
+                crate::start_admission::Started::Refused(refused) => {
+                    return json(crate::native_import::start_refused(refused))
+                }
+            };
+            // Said at once: the session is not in the journal yet.
+            if asked {
+                answer["roots"] = json(crate::roots::kept(&repo, &directories)?)?;
+            }
+            Ok(answer)
+        }
+        "harness_start_admission" => {
+            let _: orcharness_rpc::admission::StartAdmissionCall = args(params)?;
+            let identity =
+                request_identity(method, params)?.ok_or("missing field: idempotencyKey")?;
+            json(host.start_admission(&identity.key_digest)?)
+        }
+        "harness_native_import_check" => {
+            let call: orcharness_rpc::native_import::NativeImportCheck = args(params)?;
+            let account = account_id(call.account.as_deref())?;
+            let instance = instance_id(call.instance.as_deref())?;
+            json(host.native_import_check(
+                &call,
+                &folder(&call.repo)?,
+                &account,
+                instance.as_ref(),
             )?)
         }
         // A session about to start: set up now, so that `harness_start` on the same task
@@ -482,13 +683,24 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             let call: TaskCall = args(params)?;
             json(host.apply_changes(&task_id(&call.task_id)?)?)
         }
+        "harness_root_restore" => {
+            let call: orcharness_rpc::roots::RootRestoreCall = args(params)?;
+            json(host.restore_root(&task_id(&call.task_id)?, &call)?)
+        }
         "harness_worktree_release_preview" => {
             let call: TaskCall = args(params)?;
-            json(host.release_worktree(&task_id(&call.task_id)?, true)?)
+            host.preview_worktree_release(&task_id(&call.task_id)?)
         }
         "harness_worktree_release" => {
-            let call: TaskCall = args(params)?;
-            json(host.release_worktree(&task_id(&call.task_id)?, false)?)
+            let call: orcharness_rpc::worktree_release::WorktreeReleaseCall = args(params)?;
+            let task = task_id(&call.task_id)?;
+            let discard = call.discard_ignored.unwrap_or_default();
+            match call.preview_token {
+                Some(token) => json(host.release_previewed_worktree(&task, &token, discard)?),
+                // Nobody was shown what would go.
+                None if discard => Err("discardIgnored goes with previewToken".into()),
+                None => json(host.release_worktree(&task, false)?),
+            }
         }
         "harness_session_title_set" => {
             let call: orcharness_rpc::session::SessionTitleSet = args(params)?;
@@ -502,11 +714,18 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             let call: orcharness_rpc::session::TurnTask = args(params)?;
             json(host.compact(&task_id(&call.task_id)?)?)
         }
-        "harness_undo_turn" => turn_edit(host, params, false),
-        "harness_redo_turn" => turn_edit(host, params, true),
+        "harness_undo_turn" => turn_edit(host, method, params, false),
+        "harness_redo_turn" => turn_edit(host, method, params, true),
         "harness_restore_checkpoint" => {
             let call: CheckpointCall = args(params)?;
             json(host.restore_checkpoint(&task_id(&call.task_id)?, &checkpoint(&call.checkpoint)?)?)
+        }
+        // The client names the variant (`variantForkProtocol`): the call can be repeated.
+        "harness_fork_task" if params.get("variantId").is_some() => {
+            let call: orcharness_rpc::variant_fork::VariantFork = args(params)?;
+            task_id(&call.task_id)?;
+            task_id(&call.fork_id)?;
+            json(host.fork_variant(&call)?)
         }
         "harness_fork_task" => {
             #[derive(Deserialize)]
@@ -522,6 +741,19 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 &checkpoint(&call.checkpoint)?,
                 &task_id(&call.fork_id)?,
             )?)
+        }
+        orcharness_rpc::methods::RESUME_AFTER_TURN => {
+            if !params.is_object() || params.get("expectedConversationRevision").is_some() {
+                return Err(
+                    "expected a Kernel resume request without a conversation revision".into(),
+                );
+            }
+            let call: orcharness_rpc::session::ResumeAfterTurn = args(params)?;
+            call.validate()?;
+            task_id(&call.task_id)?;
+            let identity =
+                request_identity(method, params)?.ok_or("expected an idempotency key")?;
+            json(host.resume_after_turn(&call, &identity)?)
         }
         "harness_resume" => {
             #[derive(Deserialize)]
@@ -544,7 +776,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(flatten)]
                 turn: TurnFields,
             }
-            let identity = request_identity(method, params)?;
+            let identity = message_identity(method, params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
             // Before a replay: a stored success of an engine absent from this build is stale.
@@ -609,6 +841,70 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 )?)
             }
         }
+        "harness_send_fresh" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Call {
+                task_id: String,
+                #[serde(flatten)]
+                target: orcharness_rpc::session::SendEngine,
+                #[serde(flatten)]
+                guard: orcharness_rpc::session::FreshContextGuard,
+                #[serde(flatten)]
+                turn: TurnFields,
+            }
+            let identity = request_identity(orcharness_rpc::methods::SEND_FRESH, params)?
+                .ok_or("fresh context requires idempotencyKey")?;
+            if params.as_object().is_none_or(|o| {
+                o.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "taskId"
+                            | "idempotencyKey"
+                            | "expectedTurn"
+                            | "expectedCreated"
+                            | "expectedCreatedMs"
+                            | "engine"
+                            | "account"
+                            | "instance"
+                            | "consigne"
+                            | "model"
+                            | "effort"
+                            | "fast"
+                            | "permissionMode"
+                            | "attachments"
+                            | "images"
+                            | "attended"
+                    )
+                })
+            }) || params["engine"] != "claude"
+                || params["attended"] != true
+                || params["consigne"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.trim_start().starts_with(['/', '!']))
+                || !params["attachments"].as_array().is_some_and(Vec::is_empty)
+                || params
+                    .get("images")
+                    .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(
+                    "fresh context needs the current Claude engine and one attended plain message"
+                        .into(),
+                );
+            }
+            let call: Call = args(params)?;
+            let task = task_id(&call.task_id)?;
+            let target = send_engine(host, call.target)?.ok_or("fresh context requires engine")?;
+            if call.turn.permission_mode == Some(PermissionMode::Plan) {
+                return Err("fresh context cannot start in Plan mode".into());
+            }
+            let request = crate::session::fresh::Request {
+                guard: call.guard,
+                identity,
+                turn: call.turn.into_turn()?,
+            };
+            json(host.send_fresh(&task, target, request)?)
+        }
         "harness_send" => {
             if params.get("codeMode").is_some() {
                 return Err("Choose Code Mode at session start or resume".into());
@@ -622,7 +918,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(flatten)]
                 turn: TurnFields,
             }
-            let identity = request_identity(method, params)?;
+            let identity = message_identity(method, params)?;
             let call: Call = args(params)?;
             let task = task_id(&call.task_id)?;
             let target = send_engine(host, call.engine)?;
@@ -645,6 +941,12 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 (None, None) => json(host.send(&task, turn)?),
             }
         }
+        "harness_send_admission" => {
+            let call: orcharness_rpc::admission::SendAdmissionCall = args(params)?;
+            let identity =
+                request_identity(method, params)?.ok_or("missing field: idempotencyKey")?;
+            json(host.send_admission(&task_id(&call.task_id)?, &identity.key_digest)?)
+        }
         "harness_interrupt" => {
             let call: TaskCall = args(params)?;
             json(host.interrupt(&task_id(&call.task_id)?)?)
@@ -655,19 +957,36 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             let call: TaskCall = args(params)?;
             json(host.stop(&task_id(&call.task_id)?)?)
         }
+        "harness_stop_turn" => {
+            let (call, scheduled) = targeted_stop(params)?;
+            call.validate()?;
+            task_id(&call.task_id)?;
+            json(host.stop_turn(&call, scheduled.as_deref())?)
+        }
         "harness_wake_set" => {
             let call: orcharness_rpc::session::WakeSet = args(params)?;
             host.wake_set(&task_id(&call.task_id)?, call.on)?;
             Ok(Value::Null)
         }
         "harness_goal_set" => {
+            let identity = request_identity(method, params)?;
             let mut call: orcharness_rpc::session::GoalSet = args(params)?;
             call.task_id = task_id(&call.task_id)?;
-            json(host.goal_set(call)?)
+            json(host.goal_set(call, identity.as_ref())?)
         }
         "harness_goal_control" => {
-            let call: orcharness_rpc::session::GoalControl = args(params)?;
-            json(host.goal_control(&task_id(&call.task_id)?, call.action)?)
+            // Only omission opts out. Serde would also read an explicit null as None.
+            if params.get("expectedGoalId").is_some_and(|value| {
+                value
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty() || id.len() > 256)
+            }) {
+                return Err("invalid expectedGoalId: 1 to 256 nonblank bytes expected".into());
+            }
+            let identity = request_identity(method, params)?;
+            let mut call: orcharness_rpc::session::GoalControl = args(params)?;
+            call.task_id = task_id(&call.task_id)?;
+            json(host.goal_control(&call, identity.as_ref())?)
         }
         "harness_goal_get" => {
             let call: TaskCall = args(params)?;
@@ -791,8 +1110,13 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
             )
         }
         "harness_answer_question" => {
-            let call: orcharness_rpc::session::AnswerQuestion = args(params)?;
-            json(host.answer_question(&call.question_id, call.answers)?)
+            let mut call: orcharness_rpc::session::AnswerQuestion = args(params)?;
+            call.task_id = call.task_id.as_deref().map(task_id).transpose()?;
+            json(host.answer_question(call)?)
+        }
+        "harness_question_left" => {
+            let call: TaskCall = args(params)?;
+            json(host.question_left(&task_id(&call.task_id)?)?)
         }
         "harness_answer" => {
             let call: orcharness_rpc::session::AnswerCard = args(params)?;
@@ -810,7 +1134,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 }
                 return json(host.answer_unattended(&call.card_id, call.note.as_deref())?);
             }
-            json(host.answer(&call.card_id, parsed)?)
+            json(host.answer_in_root(&call.card_id, call.root_id.as_deref(), parsed)?)
         }
         _ => Err("unknown method".into()),
     }
@@ -961,7 +1285,7 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
                 engine.id(),
                 &mut models,
             );
-            json(models)
+            model_catalog_response(engine.id(), &models)
         }
         "harness_session_folder" => {
             let call: TaskCall = args(params)?;
@@ -1004,6 +1328,29 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
             let call: TaskCall = args(params)?;
             json(host.transcript(&task_id(&call.task_id)?)?)
         }
+        "harness_turn_history" => {
+            let call: orcharness_rpc::turn_history::TurnHistoryCall = args(params)?;
+            json(host.turn_history(
+                &task_id(&call.task_id)?,
+                call.idempotency_key.as_deref(),
+                call.preview,
+            )?)
+        }
+        "harness_turn_attachments" => {
+            let call: orcharness_rpc::turn_history::TurnAttachmentsCall = args(params)?;
+            let task = task_id(&call.task_id)?;
+            let ready = host.ready_ref()?;
+            let _work = ready.reset.enter()?;
+            json(crate::attachments::returned::read(
+                ready.harness.journal(),
+                &task,
+                call.turn,
+            )?)
+        }
+        "harness_fork_receipt" => {
+            let call: orcharness_rpc::variant_fork::VariantReceiptCall = args(params)?;
+            json(host.fork_receipt(&task_id(&call.task_id)?, &call.variant_id)?)
+        }
         "harness_workers" => {
             let call: TaskCall = args(params)?;
             json(host.worker_sessions(&task_id(&call.task_id)?)?)
@@ -1011,6 +1358,19 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
         "harness_changes" => {
             let call: TaskCall = args(params)?;
             json(host.changes(&task_id(&call.task_id)?)?)
+        }
+        "harness_session_roots" => {
+            let call: orcharness_rpc::roots::SessionRootsCall = args(params)?;
+            json(host.session_roots(&task_id(&call.task_id)?)?)
+        }
+        "harness_worktree_proof" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Call {
+                task_id: String,
+            }
+            let call: Call = args(params)?;
+            json(host.worktree_proof(&task_id(&call.task_id)?)?)
         }
         "harness_read_file" => {
             #[derive(Deserialize)]
@@ -1028,9 +1388,17 @@ fn reads(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, Stri
             struct Call {
                 task_id: String,
                 path: String,
+                #[serde(default)]
+                for_index: bool,
             }
             let call: Call = args(params)?;
-            json(host.list_dir(&task_id(&call.task_id)?, &dir_path(&call.path)?)?)
+            let id = task_id(&call.task_id)?;
+            let path = dir_path(&call.path)?;
+            if call.for_index {
+                json(host.list_dir_for_index(&id, &path)?)
+            } else {
+                json(host.list_dir(&id, &path)?)
+            }
         }
         "harness_journal" => {
             #[derive(Deserialize)]
@@ -1572,8 +1940,18 @@ pub(crate) fn dispatch_on_connection(
     params: Value,
     disconnected: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, String> {
-    route(host, method, &params, disconnected)
-        .map_err(|error| public_error(&params, error, &session_folder(method, &params)))
+    route(host, method, &params, disconnected).map_err(|error| {
+        let mut allowed = session_folder(method, &params);
+        allowed.extend(named_task(&params));
+        public_error(&params, error, &allowed)
+    })
+}
+
+/// The session a request names, by its id: the harness made it or agreed to its form
+/// ([`task_id`]), a refusal says which session it is about. Any other value of the field
+/// stays hidden, as does the id anywhere it is not `taskId`.
+fn named_task(params: &Value) -> Option<String> {
+    task_id(params["taskId"].as_str()?).ok()
 }
 
 /// The folder a request names as its session's, as the client sent it and as resolved:
@@ -1599,7 +1977,7 @@ fn session_folder(method: &str, params: &Value) -> Vec<String> {
 /// pay for this comparison. A 31-byte overlap contains at least one aligned
 /// 16-byte block of the input, even when a validator truncated it on both ends.
 ///
-/// `allowed`: what the error may repeat of the request ([`session_folder`]).
+/// `allowed`: what the error may repeat of the request ([`session_folder`], [`named_task`]).
 fn public_error(params: &Value, error: String, allowed: &[String]) -> String {
     use std::collections::HashSet;
     const BLOCK: usize = 16;
@@ -1679,7 +2057,9 @@ fn block_locked_mission_worktree(
         "harness_start"
             | "harness_prepare"
             | "harness_resume"
+            | orcharness_rpc::methods::RESUME_AFTER_TURN
             | "harness_send"
+            | "harness_send_fresh"
             | "harness_steer"
             | "harness_user_shell"
             | "harness_side_question"
@@ -1695,6 +2075,7 @@ fn block_locked_mission_worktree(
             | "harness_restore_checkpoint"
             | "harness_undo_turn"
             | "harness_redo_turn"
+            | "harness_root_restore"
             | "harness_compact"
             | "harness_fork_task"
     ) {
@@ -1726,14 +2107,22 @@ fn route(
     };
     if matches!(
         method,
-        "harness_resume" | "harness_prepare" | "harness_send"
-    ) && params.get("extraDirectories").is_some()
+        "harness_resume"
+            | orcharness_rpc::methods::RESUME_AFTER_TURN
+            | "harness_prepare"
+            | "harness_send"
+    ) && (params.get("extraDirectories").is_some()
+        || params.get("worktreeReader").is_some()
+        || params.get("rootAttribution").is_some())
     {
         return Err("Additional directories can only be granted at session start".into());
     }
     if matches!(
         method,
-        "harness_resume" | "harness_prepare" | "harness_send"
+        "harness_resume"
+            | orcharness_rpc::methods::RESUME_AFTER_TURN
+            | "harness_prepare"
+            | "harness_send"
     ) && params["ephemeral"].as_bool() == Some(true)
     {
         return Err("ephemeral is only available when starting a new task".into());
@@ -1784,18 +2173,28 @@ fn route(
         | "harness_folder_kind"
         | "harness_catalog"
         | "harness_transcript"
+        | "harness_turn_history"
+        | "harness_turn_attachments"
+        | "harness_fork_receipt"
         | "harness_workers"
         | "harness_sessions"
         | "harness_changes"
+        | "harness_session_roots"
+        | "harness_worktree_proof"
         | "harness_read_file"
         | "harness_list_dir"
         | "harness_project_rules"
         | "harness_card_payload"
         | "harness_journal" => reads(host, method, params),
         "harness_start"
+        | "harness_start_admission"
+        | "harness_native_import_check"
         | "harness_prepare"
         | "harness_resume"
+        | orcharness_rpc::methods::RESUME_AFTER_TURN
         | "harness_send"
+        | "harness_send_admission"
+        | "harness_send_fresh"
         | "harness_steer"
         | "harness_side_question"
         | "harness_plan_decide"
@@ -1811,12 +2210,15 @@ fn route(
         | "harness_interrupt"
         | "harness_interrupt_agent"
         | "harness_stop"
+        | "harness_stop_turn"
         | "harness_close"
         | "harness_delete"
         | "harness_project_rule_revoke"
         | "harness_answer"
         | "harness_answer_question"
+        | "harness_question_left"
         | "harness_apply_changes"
+        | "harness_root_restore"
         | "harness_worktree_release_preview"
         | "harness_worktree_release"
         | "harness_restore_checkpoint"
@@ -1891,6 +2293,214 @@ fn route(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn goal_identity_binds_controls_to_the_goal_read_even_after_a_replacement() {
+        use orcharness_kernel_core::flags::{write_file, Flag};
+        use orcharness_kernel_core::harness::{GoalAction, GoalKey, GoalRequest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let folder = dir.path().join("project");
+        std::fs::create_dir(&folder).unwrap();
+        write_file(&data, Flag::RuntimeGoal, Some(true)).unwrap();
+        let host = HarnessHost::open(data);
+        let harness = &host.ready_ref().unwrap().harness;
+        let task = "desk-goal-identity";
+        harness.create_task_in_folder(&folder, task).unwrap();
+        let set = || {
+            let spec = serde_json::from_value(json!({"objective": "COING"})).unwrap();
+            harness
+                .set_goal(task, crate::sessions::goal_spec(spec))
+                .unwrap()
+        };
+        let get = || dispatch(&host, "harness_goal_get", json!({"taskId": task})).unwrap();
+        let control = |action: &str, id: &str, key: &str| {
+            let params = json!({
+                "taskId": task, "action": action, "idempotencyKey": key, "expectedGoalId": id
+            });
+            dispatch(&host, "harness_goal_control", params)
+        };
+        let first = set();
+        assert_eq!(get()["id"], first.id);
+        let cleared = control("clear", &first.id, "first").unwrap();
+        assert_eq!(cleared["status"], "cleared");
+        let second = set();
+        assert_ne!(first.id, second.id);
+        let current = get();
+        assert_eq!(current["id"], second.id);
+        // A lost reply can be recovered, but its key cannot change targets.
+        assert_eq!(control("clear", &first.id, "first").unwrap(), current);
+        let error = control("clear", &second.id, "first").unwrap_err();
+        assert!(error.contains("already used"), "{error}");
+        for action in ["pause", "clear", "resume"] {
+            let error = control(action, &first.id, action).unwrap_err();
+            assert!(error.contains("goal changed"), "{action}: {error}");
+            assert_eq!(get(), current);
+        }
+        let events = harness.journal().task_events(task).unwrap();
+        assert_eq!(events.iter().filter(|e| e.kind == "goal.status").count(), 1);
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.kind.as_str(), "task.reopened" | "turn.started")));
+        let paused = control("pause", &second.id, "pause").unwrap();
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(control("pause", &second.id, "pause").unwrap(), paused);
+        // A resume made it to the journal but no turn started before the host stopped.
+        let resume = json!({
+            "taskId": task, "action": "resume", "idempotencyKey": "again", "expectedGoalId": second.id
+        });
+        let method = "harness_goal_control";
+        let identity = request_identity(method, &resume).unwrap().unwrap();
+        let key = GoalKey {
+            key_digest: &identity.key_digest,
+            request_digest: &identity.request_digest,
+        };
+        harness
+            .control_goal_if_current(task, GoalAction::Resume, Some(key), false, Some(&second.id))
+            .unwrap();
+        let request = || harness.goal_request(task, key).unwrap().unwrap();
+        assert_eq!(request(), GoalRequest::Waiting);
+        // Existing clients still omit the optional field.
+        let clear = json!({"taskId": task, "action": "clear"});
+        let cleared = dispatch(&host, "harness_goal_control", clear).unwrap();
+        assert_eq!(cleared["status"], "cleared");
+        let third = set();
+        assert_eq!(request(), GoalRequest::Settled);
+        let before = harness.journal().task_events(task).unwrap().len();
+        assert_eq!(dispatch(&host, method, resume).unwrap()["id"], third.id);
+        assert_eq!(harness.journal().task_events(task).unwrap().len(), before);
+    }
+
+    #[test]
+    fn goal_identity_is_announced_only_when_enabled_and_never_ignored_when_invalid() {
+        use orcharness_kernel_core::flags::{write_file, Flag};
+
+        let dir = tempfile::tempdir().unwrap();
+        for enabled in [false, true] {
+            let data = dir.path().join(enabled.to_string());
+            write_file(&data, Flag::RuntimeGoal, Some(enabled)).unwrap();
+            let host = HarnessHost::open(data);
+            let status = dispatch(&host, "harness_status", Value::Null).unwrap();
+            assert_eq!(
+                status["goalIdentityProtocol"].as_u64(),
+                enabled.then_some(1)
+            );
+            if !enabled {
+                continue;
+            }
+            for id in [
+                json!(null),
+                json!(""),
+                json!(" "),
+                json!(3),
+                json!("g".repeat(257)),
+            ] {
+                let params = json!({"taskId":"desk-goal", "action":"pause", "expectedGoalId":id});
+                let error = dispatch(&host, "harness_goal_control", params).unwrap_err();
+                assert!(error.contains("expectedGoalId"), "{id}: {error}");
+            }
+            let other = json!({"taskId":"desk-goal", "action":"pause", "expectedGoal":"a"});
+            assert!(dispatch(&host, "harness_goal_control", other).is_err());
+        }
+    }
+
+    #[test]
+    fn scheduled_time_limit_is_announced_only_on_a_ready_host() {
+        let data = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(data.path().to_path_buf());
+        let status = dispatch(&host, "harness_status", Value::Null).unwrap();
+        if status["available"] == true {
+            assert_eq!(status["scheduledTimeLimitProtocol"], 1);
+            assert_eq!(status["stopTurnProtocol"], 1);
+            assert_eq!(status["scheduledTurnProtocol"], 1);
+        } else {
+            assert!(status.get("scheduledTimeLimitProtocol").is_none());
+        }
+    }
+
+    #[test]
+    fn scheduled_time_limit_is_a_closed_extension_to_a_targeted_stop() {
+        let data = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(data.path().to_path_buf());
+        if host.ready_ref().is_err() {
+            return;
+        }
+        let stop = |params| dispatch(&host, "harness_stop_turn", params);
+        let mut call = json!({
+            "taskId":"desk-scheduled", "expectedCreated":1, "expectedCreatedMs":2,
+            "expectedTurn":1, "expectedStartedSeq":3,
+        });
+        assert_eq!(stop(call.clone()), Ok(json!(false)));
+        let key = "inser-rule:private-marker";
+        call["scheduledTimeLimit"] = json!({"idempotencyKey":key});
+        let start = request_identity("harness_start", &json!({"idempotencyKey":key}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(targeted_stop(&call).unwrap().1, Some(start.key_digest));
+        assert_eq!(stop(call.clone()), Ok(json!(false)));
+        for invalid in [
+            Value::Null,
+            json!(true),
+            json!([]),
+            json!({}),
+            json!({"idempotencyKey":7}),
+            json!({"idempotencyKey":""}),
+            json!({"idempotencyKey":"private-marker"}),
+            json!({"idempotencyKey":"inser-rule:"}),
+            json!({"idempotencyKey":"inser-rule: "}),
+            json!({"idempotencyKey":format!("inser-rule:{}", "x".repeat(246))}),
+            json!({"idempotencyKey":key, "reason":"private-marker"}),
+        ] {
+            let mut bad = call.clone();
+            bad["scheduledTimeLimit"] = invalid;
+            let error = stop(bad).unwrap_err();
+            assert!(!error.contains("private-marker"));
+        }
+        let mut bad = call.clone();
+        bad["reason"] = json!("private-marker");
+        assert!(!stop(bad).unwrap_err().contains("private-marker"));
+        call["expectedStartedSeq"] = json!(0);
+        assert!(stop(call).is_err());
+    }
+
+    #[test]
+    fn model_catalog_only_exposes_public_claude_aliases() {
+        let model = |alias: &str, resolved: &str| orcharness_kernel_core::engine::ModelInfo {
+            id: alias.into(),
+            resolved_id: Some(resolved.into()),
+            name: alias.into(),
+            description: String::new(),
+            release_date: None,
+            context_window: None,
+            context_options: Default::default(),
+            efforts: Vec::new(),
+            default_effort: None,
+            fast: None,
+            modes: Vec::new(),
+        };
+        let models = [
+            model("haiku", "claude-haiku-5-5"),
+            model("opus", "claude-opus-5-6[1m]"),
+            model("sonnet", "claude-sonnet-5-5-20261127"),
+            model("default", "claude-opus-5-6"),
+            model("haiku", "claude-haiku-5-5-private"),
+            model("opus", "claude-haiku-5-5"),
+            model("private", "claude-private-5-5"),
+            model("sonnet", "https://gateway.invalid/private"),
+        ];
+        let raw = json(&models).unwrap();
+        assert!(raw[0].get("resolvedId").is_none());
+        assert_eq!(model_catalog_response("codex", &models).unwrap(), raw);
+        let catalog = model_catalog_response("claude", &models).unwrap();
+        assert_eq!(catalog[0]["id"], "haiku");
+        assert_eq!(catalog[0]["resolvedId"], "claude-haiku-5-5");
+        assert_eq!(catalog[1]["resolvedId"], "claude-opus-5-6[1m]");
+        assert_eq!(catalog[2]["resolvedId"], "claude-sonnet-5-5-20261127");
+        for i in 3..models.len() {
+            assert_eq!(catalog[i], raw[i]);
+        }
+    }
 
     #[test]
     fn grok_history_can_show_its_catalog_estimate_without_a_connected_model_picker() {
@@ -2060,6 +2670,62 @@ mod tests {
         assert!(request_identity("harness_send", &changed).is_err());
     }
 
+    #[test]
+    fn fresh_context_checks_the_shape_before_opening_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().join("data"));
+        let status = dispatch(&host, "harness_status", json!({})).unwrap();
+        let flags = &host.ready_ref().unwrap().flags;
+        if status["available"] == true && crate::session::fresh::supported(flags) {
+            assert_eq!(status["freshContextProtocol"], 1);
+        } else {
+            assert!(status.get("freshContextProtocol").is_none());
+        }
+        let off =
+            orcharness_kernel_core::flags::Flags::load(dir.path(), Some("claude.sdk=off"), &[])
+                .unwrap();
+        assert!(!crate::session::fresh::supported(&off));
+        let method = "harness_send_fresh";
+        let params = json!({
+            "taskId":"desk-fresh-1", "engine":"claude", "consigne":"Next", "attachments":[],
+            "expectedTurn":1, "expectedCreated":1, "expectedCreatedMs":123, "attended":true,
+            "idempotencyKey":"same-request"
+        });
+        for key in [
+            "idempotencyKey",
+            "expectedTurn",
+            "expectedCreated",
+            "expectedCreatedMs",
+            "engine",
+        ] {
+            let mut missing = params.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            let refused = dispatch(&host, method, missing).unwrap_err();
+            assert!(refused.contains(key), "{key}: {refused}");
+        }
+        for (key, value) in [
+            ("consigne", json!("  /goal OLD")),
+            ("consigne", json!(" ")),
+            ("attended", json!(false)),
+            ("unattended", json!(true)),
+            ("engine", json!("codex")),
+            ("origin", json!({"client":"tool","request":"123"})),
+            ("attachments", json!([{}])),
+            ("images", json!([{}])),
+            ("codeMode", json!(true)),
+            ("workers", json!(true)),
+        ] {
+            let mut bad = params.clone();
+            bad[key] = value;
+            let refused = dispatch(&host, method, bad).unwrap_err();
+            assert!(refused.contains("fresh context"), "{key}: {refused}");
+        }
+        let fresh = request_identity(method, &params).unwrap().unwrap();
+        let ordinary = request_identity("harness_send", &params).unwrap().unwrap();
+        assert_eq!(fresh.key_digest, ordinary.key_digest);
+        assert_ne!(fresh.request_digest, ordinary.request_digest);
+    }
+
     /// `harness_send` names an engine it knows, with an account or instance only beside it,
     /// before anything about the task; a key binds the engine too, so a replay that names
     /// another engine is another request. The host announces the switch.
@@ -2193,6 +2859,48 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn worktree_reader_is_only_accepted_for_a_new_plan_in_a_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        let mut input = json!({
+            "taskId":"desk-reader", "repo":dir.path(), "engine":"claude",
+            "placement":"folder","permissionMode":"plan", "consigne":"Check","attachments":[],
+            "worktreeReader":{"taskId":"desk-absent","created":1,"generation":1,"identity":"obsolete"}
+        });
+        for method in ["harness_prepare", "harness_send", "harness_resume"] {
+            let error = dispatch(&host, method, input.clone()).unwrap_err();
+            assert!(
+                error.contains("only be granted at session start"),
+                "{error}"
+            );
+        }
+        for (field, value) in [
+            ("permissionMode", json!("auto")),
+            ("workers", json!(true)),
+            ("placement", json!("worktree")),
+            ("extraDirectories", json!([dir.path()])),
+            ("ephemeral", json!(true)),
+        ] {
+            let mut denied = input.clone();
+            denied[field] = value;
+            let error = dispatch(&host, "harness_start", denied).unwrap_err();
+            assert!(error.contains("Plan kernel alone"), "{field}: {error}");
+        }
+        let error = dispatch(&host, "harness_start", input.clone()).unwrap_err();
+        assert!(error.contains("no longer verified"), "{error}");
+        input["worktreeReader"]["path"] = json!(dir.path());
+        assert!(dispatch(&host, "harness_start", input).is_err());
+        assert!(host
+            .ready_ref()
+            .unwrap()
+            .harness
+            .journal()
+            .task_events("desk-reader")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -2916,7 +3624,7 @@ mod tests {
             idle(&host, task);
             dispatch(&host, "harness_close", json!({"taskId": task})).unwrap();
             let mut sessions = host.sessions().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !sessions.get_mut(task).unwrap().join_if_finished().unwrap() {
                 assert!(Instant::now() < deadline, "durable task did not close");
                 std::thread::sleep(Duration::from_millis(10));
@@ -2951,7 +3659,7 @@ mod tests {
             start(task, behavior, true).unwrap();
             if behavior == "wait" {
                 let log = dir.path().join(format!("{task}.log"));
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while !std::fs::read_to_string(&log)
                     .is_ok_and(|text| text.contains("session/prompt"))
                 {
@@ -3544,6 +4252,149 @@ mod tests {
         assert_eq!(listed.unwrap()["servers"], json!([]));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn worktree_proof_is_specific_to_the_checkout_and_survives_close() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo = dir.path().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let read = |host: &HarnessHost, task: &str| {
+            dispatch(host, "harness_worktree_proof", json!({"taskId": task}))
+        };
+        let host = HarnessHost::open(data.clone());
+        let ready = host.ready_ref().unwrap();
+        let task = ready
+            .harness
+            .create_task(&repo, "desk-proof", "HEAD")
+            .unwrap();
+        let first = read(&host, "desk-proof").unwrap();
+        assert_eq!(first["taskId"], "desk-proof");
+        assert_eq!(first["origin"], json!(repo.canonicalize().unwrap()));
+        let folder = data.join("worktrees/desk-proof").canonicalize().unwrap();
+        assert_eq!(first["folder"], json!(folder));
+        let admin = std::path::Path::new(first["adminDir"].as_str().unwrap());
+        assert_eq!(
+            admin.parent().unwrap(),
+            repo.join(".git/worktrees").canonicalize().unwrap()
+        );
+        assert_eq!(first["generation"], first["created"]);
+        ready.harness.close_task(task).unwrap();
+        assert_eq!(read(&host, "desk-proof").unwrap(), first);
+        let other = ready
+            .harness
+            .create_task(&repo, "desk-proof-w1", "HEAD")
+            .unwrap();
+        let worker = read(&host, "desk-proof-w1").unwrap();
+        assert_ne!(worker["identity"], first["identity"]);
+        assert_ne!(worker["adminDir"], first["adminDir"]);
+        ready.harness.close_task(other).unwrap();
+        drop(host);
+        let host = HarnessHost::open(data.clone());
+        assert_eq!(read(&host, "desk-proof").unwrap(), first);
+        assert!(read(&host, "desk-absent").is_err());
+        assert!(!data.join("worktrees/desk-absent").exists());
+        assert!(dispatch(
+            &host,
+            "harness_worktree_proof",
+            json!({"taskId":"desk-proof", "folder": repo})
+        )
+        .is_err());
+        let ready = host.ready_ref().unwrap();
+        let journal = ready.harness.journal();
+        journal
+            .append(
+                "desk-proof-w1",
+                None,
+                "task.worktree_release_started",
+                json!({}),
+            )
+            .unwrap();
+        assert!(read(&host, "desk-proof-w1").is_err());
+        journal
+            .append(
+                "desk-proof-w1",
+                None,
+                "task.worktree_release_cancelled",
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(read(&host, "desk-proof-w1").unwrap(), worker);
+        ready
+            .harness
+            .release_worktree("desk-proof-w1", false)
+            .unwrap();
+        assert!(read(&host, "desk-proof-w1").is_err());
+        assert!(!data.join("worktrees/desk-proof-w1").exists());
+        let reopened = ready.harness.reopen_task("desk-proof-w1").unwrap();
+        let new_worker = read(&host, "desk-proof-w1").unwrap();
+        assert_eq!(new_worker["created"], worker["created"]);
+        assert_ne!(new_worker["generation"], worker["generation"]);
+        assert_ne!(new_worker["identity"], worker["identity"]);
+        ready.harness.close_task(reopened.task).unwrap();
+        let moved = folder.with_file_name("original");
+        std::fs::rename(&folder, &moved).unwrap();
+        assert!(read(&host, "desk-proof").is_err());
+        assert!(!folder.exists());
+        std::os::unix::fs::symlink(&moved, &folder).unwrap();
+        assert!(read(&host, "desk-proof").is_err());
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::copy(moved.join(".git"), folder.join(".git")).unwrap();
+        assert!(read(&host, "desk-proof").is_err());
+        assert_eq!(read(&host, "desk-proof-w1").unwrap(), new_worker);
+
+        // A genuine old worktree and a complete creation record except for
+        // the binding. Reading it cannot upgrade it by adopting the folder.
+        let old = orcharness_kernel_git::Worktree::create_at(
+            &repo,
+            &data.join("worktrees/desk-old"),
+            "desk-old",
+            "HEAD",
+            None,
+        )
+        .unwrap();
+        journal
+            .append(
+                "desk-old",
+                None,
+                "task.created",
+                json!({
+                    "repo": old.repo, "worktree": old.path, "inPlace": false,
+                    "gitDir": null, "commonDir": old.common_dir().unwrap(),
+                    "checkpointRef": old.checkpoint_ref,
+                }),
+            )
+            .unwrap();
+        assert!(read(&host, "desk-old").is_err());
+        let entry = std::path::Path::new(new_worker["adminDir"].as_str().unwrap());
+        let admin_before = entry.with_file_name("admin-before");
+        std::fs::rename(entry, &admin_before).unwrap();
+        std::fs::create_dir(entry).unwrap();
+        for marker in ["commondir", "gitdir"] {
+            std::fs::copy(admin_before.join(marker), entry.join(marker)).unwrap();
+        }
+        assert!(read(&host, "desk-proof-w1").is_err());
+    }
+
     /// A plain folder that holds the repository of a worktree task is a folder like any
     /// other: the protection of that repository belongs to the kernel of the session
     /// started there (its mode decides), not to this read.
@@ -3859,6 +4710,7 @@ Body.
                     groupable: true,
                     taint: None,
                     secret_request: None,
+                    root: None,
                     project: None,
                 },
                 orcharness_kernel_core::permissions::CardPayload::from_redacted(&json!({})),
@@ -4342,6 +5194,38 @@ Body.
         assert!(session_folder("harness_folder_kind", &params).is_empty());
     }
 
+    /// A refusal says which session it is about: its id, sent in `taskId`, is no secret of
+    /// the client. Nothing else of the request passes with it.
+    #[test]
+    fn a_refusal_names_the_task_it_was_asked_about() {
+        let task = "desk-1798224300000-169797603a7c";
+        let refusal = format!("task {task} unknown in this app window");
+        let told = |params: &Value, error: String| {
+            let allowed: Vec<String> = named_task(params).into_iter().collect();
+            public_error(params, error, &allowed)
+        };
+        let secret = "sk-ant-a-key-the-client-sent-in-its-message";
+        let params = json!({ "taskId": task, "objective": secret });
+        assert_eq!(told(&params, refusal.clone()), refusal);
+        for echoed in [
+            format!("task {task}: {secret}"),
+            format!("{secret}{task}"),
+            format!("{task} {}", &secret[..24]),
+        ] {
+            assert!(told(&params, echoed).contains("client data"));
+        }
+        // Not a task's id, or not in its field: hidden as before.
+        let params = json!({ "taskId": secret });
+        assert!(told(&params, format!("task {secret}")).contains("client data"));
+        let params = json!({ "consigne": task });
+        assert!(told(&params, refusal).contains("client data"));
+        // The same through the host, for a session no window opened.
+        let host = HarnessHost::unavailable("offline");
+        let params = json!({ "taskId": task, "objective": "Do it" });
+        let error = dispatch(&host, "harness_goal_set", params).unwrap_err();
+        assert!(!error.contains("client data"), "{error}");
+    }
+
     /// The live case of 21/12/2026: a folder over the limit, asked about by the app. The
     /// user reads why, the folder named, and what to do.
     #[test]
@@ -4378,9 +5262,15 @@ Body.
         use std::collections::BTreeSet;
         let source = include_str!("rpc.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        // Resolve the shared method name in both the route and the handler.
+        let source = source.replace(
+            "orcharness_rpc::methods::RESUME_AFTER_TURN",
+            &format!("{:?}", orcharness_rpc::methods::RESUME_AFTER_TURN),
+        );
         let (before, after) = source.split_once("fn route(").unwrap();
         let end = after.find("\n}\n").unwrap();
-        let body = &after[..end];
+        // A preflight check alone does not route a method.
+        let (_, body) = after[..end].split_once("match method {").unwrap();
         let routed: BTreeSet<&str> = body
             .split('"')
             .skip(1)

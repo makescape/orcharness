@@ -6,11 +6,13 @@ use crate::engines::EngineChoice;
 use crate::hub::TaskState;
 use crate::providers::{self, InstanceId};
 use crate::session::{journaled_alias, EngineSwitch, Origin, Session, Spec, TaskView};
+use crate::start_admission::{Admission, Started};
 use crate::workers::HostWorkers;
 use crate::HarnessHost;
 use orcharness_kernel_core::harness::placement as workspace;
-use orcharness_kernel_core::harness::Applied;
+use orcharness_kernel_core::harness::{Applied, GoalLimits, GoalSpec};
 use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_store::journal::Event;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -80,6 +82,29 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Why a turn the user stopped (`harness_stop`) ended, in its `turn.failed` error.
 pub const USER_STOP: &str = "stopped by the user";
 
+/// The caller may prove its start, never choose text to pass to the model.
+#[derive(Clone, Copy)]
+pub(crate) enum TargetedStop {
+    User,
+    ScheduledTimeLimit,
+}
+
+impl TargetedStop {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::User => USER_STOP,
+            Self::ScheduledTimeLimit => "scheduled time limit reached",
+        }
+    }
+
+    pub(crate) fn denial(self) -> &'static str {
+        match self {
+            Self::User => "the user interrupted the task",
+            Self::ScheduledTimeLimit => self.reason(),
+        }
+    }
+}
+
 /// Why a task is held: until it is over, nothing starts, resumes or sends on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
@@ -139,6 +164,44 @@ impl Hold {
                 format!("task {task_id} is connecting an MCP server: try again in a moment")
             }
         }
+    }
+}
+
+/// What a closed task is reopened for ([`HarnessHost::reopen`]).
+pub(crate) enum Opening<'a> {
+    /// A message, its next turn, with the key of its request.
+    Message(Box<Turn>, Option<&'a crate::attachments::RequestIdentity>),
+    /// A closed, observed task. Only a new admission at this sequence may start it.
+    AfterTurn(Box<Turn>, &'a crate::attachments::RequestIdentity, i64),
+    /// A keyed message that must start a new conversation on the same instance.
+    Fresh(Box<crate::session::fresh::Request>),
+    /// Its goal: whether someone answers the cards, and what journals the goal, called once
+    /// nothing known refuses the reopening.
+    Goal(bool, JournalGoal<'a>),
+}
+
+pub(crate) type JournalGoal<'a> =
+    Box<dyn FnOnce(&orcharness_kernel_core::Harness) -> Result<(), String> + 'a>;
+
+fn goal_key(
+    identity: &crate::attachments::RequestIdentity,
+) -> orcharness_kernel_core::harness::GoalKey<'_> {
+    orcharness_kernel_core::harness::GoalKey {
+        key_digest: &identity.key_digest,
+        request_digest: &identity.request_digest,
+    }
+}
+
+pub(crate) fn goal_spec(call: orcharness_rpc::session::StartGoal) -> GoalSpec {
+    let defaults = GoalLimits::default();
+    GoalSpec {
+        objective: call.objective,
+        checks: call.checks.unwrap_or_default(),
+        limits: call.limits.map(|limits| GoalLimits {
+            continuations: limits.continuations.unwrap_or(defaults.continuations),
+            seconds: limits.seconds.unwrap_or(defaults.seconds),
+            tokens: limits.tokens,
+        }),
     }
 }
 
@@ -408,74 +471,162 @@ impl HarnessHost {
         Err("orchestration unavailable on this machine".into())
     }
 
-    /// A goal for an open session; its thread starts the first turn when idle.
-    pub fn goal_set(
+    /// A goal for a session; its thread starts the first turn when idle. A closed session is
+    /// reopened for it, as a message would ([`Self::start_goal`]).
+    pub(crate) fn goal_set(
         &self,
         call: orcharness_rpc::session::GoalSet,
+        identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<orcharness_kernel_core::harness::GoalState, String> {
-        let ready = self.ready_ref()?;
-        let _work = ready.reset.enter()?;
-        let defaults = orcharness_kernel_core::harness::GoalLimits::default();
-        let limits = call
-            .limits
-            .map(|l| orcharness_kernel_core::harness::GoalLimits {
-                continuations: l.continuations.unwrap_or(defaults.continuations),
-                seconds: l.seconds.unwrap_or(defaults.seconds),
-                tokens: l.tokens,
-            });
-        // Refused before anything is journaled when the window has no such session.
-        self.with_session(&call.task_id, |_| ())?;
-        let goal = ready
-            .harness
-            .set_goal(
-                &call.task_id,
-                orcharness_kernel_core::harness::GoalSpec {
-                    objective: call.objective,
-                    checks: call.checks.unwrap_or_default(),
-                    limits,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        self.with_session(&call.task_id, Session::advance_goal)?;
-        Ok(goal)
+        let _work = self.ready_ref()?.reset.enter()?;
+        let spec = goal_spec(orcharness_rpc::session::StartGoal {
+            objective: call.objective,
+            checks: call.checks,
+            limits: call.limits,
+        });
+        let task_id = &call.task_id;
+        self.start_goal(
+            task_id,
+            call.attended.unwrap_or_default(),
+            identity,
+            None,
+            |harness, _| harness.set_goal_keyed(task_id, spec, identity.map(goal_key)),
+        )
     }
 
-    /// Pauses, resumes or otherwise controls the task's stored goal.
-    pub fn goal_control(
+    /// Pauses, resumes or otherwise controls the task's stored goal. A resume reopens a
+    /// closed session, as [`Self::goal_set`] does.
+    pub(crate) fn goal_control(
         &self,
-        task_id: &str,
-        action: orcharness_rpc::session::GoalAction,
+        call: &orcharness_rpc::session::GoalControl,
+        identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<orcharness_kernel_core::harness::GoalState, String> {
         use orcharness_kernel_core::harness::GoalAction;
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
-        let action = match action {
+        let task_id = call.task_id.as_str();
+        let action = match call.action {
             orcharness_rpc::session::GoalAction::Pause => GoalAction::Pause,
             orcharness_rpc::session::GoalAction::Resume => GoalAction::Resume,
             orcharness_rpc::session::GoalAction::Clear => GoalAction::Clear,
         };
+        let key = identity.map(goal_key);
+        let expected = call.expected_goal_id.as_deref();
         if action == GoalAction::Resume {
-            self.with_session(task_id, |_| ())?;
+            let attended = call.attended.unwrap_or_default();
+            return self.start_goal(task_id, attended, identity, expected, |harness, open| {
+                harness.control_goal_if_current(task_id, action, key, open, expected)
+            });
         }
-        let goal = ready
+        let sessions = self.sessions()?;
+        if let Some(key) = key {
+            let asked = ready.harness.goal_request(task_id, key);
+            if asked.map_err(|e| e.to_string())?.is_some() {
+                drop(sessions);
+                return self.goal_now(task_id);
+            }
+        }
+        let open = sessions.get(task_id).is_some_and(|session| {
+            matches!(session.view().state, TaskState::Idle | TaskState::Running)
+        });
+        ready
             .harness
-            .control_goal(task_id, action)
+            .control_goal_if_current(task_id, action, key, open, expected)
             .map_err(|e| e.to_string())?;
-        if action == GoalAction::Resume {
-            self.with_session(task_id, Session::advance_goal)?;
-        }
-        Ok(goal)
+        drop(sessions);
+        self.goal_now(task_id)
     }
 
-    /// Returns the goal and its progress recorded for this task.
+    /// Journals what a client asks of a goal (`journal`: it sets one or resumes it) and has
+    /// its session start the turn that follows. A closed session is reopened for it, like
+    /// [`Self::resume_keyed`] does for a message: its folder (a released copy is made again),
+    /// engine, model, account and permission mode are the journal's.
+    ///
+    /// All under the lock of the sessions. The goal is journaled last, once nothing known
+    /// refuses the reopening; should the session then not open, the goal pauses with the
+    /// reason. The same request (`identity`) journals nothing again: it only starts the
+    /// turn that a stop cut before it began.
+    fn start_goal(
+        &self,
+        task_id: &str,
+        attended: bool,
+        identity: Option<&crate::attachments::RequestIdentity>,
+        expected_id: Option<&str>,
+        journal: impl FnOnce(
+            &orcharness_kernel_core::Harness,
+            bool,
+        ) -> Result<
+            orcharness_kernel_core::harness::GoalState,
+            orcharness_kernel_core::HarnessError,
+        >,
+    ) -> Result<orcharness_kernel_core::harness::GoalState, String> {
+        use orcharness_kernel_core::harness::GoalRequest;
+        let ready = self.ready_ref()?;
+        let harness = &ready.harness;
+        let mut sessions = self.sessions()?;
+        self.refuse_held(task_id)?;
+        self.refuse_prepared(task_id)?;
+        let asked = identity
+            .map(|identity| harness.goal_request(task_id, goal_key(identity)))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        let open = sessions
+            .get(task_id)
+            .filter(|session| !session.stopped())
+            .is_some();
+        if asked == Some(GoalRequest::Settled) || (asked.is_some() && open) {
+            drop(sessions);
+            return self.goal_now(task_id);
+        }
+        let journal = |harness: &orcharness_kernel_core::Harness| match asked {
+            Some(_) => Ok(()),
+            None => journal(harness, open).map(drop).map_err(|e| e.to_string()),
+        };
+        if open {
+            sessions[task_id].start_goal(|| journal(harness))?;
+        } else {
+            if expected_id.is_some() {
+                harness
+                    .goal_for_control(task_id, expected_id)
+                    .map_err(|e| e.to_string())?;
+            }
+            let opening = Opening::Goal(attended, Box::new(journal));
+            self.reopen_as_it_was(&mut sessions, task_id, opening)?;
+        }
+        drop(sessions);
+        self.goal_now(task_id)
+    }
+
+    fn goal_now(
+        &self,
+        task_id: &str,
+    ) -> Result<orcharness_kernel_core::harness::GoalState, String> {
+        self.goal_get(task_id)?
+            .ok_or_else(|| "goal: unreadable goal".into())
+    }
+
+    /// Returns the goal and its progress recorded for this task. An active goal whose
+    /// session is closed starts nothing: it reads paused, for the client to offer its resume.
     pub fn goal_get(
         &self,
         task_id: &str,
     ) -> Result<Option<orcharness_kernel_core::harness::GoalState>, String> {
-        self.ready_ref()?
-            .harness
-            .goal(task_id)
-            .map_err(|e| e.to_string())
+        use orcharness_kernel_core::harness::GoalStatus;
+        let ready = self.ready_ref()?;
+        let state = self.sessions()?.get(task_id).map(|s| s.view().state);
+        // A newly spawned thread may not have journaled task.reopened yet. Its earlier
+        // session may have stopped without a task.closed event.
+        let working = matches!(state, Some(TaskState::Running | TaskState::Idle));
+        let goal = ready.harness.goal_read(task_id, working);
+        let Some(mut goal) = goal.map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if goal.status == GoalStatus::Active && !working && state != Some(TaskState::Starting) {
+            goal.status = GoalStatus::Paused;
+            goal.reason = Some("session closed: resume to continue".into());
+        }
+        Ok(Some(goal))
     }
 
     pub(crate) fn sessions(&self) -> Result<MutexGuard<'_, HashMap<String, Session>>, String> {
@@ -501,6 +652,11 @@ impl HarnessHost {
             Some(hold) => Err(hold.refusal(task_id)),
             None => Ok(()),
         }
+    }
+
+    /// What holds `task_id` now, if anything.
+    pub(crate) fn hold_of(&self, task_id: &str) -> Result<Option<Hold>, String> {
+        Ok(self.held()?.get(task_id).copied())
     }
 
     /// Holds `task_id` for `hold` once `check` accepts what its session does, both under
@@ -617,19 +773,155 @@ impl HarnessHost {
         directories: &[PathBuf],
         code_mode: bool,
     ) -> Result<TaskView, String> {
+        let started = self.start_keyed(
+            task_id,
+            repo,
+            engine,
+            account,
+            instance,
+            expected,
+            permission_mode,
+            turn,
+            None,
+            workers,
+            system,
+            system_digest,
+            mcp_disabled,
+            ephemeral,
+            (directories, false),
+            None,
+            code_mode,
+            None,
+        )?;
+        match started {
+            Started::Fresh(view) => Ok(view),
+            Started::Admitted(_) => Err("a start without a key was answered as a keyed one".into()),
+            Started::Refused(refused) => Err(refused.reason),
+        }
+    }
+
+    /// [`Self::start_with_system`], admitted once under `identity` when the client gave a key
+    /// (`start_admission`): its session and its first message together.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_keyed(
+        &self,
+        task_id: String,
+        repo: &Path,
+        engine: EngineChoice,
+        account: AccountId,
+        instance: Option<InstanceId>,
+        expected: workspace::Placement,
+        permission_mode: PermissionMode,
+        turn: Turn,
+        goal: Option<GoalSpec>,
+        workers: bool,
+        system: Option<&str>,
+        system_digest: Option<&str>,
+        mcp_disabled: &[String],
+        ephemeral: bool,
+        // The folders, and whether each write there is asked for ([`crate::roots`]).
+        directories: (&[PathBuf], bool),
+        reader: Option<orcharness_kernel_core::harness::WorktreeReader>,
+        code_mode: bool,
+        identity: Option<&crate::attachments::RequestIdentity>,
+    ) -> Result<Started, String> {
+        self.start_importing(
+            task_id,
+            repo,
+            engine,
+            account,
+            instance,
+            expected,
+            permission_mode,
+            turn,
+            goal,
+            workers,
+            system,
+            system_digest,
+            mcp_disabled,
+            ephemeral,
+            directories,
+            reader,
+            code_mode,
+            identity,
+            None,
+        )
+    }
+
+    /// [`Self::start_keyed`] in a session that goes on in `import`, a conversation of the
+    /// engine's own CLI ([`crate::native_import`]), or refuses it and starts nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_importing(
+        &self,
+        task_id: String,
+        repo: &Path,
+        engine: EngineChoice,
+        account: AccountId,
+        instance: Option<InstanceId>,
+        expected: workspace::Placement,
+        permission_mode: PermissionMode,
+        turn: Turn,
+        goal: Option<GoalSpec>,
+        workers: bool,
+        system: Option<&str>,
+        system_digest: Option<&str>,
+        mcp_disabled: &[String],
+        ephemeral: bool,
+        (directories, asked): (&[PathBuf], bool),
+        reader: Option<orcharness_kernel_core::harness::WorktreeReader>,
+        code_mode: bool,
+        identity: Option<&crate::attachments::RequestIdentity>,
+        import: Option<crate::native_import::Import>,
+    ) -> Result<Started, String> {
         let ready = self.ready_ref()?;
         turn.check_output_schema(engine.id(), permission_mode, ready.harness.goal_enabled())?;
         let _work = ready.reset.enter()?;
+        if let Some(receipt) = &reader {
+            if permission_mode != PermissionMode::Plan
+                || expected != workspace::Placement::Folder
+                || workers
+                || engine.is_native()
+                || system.is_some()
+                || system_digest.is_some()
+                || ephemeral
+                || !directories.is_empty()
+                || goal.is_some()
+                || code_mode
+            {
+                return Err(
+                    "A worktree reader needs its private folder and the Plan kernel alone".into(),
+                );
+            }
+            self.refuse_held(&receipt.task_id)?;
+            ready
+                .harness
+                .check_worktree_reader(repo, &task_id, receipt)
+                .map_err(|e| e.to_string())?;
+        }
+        if import.is_some() && (identity.is_none() || goal.is_some() || workers || system.is_some())
+        {
+            return Err(crate::native_import::PLAIN.into());
+        }
         if ephemeral && workers {
             return Err("ephemeral sessions cannot start writing workers".into());
+        }
+        if ephemeral && identity.is_some() {
+            return Err(
+                "an ephemeral session keeps no journal to check its start by: it takes no \
+                 idempotency key"
+                    .into(),
+            );
         }
         if !directories.is_empty() && (workers || system.is_some() || engine.is_native()) {
             return Err("Additional directories require a non-native session without workers or an orchestration system".into());
         }
-        let directories = ready
+        let mut directories = ready
             .harness
             .extra_directories(repo, permission_mode, directories)
             .map_err(|error| error.to_string())?;
+        if asked {
+            directories = directories.into_iter().map(|dir| dir.asked()).collect();
+        }
         let wanted = New {
             task_id: &task_id,
             repo,
@@ -647,8 +939,14 @@ impl HarnessHost {
         // then the task starts as if nothing had been prepared.
         for _ in 0..2 {
             let mut sessions = self.sessions()?;
+            // First: a repeat finds its own session there, and is no new task.
+            if let Some(identity) = identity {
+                if let Some(answer) = self.admitted_start_among(&sessions, identity)? {
+                    return Ok(Started::Admitted(answer));
+                }
+            }
             let prepared = ready.prepared.get(&task_id);
-            if (ephemeral && prepared.is_some())
+            if ((ephemeral || reader.is_some()) && prepared.is_some())
                 || (prepared.is_none() && sessions.contains_key(&task_id))
             {
                 return Err(format!("task {task_id} already exists"));
@@ -658,6 +956,7 @@ impl HarnessHost {
             let Some(prepared) = prepared else {
                 spec.mcp_disabled = mcp_disabled.to_vec();
                 spec.extra_directories = directories;
+                spec.worktree_reader = reader;
                 if ephemeral {
                     ready
                         .harness
@@ -666,11 +965,36 @@ impl HarnessHost {
                         .map_err(|e| e.to_string())?;
                     spec.postman = None;
                 }
-                let session = Session::spawn(
+                if let Some(import) = &import {
+                    if let Some(refused) = self.import_taken(&sessions, import)? {
+                        return Ok(Started::Refused(refused));
+                    }
+                }
+                // Every check passed, and nothing of the task exists yet.
+                let admitted = match identity {
+                    Some(identity) => {
+                        match self.admit_start(&sessions, identity, &spec.first_view(), true)? {
+                            Admission::New(answer) => Some(answer),
+                            Admission::Repeated(answer) => return Ok(Started::Admitted(answer)),
+                        }
+                    }
+                    None => None,
+                };
+                if let (Some(import), Some(identity)) = (import, identity) {
+                    if let Some(refused) =
+                        self.take_import(&sessions, &task_id, &import, identity)?
+                    {
+                        return Ok(Started::Refused(refused));
+                    }
+                    spec.import = Some(import);
+                }
+                let session = Session::start(
                     Arc::clone(&ready.harness),
                     Arc::clone(&ready.hub),
                     spec,
                     turn,
+                    goal,
+                    admitted.is_some(),
                 );
                 let session = match session {
                     Ok(session) => session,
@@ -678,16 +1002,22 @@ impl HarnessHost {
                         if ephemeral {
                             ready.harness.journal().end_ephemeral(&task_id);
                         }
+                        if let Some(identity) = identity {
+                            self.withdraw_import(&task_id)?;
+                            self.withdraw_start(identity, &task_id)?;
+                        }
                         return Err(error);
                     }
                 };
                 let view = session.view();
                 sessions.insert(task_id, session);
-                return Ok(view);
+                return Ok(admitted.map_or(Started::Fresh(view), Started::Admitted));
             };
             // Set up ahead for exactly this (`harness_prepare`): only the turn is left to
             // run. Another mode comes with it, as with any later message.
-            let serves = directories.is_empty() && prepared.serves(&print, turn.model.as_ref());
+            let serves = import.is_none()
+                && directories.is_empty()
+                && prepared.serves(&print, turn.model.as_ref());
             if let Some(session) = sessions.get(&task_id).filter(|_| serves) {
                 if prepared.mode != permission_mode {
                     turn.permission_mode = Some(permission_mode);
@@ -695,12 +1025,29 @@ impl HarnessHost {
                 if !mcp_disabled.is_empty() {
                     session.mcp_turn_off(mcp_disabled.to_vec());
                 }
-                match session.first_turn(turn) {
+                let admitted = match identity {
+                    Some(identity) => {
+                        let mut view = session.view();
+                        if view.state == TaskState::Idle {
+                            view.state = TaskState::Running;
+                        }
+                        match self.admit_start(&sessions, identity, &view, false)? {
+                            Admission::New(answer) => Some(answer),
+                            Admission::Repeated(answer) => return Ok(Started::Admitted(answer)),
+                        }
+                    }
+                    None => None,
+                };
+                match session.first_turn(turn, goal.clone(), admitted.is_some()) {
                     Ok(view) => {
                         ready.prepared.forget(&task_id);
-                        return Ok(view);
+                        return Ok(admitted.map_or(Started::Fresh(view), Started::Admitted));
                     }
                     Err(mut back) => {
+                        // Nothing ran: the cold start below admits the key again.
+                        if let Some(identity) = identity {
+                            self.withdraw_start(identity, &task_id)?;
+                        }
                         back.permission_mode = None;
                         turn = back;
                     }
@@ -730,9 +1077,14 @@ impl HarnessHost {
         // The instance named wins over the account; either must be ready, never replaced.
         let account = engine_account(engine, Some(new.account.clone()));
         let bound = self.bind_instance(engine, new.instance, &account)?;
-        let placement = workspace::confirmed(&ready.data_dir, new.repo, new.expected)?;
+        let (placement, copy) = ready
+            .harness
+            .place_for(new.repo, new.expected, new.task_id)?;
         if new.workers {
-            require_workers(engine, placement == workspace::Placement::Worktree)?;
+            require_workers(
+                engine,
+                placement == workspace::Placement::Worktree && copy.is_none(),
+            )?;
             if permission_mode == PermissionMode::Plan {
                 return Err("Writing workers require Auto or Full access".into());
             }
@@ -770,6 +1122,7 @@ impl HarnessHost {
         let spec = Spec {
             task_id: new.task_id.to_owned(),
             placement,
+            copy,
             repo: new.repo.to_path_buf(),
             engine,
             bound,
@@ -786,6 +1139,8 @@ impl HarnessHost {
             updates: Arc::clone(&ready.updates),
             mcp_disabled: Vec::new(),
             extra_directories: Vec::new(),
+            worktree_reader: None,
+            import: None,
         };
         Ok((spec, print))
     }
@@ -900,7 +1255,15 @@ impl HarnessHost {
                 .journal()
                 .task_events(&task_id)
                 .map_err(|e| e.to_string())?;
-            if !known.is_empty() {
+            // A keyed start can outlive a crash before its very first event.
+            // Reaping a preparation must never retire that earlier receipt.
+            if !known.is_empty()
+                || ready
+                    .harness
+                    .journal()
+                    .has_start_admission(&task_id)
+                    .map_err(|e| e.to_string())?
+            {
                 return Err(format!("task {task_id} already exists"));
             }
             ready
@@ -939,7 +1302,7 @@ impl HarnessHost {
     }
 
     /// A prepared task has no turn to add to: its first message is `start`'s.
-    fn refuse_prepared(&self, task_id: &str) -> Result<(), String> {
+    pub(crate) fn refuse_prepared(&self, task_id: &str) -> Result<(), String> {
         if self.ready_ref()?.prepared.hides(task_id) {
             return Err(
                 "this task is prepared: send its first message through harness_start".into(),
@@ -985,6 +1348,215 @@ impl HarnessHost {
         check_existing_output_schema(&ready.harness, &task_id, &turn, engine.id())?;
         let _work = ready.reset.enter()?;
         let mut sessions = self.sessions()?;
+        let opening = Opening::Message(Box::new(turn), identity);
+        self.reopen(
+            &mut sessions,
+            task_id,
+            engine,
+            account,
+            instance,
+            opening,
+            workers,
+            code_mode,
+        )
+    }
+
+    pub(crate) fn resume_after_turn(
+        &self,
+        call: &orcharness_rpc::session::ResumeAfterTurn,
+        identity: &crate::attachments::RequestIdentity,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut sessions = self.sessions()?;
+        let task = call.task_id.as_str();
+        let queue = crate::session::queue::Queue {
+            harness: Arc::clone(&ready.harness),
+            dir: ready.data_dir.clone(),
+        };
+        // A receipt acknowledges admission, never dispatch or completion.
+        // A retry after a host restart must not reopen an active or changed task.
+        if queue.lookup(task, identity)?.is_some() {
+            return Ok(());
+        }
+        self.refuse_held(task)?;
+        if ready.approver.waiting().iter().any(|c| c.task_id == task)
+            || ready
+                .approver
+                .waiting_questions()
+                .iter()
+                .any(|q| q.task_id == task)
+        {
+            return Err("answer the pending request before resuming".into());
+        }
+        let engine = self.engine_named(&call.engine)?;
+        let events = ready
+            .harness
+            .journal()
+            .task_events(task)
+            .map_err(|e| e.to_string())?;
+        let sandbox = resume_sandbox(&ready.flags).ok_or("resuming needs a sandboxed engine")?;
+        check_resume_after_turn(call, &ready.data_dir, engine, sandbox, &events)?;
+        let mut turn = crate::api::turn(
+            call.consigne.clone(),
+            vec![],
+            vec![],
+            None,
+            None,
+            None,
+            Some(PermissionMode::Auto),
+        )?;
+        turn.attended = true;
+        self.reopen(
+            &mut sessions,
+            task.to_owned(),
+            engine,
+            None,
+            None,
+            Opening::AfterTurn(Box::new(turn), identity, call.expected_last_seq),
+            false,
+            false,
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn send_fresh(
+        &self,
+        task: &str,
+        target: EngineTarget,
+        request: crate::session::fresh::Request,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        let mut sessions = self.sessions()?;
+        let session = sessions
+            .get(task)
+            .filter(|s| s.view().state != TaskState::Closed);
+        let queue = crate::session::queue::Queue {
+            harness: Arc::clone(&ready.harness),
+            dir: ready.data_dir.clone(),
+        };
+        if let Some(id) = queue.lookup(task, &request.identity)? {
+            let events = ready
+                .harness
+                .journal()
+                .task_events(task)
+                .map_err(|e| e.to_string())?;
+            if session.is_some()
+                || events.iter().any(|e| {
+                    orcharness_kernel_core::harness::mail::consumed_admission(e) == Some(&id)
+                })
+            {
+                return Ok(());
+            }
+            // Admitted before a crash, never dispatched. Reopening recovers
+            // that admission once, without appending another message.
+        }
+        self.refuse_held(task)?;
+        self.refuse_during_update(target.engine.id())?;
+        if !crate::session::fresh::supported(&ready.flags) || target.engine.id() != "claude" {
+            return Err("fresh context needs the local Claude SDK".into());
+        }
+        if ready.approver.waiting().iter().any(|c| c.task_id == task)
+            || ready
+                .approver
+                .waiting_questions()
+                .iter()
+                .any(|q| q.task_id == task)
+        {
+            return Err("fresh context: answer the pending request first".into());
+        }
+        let account = ready
+            .harness
+            .task_account(task)
+            .map_err(|e| e.to_string())?;
+        let instance = ready
+            .harness
+            .task_instance(task)
+            .map_err(|e| e.to_string())?
+            .ok_or("fresh context: the original provider instance is unknown")?;
+        if ready
+            .harness
+            .task_engine(task)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            != Some("claude")
+            || target
+                .account
+                .as_ref()
+                .is_some_and(|id| id.as_str() != account)
+            || target
+                .instance
+                .as_ref()
+                .is_some_and(|id| id.as_str() != instance)
+        {
+            return Err("fresh context cannot switch the engine, account or instance".into());
+        }
+        if let Some(session) = session {
+            let view = session.view();
+            if view.engine != "claude"
+                || view.instance != instance
+                || view.account.as_deref() != Some(&account)
+            {
+                return Err("fresh context: reopen the original Claude session".into());
+            }
+            let answer = session.send_fresh(request)?;
+            drop(sessions);
+            return answer
+                .recv()
+                .map_err(|_| "the session closed during fresh context admission")?;
+        }
+        self.reopen(
+            &mut sessions,
+            task.into(),
+            target.engine,
+            None,
+            None,
+            Opening::Fresh(Box::new(request)),
+            false,
+            false,
+        )
+        .map(drop)
+    }
+
+    /// [`Self::reopen`] with what the journal says of the task: its engine, account and
+    /// workers. Its folder, model and permission mode are always the journal's.
+    pub(crate) fn reopen_as_it_was(
+        &self,
+        sessions: &mut HashMap<String, Session>,
+        task_id: &str,
+        opening: Opening,
+    ) -> Result<TaskView, String> {
+        let harness = &self.ready_ref()?.harness;
+        created_repo(harness.journal(), task_id)?;
+        let engine = harness
+            .task_engine(task_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("no engine has run for this task yet: send it a message first")?;
+        let engine = self.engine_named(&engine)?;
+        let workers = harness
+            .workers_enabled(task_id)
+            .map_err(|e| e.to_string())?;
+        let task_id = task_id.to_owned();
+        self.reopen(
+            sessions, task_id, engine, None, None, opening, workers, false,
+        )
+    }
+
+    /// Reopens a closed task for `opening`, the caller holding the sessions.
+    #[allow(clippy::too_many_arguments)]
+    fn reopen(
+        &self,
+        sessions: &mut HashMap<String, Session>,
+        task_id: String,
+        engine: EngineChoice,
+        account: Option<AccountId>,
+        instance: Option<InstanceId>,
+        opening: Opening,
+        workers: bool,
+        code_mode: bool,
+    ) -> Result<TaskView, String> {
+        let ready = self.ready_ref()?;
         self.refuse_held(&task_id)?;
         if ready.harness.journal().is_ephemeral(&task_id) {
             return Err("an ephemeral session cannot be resumed".into());
@@ -1001,7 +1573,7 @@ impl HarnessHost {
             require_workers(engine, worktree)?;
         }
         orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
-        if let Some(identity) = identity {
+        if let Opening::Message(_, Some(identity)) = &opening {
             let queue = crate::session::queue::Queue {
                 harness: Arc::clone(&ready.harness),
                 dir: ready.data_dir.clone(),
@@ -1011,6 +1583,13 @@ impl HarnessHost {
                     if !matches!(session.view().state, TaskState::Closed | TaskState::Failed) {
                         return Ok(session.view());
                     }
+                }
+            } else if let Some(expected) = identity.expected_turn {
+                // Checked again when the message is admitted; here, before anything of the
+                // reopening is journaled.
+                let stands = ready.harness.stands_at_turn(&task_id, expected);
+                if stands.map_err(|e| e.to_string())?.is_none() {
+                    return Err(orcharness_rpc::admission::EXPECTED_TURN_CHANGED.into());
                 }
             }
         }
@@ -1023,41 +1602,113 @@ impl HarnessHost {
                 _ => return Err(format!("task {task_id} is still open")),
             }
         }
-        // The instance the window names, else the one of the journal on this engine, else
-        // that of the account (named, or the journal's): an older journal maps to it.
-        let instance = match (instance, &account) {
-            (Some(instance), _) => Some(instance),
-            (None, None) => resume_instance(&ready.harness, &task_id, engine)?,
-            (None, Some(_)) => None,
-        };
-        let account = resume_account(&ready.harness, &task_id, engine, account)?;
-        let account = engine_account(engine, account);
+        let from = ready
+            .harness
+            .task_engine(&task_id)
+            .map_err(|error| error.to_string())?;
+        let target = resume_target(self, &task_id, engine, from.as_deref(), account, instance)?;
+        let asked = target.instance.as_ref().map(InstanceId::as_str);
+        crate::native_import::stays(&ready.harness, &task_id, engine.id(), asked)?;
         // Checked before the journal says anything: a removed account or instance stops here.
-        let bound = self.bind_instance(engine, instance.as_ref(), &account)?;
+        let bound = if matches!(opening, Opening::AfterTurn(..)) {
+            if from.as_deref() != Some(engine.id())
+                || target.instance.as_ref().map(InstanceId::as_str) != Some(engine.id())
+                || target.account != AccountId::default()
+            {
+                return Err("the original engine or account changed".into());
+            }
+            let bound =
+                self.bind_instance_read_only(engine, target.instance.as_ref(), &target.account)?;
+            if !bound.account.is_default()
+                || bound.home.is_some()
+                || engine.instances().auth.first() != Some(&bound.entry.auth)
+                || bound.entry.endpoint.is_some()
+                || !bound.entry.environment.is_empty()
+            {
+                return Err("resuming needs the original default account".into());
+            }
+            bound
+        } else {
+            self.bind_instance(engine, target.instance.as_ref(), &target.account)?
+        };
         let events = ready
             .harness
             .journal()
             .task_events(&task_id)
             .map_err(|error| error.to_string())?;
-        let from = ready
-            .harness
-            .task_engine(&task_id)
-            .map_err(|error| error.to_string())?;
+        let fresh_pending = events
+            .iter()
+            .rfind(|event| {
+                event.kind == "turn.queued_by_user" && event.payload["freshContext"] == true
+            })
+            .filter(|event| {
+                let Some(id) = event.payload["admissionId"].as_str() else {
+                    return true;
+                };
+                !events.iter().any(|e| {
+                    orcharness_kernel_core::harness::mail::consumed_admission(e) == Some(id)
+                })
+            });
+        if fresh_pending.is_some() || matches!(opening, Opening::Fresh(_)) {
+            let attended = match &opening {
+                Opening::Fresh(_) => true,
+                Opening::Message(turn, _) => {
+                    turn.attended
+                        && turn
+                            .runtime
+                            .as_ref()
+                            .is_none_or(|runtime| runtime.claude_sdk != Some(false))
+                }
+                Opening::Goal(..) | Opening::AfterTurn(..) => false,
+            };
+            if !attended
+                || workers
+                || code_mode
+                || fresh_pending.is_some_and(|request| {
+                    events
+                        .iter()
+                        .any(|event| event.seq > request.seq && event.kind == "task.engine_changed")
+                })
+                || !crate::session::fresh::supported(&ready.flags)
+                || engine.id() != "claude"
+                || from.as_deref() != Some("claude")
+                || ready
+                    .harness
+                    .task_account(&task_id)
+                    .map_err(|e| e.to_string())?
+                    != bound.account.as_str()
+                || ready
+                    .harness
+                    .task_instance(&task_id)
+                    .map_err(|e| e.to_string())?
+                    .as_deref()
+                    != Some(bound.id.as_str())
+            {
+                return Err(
+                    "fresh context: reopen with the original Claude account and instance".into(),
+                );
+            }
+        }
         let extra = if let Some(from) = from.filter(|from| from != engine.id()) {
             let name = EngineChoice::parse(&from)
                 .map(EngineChoice::name)
                 .unwrap_or(&from);
             let saved = crate::engine_restart::journaled_model(&events, engine.id())?;
+            let turn = match &opening {
+                Opening::Message(turn, _) => Some(turn),
+                Opening::Fresh(_) => return Err("fresh context cannot switch engines".into()),
+                Opening::AfterTurn(..) => return Err("resuming cannot switch engines".into()),
+                Opening::Goal(..) => None,
+            };
             let model = turn
-                .model
-                .as_ref()
+                .and_then(|turn| turn.model.as_ref())
                 .or(saved.as_ref())
                 .and_then(|choice| choice.model.as_deref());
             let budget = crate::model_catalog::handoff_budget(
                 &ready.data_dir,
                 &bound.entry,
                 model,
-                turn.consigne.len(),
+                turn.map_or(0, |turn| turn.consigne.len()),
             );
             let recap = ready
                 .harness
@@ -1065,48 +1716,97 @@ impl HarnessHost {
                 .map_err(|error| error.to_string())?;
             Some(serde_json::json!({"portable":true,"recap":recap}))
         } else {
-            None
+            target.source
         };
-        ready
-            .harness
-            .record_engine_change_with(
-                &task_id,
-                engine.id(),
-                bound.account.as_str(),
-                bound.id.as_str(),
-                journaled_alias,
-                extra,
-            )
-            .map_err(|e| e.to_string())?;
+        if !matches!(opening, Opening::Fresh(_) | Opening::AfterTurn(..)) && fresh_pending.is_none()
+        {
+            ready
+                .harness
+                .record_engine_change_with(
+                    &task_id,
+                    engine.id(),
+                    bound.account.as_str(),
+                    bound.id.as_str(),
+                    journaled_alias,
+                    extra,
+                )
+                .map_err(|e| e.to_string())?;
+        }
         let workers = workers
             .then(|| self.host_workers(Some((engine, bound.clone()))))
             .transpose()?;
-        let session = Session::spawn_keyed(
-            Arc::clone(&ready.harness),
-            Arc::clone(&ready.hub),
-            Spec {
-                task_id: task_id.clone(),
-                placement: workspace::Placement::Worktree,
-                repo,
-                engine,
-                bound,
-                data_dir: ready.data_dir.clone(),
-                flags: ready.flags.clone(),
-                code_mode,
-                origin: Origin::Reopen,
-                system: None,
-                permission_mode: PermissionMode::default(),
-                reopen_mode: None,
-                worker: None,
-                workers,
-                postman: Some(Arc::clone(&ready.postman)),
-                updates: Arc::clone(&ready.updates),
-                mcp_disabled: Vec::new(),
-                extra_directories: Vec::new(),
-            },
-            turn,
-            identity,
-        )?;
+        let spec = Spec {
+            task_id: task_id.clone(),
+            placement: workspace::Placement::Worktree,
+            copy: None,
+            repo,
+            engine,
+            bound,
+            data_dir: ready.data_dir.clone(),
+            flags: ready.flags.clone(),
+            code_mode,
+            origin: Origin::Reopen,
+            system: None,
+            permission_mode: PermissionMode::default(),
+            reopen_mode: None,
+            worker: None,
+            workers,
+            postman: Some(Arc::clone(&ready.postman)),
+            updates: Arc::clone(&ready.updates),
+            mcp_disabled: Vec::new(),
+            extra_directories: Vec::new(),
+            worktree_reader: None,
+            import: None,
+        };
+        let (harness, hub) = (Arc::clone(&ready.harness), Arc::clone(&ready.hub));
+        let session = match opening {
+            Opening::AfterTurn(turn, identity, expected) => {
+                let queue = crate::session::queue::Queue {
+                    harness: Arc::clone(&ready.harness),
+                    dir: ready.data_dir.clone(),
+                };
+                if !queue.accept_after_turn(&task_id, &turn, identity, expected)? {
+                    return Ok(spec.first_view());
+                }
+                Session::spawn_keyed(harness, hub, spec, *turn, Some(identity), None)?
+            }
+            Opening::Fresh(request) => {
+                let queue = crate::session::queue::Queue {
+                    harness: Arc::clone(&ready.harness),
+                    dir: ready.data_dir.clone(),
+                };
+                request.admit(&queue, &task_id, &spec.bound)?;
+                Session::spawn_keyed(
+                    harness,
+                    hub,
+                    spec,
+                    request.turn,
+                    Some(&request.identity),
+                    None,
+                )?
+            }
+            Opening::Message(turn, identity) => {
+                let decides = identity.is_some_and(|identity| identity.decision.is_some());
+                Session::spawn_keyed(harness, hub, spec, *turn, identity, None).inspect_err(
+                    |error| {
+                        if !decides {
+                            return;
+                        }
+                        if let Err(error) = ready.harness.withdraw_decision(&task_id, error) {
+                            eprintln!("[orcharness] decision on {task_id}: {error}");
+                        }
+                    },
+                )?
+            }
+            Opening::Goal(attended, journal) => {
+                journal(&harness)?;
+                Session::reopen_for_goal(harness, hub, spec, attended).inspect_err(|error| {
+                    if let Err(error) = ready.harness.goal_unopened(&task_id, error) {
+                        eprintln!("[orcharness] goal of {task_id}: {error}");
+                    }
+                })?
+            }
+        };
         let view = session.view();
         sessions.insert(task_id, session);
         Ok(view)
@@ -1309,23 +2009,6 @@ impl HarnessHost {
         session.send(turn)
     }
 
-    pub(crate) fn decide_plan(
-        &self,
-        call: &orcharness_rpc::session::ProposedPlanDecisionCall,
-        mode: PermissionMode,
-    ) -> Result<(), String> {
-        let ready = self.ready_ref()?;
-        let _work = ready.reset.enter()?;
-        let sessions = self.sessions()?;
-        self.refuse_held(&call.task_id)?;
-        self.refuse_prepared(&call.task_id)?;
-        let session = sessions
-            .get(&call.task_id)
-            .ok_or_else(|| format!("task {} unknown in this app window", call.task_id))?;
-        self.refuse_during_update(session.view().engine)?;
-        session.decide_plan(call, mode)
-    }
-
     pub(crate) fn send_keyed(
         &self,
         task_id: &str,
@@ -1350,6 +2033,52 @@ impl HarnessHost {
         check_existing_output_schema(&ready.harness, task_id, &turn, session.view().engine)?;
         self.refuse_during_update(session.view().engine)?;
         session.send_keyed(turn, identity)
+    }
+
+    /// `harness_send_admission`: what became of a message, by the digest of its key.
+    pub(crate) fn send_admission(
+        &self,
+        task_id: &str,
+        key_digest: &str,
+    ) -> Result<orcharness_rpc::admission::SendAdmissionView, String> {
+        use orcharness_rpc::admission::{SendAdmissionView, SendState};
+        let events = self
+            .ready_ref()?
+            .harness
+            .journal()
+            .task_events(task_id)
+            .map_err(|e| e.to_string())?;
+        // Never « not admitted » for a session this host does not know: that would allow a
+        // second sending of a message it may have taken.
+        if !events.iter().any(|event| event.kind == "task.created") {
+            return Err("unknown session".into());
+        }
+        let Some(admitted) = events.iter().find(|event| {
+            event.kind == "turn.queued_by_user"
+                && event.payload["idempotencyKeyDigest"] == key_digest
+        }) else {
+            return Ok(SendAdmissionView {
+                admitted: false,
+                state: None,
+                turn: None,
+            });
+        };
+        let id = &admitted.payload["admissionId"];
+        let of = |kind: &str| {
+            events
+                .iter()
+                .find(|event| event.kind == kind && event.payload["admissionId"] == *id)
+        };
+        let started = of("turn.started").or_else(|| of("turn.admission_dispatched"));
+        Ok(SendAdmissionView {
+            admitted: true,
+            state: Some(match started {
+                _ if of("turn.admission_failed").is_some() => SendState::Failed,
+                Some(_) => SendState::Started,
+                None => SendState::Waiting,
+            }),
+            turn: started.and_then(|event| event.turn),
+        })
     }
 
     /// `harness_send` that names an engine (`engine`, and maybe its `account` or
@@ -1402,14 +2131,15 @@ impl HarnessHost {
         }
         let _work = ready.reset.enter()?;
         self.refuse_during_update(engine.id())?;
-        let instance = match (target.instance, &target.account) {
-            (Some(instance), _) => Some(instance),
-            (None, None) => resume_instance(&ready.harness, task_id, engine)?,
-            (None, Some(_)) => None,
-        };
-        let account = resume_account(&ready.harness, task_id, engine, target.account)?;
-        let account = engine_account(engine, account);
-        let bound = self.bind_instance(engine, instance.as_ref(), &account)?;
+        let target = resume_target(
+            self,
+            task_id,
+            engine,
+            Some(running.engine),
+            target.account,
+            target.instance,
+        )?;
+        let bound = self.bind_instance(engine, target.instance.as_ref(), &target.account)?;
         // A card or a question waits for the user: its turn is not over.
         let waiting = ready
             .approver
@@ -1543,8 +2273,16 @@ impl HarnessHost {
 
     /// Refuses the waiting cards and stops the running cell, and the workers it started.
     pub fn interrupt(&self, task_id: &str) -> Result<bool, String> {
+        self.interrupt_with(task_id, Session::interrupt)
+    }
+
+    fn interrupt_with(
+        &self,
+        task_id: &str,
+        interrupt: impl FnOnce(&Session) -> bool,
+    ) -> Result<bool, String> {
         let ready = self.ready_ref()?;
-        let interrupted = self.with_session(task_id, |s| s.interrupt());
+        let interrupted = self.with_session(task_id, interrupt);
         ready
             .approver
             .deny_task(task_id, "the user interrupted the task");
@@ -1557,18 +2295,52 @@ impl HarnessHost {
     /// session admitted, by the path of a stopped turn (checkpoint, `turn.failed` with
     /// `reason: interrupted`, the engine ended as for a cap). Unlike [`Session::stop_turn`],
     /// for that turn alone: the session stays open and the next message runs. The turn's
-    /// stop is raised first, so that the cell the interruption ends gives the model no result.
-    /// Only that stop is bound to the admitted turn: the interruption is `harness_interrupt`'s,
-    /// unchanged, raised after it and outside the admission, with the races it has at a turn
-    /// boundary (`task-runtime.md`, "Stopping a turn"). `true` when a turn was admitted or
-    /// something was interrupted.
+    /// stop is raised before interrupting the cell, both before the session takes its next
+    /// turn. The subsequent sweep of cards and workers is still task-wide.
+    /// `true` when a turn was admitted or something was interrupted.
     pub fn stop(&self, task_id: &str) -> Result<bool, String> {
-        // Without a session here, `interrupt` still refuses the task's cards, then returns
-        // the same error: this one is left to it.
-        let stopped = self
-            .with_session(task_id, |s| s.stop_admitted_turn(USER_STOP))
-            .unwrap_or(false);
-        Ok(self.interrupt(task_id)? || stopped)
+        self.interrupt_with(task_id, |s| s.stop_and_interrupt(USER_STOP))
+    }
+
+    /// Pin the session throughout the creation check and targeted interruption.
+    /// A separate checkout needs an admitted first command and no workers.
+    /// This path never sweeps all the workers or cards of a task.
+    pub(crate) fn stop_turn(
+        &self,
+        call: &orcharness_rpc::session::StopTurn,
+        scheduled_key_digest: Option<&str>,
+    ) -> Result<bool, String> {
+        let ready = self.ready_ref()?;
+        let sessions = self.sessions()?;
+        let Some(session) = sessions.get(&call.task_id).filter(|s| !s.stopped()) else {
+            return Ok(false);
+        };
+        let Some(created) = ready
+            .harness
+            .journal()
+            .latest_task_kind(&call.task_id, "task.created")
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        if (created.seq, created.ts_ms) != (call.expected_created, call.expected_created_ms) {
+            return Ok(false);
+        }
+        let journal = ready.harness.journal();
+        let cause = if let Some(key) = scheduled_key_digest {
+            if !scheduled_time_limit_allowed(journal, call, key).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+            TargetedStop::ScheduledTimeLimit
+        } else {
+            TargetedStop::User
+        };
+        if session.view().isolation != crate::engines::Isolation::Kernel
+            || !targeted_stop_allowed(journal, &created, call).map_err(|e| e.to_string())?
+        {
+            return Err("targeted stop requires Kernel isolation and an in-place task or a keyed first turn without workers".into());
+        }
+        Ok(session.stop_matching_turn(call, &ready.approver, cause))
     }
 
     /// Its workers go on: a close is also how the window switches the engine of a task,
@@ -1610,7 +2382,7 @@ impl HarnessHost {
         })?;
         if open || ready.prepared.hides(task_id) {
             return Ok(WorktreeRelease::Retained {
-                reason: "close the session before releasing its worktree".into(),
+                reason: crate::worktree_release::CLOSE_FIRST.into(),
             });
         }
         ready
@@ -1621,11 +2393,15 @@ impl HarnessHost {
 
     /// Stops the task if it runs, then removes all of it. A request the engine
     /// makes meanwhile is refused too: the task would wait for an answer. The
-    /// task stays held throughout: another window cannot bring it back halfway.
-    pub fn delete(&self, task_id: &str) -> Result<(), String> {
+    /// task stays held throughout: another window cannot bring it back halfway. Gives back
+    /// what stays, when something does.
+    pub fn delete(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<orcharness_rpc::variant_fork::DeletedSession>, String> {
         let ready = self.ready_ref()?;
         if ready.harness.journal().is_ephemeral(task_id) {
-            return self.close_ephemeral(task_id);
+            return self.close_ephemeral(task_id).map(|()| None);
         }
         #[cfg(feature = "orchestration")]
         ready
@@ -1659,14 +2435,14 @@ impl HarnessHost {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        ready
+        let kept = ready
             .harness
-            .delete_task(task_id)
+            .delete_task_and_copy(task_id)
             .map_err(|e| e.to_string())?;
         self.sessions()?.remove(task_id);
         // A prepared task deleted before its first message: nothing of it is left.
         ready.prepared.forget(task_id);
-        Ok(())
+        Ok(kept.map(crate::variant_fork::kept_copy))
     }
 
     fn close_ephemeral(&self, task_id: &str) -> Result<(), String> {
@@ -1716,22 +2492,23 @@ impl HarnessHost {
         ready.approver.answer(card_id, answer)
     }
 
+    /// [`Self::answer`] with the folder the user was shown, if the client named one.
+    pub(crate) fn answer_in_root(
+        &self,
+        card_id: &str,
+        root_id: Option<&str>,
+        answer: orcharness_kernel_core::permissions::Answer,
+    ) -> Result<(), String> {
+        let ready = self.ready_ref()?;
+        let _work = ready.reset.enter()?;
+        ready.approver.answer_in_root(card_id, root_id, answer)
+    }
+
     /// A card refused by a client with nobody there (`orcli -p`): nobody's refusal.
     pub fn answer_unattended(&self, card_id: &str, note: Option<&str>) -> Result<(), String> {
         let ready = self.ready_ref()?;
         let _work = ready.reset.enter()?;
         ready.approver.answer_unattended(card_id, note)
-    }
-
-    /// Submits the answer to a pending question in the task.
-    pub fn answer_question(
-        &self,
-        id: &str,
-        answers: orcharness_kernel_core::questions::QuestionAnswers,
-    ) -> Result<(), String> {
-        let ready = self.ready_ref()?;
-        let _work = ready.reset.enter()?;
-        ready.approver.answer_question(id, answers)
     }
 }
 
@@ -1812,46 +2589,395 @@ pub(crate) struct EngineTarget {
     pub instance: Option<InstanceId>,
 }
 
-/// The instance the journal names for a reopened task on `engine`, when that engine ran
-/// it last (or none did): an instance is one engine's. `None`: a journal older than
-/// the instances, whose account says it.
-fn resume_instance(
-    harness: &orcharness_kernel_core::harness::Harness,
-    task_id: &str,
-    engine: EngineChoice,
-) -> Result<Option<InstanceId>, String> {
-    let ran = harness.task_engine(task_id).map_err(|e| e.to_string())?;
-    if ran.is_some_and(|ran| ran != engine.id()) {
-        return Ok(None);
-    }
-    let journaled = harness.task_instance(task_id).map_err(|e| e.to_string())?;
-    journaled.as_deref().map(InstanceId::parse).transpose()
+struct ResumeTarget {
+    instance: Option<InstanceId>,
+    account: AccountId,
+    /// Evidence for a change notice only. This engine need not have run.
+    source: Option<serde_json::Value>,
 }
 
-/// The account a reopened task goes on with: the one the window names to switch to,
-/// else the last one of the journal, a change of account included. The window does not
-/// name it otherwise: what it keeps may lag behind the journal. An account is one
-/// engine's: towards another engine, its default one, never a homonym of the other's.
-fn resume_account(
-    harness: &orcharness_kernel_core::harness::Harness,
+pub(crate) fn resume_sandbox(flags: &orcharness_kernel_core::flags::Flags) -> Option<&'static str> {
+    orcharness_kernel_sandbox::backend().filter(|_| {
+        orcharness_kernel_core::engine::engine_sandboxed(flags)
+            && orcharness_kernel_sandbox::partial_reason().is_none()
+    })
+}
+
+/// A subscription is a list of live sessions. After a restart a closed task
+/// may have no entry there, so the journal must prove the whole observation.
+fn check_resume_after_turn(
+    call: &orcharness_rpc::session::ResumeAfterTurn,
+    data: &Path,
+    engine: EngineChoice,
+    sandbox: &str,
+    events: &[Event],
+) -> Result<(), String> {
+    let changed = "session changed: reload it before resuming";
+    let mut created = events.iter().filter(|e| e.kind == "task.created");
+    let birth = created.next().ok_or(changed)?;
+    if birth.task_id != call.task_id
+        || birth.turn.is_some()
+        || birth.seq != call.expected_created
+        || birth.ts_ms != call.expected_created_ms
+        || created.next().is_some()
+        || events
+            .last()
+            .is_none_or(|e| e.seq != call.expected_last_seq)
+        || events
+            .iter()
+            .rfind(|e| e.kind == "task.archive_set")
+            .is_some_and(|e| e.payload["archived"] != false)
+    {
+        return Err(changed.into());
+    }
+    let p = &birth.payload;
+    if p["inPlace"] != true
+        || p["repo"] != call.repo
+        || p["worktree"] != call.repo
+        || !p.get("commonDir").is_some_and(serde_json::Value::is_null)
+        || !p.get("worker").is_some_and(serde_json::Value::is_null)
+        || [
+            "extraDirectories",
+            "extraDirectoryGrants",
+            "worktreeReader",
+            "system",
+            "forkedFrom",
+            "copy",
+        ]
+        .iter()
+        .any(|field| p.get(field).is_some())
+    {
+        return Err("resuming needs the same independent project in place".into());
+    }
+    let project = Path::new(&call.repo);
+    let history =
+        orcharness_kernel_core::harness::folder_history(data, project).map_err(|_| changed)?;
+    if !project.is_absolute()
+        || !project.is_dir()
+        || orcharness_kernel_platform::canonicalize(project)
+            .as_deref()
+            .ok()
+            != Some(project)
+        || p["gitDir"].as_str().map(Path::new) != Some(history.as_path())
+        || !history.is_dir()
+    {
+        return Err("the original project or its history changed".into());
+    }
+    let account = if engine.has_accounts() {
+        serde_json::Value::String(AccountId::default().to_string())
+    } else {
+        serde_json::Value::Null
+    };
+    let isolation = format!("engine.{}.isolation", call.engine);
+    if engine.id() != call.engine
+        || engine.isolation() != crate::engines::Isolation::Kernel
+        || p["sandbox"] != sandbox
+        || p["flags"]["engine.sandbox"]["on"] != true
+        || p["instance"] != call.engine
+        || p.get("account") != Some(&account)
+        || p["permissionMode"] != "auto"
+        || events
+            .iter()
+            .rfind(|e| e.kind == "task.mode_changed")
+            .is_some_and(|e| e.payload["to"] != "auto")
+        || !events
+            .iter()
+            .any(|e| e.kind == isolation && e.seq > birth.seq && e.seq < call.expected_started_seq)
+        || events.iter().any(|e| {
+            e.kind.starts_with("engine.")
+                && e.kind.ends_with(".isolation")
+                && (e.kind != isolation || e.payload["isolation"] != "kernel")
+                || e.kind == "task.engine_changed"
+                || e.kind == "task.workers" && e.payload["enabled"] != false
+                || e.kind.starts_with("mission.")
+        })
+    {
+        return Err(
+            "resuming needs the original Kernel engine, default account and Auto mode".into(),
+        );
+    }
+    if !resumable_end(call, events) {
+        return Err("the last observed turn has no verified end".into());
+    }
+    if pending_resume_work(events) {
+        return Err("finish pending requests and background commands before resuming".into());
+    }
+    Ok(())
+}
+
+fn resumable_end(call: &orcharness_rpc::session::ResumeAfterTurn, events: &[Event]) -> bool {
+    let mut starts = events.iter().rev().filter(|e| e.kind == "turn.started");
+    let Some(start) = starts.next() else {
+        return false;
+    };
+    if start.seq != call.expected_started_seq
+        || start.turn != Some(call.expected_turn)
+        || starts.any(|e| e.turn.is_none_or(|n| n >= call.expected_turn))
+        || events.iter().any(|e| {
+            e.seq > start.seq
+                && (e.turn.is_some_and(|n| n > call.expected_turn)
+                    || matches!(
+                        e.kind.as_str(),
+                        "task.reopened" | "checkpoint.restored" | "task.rebased" | "plan.proposed"
+                    ))
+        })
+    {
+        return false;
+    }
+    let mut ends = events.iter().filter(|e| {
+        (e.seq > start.seq || e.turn == start.turn)
+            && matches!(
+                e.kind.as_str(),
+                "turn.finished" | "turn.failed" | "turn.interrupted"
+            )
+    });
+    let Some(end) = ends.next() else { return false };
+    if ends.next().is_some() || end.turn != start.turn || end.seq <= start.seq {
+        return false;
+    }
+    // A turn.interrupted written by crash recovery merely seals a gap. A
+    // queued turn can also fail as "interrupted" before leaving the host.
+    end.kind == "turn.finished"
+        || (end.kind == "turn.failed"
+            && end.payload["reason"] == "interrupted"
+            && interrupted_turn_settled(events, call.expected_created, start, end))
+}
+
+fn interrupted_turn_settled(events: &[Event], created: i64, start: &Event, end: &Event) -> bool {
+    let relevant = |e: &Event| e.turn == start.turn || e.seq > start.seq;
+    let mut prompts = events
+        .iter()
+        .filter(|e| relevant(e) && e.kind == "turn.prompt_accepted");
+    let Some(prompt) = prompts.next() else {
+        return false;
+    };
+    if prompts.next().is_some()
+        || prompt.turn != start.turn
+        || prompt.seq <= start.seq
+        || prompt.seq >= end.seq
+        || events.iter().any(|e| {
+            relevant(e)
+                && matches!(
+                    e.kind.as_str(),
+                    "turn.admission_failed"
+                        | "turn.queued_by_user"
+                        | "engine.execution_unconfirmed"
+                )
+        })
+        || !settled_kernel_cells(events, prompt, end)
+    {
+        return false;
+    }
+    // A keyed launch owns the first turn directly. It has no user queue
+    // entry. A failed launch followed by a manual message must not qualify.
+    if start.turn == Some(1) {
+        let mut admissions = events.iter().filter(|e| e.kind == "session.start_admitted");
+        return admissions.next().is_some_and(|e| {
+            e.seq > created
+                && e.seq < start.seq
+                && e.turn.is_none()
+                && e.payload.as_object().is_some_and(|p| p.is_empty())
+        }) && admissions.next().is_none()
+            && start.payload.as_object().is_some_and(|p| {
+                !p.contains_key("admissionId") && !p.contains_key("admissionPending")
+            })
+            && !events.iter().any(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "session.start_no_turn"
+                        | "session.start_failed"
+                        | "turn.queued_by_user"
+                        | "turn.admission_dispatched"
+                        | "turn.admission_failed"
+                        | "task.reopened"
+                ) || e.kind == "task.closed" && e.seq < start.seq
+            });
+    }
+    let Some(id) = start.payload["admissionId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return false;
+    };
+    let mut queued = events
+        .iter()
+        .filter(|e| e.kind == "turn.queued_by_user" && e.payload["admissionId"] == id);
+    let mut dispatched = events.iter().filter(|e| {
+        e.kind == "turn.admission_dispatched" && (relevant(e) || e.payload["admissionId"] == id)
+    });
+    start.payload["admissionPending"] == true
+        && queued
+            .next()
+            .is_some_and(|e| e.turn.is_none() && e.seq > created && e.seq < start.seq)
+        && queued.next().is_none()
+        && dispatched.next().is_some_and(|e| {
+            e.payload["admissionId"] == id
+                && e.turn == start.turn
+                && e.seq > start.seq
+                && e.seq < prompt.seq
+        })
+        && dispatched.next().is_none()
+        && !events.iter().any(|e| {
+            e.seq < start.seq
+                && matches!(e.kind.as_str(), "turn.started" | "turn.admission_failed")
+                && e.payload["admissionId"] == id
+        })
+}
+
+/// Permission to run a cell does not establish that the cell stopped. Only
+/// its own result, before this turn ended, can close an execution.
+fn settled_kernel_cells(events: &[Event], prompt: &Event, end: &Event) -> bool {
+    let mut requested = std::collections::HashSet::new();
+    let mut running = None;
+    for event in events
+        .iter()
+        .filter(|e| e.turn == prompt.turn || e.seq > prompt.seq)
+    {
+        let p = &event.payload;
+        match event.kind.as_str() {
+            "tool.requested" if p["name"] == "run_code" => {}
+            "tool.denied" => {
+                if let Some(id) = p["toolId"].as_str() {
+                    requested.remove(id);
+                }
+                continue;
+            }
+            "kernel.exec" | "kernel.result" => {}
+            _ => continue,
+        }
+        let Some(id) = p["toolId"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if event.turn != prompt.turn || event.seq <= prompt.seq || event.seq >= end.seq {
+            return false;
+        }
+        match event.kind.as_str() {
+            "tool.requested" => {
+                if !requested.insert(id) {
+                    return false;
+                }
+            }
+            "kernel.exec" => {
+                if running.replace(id).is_some() {
+                    return false;
+                }
+            }
+            _ => {
+                if running.take() != Some(id)
+                    || !matches!(
+                        p["outcome"]["status"].as_str(),
+                        Some(
+                            "ok" | "error"
+                                | "interrupted"
+                                | "timed_out"
+                                | "crashed"
+                                | "memory_limit"
+                                | "cpu_limit"
+                        )
+                    )
+                {
+                    return false;
+                }
+                requested.remove(id);
+            }
+        }
+    }
+    running.is_none() && requested.is_empty()
+}
+
+/// Read past the disappearance of a card from the live approver on restart.
+/// Only a later answer for that request proves it is no longer pending.
+fn pending_resume_work(events: &[Event]) -> bool {
+    use std::collections::HashSet;
+    let mut closed = HashSet::new();
+    for event in events.iter().rev() {
+        let p = &event.payload;
+        let (kind, field, answer) = match event.kind.as_str() {
+            "permission.card" | "project.trust_asked" => ("card", "id", false),
+            "permission.decided" | "project.trusted" | "project.trust_declined" => {
+                ("card", "cardId", true)
+            }
+            "question.asked" => ("question", "id", false),
+            "question.answered" => ("question", "questionId", true),
+            "question.unanswered" if p["skipped"] == true => ("question", "questionId", true),
+            "kernel.job_started" => ("job", "id", false),
+            "kernel.job_finished" => ("job", "id", true),
+            _ => continue,
+        };
+        let Some(id) = p[field].as_str().filter(|s| !s.is_empty()) else {
+            if !answer {
+                return true;
+            }
+            continue;
+        };
+        if answer {
+            closed.insert((kind, id));
+        } else if !closed.remove(&(kind, id)) {
+            return true;
+        }
+    }
+    events
+        .iter()
+        .rfind(|e| {
+            matches!(
+                e.kind.as_str(),
+                "user.shell_requested" | "user.shell_result"
+            )
+        })
+        .is_some_and(|e| e.kind == "user.shell_requested")
+}
+
+/// Inherit the journal's identity only on its own engine. A newly forked task
+/// already has an instance, but no engine has run yet. Its owner identifies the
+/// account's scope without inventing a previous turn or an engine handoff.
+fn resume_target(
+    host: &HarnessHost,
     task_id: &str,
     engine: EngineChoice,
+    ran: Option<&str>,
     account: Option<AccountId>,
-) -> Result<Option<AccountId>, String> {
-    match account {
-        Some(account) => Ok(Some(account)),
-        None if engine.has_accounts() => {
-            let ran = harness.task_engine(task_id).map_err(|e| e.to_string())?;
-            if ran.is_some_and(|ran| ran != engine.id()) {
-                return Ok(Some(AccountId::default()));
-            }
-            let journaled = harness.task_account(task_id).map_err(|e| e.to_string())?;
-            Ok(Some(
-                AccountId::parse(&journaled).map_err(|e| e.to_string())?,
-            ))
-        }
-        None => Ok(None),
+    instance: Option<InstanceId>,
+) -> Result<ResumeTarget, String> {
+    let explicit = instance.is_some() || account.is_some();
+    let mut target = ResumeTarget {
+        instance,
+        account: engine_account(engine, account),
+        source: None,
+    };
+    if ran.is_some_and(|ran| explicit || ran != engine.id()) {
+        return Ok(target);
     }
+    let harness = &host.ready_ref()?.harness;
+    let journaled = harness.task_instance(task_id).map_err(|e| e.to_string())?;
+    if let (None, Some(saved)) = (ran, journaled.as_deref()) {
+        let owner = InstanceId::parse(saved).and_then(|id| host.journaled_instance_engine(&id));
+        match owner {
+            Ok(owner) => {
+                target.source = Some(serde_json::json!({"from":owner.id(),"fromInstance":saved}));
+                if owner != engine {
+                    return Ok(target);
+                }
+            }
+            // An explicit choice inherits nothing. Its own binding is still mandatory.
+            Err(_) if explicit => return Ok(target),
+            Err(error) => return Err(error),
+        }
+    }
+    if explicit {
+        return Ok(target);
+    }
+    target.instance = journaled.as_deref().map(InstanceId::parse).transpose()?;
+    let journaled = harness.task_account(task_id).map_err(|e| e.to_string())?;
+    if ran.is_none() && target.instance.is_none() && journaled != AccountId::default().as_str() {
+        return Err(
+            "the saved account has no known engine: choose an account or instance explicitly"
+                .into(),
+        );
+    }
+    if engine.has_accounts() {
+        target.account = AccountId::parse(&journaled).map_err(|e| e.to_string())?;
+    }
+    Ok(target)
 }
 
 /// A task whose session ran on OpenCode's native driver (`engine.opencode.isolation`
@@ -1873,6 +2999,104 @@ fn refuse_native_opencode(
         ));
     }
     Ok(())
+}
+
+/// Even in place, the deadline covers only the key's own first command.
+/// Read under the sessions lock, which also guards deletion and task id reuse.
+fn scheduled_time_limit_allowed(
+    journal: &orcharness_kernel_store::journal::Journal,
+    call: &orcharness_rpc::session::StopTurn,
+    key_digest: &str,
+) -> Result<bool, orcharness_kernel_store::journal::JournalError> {
+    let task = &call.task_id;
+    if call.expected_turn != 1
+        || !journal
+            .start_admission(key_digest)?
+            .0
+            .is_some_and(|row| !row.deleted && row.task_id == *task)
+    {
+        return Ok(false);
+    }
+    // Reject a session that continued long ago before reading its old prompts.
+    if !journal
+        .latest_task_kind(task, "turn.started")?
+        .is_some_and(|e| e.turn == Some(1) && e.seq == call.expected_started_seq)
+    {
+        return Ok(false);
+    }
+    let mut events = journal.task_kinds(
+        &[task],
+        &[
+            "task.created",
+            "session.start_admitted",
+            "session.start_no_turn",
+            "session.start_failed",
+            "task.reopened",
+            "task.closed",
+            "task.workers",
+            "turn.started",
+            "turn.finished",
+            "turn.interrupted",
+            "turn.failed",
+        ],
+    )?;
+    events.retain(|e| e.kind != "task.workers" || e.payload["enabled"] != false);
+    let [created, admitted, started] = events.as_slice() else {
+        return Ok(false);
+    };
+    Ok(created.kind == "task.created"
+        && created.turn.is_none()
+        && created.seq == call.expected_created
+        && created.ts_ms == call.expected_created_ms
+        && created.payload["worker"].is_null()
+        && admitted.kind == "session.start_admitted"
+        && admitted.turn.is_none()
+        && admitted.payload.as_object().is_some_and(|p| p.is_empty())
+        && started.kind == "turn.started"
+        && started.turn == Some(1)
+        && started.seq == call.expected_started_seq
+        && started
+            .payload
+            .as_object()
+            .is_some_and(|p| !p.contains_key("admissionId") && !p.contains_key("admissionPending")))
+}
+
+/// In-place tasks cannot run writing workers. For a checkout the first command
+/// must still belong to this creation, before any reopen or failed start. A
+/// worker cannot use this path to impersonate its coordinator.
+fn targeted_stop_allowed(
+    journal: &orcharness_kernel_store::journal::Journal,
+    created: &orcharness_kernel_store::journal::Event,
+    call: &orcharness_rpc::session::StopTurn,
+) -> Result<bool, orcharness_kernel_store::journal::JournalError> {
+    let payload = &created.payload;
+    let (Some(repo), Some(folder)) = (payload["repo"].as_str(), payload["worktree"].as_str())
+    else {
+        return Ok(false);
+    };
+    if repo.is_empty() || folder.is_empty() {
+        return Ok(false);
+    }
+    if payload["inPlace"] == true {
+        return Ok(folder == repo);
+    }
+    if payload["inPlace"] != false
+        || folder == repo
+        || !payload["worker"].is_null()
+        || call.expected_turn != 1
+    {
+        return Ok(false);
+    }
+    let latest = |kind| journal.latest_task_kind(&call.task_id, kind);
+    let Some(start) = latest("session.start_admitted")? else {
+        return Ok(false);
+    };
+    Ok(start.turn.is_none()
+        && created.seq < start.seq
+        && start.seq < call.expected_started_seq
+        && latest("session.start_no_turn")?.is_none()
+        && latest("task.reopened")?.is_none()
+        && latest("task.workers")?.is_none_or(|e| e.payload["enabled"] == false))
 }
 
 fn require_workers(engine: EngineChoice, coordinator_worktree: bool) -> Result<(), String> {
@@ -1912,6 +3136,9 @@ fn created_repo(
 }
 
 #[cfg(test)]
+mod resume_tests;
+
+#[cfg(test)]
 mod tests {
     #[cfg(feature = "orchestration")]
     #[test]
@@ -1925,6 +3152,210 @@ mod tests {
         drop((other, resumed));
     }
     use super::*;
+
+    #[test]
+    fn scheduled_time_limit_requires_the_keys_own_first_turn_in_both_placements() {
+        use orcharness_kernel_store::journal::Journal;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let log = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
+        for in_place in [true, false] {
+            for case in [
+                "ready",
+                "foreign-key",
+                "deleted",
+                "worker",
+                "workers",
+                "reopened",
+                "without-marker",
+                "two-markers",
+                "marker-turn",
+                "marker-data",
+                "no-turn",
+                "keyed-send",
+                "pending-send",
+                "late-marker",
+                "first-failed",
+                "finished",
+                "two-starts",
+                "next-turn",
+            ] {
+                let id = format!("desk-{in_place}-{case}");
+                let key = format!("inser-rule:{id}");
+                let identity = crate::rpc::request_identity(
+                    "harness_start",
+                    &json!({"taskId":id, "idempotencyKey":key}),
+                )
+                .unwrap()
+                .unwrap();
+                let digest = &identity.key_digest;
+                let admitted = |task: &str, digest: &str| {
+                    let (_, new) = log
+                        .admit_start(
+                            digest,
+                            &identity.request_digest,
+                            task,
+                            json!({"taskId":task}),
+                        )
+                        .unwrap();
+                    assert!(new);
+                };
+                let other = format!("other-{in_place}");
+                admitted(if case == "foreign-key" { &other } else { &id }, digest);
+                if case == "deleted" {
+                    log.append(&id, None, "task.created", json!({})).unwrap();
+                    log.delete_task(&id).unwrap();
+                }
+                if matches!(case, "foreign-key" | "deleted") {
+                    admitted(&id, &format!("other-{digest}"));
+                }
+                let append = |turn, kind, payload| log.append(&id, turn, kind, payload).unwrap();
+                let mut placement = json!({
+                    "repo":"origin", "inPlace":in_place,
+                    "worktree": if in_place { "origin" } else { "checkout" },
+                });
+                if case == "worker" {
+                    placement["worker"] = json!({"coordinator":"owner"});
+                }
+                let created = append(None, "task.created", placement);
+                if case == "workers" {
+                    append(None, "task.workers", json!({"enabled":true}));
+                }
+                append(None, "task.workers", json!({"enabled":false}));
+                append(None, "session.engine_ready", json!({}));
+                if !matches!(case, "without-marker" | "late-marker") {
+                    let turn = (case == "marker-turn").then_some(1);
+                    let payload = if case == "marker-data" {
+                        json!({"extra":true})
+                    } else {
+                        json!({})
+                    };
+                    append(turn, "session.start_admitted", payload);
+                }
+                let marker = match case {
+                    "no-turn" => Some("session.start_no_turn"),
+                    "first-failed" => Some("session.start_failed"),
+                    "reopened" => Some("task.reopened"),
+                    "two-markers" => Some("session.start_admitted"),
+                    _ => None,
+                };
+                if let Some(marker) = marker {
+                    append(None, marker, json!({}));
+                }
+                let payload = match case {
+                    "keyed-send" => json!({"admissionId":"manual"}),
+                    "pending-send" => json!({"admissionPending":true}),
+                    _ => json!({"consigne":"work"}),
+                };
+                let started = append(Some(1), "turn.started", payload);
+                let later = match case {
+                    "two-starts" => Some((Some(1), "turn.started")),
+                    "next-turn" => Some((Some(2), "turn.started")),
+                    "finished" => Some((Some(1), "turn.finished")),
+                    "late-marker" => Some((None, "session.start_admitted")),
+                    _ => None,
+                };
+                if let Some((turn, kind)) = later {
+                    append(turn, kind, json!({}));
+                }
+                let call = orcharness_rpc::session::StopTurn {
+                    task_id: id.clone(),
+                    expected_created: created.seq,
+                    expected_created_ms: created.ts_ms,
+                    expected_turn: 1,
+                    expected_started_seq: started.seq,
+                };
+                let proof = |call: &orcharness_rpc::session::StopTurn| {
+                    scheduled_time_limit_allowed(&log, call, digest).unwrap()
+                };
+                let last = log.last_seq().unwrap();
+                assert_eq!(proof(&call), case == "ready", "{id}");
+                if case == "ready" {
+                    assert!(targeted_stop_allowed(&log, &created, &call).unwrap());
+                    let mut stale = call.clone();
+                    stale.expected_turn = 2;
+                    assert!(!proof(&stale));
+                    stale = call.clone();
+                    stale.expected_created += 1;
+                    assert!(!proof(&stale));
+                    stale = call.clone();
+                    stale.expected_created_ms += 1;
+                    assert!(!proof(&stale));
+                    stale = call.clone();
+                    stale.expected_started_seq += 1;
+                    assert!(!proof(&stale));
+                    assert!(proof(&call));
+                }
+                assert_eq!(log.last_seq().unwrap(), last);
+                assert!(!log
+                    .task_events(&id)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.payload.to_string().contains(&key)));
+            }
+        }
+    }
+
+    #[test]
+    fn targeted_stop_requires_a_keyed_first_turn_and_no_workers_in_a_checkout() {
+        use orcharness_kernel_store::journal::Journal;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let log = Journal::open(dir.path().join("journal.sqlite3")).unwrap();
+        let created = log
+            .append(
+                "test",
+                None,
+                "task.created",
+                json!({"inPlace": false, "repo": "origin", "worktree": "checkout"}),
+            )
+            .unwrap();
+        let mut target = orcharness_rpc::session::StopTurn {
+            task_id: "test".into(),
+            expected_created: created.seq,
+            expected_created_ms: created.ts_ms,
+            expected_turn: 1,
+            expected_started_seq: created.seq + 2,
+        };
+        let allowed = |event: &orcharness_kernel_store::journal::Event,
+                       call: &orcharness_rpc::session::StopTurn| {
+            targeted_stop_allowed(&log, event, call).unwrap()
+        };
+        assert!(!allowed(&created, &target));
+        let admitted = log
+            .append("test", None, "session.start_admitted", json!({}))
+            .unwrap();
+        let started = log
+            .append("test", Some(1), "turn.started", json!({}))
+            .unwrap();
+        target.expected_started_seq = started.seq;
+        assert!(allowed(&created, &target));
+        for (field, invalid) in [
+            ("worker", json!({"coordinator":"owner"})),
+            ("inPlace", json!(true)),
+            ("worktree", json!("origin")),
+            ("repo", json!("")),
+        ] {
+            let mut other = created.clone();
+            other.payload[field] = invalid;
+            assert!(!allowed(&other, &target), "{field}");
+        }
+        target.expected_turn = 2;
+        assert!(!allowed(&created, &target));
+        target.expected_turn = 1;
+        target.expected_started_seq = admitted.seq;
+        assert!(!allowed(&created, &target));
+        target.expected_started_seq = started.seq;
+        log.append("test", None, "task.workers", json!({"enabled":true}))
+            .unwrap();
+        assert!(!allowed(&created, &target));
+        log.append("test", None, "task.workers", json!({"enabled":false}))
+            .unwrap();
+        assert!(allowed(&created, &target));
+        log.append("test", None, "task.reopened", json!({}))
+            .unwrap();
+        assert!(!allowed(&created, &target));
+    }
 
     #[test]
     fn code_mode_fails_closed_before_a_provider_is_selected_without_kernel_jobs() {
@@ -2097,6 +3528,17 @@ mod tests {
         assert_ne!(resume().unwrap_err(), held);
     }
 
+    fn reopened_target(
+        host: &HarnessHost,
+        task: &str,
+        engine: EngineChoice,
+        account: Option<AccountId>,
+    ) -> (Option<InstanceId>, AccountId) {
+        let ran = host.ready_ref().unwrap().harness.task_engine(task).unwrap();
+        let target = resume_target(host, task, engine, ran.as_deref(), account, None).unwrap();
+        (target.instance, target.account)
+    }
+
     /// Created on one account, switched to another, closed, then reopened by a window
     /// that names none (one that imported the task from the machine): the switch holds.
     #[test]
@@ -2124,30 +3566,27 @@ mod tests {
             .append(task, None, "task.closed", serde_json::json!({}))
             .unwrap();
         let account = |named: Option<&str>, engine| {
-            resume_account(
-                harness,
+            reopened_target(
+                &host,
                 task,
                 engine,
                 named.map(|id| AccountId::parse(id).unwrap()),
             )
-            .unwrap()
-            .map(|id| id.to_string())
+            .1
+            .to_string()
         };
-        assert_eq!(account(None, engine("claude")).as_deref(), Some("perso-2"));
+        assert_eq!(account(None, engine("claude")), "perso-2");
         // A switch chosen in the window names its account, which wins.
-        assert_eq!(
-            account(Some("equipe-3"), engine("claude")).as_deref(),
-            Some("equipe-3")
-        );
+        assert_eq!(account(Some("equipe-3"), engine("claude")), "equipe-3");
         // Another engine never takes this one's account, even one of the same name.
         let other = account(None, engine("codex"));
-        assert!(other.is_none_or(|id| id == AccountId::default().to_string()));
+        assert_eq!(other, AccountId::default().to_string());
         // A journal older than the accounts: the default one.
         journal
             .append("desk-old-1", None, "task.created", serde_json::json!({}))
             .unwrap();
-        let old = resume_account(harness, "desk-old-1", engine("claude"), None).unwrap();
-        assert!(old.unwrap().is_default());
+        let old = reopened_target(&host, "desk-old-1", engine("claude"), None);
+        assert!(old.1.is_default());
     }
 
     /// A task journaled on an instance goes on with it, not with the one its account would
@@ -2171,19 +3610,16 @@ mod tests {
             .journal()
             .append(task, Some(1), "engine.claude.init", serde_json::json!({}))
             .unwrap();
-        let kept = resume_instance(harness, task, engine("claude")).unwrap();
+        let kept = reopened_target(&host, task, engine("claude"), None).0;
         assert_eq!(kept.as_ref().map(InstanceId::as_str), Some("claude-cle"));
-        assert_eq!(
-            resume_instance(harness, task, engine("codex")).unwrap(),
-            None
-        );
+        assert_eq!(reopened_target(&host, task, engine("codex"), None).0, None);
         // A journal older than the instances names none: its account decides.
         harness
             .journal()
             .append("desk-old-3", None, "task.created", serde_json::json!({}))
             .unwrap();
         assert_eq!(
-            resume_instance(harness, "desk-old-3", engine("claude")).unwrap(),
+            reopened_target(&host, "desk-old-3", engine("claude"), None).0,
             None
         );
         // Resumed on it: the instance is gone here, refused with why, nothing journaled.
@@ -2337,9 +3773,7 @@ mod tests {
             .unwrap();
         assert_eq!(harness.task_instance(task).unwrap(), None);
         let resumed = |engine| {
-            let account = resume_account(harness, task, engine, None)
-                .unwrap()
-                .unwrap_or_default();
+            let account = reopened_target(&host, task, engine, None).1;
             providers::instance_of(engine, &account).to_string()
         };
         assert_eq!(resumed(engine("claude")), "claude-travail-1");

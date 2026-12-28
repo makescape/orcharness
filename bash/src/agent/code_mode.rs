@@ -224,6 +224,8 @@ mod tests {
             stamp: None,
             report: None,
             batches: Arc::default(),
+            control: None,
+            left: None,
             token: String::new(),
             cfg,
             redactor: redactor(),

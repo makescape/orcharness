@@ -53,15 +53,19 @@ event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `orcharness-kerneld` and `orcharness-kernel-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_prepare" | "harness_resume" | "harness_send" | "harness_steer" | "harness_side_question" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
 
+/** Served by Orcharness Bash alone, under the protocol number that announces it. */
+export type BashMethod = "harness_kept_copies" | "harness_start_managed_worktree" | "harness_resume_managed_worktree" | "harness_managed_worktree_check" | "harness_turn_changes" | "harness_set_turn_retention" | "harness_conversation_history" | "harness_undo_conversation_turn" | "harness_redo_conversation_turn" | "harness_fork_conversation" | "harness_conversation_fork_receipt";
+
 // ---------- session ----------
 
 /**
- * Optional request key for `harness_send` and `harness_resume`.
+ * Optional request key for `harness_send` and `harness_resume`, and for `harness_start`
+ * where `harness_status` reports `startAdmissionProtocol`.
  */
 export type Idempotency = {
 /**
@@ -92,6 +96,119 @@ account?: string | null,
  * Its provider instance, which wins over `account`. Only with `engine`.
  */
 instance?: string | null, };
+
+/**
+ * Required alongside the normal send fields of `harness_send_fresh` under
+ * `freshContextProtocol: 1`. Bind the request to the observed thread and its history.
+ */
+export type FreshContextGuard = {
+/**
+ * Physical number of the latest finished, visible turn.
+ */
+expectedTurn: number,
+/**
+ * Sequence number of the thread's `task.created` event.
+ */
+expectedCreated: number,
+/**
+ * Timestamp in milliseconds of that same event.
+ */
+expectedCreatedMs: number, };
+
+/**
+ * Opaque proof returned by the Bash folder probe for a managed worktree.
+ * Send both values back unchanged with the specialized start method.
+ */
+export type ManagedWorktreeGuard = {
+/**
+ * Full commit ID at the time of the probe.
+ */
+head: string,
+/**
+ * Host witness for the project, Git administrative area and revision.
+ */
+proof: string, };
+
+/**
+ * Required by the Bash-only `harness_resume_managed_worktree` in addition
+ * to the ordinary resume fields and a request key. The host chooses the path.
+ */
+export type ManagedResumeGuard = {
+/**
+ * Opaque receipt of the release the user saw.
+ */
+receipt: string,
+/**
+ * Checkpoint kept by that release.
+ */
+checkpoint: string,
+/**
+ * Sequence number of the session's original task.created event.
+ */
+expectedCreated: number,
+/**
+ * Timestamp of that same event in milliseconds.
+ */
+expectedCreatedMs: number, };
+
+/**
+ * Identify a session by its creation. The client cannot supply a path to inspect.
+ */
+export type ManagedWorktreeCheck = {
+/**
+ * Session whose managed checkout should be verified.
+ */
+taskId: string,
+/**
+ * Sequence number of its original task.created event.
+ */
+expectedCreated: number,
+/**
+ * Timestamp of that same event in milliseconds.
+ */
+expectedCreatedMs: number, };
+
+/**
+ * Result of a read-only check, never permission to remove anything.
+ */
+export type ManagedWorktreeStatus = "verified" | "blocked";
+
+/**
+ * Local Bash managed worktree check under `managedWorktreeProtocol: 1`.
+ */
+export type ManagedWorktreeReport = {
+/**
+ * Session the host inspected.
+ */
+taskId: string,
+/**
+ * Creation sequence confirmed by the host.
+ */
+created: number,
+/**
+ * Creation timestamp confirmed by the host.
+ */
+createdMs: number,
+/**
+ * Outcome of the current check.
+ */
+status: ManagedWorktreeStatus,
+/**
+ * Stable reason code if the check was blocked.
+ */
+reason?: string,
+/**
+ * Non-sensitive paths relative to the worktree.
+ */
+paths: Array<string>,
+/**
+ * Count of verified regular files, excluding Git metadata.
+ */
+files: number,
+/**
+ * Total raw size of the verified files.
+ */
+bytes: number, };
 
 /**
  * The request of `harness_factory_reset`.
@@ -247,6 +364,91 @@ expectedTurn: number,
 text: string, };
 
 /**
+ * `harness_stop_turn` under `stopTurnProtocol: 1`. Only the observed task incarnation
+ * and running turn may be stopped. Never fall back to an untargeted stop.
+ */
+export type StopTurn = {
+/**
+ * The observed task.
+ */
+taskId: string,
+/**
+ * Sequence number of its `task.created` event.
+ */
+expectedCreated: number,
+/**
+ * Timestamp in milliseconds of that same event.
+ */
+expectedCreatedMs: number,
+/**
+ * Physical turn number in the journal.
+ */
+expectedTurn: number,
+/**
+ * Sequence number of that turn's `turn.started` event.
+ */
+expectedStartedSeq: number, };
+
+/**
+ * `harness_resume_after_turn` under `resumeAfterTurnProtocol: 1`. Reopen a closed
+ * in-place task in its current Auto mode, on the same default instance. The host
+ * must verify the observation at admission. No implicit switch or unguarded retry.
+ */
+export type ResumeAfterTurn = {
+/**
+ * Existing task to reopen.
+ */
+taskId: string,
+/**
+ * Sequence of the task.created event.
+ */
+expectedCreated: number,
+/**
+ * Timestamp in milliseconds of the creation event.
+ */
+expectedCreatedMs: number,
+/**
+ * Number of the last physical turn.
+ */
+expectedTurn: number,
+/**
+ * Sequence of the last turn.started event.
+ */
+expectedStartedSeq: number,
+/**
+ * Last sequence observed for this task, including events after the turn.
+ */
+expectedLastSeq: number,
+/**
+ * Original project, never a relocation.
+ */
+repo: string,
+/**
+ * Engine already bound to the task.
+ */
+engine: string,
+/**
+ * Stable admission key for this message only.
+ */
+idempotencyKey: string,
+/**
+ * New text, never an old prompt to replay.
+ */
+consigne: string,
+/**
+ * A person is present to answer. Must be true.
+ */
+attended: boolean,
+/**
+ * The current mode to confirm. Must be auto.
+ */
+permissionMode: string,
+/**
+ * Bash only, when the conversation has a revision.
+ */
+expectedConversationRevision?: number, };
+
+/**
  * An isolated question about the current snapshot of one session.
  */
 export type SideQuestionCall = {
@@ -274,7 +476,8 @@ answer: string, };
 export type ProposedPlanDecision = "approve" | "keep_planning";
 
 /**
- * `harness_plan_decide`: act on the session's current `plan.proposed` event.
+ * `harness_plan_decide`: act on the session's current `plan.proposed` event. A closed session
+ * is reopened for it, as a message would (`dormantDecisionProtocol`).
  */
 export type ProposedPlanDecisionCall = {
 /**
@@ -296,7 +499,11 @@ mode?: "auto" | null,
 /**
  * Optional feedback when remaining in Plan mode, up to 4096 bytes.
  */
-note?: string | null, };
+note?: string | null,
+/**
+ * `dormantDecisionProtocol`. Someone answers the cards of the turn that follows.
+ */
+attended?: boolean, };
 
 /**
  * What became of a steering message.
@@ -414,13 +621,46 @@ export type StartRetention = {
 ephemeral?: boolean | null, };
 
 /**
+ * A Plan side chat may read this verified generation of a linked worktree.
+ * The host resolves the directory. A path is never accepted as authorization.
+ */
+export type WorktreeReader = {
+/**
+ * Session being discussed.
+ */
+taskId: string,
+/**
+ * Sequence of the owner's creation in the same journal.
+ */
+created: number,
+/**
+ * Sequence of the checkout creation.
+ */
+generation: number,
+/**
+ * Directory identity returned by `harness_worktree_proof`.
+ */
+identity: string, };
+
+/**
  * Additional directories requested only on a fresh `harness_start`.
  */
 export type StartDirectories = {
 /**
  * Absolute directories, validated and pinned by the host.
  */
-extraDirectories?: Array<string> | null, };
+extraDirectories?: Array<string> | null,
+/**
+ * A read-only chat, in its own empty session folder. Requires
+ * `worktreeReaderProtocol: 1` and excludes workers and extra directories.
+ */
+worktreeReader?: WorktreeReader | null,
+/**
+ * `1`, under `rootAttributionProtocol: 1` and with `extraDirectories`: these folders
+ * are read by the task and written on approval, file by file ([`crate::roots`]). The
+ * answer then has `roots`, the folders kept ([`crate::roots::SessionRoot`]).
+ */
+rootAttribution?: number | null, };
 
 /**
  * Session directory support in `harness_status`.
@@ -429,7 +669,15 @@ export type DirectoryCapabilities = {
 /**
  * Version 1 accepts grants at start and restores them on resume.
  */
-extraDirectoriesProtocol?: number, };
+extraDirectoriesProtocol?: number,
+/**
+ * Version 1 accepts a checkout receipt at start for a Plan-only reader.
+ */
+worktreeReaderProtocol?: number,
+/**
+ * Version 1 keeps rights folder by folder ([`crate::roots`]).
+ */
+rootAttributionProtocol?: number, };
 
 /**
  * One child task as seen from its coordinator.
@@ -794,7 +1042,26 @@ taskId: string,
 on: boolean, };
 
 /**
- * A goal for the session (`runtime.goal`): the harness starts turns until it is reached.
+ * `harness_start.goal` with `startGoalProtocol: 1`. Send an idempotency key, an empty
+ * `consigne` and no attachments. The first turn runs under these limits and checks.
+ */
+export type StartGoal = {
+/**
+ * What the session must reach, in the user's words.
+ */
+objective: string,
+/**
+ * Commands that must pass before the goal is complete.
+ */
+checks?: Array<string>,
+/**
+ * Bounds of the loop, or the harness defaults when absent.
+ */
+limits?: GoalLimits, };
+
+/**
+ * A goal for the session (`runtime.goal`): the harness starts turns until it is reached. A
+ * closed session is reopened for it, as a message would (`goalProtocol: 2`).
  */
 export type GoalSet = {
 /**
@@ -812,14 +1079,23 @@ checks?: Array<string>,
 /**
  * Bounds of the loop; the harness's defaults when absent.
  */
-limits?: GoalLimits, };
+limits?: GoalLimits,
+/**
+ * `goalProtocol: 2`. Someone answers the cards of a session reopened for the goal, as
+ * `attended` of a message says. An open session keeps what its last message said.
+ */
+attended?: boolean,
+/**
+ * `goalProtocol: 2`. The same key sent twice sets one goal and starts its turn once.
+ */
+idempotencyKey?: string, };
 
 /**
  * Every field absent takes the harness's default (40 continuations, 4 hours, no token cap).
  */
 export type GoalLimits = {
 /**
- * Most turns started after the first one.
+ * Maximum work turns, including the first one. At least one.
  */
 continuations?: number,
 /**
@@ -832,7 +1108,8 @@ seconds?: number,
 tokens?: number, };
 
 /**
- * `harness_goal_control`: pauses, resumes or clears the session's goal.
+ * `harness_goal_control`: pauses, resumes or clears the session's goal. A resume reopens a
+ * closed session, as `harness_goal_set` does; a pause or a clear does not need it open.
  */
 export type GoalControl = {
 /**
@@ -842,7 +1119,20 @@ taskId: string,
 /**
  * What to do.
  */
-action: GoalAction, };
+action: GoalAction,
+/**
+ * With `goalIdentityProtocol: 1`, the opaque id read on this task's goal. If present,
+ * the request cannot affect a replacement goal, even one with the same objective.
+ */
+expectedGoalId?: string,
+/**
+ * As in `harness_goal_set`, for a resume.
+ */
+attended?: boolean,
+/**
+ * As in `harness_goal_set`: the same key sent twice changes the goal once.
+ */
+idempotencyKey?: string, };
 
 /**
  * What `harness_goal_control` does.
@@ -1007,6 +1297,1546 @@ export type TurnLimitCapabilities = {
  */
 turnLimitsProtocol?: number, };
 
+// ---------- folders ----------
+
+/** `harness_folder_kind { folder }`: where a new session of this folder would work. */
+export type FolderKind = {
+/** `worktree`: a copy of the repository; `folder`: the folder itself. */
+kind: "worktree" | "folder",
+/** The branch checked out there, for a worktree. */
+branch: string | null,
+/** Why it is the folder itself. `in-place`: a session already worked there. */
+reason?: "no-repository" | "no-commit" | "in-place" | "missing",
+/** With `in-place`: `harness_start` with `placement: "worktree"` is accepted all the same, in a copy
+ * of the repository at its last commit. Absent from an older host, which refuses it. */
+worktreeOnRequest?: true,
+/** For worktree placement, whether a coordinator gets a Git worktree rather than a protected copy.
+ * Worker protocol, engine and mode are checked separately. Absent on older hosts. */
+workerWorktree?: boolean,
+/** With `in-place`: why such a start is refused. */
+worktreeRefused?: "no-repository" | "no-commit", };
+
+/** Bash only. A plain `harness_session_folder` reply remains a path string. */
+export type VerifiedSessionFolderCapabilities = { verifiedSessionFolderProtocol?: 1 };
+
+export type ManagedWorktreeCapabilities = { managedWorktreeProtocol?: 1, managedResumeProtocol?: 1 };
+
+export type ManagedWorktreeProbe = { folder: string, managedWorktree: true };
+
+/** Require managedWorktreeProtocol, worktreeReleaseProtocol and managedResumeProtocol all at 1. */
+export type ManagedWorktreeResume = { taskId: string, expectedRelease: ManagedResumeGuard, idempotencyKey: string };
+
+export type ManagedWorktreeResumeReceipt = { taskId: string, managedWorktree: true, releaseReceipt: string, conversationHistoryRevision?: number };
+
+/** A Bash preview requires the creation check. A release always requires its token. */
+export type ManagedWorktreeReleasePreview = ManagedWorktreeCheck;
+
+export type ManagedWorktreeRelease = { taskId: string, previewToken: string, discardIgnored?: false };
+
+export type ManagedWorktreeStart = { repo: string, placement: "worktree", managedWorktree: ManagedWorktreeGuard, idempotencyKey: string };
+
+export type VerifiedSessionFolderCall = { taskId: string, verified: true };
+
+/** Same task.created seq and tsMs. Identity is device:inode:birthNanoseconds. */
+export type VerifiedSessionFolder = { taskId: string, created: number, createdMs: number, origin: string, folder: string, identity: string };
+
+// ---------- turn history ----------
+
+/**
+ * `harness_undo_turn` and `harness_redo_turn` on the turn the user saw. Send it only to a
+ * host that announces `turnHistoryProtocol`: an older one refuses the call.
+ */
+export type TurnHistoryEdit = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The turn to take back (the last one of the conversation), or to put back (the last
+ * one taken back). Another turn there refuses the call.
+ */
+expectedTurn: number,
+/**
+ * What becomes of the files; absent: `keep` in the user's own folder (`inPlace`), which
+ * is only written when asked, else `restore`, as with `taskId` alone.
+ */
+files?: TurnFiles | null,
+/**
+ * 1 to 256 bytes chosen by the client: the same call with the same key gives the first
+ * receipt back and does nothing again. Another call with that key is an error.
+ */
+idempotencyKey?: string | null, };
+
+/**
+ * What the client asks for the files of the task.
+ */
+export type TurnFiles = "keep" | "restore";
+
+/**
+ * What did happen to the files of the task.
+ */
+export type TurnFilesEffect = "kept" | "restored";
+
+/**
+ * Which way the history moved.
+ */
+export type TurnHistoryAction = "undo" | "redo";
+
+/**
+ * What the engine reads of the turns that remain, with its next message.
+ */
+export type TurnConversation = "recap";
+
+/**
+ * The answer to a [`TurnHistoryEdit`].
+ */
+export type TurnHistoryResult = { "status": "done" } & TurnHistoryReceipt | { "status": "refused" } & TurnHistoryRefused;
+
+/**
+ * What one edit did, journaled with it: read again, it is the same.
+ */
+export type TurnHistoryReceipt = {
+/**
+ * Which way.
+ */
+action: TurnHistoryAction,
+/**
+ * The turn taken back or put back.
+ */
+turn: number,
+/**
+ * The message that started it.
+ */
+prompt: string,
+/**
+ * The turns of the conversation right after the edit, in order.
+ */
+turns: Array<number>,
+/**
+ * What happened to the files.
+ */
+files: TurnFilesEffect,
+/**
+ * The paths written or removed, relative to the task's folder; empty when `kept`.
+ */
+changedFiles: Array<string>,
+/**
+ * The Git tree of the task's folder just before, ignored files aside: its fingerprint.
+ */
+treeBefore: string,
+/**
+ * The same just after; equal to `treeBefore` when `kept`.
+ */
+treeAfter: string,
+/**
+ * The checkpoint of the folder just before, for `harness_restore_checkpoint`.
+ */
+backup: string,
+/**
+ * Paths of the turn left as they were found: the host stopped during the change, and they
+ * were changed by hand before it was finished. Absent when there is none.
+ */
+notRestored?: Array<string>,
+/**
+ * What the engine reads of `turns` with the next message.
+ */
+conversation: TurnConversation,
+/**
+ * The journal event of the edit, the `seq` of its `transcriptChanged`.
+ */
+seq: number, };
+
+/**
+ * Why nothing was done.
+ */
+export type TurnHistoryRefused = {
+/**
+ * For the client.
+ */
+code: TurnHistoryRefusal,
+/**
+ * For the user, in a sentence.
+ */
+reason: string,
+/**
+ * The turn that could be taken back (undo) or put back (redo) now, as far as the host
+ * read it; `null` when there is none, or when it was refused before reading.
+ */
+top: number | null,
+/**
+ * The files `files_changed` and `files_protected` are about, relative to the task's
+ * folder, 100 at most. Absent for the other codes.
+ */
+paths?: Array<string>, };
+
+/**
+ * The reasons of a refusal.
+ */
+export type TurnHistoryRefusal = "turn_running" | "top_changed" | "redo_expired" | "files_changed" | "files_protected" | "checkpoint_missing" | "engine_not_stopped" | "busy";
+
+/**
+ * `harness_turn_history`: reads where the history of a task stands, and a receipt.
+ */
+export type TurnHistoryCall = {
+/**
+ * The task.
+ */
+taskId: string,
+/**
+ * The key of an edit whose answer was lost.
+ */
+idempotencyKey?: string | null,
+/**
+ * Reads the folder too: what `restore` would do to each file, and what a variant can
+ * take along ([`TurnHistoryView::preview`]).
+ */
+preview?: boolean, };
+
+/**
+ * Read the original files of a named user message with `harness_turn_attachments`.
+ * The caller never supplies a file name or path.
+ */
+export type TurnAttachmentsCall = {
+/**
+ * The task the user sent the message to.
+ */
+taskId: string,
+/**
+ * The original turn number in that task.
+ */
+turn: number, };
+
+/**
+ * One verified file, in submission order. Only an explicit request returns the data.
+ */
+export type TurnAttachment = {
+/**
+ * The safe single component name given to the file by the host.
+ */
+name: string,
+/**
+ * Number of bytes before encoding.
+ */
+size: number,
+/**
+ * Standard base64 with padding.
+ */
+base64: string, };
+
+/**
+ * Where the history of a task stands.
+ */
+export type TurnHistoryView = {
+/**
+ * A turn runs, a message waits, or another operation holds the task.
+ */
+busy: boolean,
+/**
+ * The turns of the conversation, in order.
+ */
+turns: Array<number>,
+/**
+ * The turn an undo would take back: its `expectedTurn`.
+ */
+undo: TurnRef | null,
+/**
+ * The turn a redo would put back: its `expectedTurn`.
+ */
+redo: TurnRef | null,
+/**
+ * What `files` may ask here: `keep` alone when the user's own folder holds no exact state
+ * of the turn. `restore` may still be refused, for the files as they are then.
+ */
+files: Array<TurnFiles>,
+/**
+ * With an `idempotencyKey` only: what became of that edit.
+ */
+receipt?: TurnHistoryLookup,
+/**
+ * With `preview` only, and never while `busy`.
+ */
+preview?: TurnHistoryPreview, };
+
+/**
+ * What a change would do to the files as they are now. Nothing is promised: what is asked
+ * then is checked again.
+ */
+export type TurnHistoryPreview = {
+/**
+ * Taking `undo` back with `files: "restore"`.
+ */
+undo: RestorePreview | null,
+/**
+ * Putting `redo` back with `files: "restore"`.
+ */
+redo: RestorePreview | null,
+/**
+ * The files Git does not track that `untracked` of a variant may name, 500 at most.
+ * Private ones are not listed: they are never copied from the user's own folder.
+ */
+untracked: Array<string>,
+/**
+ * Those over 500.
+ */
+moreUntracked: number,
+/**
+ * Why this session has no variant with its current files.
+ */
+noVariant: VariantRefused | null, };
+
+/**
+ * What `files: "restore"` would do for one turn.
+ */
+export type RestorePreview = {
+/**
+ * The files, by path, 500 at most.
+ */
+files: Array<RestoredFile>,
+/**
+ * Those over 500.
+ */
+moreFiles: number,
+/**
+ * It would be refused: `keep` alone is left.
+ */
+refused: TurnHistoryRefused | null, };
+
+/**
+ * One file of a [`RestorePreview`].
+ */
+export type RestoredFile = {
+/**
+ * Relative to the task's folder.
+ */
+path: string,
+/**
+ * What happens to it.
+ */
+effect: RestoredEffect, };
+
+/**
+ * What happens to a file.
+ */
+export type RestoredEffect = "created" | "rewritten" | "removed";
+
+/**
+ * One turn, as the user sees it.
+ */
+export type TurnRef = {
+/**
+ * Its number.
+ */
+turn: number,
+/**
+ * The message that started it.
+ */
+prompt: string, };
+
+/**
+ * What became of the edit a key names.
+ */
+export type TurnHistoryLookup = { "status": "done" } & TurnHistoryReceipt | { "status": "pending" } | { "status": "none" };
+
+/**
+ * Support announced in `harness_status`. Absent on older hosts.
+ */
+export type TurnHistoryCapabilities = {
+/**
+ * Version 1: `expectedTurn`, `files` and `idempotencyKey` of `harness_undo_turn` and
+ * `harness_redo_turn`, and `harness_turn_history`.
+ */
+turnHistoryProtocol?: number,
+/**
+ * Version 1: `harness_turn_attachments` verifies every original file of a message.
+ */
+turnAttachmentsProtocol?: number,
+/**
+ * What each engine reads of the turns that remain after an edit. An engine absent from
+ * the list promises nothing.
+ */
+turnHistoryEngines?: Array<TurnHistoryEngine>, };
+
+/**
+ * One engine of [`TurnHistoryCapabilities`].
+ */
+export type TurnHistoryEngine = {
+/**
+ * Its id, as `harness_engines` names it.
+ */
+engine: string,
+/**
+ * What it reads.
+ */
+conversation: TurnConversation, };
+
+// ---------- Bash conversation history ----------
+
+/**
+ * Support announced by the session host in `harness_status`.
+ */
+export type ConversationHistoryCapabilities = {
+/**
+ * Version 1: named edits on a revision, keeping files. The session must opt in too.
+ */
+conversationHistoryProtocol: number,
+/**
+ * Engines that can restart from just the conversation that remains.
+ */
+conversationHistoryEngines: Array<TurnHistoryEngine>, };
+
+/**
+ * Additional field on eligible Bash session views and message admissions.
+ */
+export type ConversationRevision = {
+/**
+ * How many edits were applied. A new message does not change it.
+ */
+conversationHistoryRevision: number, };
+
+/**
+ * Optional field of Bash `harness_resume` and `harness_send`.
+ */
+export type ExpectedConversationRevision = {
+/**
+ * Required for the first new message after an edit. A stale revision refuses the message.
+ */
+expectedConversationRevision?: number | null, };
+
+/**
+ * `harness_undo_conversation_turn` or `harness_redo_conversation_turn`.
+ */
+export type ConversationHistoryEdit = {
+/**
+ * Session whose engine and history were checked.
+ */
+taskId: string,
+/**
+ * Number of the last visible turn, or the last one removed for redo.
+ */
+expectedTurn: number,
+/**
+ * Revision in the view, even when a pair of edits brought the same turn back.
+ */
+expectedRevision: number,
+/**
+ * Explicit, even though there is only one supported choice.
+ */
+files: ConversationFiles,
+/**
+ * True for undo and redo of a turn with original attachments. Send only to a
+ * Bash host with turnAttachmentsProtocol 1. Omission or false suffices for text.
+ */
+returnAttachments?: boolean,
+/**
+ * 1 to 256 bytes. Only the same request can reuse a key after success.
+ */
+idempotencyKey: string, };
+
+/**
+ * Bash only edits a conversation.
+ */
+export type ConversationFiles = "keep";
+
+/**
+ * What became of the files.
+ */
+export type ConversationFilesEffect = "kept";
+
+/**
+ * `harness_conversation_history`, read with a `TurnHistoryCall`.
+ */
+export type ConversationHistoryView = {
+/**
+ * A turn or an operation still holds the session.
+ */
+busy: boolean,
+/**
+ * Visible turn numbers, in order. A turn number is never reused.
+ */
+turns: Array<number>,
+/**
+ * The turn at the end of the visible conversation.
+ */
+undo: TurnRef | null,
+/**
+ * The last turn removed, up to admission of a new message.
+ */
+redo: TurnRef | null,
+/**
+ * Only `keep`. Empty if this session cannot be edited.
+ */
+files: Array<ConversationFiles>,
+/**
+ * Value to give as `expectedRevision`.
+ */
+revision: number,
+/**
+ * Present when the caller supplied an idempotency key.
+ */
+receipt?: ConversationHistoryLookup, };
+
+/**
+ * Disposition of one keyed edit. A read takes the same lock as the edit.
+ */
+export type ConversationHistoryLookup = { "status": "done" } & ConversationHistoryReceipt | { "status": "none" };
+
+/**
+ * The receipt of a committed conversation edit, also after a daemon restart.
+ */
+export type ConversationHistoryReceipt = {
+/**
+ * Which way the history moved.
+ */
+action: TurnHistoryAction,
+/**
+ * The turn taken back or put back, including all its steering messages.
+ */
+turn: number,
+/**
+ * The turn's first message.
+ */
+prompt: string,
+/**
+ * Visible turn numbers immediately after this edit.
+ */
+turns: Array<number>,
+/**
+ * Always `kept`.
+ */
+files: ConversationFilesEffect,
+/**
+ * Always empty.
+ */
+changedFiles: Array<string>,
+/**
+ * What a fresh engine session receives with the next message.
+ */
+conversation: TurnConversation,
+/**
+ * Sequence of the journal event and of `transcriptChanged`.
+ */
+seq: number,
+/**
+ * Revision immediately after this edit.
+ */
+revision: number, };
+
+/**
+ * What the host did with one edit.
+ */
+export type ConversationHistoryResult = { "status": "done" } & ConversationHistoryReceipt | { "status": "refused" } & ConversationHistoryRefused;
+
+/**
+ * No edit was made.
+ */
+export type ConversationHistoryRefused = {
+/**
+ * Stable reason code.
+ */
+code: ConversationHistoryRefusal,
+/**
+ * A sentence for the user.
+ */
+reason: string,
+/**
+ * The turn eligible for this action now, if known.
+ */
+top: number | null, };
+
+/**
+ * Reasons for a conversation-only edit to do nothing.
+ */
+export type ConversationHistoryRefusal = "turn_running" | "top_changed" | "redo_expired" | "engine_not_stopped" | "busy" | "unsupported";
+
+// ---------- Bash conversation forks ----------
+
+/**
+ * Additional field in the Bash session host's status, alongside conversation history.
+ */
+export type ConversationForkCapabilities = {
+/**
+ * Version 1: a fresh conversation from a quoted recap, no filesystem snapshot.
+ */
+conversationForkProtocol: number, };
+
+/**
+ * The folder is never copied, released or reverted by this request.
+ */
+export type SharedFiles = "shared";
+
+/**
+ * `harness_fork_conversation`, only after explicit confirmation of the shared folder.
+ */
+export type ConversationFork = {
+/**
+ * Source session.
+ */
+taskId: string,
+/**
+ * New session chosen by the client.
+ */
+forkId: string,
+/**
+ * Last visible reply to include.
+ */
+anchorTurn: number,
+/**
+ * Latest visible turn at confirmation.
+ */
+expectedTurn: number,
+/**
+ * Edit revision of the visible transcript.
+ */
+expectedRevision: number,
+/**
+ * Creation sequence from the verified session folder.
+ */
+expectedCreated: number,
+/**
+ * Creation time from the same proof.
+ */
+expectedCreatedMs: number,
+/**
+ * Original project identity from the same proof. Never a path to open.
+ */
+expectedFolderIdentity: string,
+/**
+ * Lowercase hex SHA-256 of the displayed final reply's UTF-8 bytes.
+ */
+responseDigest: string,
+/**
+ * Explicit acknowledgement of shared files.
+ */
+files: SharedFiles,
+/**
+ * 1 to 256 bytes. Reuse only with this exact request.
+ */
+idempotencyKey: string, };
+
+/**
+ * `harness_conversation_fork_receipt`, including after reconnecting.
+ */
+export type ConversationForkLookup = {
+/**
+ * Original session.
+ */
+taskId: string,
+/**
+ * Expected new session.
+ */
+forkId: string,
+/**
+ * The original request's key.
+ */
+idempotencyKey: string, };
+
+/**
+ * A stopped session, before its first explicit message. No text or credentials.
+ */
+export type ConversationForkReceipt = {
+/**
+ * New session.
+ */
+taskId: string,
+/**
+ * Originating session.
+ */
+source: string,
+/**
+ * Last reply included.
+ */
+anchorTurn: number,
+/**
+ * Original session's revision.
+ */
+sourceRevision: number,
+/**
+ * Latest visible turn at creation.
+ */
+sourceTop: number,
+/**
+ * Source session creation sequence.
+ */
+sourceCreated: number,
+/**
+ * Source creation time in milliseconds.
+ */
+sourceCreatedMs: number,
+/**
+ * New session creation sequence.
+ */
+created: number,
+/**
+ * New session creation time in milliseconds.
+ */
+createdMs: number,
+/**
+ * Same project as the source.
+ */
+repo: string,
+/**
+ * Same engine.
+ */
+engine: string,
+/**
+ * Same account identifier, without login data.
+ */
+account: string,
+/**
+ * Initial revision of the child, zero.
+ */
+conversationHistoryRevision: number,
+/**
+ * Always shared.
+ */
+files: SharedFiles,
+/**
+ * Always a recap.
+ */
+conversation: TurnConversation, };
+
+/**
+ * Result of a creation or receipt lookup.
+ */
+export type ConversationForkResult = { "status": "done" } & ConversationForkReceipt | { "status": "refused" } & ConversationHistoryRefused | { "status": "none" } | { "status": "retired" };
+
+// ---------- variants ----------
+
+/**
+ * `harness_fork_task` for a variant. Send it only to a host that announces
+ * `variantForkProtocol`: an older one refuses the call, which has no `checkpoint`.
+ */
+export type VariantFork = {
+/**
+ * The source. It is never modified.
+ */
+taskId: string,
+/**
+ * The id of the new session, chosen by the client as for any session.
+ */
+forkId: string,
+/**
+ * 1 to 256 bytes chosen by the client. The same call with the same id gives the same
+ * variant back, or finishes one that was cut; it never makes a second one. Another call
+ * with that id is an error.
+ */
+variantId: string,
+/**
+ * The last turn the variant keeps: the one before the chosen message, 0 before the first.
+ */
+anchorTurn: number,
+/**
+ * The files it starts with.
+ */
+files: VariantFiles,
+/**
+ * With `keep`, the files Git does not track to copy too, relative to the source's folder.
+ * The others stay in the source alone (`leftOut`). Ignored files are never copied.
+ */
+untracked?: Array<string> | null, };
+
+/**
+ * The files a variant starts with.
+ */
+export type VariantFiles = "keep" | "fromPoint";
+
+/**
+ * The answer to a [`VariantFork`].
+ */
+export type VariantForkResult = { "status": "done" } & VariantReceipt | { "status": "refused" } & VariantRefused;
+
+/**
+ * The variant: a session closed until its first message (`harness_resume` with `taskId`).
+ */
+export type VariantReceipt = {
+/**
+ * The new session: the `forkId` asked for.
+ */
+taskId: string,
+/**
+ * The session it comes from.
+ */
+source: string,
+/**
+ * The last turn it keeps, 0 for none.
+ */
+anchorTurn: number,
+/**
+ * The turns it keeps, in order.
+ */
+prefix: Array<TurnRef>,
+/**
+ * SHA-256 of the JSON `[[turn, prompt], …]` of `prefix`, without spaces.
+ */
+prefixDigest: string,
+/**
+ * The files it started with.
+ */
+files: VariantFiles,
+/**
+ * The Git tree of these files.
+ */
+treeDigest: string,
+/**
+ * The commit that holds them.
+ */
+checkpoint: string,
+/**
+ * The untracked files copied.
+ */
+copied: Array<string>,
+/**
+ * The untracked files that stayed in the source alone.
+ */
+leftOut: Array<string>,
+/**
+ * The repository of a worktree; its own folder for a session without a project.
+ */
+repo: string,
+/**
+ * It works in a worktree.
+ */
+worktree: boolean,
+/**
+ * For a source in the user's own folder: where the variant works, in a worktree made for it
+ * in `<repository>.worktrees/`. Its session is `inPlace` there. Absent otherwise.
+ */
+folder?: string,
+/**
+ * What the engine reads of `prefix` with the first message.
+ */
+conversation: TurnConversation, };
+
+/**
+ * Why nothing was made.
+ */
+export type VariantRefused = {
+/**
+ * For the client.
+ */
+code: VariantRefusal,
+/**
+ * For the user, in a sentence.
+ */
+reason: string, };
+
+/**
+ * The reasons of a refusal.
+ */
+export type VariantRefusal = "turn_running" | "anchor_unknown" | "no_repository" | "no_commit" | "checkpoint_missing" | "source_missing" | "untracked_changed" | "task_exists" | "variant_deleted" | "busy";
+
+/**
+ * `harness_fork_receipt`: what became of a variant whose answer was lost.
+ */
+export type VariantReceiptCall = {
+/**
+ * The source.
+ */
+taskId: string,
+/**
+ * The variant, as the lost call named it.
+ */
+variantId: string, };
+
+/**
+ * What became of the variant.
+ */
+export type VariantLookup = { "status": "done" } & VariantReceipt | { "status": "pending" } | { "status": "deleted" } | { "status": "none" };
+
+/**
+ * The answer of `harness_delete` when the session leaves something behind it; `null`
+ * otherwise, as on an older host.
+ */
+export type DeletedSession = {
+/**
+ * The copy made for a variant ([`VariantReceipt::folder`]), which holds more than it
+ * started with, or which something else uses.
+ */
+keptCopy: KeptCopy, };
+
+/**
+ * A worktree that stays, with its session deleted.
+ */
+export type KeptCopy = {
+/**
+ * Its root.
+ */
+path: string,
+/**
+ * Why, for the client.
+ */
+code: KeptCopyCode,
+/**
+ * Why, for the user.
+ */
+reason: string,
+/**
+ * With `files`: those only it has or that it lost, 100 at most.
+ */
+files?: Array<string>, };
+
+/**
+ * Why a copy stays.
+ */
+export type KeptCopyCode = "files" | "commits" | "locked" | "operation" | "shared" | "detached" | "repository_gone" | "unknown";
+
+/**
+ * Support announced in `harness_status`. Absent on older hosts.
+ */
+export type VariantForkCapabilities = {
+/**
+ * Version 1: `variantId` of `harness_fork_task`, and `harness_fork_receipt`. What each
+ * engine reads of the turns kept is that of `turnHistoryEngines`.
+ */
+variantForkProtocol?: number, };
+
+// ---------- kept copies ----------
+
+/**
+ * Kept copies, announced in `harness_status`. A host without it ignores both `discard` fields:
+ * check this before showing them.
+ */
+export type KeptCopiesCapabilities = {
+/**
+ * Version 1: `harness_delete` answers `keptCopies` and takes `discardCopies` and
+ * `discardWorktree`, and `harness_kept_copies` is served.
+ */
+keptCopiesProtocol?: number, };
+
+/**
+ * `harness_delete`. Asked again of a session already deleted, it repeats the answer, less what
+ * is gone since, and removes what it gives up.
+ */
+export type DeleteSession = {
+/**
+ * The session.
+ */
+taskId: string,
+/**
+ * The user gives up the copies of its sub-agents, whatever they hold.
+ */
+discardCopies?: boolean,
+/**
+ * The user gives up the session's own worktree, whatever it holds.
+ */
+discardWorktree?: boolean, };
+
+/**
+ * Whose a copy was.
+ */
+export type SessionCopyKind = "agent" | "session";
+
+/**
+ * A worktree that a deleted session leaves.
+ */
+export type SessionCopy = {
+/**
+ * Whose it was.
+ */
+kind: SessionCopyKind,
+/**
+ * Its root.
+ */
+path: string,
+/**
+ * Why, for the client.
+ */
+code: KeptCopyCode,
+/**
+ * Why, for the user.
+ */
+reason: string,
+/**
+ * With `files`: those only it has or that it lost, 100 at most.
+ */
+files?: Array<string>, };
+
+/**
+ * The answer of `harness_delete` under `keptCopiesProtocol`; `null` when nothing stays.
+ */
+export type DeletedSessionCopies = {
+/**
+ * All of them.
+ */
+keptCopies: Array<SessionCopy>,
+/**
+ * The copy made for a variant ([`VariantReceipt::folder`]), which holds more than it
+ * started with, or which something else uses.
+ */
+keptCopy: KeptCopy, };
+
+/**
+ * One line of `harness_kept_copies {}`: a copy that a deletion left and that is still there. The
+ * oldest deletion comes first.
+ */
+export type LeftCopy = {
+/**
+ * The session, deleted: `harness_delete` still takes its id to remove the copy.
+ */
+taskId: string,
+/**
+ * The repository the copy is a worktree of.
+ */
+project: string,
+/**
+ * When the session was deleted, in milliseconds since the Unix epoch.
+ */
+deletedAtMs: number,
+/**
+ * Whose it was.
+ */
+kind: SessionCopyKind,
+/**
+ * Its root.
+ */
+path: string,
+/**
+ * Why, for the client.
+ */
+code: KeptCopyCode,
+/**
+ * Why, for the user.
+ */
+reason: string,
+/**
+ * With `files`: those only it has or that it lost, 100 at most.
+ */
+files?: Array<string>, };
+
+// ---------- keyed starts ----------
+
+/**
+ * Keyed starts, announced in `harness_status`. An older host ignores the key and starts
+ * again at each request: check this before sending one.
+ */
+export type StartAdmissionCapabilities = {
+/**
+ * Version 1 accepts `idempotencyKey` (1 to 256 UTF-8 bytes) in `harness_start` and
+ * serves `harness_start_admission`. The key covers the session and its first message.
+ */
+startAdmissionProtocol?: number, };
+
+/**
+ * `harness_start_admission`: what became of a key given to `harness_start`.
+ */
+export type StartAdmissionCall = {
+/**
+ * The key, as `harness_start` received it.
+ */
+idempotencyKey: string, };
+
+/**
+ * Where an admitted start stands. Only `starting` changes by itself.
+ */
+export type StartState = "starting" | "started" | "failed" | "interrupted" | "deleted";
+
+/**
+ * The answer to `harness_start_admission`.
+ */
+export type StartAdmissionView = {
+/**
+ * Whether this host admitted a start under the key. `false`: it never did, unless the
+ * key was first sent before `knownSinceMs`.
+ */
+admitted: boolean,
+/**
+ * The task it was admitted for.
+ */
+taskId?: string,
+/**
+ * When it was admitted, in Unix milliseconds.
+ */
+admittedAtMs?: number,
+/**
+ * Where it stands.
+ */
+state?: StartState,
+/**
+ * Whether its first turn started. `false` in any state but `starting` is final: the
+ * message never reached the engine.
+ */
+turnStarted?: boolean,
+/**
+ * Every key admitted since then is still known, in Unix milliseconds. Keys are kept
+ * 30 days, 10,000 at most: an absent key proves nothing about an earlier request.
+ */
+knownSinceMs: number, };
+
+// ---------- messages bound to a turn ----------
+
+/**
+ * Messages bound to what their client saw, announced in `harness_status`. An older host
+ * ignores `expectedTurn` and sends anyway: check this before relying on it.
+ */
+export type SendAdmissionCapabilities = {
+/**
+ * Version 1 accepts `expectedTurn` in `harness_send` and `harness_resume`, beside
+ * their `idempotencyKey`, and serves `harness_send_admission`.
+ */
+sendAdmissionProtocol?: number, };
+
+/**
+ * Optional field of `harness_send` and `harness_resume`, with an `idempotencyKey`.
+ */
+export type ExpectedTurn = {
+/**
+ * The last turn the client read in the transcript, 0 for none. If the session has
+ * another one now, or a message waiting for its turn, this one is refused and its key
+ * stays free.
+ */
+expectedTurn?: number | null, };
+
+/**
+ * `harness_send_admission`: what became of a key given to `harness_send` or
+ * `harness_resume`. It reads, and never sends.
+ */
+export type SendAdmissionCall = {
+/**
+ * The session of the message.
+ */
+taskId: string,
+/**
+ * The key, as the message carried it.
+ */
+idempotencyKey: string, };
+
+/**
+ * Where an admitted message stands.
+ */
+export type SendState = "waiting" | "started" | "failed";
+
+/**
+ * The answer to `harness_send_admission`.
+ */
+export type SendAdmissionView = {
+/**
+ * Whether this session took a message under the key. A key lives as long as its
+ * session: `false` means that nothing was sent under it.
+ */
+admitted: boolean,
+/**
+ * Where it stands, once admitted.
+ */
+state?: SendState,
+/**
+ * The turn it started.
+ */
+turn?: number, };
+
+// ---------- native import ----------
+
+/**
+ * The CLI a conversation comes from.
+ */
+export type ImportProvider = "claude" | "codex";
+
+/**
+ * The conversation to go on in, as the client read it.
+ */
+export type NativeImport = {
+/**
+ * The CLI it was held in.
+ */
+provider: ImportProvider,
+/**
+ * Its id there (`sessionId` of Claude Code, thread id of Codex): a UUID.
+ */
+externalId: string,
+/**
+ * Lowercase hex SHA-256 of the bytes of its file when the client read it. Any change
+ * since, a message added in the CLI included, is a refusal: read it again first.
+ */
+revision: string,
+/**
+ * The account expected, as `harness_native_import_check` answered it. Required by
+ * `harness_start`; optional in the check, which then only compares it.
+ */
+accountBinding?: string | null, };
+
+/**
+ * The additional field of a keyed `harness_start`. The other fields keep their meaning: the
+ * message is the first one sent after the imported conversation.
+ */
+export type StartNativeImport = {
+/**
+ * `nativeImportProtocol: 1`. Goes on in this conversation, or answers
+ * [`NativeImportStartRefused`] and starts nothing: never a summary in its place.
+ */
+nativeImport?: NativeImport | null, };
+
+/**
+ * `harness_native_import_check`: whether a start with these fields would go on in the
+ * conversation. Reads only: no session, no engine, no request to a model.
+ */
+export type NativeImportCheck = {
+/**
+ * The project the session would work in.
+ */
+repo: string,
+/**
+ * The engine it would run on, as for `harness_start`.
+ */
+engine: string,
+/**
+ * Its account, as for `harness_start`.
+ */
+account?: string | null,
+/**
+ * Its provider instance, which wins over `account`, as for `harness_start`.
+ */
+instance?: string | null,
+/**
+ * The conversation.
+ */
+nativeImport: NativeImport, };
+
+/**
+ * The answer to a [`NativeImportCheck`].
+ */
+export type NativeImportAnswer = { "status": "ready" } & NativeImportReady | { "status": "refused" } & NativeImportRefused;
+
+/**
+ * What the host found by itself.
+ */
+export type NativeImportReady = {
+/**
+ * The folder the conversation was held in.
+ */
+origin: string,
+/**
+ * An opaque digest of the account that owns the conversation and is signed in now: no
+ * address, no name. Give it back in `nativeImport.accountBinding`.
+ */
+accountBinding: string,
+/**
+ * Size of its file, in bytes.
+ */
+sourceBytes: number, };
+
+/**
+ * `harness_start` answers this instead of a session when it refuses `nativeImport`. Nothing
+ * was started and the idempotency key is free.
+ */
+export type NativeImportStartRefused = {
+/**
+ * Why.
+ */
+nativeImportRefused: NativeImportRefused, };
+
+/**
+ * Why a conversation is not gone on with.
+ */
+export type NativeImportRefused = {
+/**
+ * For the client.
+ */
+code: NativeImportRefusal,
+/**
+ * For the user, in a sentence.
+ */
+reason: string,
+/**
+ * With `already_adopted`: the session that goes on in it.
+ */
+taskId?: string, };
+
+/**
+ * The reasons of a refusal.
+ */
+export type NativeImportRefusal = "engine_unsupported" | "not_found" | "source_changed" | "source_unreadable" | "other_project" | "other_account" | "account_unverified" | "already_adopted";
+
+/**
+ * What this host can do for one provider.
+ */
+export type NativeImportProvider = {
+/**
+ * The CLI the conversations come from.
+ */
+provider: ImportProvider,
+/**
+ * Whether a session can go on in one of them. Each conversation is still checked.
+ */
+resumable: boolean,
+/**
+ * Why not.
+ */
+refused?: NativeImportRefused, };
+
+/**
+ * Support announced in `harness_status`. Absent on older hosts.
+ */
+export type NativeImportCapabilities = {
+/**
+ * Version 1: `harness_native_import_check`, and `nativeImport` of a keyed `harness_start`.
+ */
+nativeImportProtocol?: number,
+/**
+ * One entry per provider this host knows. A provider without one is not supported.
+ */
+nativeImportProviders?: Array<NativeImportProvider>, };
+
+// ---------- worktree release ----------
+
+/**
+ * Attested releases, announced in `harness_status`. An older host serves both methods but
+ * ignores the token and removes what it finds: check this before sending one.
+ */
+export type WorktreeReleaseCapabilities = {
+/**
+ * Version 1: the preview gives a token, and a release under it holds the guarantees
+ * the preview names.
+ */
+worktreeReleaseProtocol?: number, };
+
+/**
+ * `harness_worktree_release`.
+ */
+export type WorktreeReleaseCall = {
+/**
+ * The session.
+ */
+taskId: string,
+/**
+ * The token of the preview the user confirmed. Absent: the release of an older client,
+ * checked when asked, tied to no preview.
+ */
+previewToken?: string | null,
+/**
+ * The user gives up the ignored files the preview showed (`ignoredGroups`), but the
+ * private ones, which always keep the worktree. Only with `previewToken`. Absent: any
+ * ignored file keeps it.
+ */
+discardIgnored?: boolean | null, };
+
+/**
+ * What a release under a token guarantees.
+ */
+export type WorktreeReleaseGuarantees = {
+/**
+ * The check and the removal run under one exclusive lock of the session and its project.
+ */
+exclusive: boolean,
+/**
+ * The worktree is read again there and compared with the preview.
+ */
+revalidated: boolean,
+/**
+ * Anything that differs keeps it.
+ */
+keepsOnDrift: boolean, };
+
+/**
+ * A release that took place, the same at every reading.
+ */
+export type WorktreeReleaseReceipt = {
+/**
+ * Its name.
+ */
+receipt: string,
+/**
+ * The folder that was removed.
+ */
+path: string,
+/**
+ * The commit the worktree is made again from when the session is reopened.
+ */
+checkpoint: string, };
+
+/**
+ * A point the session can come back to.
+ */
+export type WorktreeRecoveryPoint = {
+/**
+ * Its name.
+ */
+name: string,
+/**
+ * Its changes are found out of the session: applied to the project, or on a branch.
+ */
+saved: boolean, };
+
+/**
+ * What occupies the worktree.
+ */
+export type WorktreeActivity = {
+/**
+ * `operation`: of git or of the harness. Other kinds may come: each one holds it.
+ */
+kind: string,
+/**
+ * What to show.
+ */
+label: string, };
+
+/**
+ * The ignored files of one folder.
+ */
+export type WorktreeIgnoredGroup = {
+/**
+ * The folder, with a final `/`; `./` for the worktree itself.
+ */
+path: string,
+/**
+ * The folder is ignored whole; otherwise, only the files counted here are.
+ */
+whole: boolean,
+/**
+ * Files in it, at any depth.
+ */
+files: number,
+/**
+ * The sum of their lengths, in bytes: what the disk gets back may differ (blocks, files
+ * shared by a package manager).
+ */
+bytes: number, };
+
+/**
+ * A branch that holds the very files of the last checkpoint.
+ */
+export type WorktreePublication = {
+/**
+ * The branch, local (`feature`) or remote-tracking (`origin/feature`).
+ */
+branch: string,
+/**
+ * The commit it reaches, with these files.
+ */
+commit: string, };
+
+/**
+ * The fields `harness_worktree_release_preview` answers beside `status`. A list holds 1,000
+ * names at most, then a last entry that counts the others.
+ */
+export type WorktreeCopyView = {
+/**
+ * The session.
+ */
+taskId: string,
+/**
+ * The folder.
+ */
+path: string,
+/**
+ * A worktree the harness made. `false`: a folder worked in place, never released, and
+ * whose files are not listed here.
+ */
+managed: boolean,
+/**
+ * The session is closed.
+ */
+taskClosed: boolean,
+/**
+ * The branch checked out there; a session starts detached, without one.
+ */
+branch: string | null,
+/**
+ * The commit checked out there.
+ */
+head: string | null,
+/**
+ * Tracked files that differ from the last checkpoint, or whose staged version is nowhere
+ * else.
+ */
+tracked: Array<string>,
+/**
+ * Untracked files.
+ */
+untracked: Array<string>,
+/**
+ * Ignored files and folders, as git names them. They keep the worktree unless the release
+ * says `discardIgnored`.
+ */
+ignored: Array<string>,
+/**
+ * The same files by folder, the largest first: what `discardIgnored` gives up.
+ */
+ignoredGroups: Array<WorktreeIgnoredGroup>,
+/**
+ * How many ignored files there are, all folders together.
+ */
+ignoredFiles: number,
+/**
+ * The sum of their lengths, in bytes.
+ */
+ignoredBytes: number,
+/**
+ * Ignored files that hold secrets (`.env`, keys): they keep the worktree, whatever the
+ * release says. Each is in `unrecoverable` too.
+ */
+ignoredPrivate: Array<string>,
+/**
+ * Submodules with anything in their folder.
+ */
+submodules: Array<string>,
+/**
+ * Those of the tracked and untracked files that are symbolic links, with what they name.
+ */
+links: Array<string>,
+/**
+ * What nothing else holds, and always keeps the worktree: commits without a ref, a nested
+ * repository, a folder that cannot be read, private files.
+ */
+unrecoverable: Array<string>,
+/**
+ * The last checkpoint, and whether its changes are found out of the session.
+ */
+recovery: Array<WorktreeRecoveryPoint>,
+/**
+ * The branch where these changes are, if one holds the very same files.
+ */
+published: WorktreePublication | null,
+/**
+ * What occupies it.
+ */
+activities: Array<WorktreeActivity>,
+/**
+ * Other sessions that work in it.
+ */
+sharedWith: Array<string>,
+/**
+ * What a release leaves.
+ */
+kept: Array<string>,
+/**
+ * It was released already: nothing above is left to lose.
+ */
+released: WorktreeReleaseReceipt | null,
+/**
+ * To give to `harness_worktree_release`; absent once released.
+ */
+previewToken?: string,
+/**
+ * When the token ends, in Unix milliseconds.
+ */
+expiresAtMs?: number,
+/**
+ * What a release under the token holds.
+ */
+guarantees?: WorktreeReleaseGuarantees, };
+
+/**
+ * Why a worktree was kept. Other values may come: each one means it is still there.
+ */
+export type WorktreeKeptReason = "changed" | "busy" | "shared" | "not_managed" | "not_closed" | "expired" | "unrecoverable";
+
+/**
+ * The answer of `harness_worktree_release` under a token.
+ */
+export type WorktreeReleaseReply = { "outcome": "released" } & WorktreeReleaseReceipt | { "outcome": "kept",
+/**
+ * Why.
+ */
+reason: WorktreeKeptReason,
+/**
+ * What was found, by name.
+ */
+detail: string, };
+
+export type WorktreeReleaseStatus = { status: "ready", checkpoint: string } | { status: "retained", reason: string } | { status: "released", checkpoint: string };
+
+/** `harness_worktree_release_preview`: without the second part when the worktree could not be read. */
+export type WorktreeReleasePreview = WorktreeReleaseStatus & Partial<WorktreeCopyView>;
+
 // ---------- approvals ----------
 
 /**
@@ -1101,7 +2931,12 @@ note?: string | null,
  * With `deny` only: nobody is there to answer (`orcli -p`). The refusal is then nobody's,
  * never « the user refused ». An older harness ignores it.
  */
-unattended?: boolean, };
+unattended?: boolean,
+/**
+ * The folder the user was shown (`Card.root.id`), under `rootAttributionProtocol`:
+ * required with `allow` when the card names one, and refused when it is another.
+ */
+rootId?: string | null, };
 
 /**
  * `harness_project_rules`: the rules kept for one project.
@@ -1176,7 +3011,26 @@ questionId: string,
 /**
  * The chosen options per question header; empty dismisses the question.
  */
-answers?: { [key in string]: Array<string> }, };
+answers?: { [key in string]: Array<string> },
+/**
+ * `dormantDecisionProtocol`. The task that asked: closed since, it is reopened with the
+ * answer.
+ */
+taskId?: string,
+/**
+ * `dormantDecisionProtocol`. As in `harness_plan_decide`.
+ */
+attended?: boolean, };
+
+/**
+ * Decisions on a closed session, in `harness_status`.
+ */
+export type DormantDecisionCapabilities = {
+/**
+ * Version 1: `harness_plan_decide` reopens a closed session, `harness_question_left`
+ * reads the question one left, `harness_answer_question` answers it with its `taskId`.
+ */
+dormantDecisionProtocol?: number, };
 
 export type QuestionOption = { label: string, description: string };
 
@@ -1316,6 +3170,10 @@ export type FileChange = {
  */
 path: string,
 /**
+ * Original path of a rename reported by Git. Omitted on older hosts and for other changes.
+ */
+oldPath?: string,
+/**
  * `A`, `M`, `D` or `R`.
  */
 status: "A" | "M" | "D" | "R",
@@ -1364,6 +3222,162 @@ action: string,
 checkpoint: string | null, };
 
 /**
+ * Whether the folder a root was chosen as is still at its path.
+ */
+export type RootState = "present" | "missing" | "replaced";
+
+/**
+ * A folder of the session.
+ */
+export type SessionRoot = {
+/**
+ * `primary` for the project. Stable as long as the session lives, reopened included.
+ */
+rootId: string,
+/**
+ * Canonical path when the session started.
+ */
+path: string,
+/**
+ * The project of the session, its only folder that can be applied or published.
+ */
+primary: boolean,
+/**
+ * Read now.
+ */
+state: RootState, };
+
+/**
+ * `harness_session_roots`.
+ */
+export type SessionRootsCall = {
+/**
+ * The session.
+ */
+taskId: string, };
+
+/**
+ * Its answer.
+ */
+export type SessionRoots = {
+/**
+ * The project first. `None` for a session without rights by folder.
+ */
+roots: Array<SessionRoot> | null, };
+
+/**
+ * What moved in an additional folder while an MCP server ran a call. The server runs outside
+ * the sandbox with rights of its own: nobody knows whose a change is, and nothing takes it back.
+ */
+export type RootObserved = {
+/**
+ * The MCP server.
+ */
+server: string,
+/**
+ * Its tool.
+ */
+tool: string,
+/**
+ * Made, changed or removed meanwhile, relative to the folder; `.git` for a repository.
+ */
+files: Array<string>,
+/**
+ * Not all of it: too many files, or folders of dependencies left out.
+ */
+partial: boolean, };
+
+/**
+ * What the task did in one additional folder.
+ */
+export type RootChanges = {
+/**
+ * The folder.
+ */
+root: SessionRoot,
+/**
+ * Its files, from what was there before the task's first write to its last one.
+ * Paths are relative to the folder.
+ */
+files: Array<FileChange>,
+/**
+ * Those of `files` that are no longer what the task wrote: nothing takes them back.
+ */
+drifted: Array<string>,
+/**
+ * More diff lines than the host sends: the last files are cut.
+ */
+truncated: boolean,
+/**
+ * `expectedSeq` of a restore asked for from this view.
+ */
+seq: number,
+/**
+ * A restore was interrupted: asked again with its own key, it ends.
+ */
+restoring: boolean,
+/**
+ * What moved there during MCP calls, oldest first: none of it is in `files`.
+ */
+observed?: Array<RootObserved>, };
+
+/**
+ * `harness_root_restore`: takes back everything the task did in one additional folder,
+ * between two turns. All of its files, or none.
+ */
+export type RootRestoreCall = {
+/**
+ * The session.
+ */
+taskId: string,
+/**
+ * Never `primary`: the turns of the project are taken back with `harness_undo_turn`.
+ */
+rootId: string,
+/**
+ * `RootChanges.seq` as the user saw it.
+ */
+expectedSeq: number,
+/**
+ * The same key reads the same receipt, and does nothing twice.
+ */
+idempotencyKey: string, };
+
+/**
+ * Why nothing was taken back.
+ */
+export type RootRestoreRefusal = "unknownRoot" | "missing" | "replaced" | "changed" | "drifted" | "nothing" | "unreadable";
+
+/**
+ * The answer of `harness_root_restore`.
+ */
+export type RootRestoreResult = { "status": "restored",
+/**
+ * The folder.
+ */
+rootId: string,
+/**
+ * The files that went back.
+ */
+files: Array<string>,
+/**
+ * The event that says so.
+ */
+seq: number, } | { "status": "refused",
+/**
+ * What refused.
+ */
+code: RootRestoreRefusal,
+/**
+ * In a sentence.
+ */
+reason: string,
+/**
+ * The files it is about, if any.
+ */
+paths: Array<string>, };
+
+/**
  * The answer of `harness_changes`: what a task changed against its base.
  */
 export type Changes = {
@@ -1376,7 +3390,8 @@ state: ChangesState,
  */
 repo: string,
 /**
- * The commit the task started from.
+ * The commit the task started from. On Bash, the last one that came from elsewhere since
+ * (a pull), so that the changes are the session's; empty when there was none.
  */
 base: string,
 /**
@@ -1396,9 +3411,212 @@ applyRecovery?: ApplyRecovery,
  */
 files: Array<FileChange>,
 /**
- * More diff lines than the host sends (4,000): the last files are cut.
+ * The list is not whole. More diff lines than the host sends (4,000): the last files are
+ * cut. On Bash, also commits of the session that nothing tells from those of others.
  */
-truncated: boolean, };
+truncated: boolean,
+/**
+ * In a session with rights by folder, the additional folders: everything above is the
+ * project's alone (`primary`).
+ */
+roots?: Array<RootChanges>, };
+
+/**
+ * A checked linked worktree of a local Kernel task. Only the task ID is input.
+ * An old checkout without a recorded identity cannot produce this answer.
+ */
+export type WorktreeProof = {
+/**
+ * Owner of the checkout.
+ */
+taskId: string,
+/**
+ * Sequence and timestamp of task.created.
+ */
+created: number,
+/**
+ * Milliseconds since the Unix epoch.
+ */
+createdMs: number,
+/**
+ * Sequence of the creation or most recent explicit recreation.
+ */
+generation: number,
+/**
+ * Canonical path of the project.
+ */
+origin: string,
+/**
+ * Canonical path of this checkout.
+ */
+folder: string,
+/**
+ * Canonical Git administration directory of this checkout.
+ */
+adminDir: string,
+/**
+ * Opaque directory identity, stable across ordinary edits.
+ */
+identity: string, };
+
+/**
+ * Retention is separate from the conversation revision and never changes the project.
+ */
+export type TurnRetentionState = {
+/**
+ * Last retention decision, including one to forget a measurement.
+ */
+revision: number,
+/**
+ * Visible retained turns in ascending order, a subset of `available`.
+ */
+retained: Array<number>, };
+
+/**
+ * An explicit user choice on a displayed measurement, only under turnRetentionProtocol 1.
+ */
+export type TurnRetentionCall = {
+/**
+ * ID of the original session.
+ */
+taskId: string,
+/**
+ * Physical turn displayed to the user.
+ */
+turn: number,
+/**
+ * Sequence of the session creation event.
+ */
+created: number,
+/**
+ * Timestamp of that event, in milliseconds.
+ */
+createdMs: number,
+/**
+ * Revision from the index. A repeated decision never extends the original deadline.
+ */
+expectedRevision: number,
+/**
+ * Keep the report for at most 24 hours, or remove its private copy.
+ */
+retain: boolean, };
+
+/**
+ * The committed decision for this exact session and turn.
+ */
+export type TurnRetentionReceipt = {
+/**
+ * ID of the original session.
+ */
+taskId: string,
+/**
+ * Physical turn of the measurement.
+ */
+turn: number,
+/**
+ * Sequence of the session creation event.
+ */
+created: number,
+/**
+ * Timestamp of that event, in milliseconds.
+ */
+createdMs: number,
+/**
+ * Committed retention revision.
+ */
+revision: number,
+/**
+ * Whether this operation retained the measurement.
+ */
+retained: boolean, };
+
+/**
+ * Optional `turnChanges` of Bash's `harness_changes`. Only measured, visible
+ * turns of this session. `latest` need not be available.
+ */
+export type TurnChangesIndex = {
+/**
+ * Sequence of the session creation event.
+ */
+created: number,
+/**
+ * Timestamp of that event, in milliseconds.
+ */
+createdMs: number,
+/**
+ * Visible measured turns, in ascending order.
+ */
+available: Array<number>,
+/**
+ * Last visible finished turn, even if it could not be measured.
+ */
+latest: number | null,
+/**
+ * Present after the first retention decision. Otherwise revision zero.
+ */
+retention?: TurnRetentionState, };
+
+/**
+ * Read a measured Bash turn by its physical number and session creation.
+ * There is deliberately no filesystem path, revision, or patch in this request.
+ */
+export type TurnChangesCall = {
+/**
+ * ID of the original session.
+ */
+taskId: string,
+/**
+ * Physical turn number (positive, never renumbered by a conversation edit).
+ */
+turn: number,
+/**
+ * Sequence of the session creation event.
+ */
+created: number,
+/**
+ * Timestamp of that event, in milliseconds.
+ */
+createdMs: number, };
+
+/**
+ * Two observations around a turn, not a Git checkpoint. Concurrent
+ * writes to the same folder can also be present. No restore is implied.
+ */
+export type TurnChanges = {
+/**
+ * ID of the original session.
+ */
+taskId: string,
+/**
+ * Physical turn number (positive, never renumbered by a conversation edit).
+ */
+turn: number,
+/**
+ * Sequence of the session creation event.
+ */
+created: number,
+/**
+ * Timestamp of that event, in milliseconds.
+ */
+createdMs: number,
+/**
+ * Verified session folder, which all file paths are relative to.
+ */
+repo: string,
+/**
+ * Differences between the two observations.
+ */
+files: Array<FileChange>,
+/**
+ * Files whose two visible states could not be compared within bounds.
+ */
+omitted: number, };
+
+export type TurnChangesCapabilities = { turnChangesProtocol?: 1, turnRetentionProtocol?: 1 };
+
+export type TurnChangesRequest = { measureTurnChanges?: true };
+
+export type BashChanges = Changes & { turnChanges?: TurnChangesIndex };
 
 // ---------- accounts ----------
 
@@ -1912,7 +4130,12 @@ title?: string | null,
 /**
  * The human read the diff of a tainted task and publishes it all the same.
  */
-allowTainted: boolean, };
+allowTainted: boolean,
+/**
+ * The folder the user confirmed. Required in a session with rights by folder, where
+ * only `primary` is published; the answer then names it too.
+ */
+rootId?: string | null, };
 
 /**
  * `harness_rebase_task`.

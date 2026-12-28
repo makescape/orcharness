@@ -13,10 +13,15 @@
 //! of its login, the API or the network ends the run as `claude_error`,
 //! journaled: the bench tells it from a failure of the model (`model_error`,
 //! an output limit for instance), which stays a judged trial.
+//! A message for the turn that runs (`agent::control`) is one more `user` line, with the fields
+//! the Agent SDK writes there: Claude Code reads it after the call at work, or answers it in a
+//! turn of its own right after this one, which the run then takes for the same.
 
 use crate::agent::children::{self, Children};
+use crate::agent::control::Control;
 use crate::agent::{Backend, Config, Harness, Redactor};
 use crate::sandbox;
+use orcharness_rpc::session::SteerStatus;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +37,8 @@ const MEDIA_TOOL: &str = "mcp__lean__view_media";
 const DELEGATE_TOOL: &str = "mcp__lean__delegate";
 /// Claude Code's own: `system/init` still lists the first by its former name, `Task`.
 const AGENT: &str = "Agent";
+/// Our `PreToolUse` hook on it, answered as it is read ([`isolated`]).
+const AGENT_HOOK: &str = "agent-isolation";
 /// How a sub-agent hands its report over since Claude Code 2.1.357: its notification then only says
 /// that the report went elsewhere.
 const HANDBACK: &str = "SubagentHandback";
@@ -45,6 +52,8 @@ const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR"];
 const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER"];
 /// After an interrupt, how long Claude Code gets to end its turn.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(30);
+/// How long the result of a sub-agent's command that the Stop cut waits for that interrupt.
+const STOP_READ: Duration = Duration::from_secs(5);
 /// Time without progress that ends the session: until `system/init`, then
 /// between two messages (stream events included: a long thinking block may
 /// send none for minutes); a `keep_alive` is no progress. `ORCHARNESS_BASH_CLAUDE_STALL_S` sets both (tests).
@@ -347,7 +356,7 @@ struct Session {
     /// Lines for Claude Code, written by a thread of their own: a Claude Code
     /// that stops reading blocks that thread, never the loop and its stall
     /// timer. `None`: stdin closed.
-    stdin: Option<mpsc::Sender<String>>,
+    stdin: Option<Arc<mpsc::Sender<String>>>,
     lines: mpsc::Receiver<Value>,
     /// Lines read while a card waited (`ask_user`), for the loop.
     held: std::collections::VecDeque<Value>,
@@ -355,12 +364,15 @@ struct Session {
     withdrawn: std::collections::HashSet<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
     next_id: u32,
+    /// It has the first message.
+    asked: bool,
     /// Set for a session with sub-agents, read even while the session runs a command.
     family: Arc<Mutex<Option<Family>>>,
 }
 
 impl Session {
-    fn spawn(mut cmd: Command) -> std::io::Result<Self> {
+    /// `instead`: what a sub-agent of Claude Code that asks for a copy of its own is told.
+    fn spawn(mut cmd: Command, instead: &'static str) -> std::io::Result<Self> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -370,11 +382,25 @@ impl Session {
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         let family = Arc::new(Mutex::new(None::<Family>));
         let known = Arc::clone(&family);
+        let mut pipe = child.stdin.take().expect("piped stdin");
+        let (stdin, queue) = mpsc::channel::<String>();
+        let stdin = Arc::new(stdin);
+        // Held by the session alone: it closes Claude Code's input.
+        let asked = Arc::downgrade(&stdin);
         std::thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
                 let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                // At once, even while the session runs a command: Claude Code waits for it.
+                if v["request"]["callback_id"] == AGENT_HOOK
+                    && let Some(stdin) = asked.upgrade()
+                {
+                    let answer = json!({"type": "control_response", "response": {
+                        "subtype": "success", "request_id": v["request_id"],
+                        "response": isolated(&v["request"]["input"], instead)}});
+                    let _ = stdin.send(answer.to_string());
+                }
                 if known.lock().unwrap().as_mut().is_some_and(|f| f.take(&v)) {
                     // Only that the session goes on.
                     v = json!({"type": "user"});
@@ -396,8 +422,6 @@ impl Session {
                 t.drain(..excess);
             }
         });
-        let mut pipe = child.stdin.take().expect("piped stdin");
-        let (stdin, queue) = mpsc::channel::<String>();
         // Ends, closing the pipe, once the session drops its sender or a
         // write fails (Claude Code gone, or killed by `Drop`).
         std::thread::spawn(move || {
@@ -415,6 +439,7 @@ impl Session {
             withdrawn: Default::default(),
             stderr,
             next_id: 0,
+            asked: false,
             family,
         })
     }
@@ -451,10 +476,11 @@ impl Session {
 }
 
 impl Drop for Session {
-    /// Closes stdin, gives Claude Code a moment to exit, then kills it.
+    /// Closes stdin, gives Claude Code a moment to exit, then kills it: at once when it was asked
+    /// nothing, and has nothing to keep.
     fn drop(&mut self) {
         self.stdin = None;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(if self.asked { 5 } else { 0 });
         while Instant::now() < deadline {
             if !matches!(self.child.try_wait(), Ok(None)) {
                 return;
@@ -513,6 +539,31 @@ fn ask_user(h: &Harness, request: &Value, left: &mut dyn FnMut() -> bool) -> Val
             "Nobody answered the approval card for this command: it did not run. Ask again \
              later, or continue without it.",
         ),
+    }
+}
+
+/// The answer to the hook on Claude Code's `Agent`: none of its sub-agents makes a copy of its own,
+/// a worktree and a branch in the user's repository, nor works on another machine. The others start.
+fn isolated(input: &Value, instead: &str) -> Value {
+    if input["tool_input"]["isolation"].is_null() {
+        return json!({});
+    }
+    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": instead}})
+}
+
+/// What the model reads then ([`isolated`]).
+fn instead(cfg: &Config) -> &'static str {
+    match cfg.delegates.iter().any(|engine| engine.has_agents_in(cfg)) {
+        true => {
+            "This harness makes the copies itself, out of the project: for a sub-agent that writes \
+             in one, call `delegate` with your own engine, `claude`, and `worktree: true`. For one \
+             that works in this directory, call this tool again without `isolation`."
+        }
+        false => {
+            "No copy of the repository can be made here. Call this tool again without `isolation`: \
+             the sub-agent works in this same directory."
+        }
     }
 }
 
@@ -716,6 +767,35 @@ fn arguments(call: &Value) -> Value {
     }
 }
 
+/// A message for the turn that runs: read before the next request (`next`), and as written, with
+/// no command nor `@file` of Claude Code's looked for in it (`client_composed`).
+fn during(id: &str, text: &str) -> Value {
+    json!({"type": "user", "session_id": "", "parent_tool_use_id": null, "uuid": id,
+        "priority": "next", "client_composed": true,
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+}
+
+/// Whether a `result` counts the message `id` among those its turn read.
+fn names(result: &Value, id: &str) -> bool {
+    let ids = result["user_message_uuids"].as_array();
+    match ids.filter(|ids| !ids.is_empty()) {
+        Some(ids) => ids.iter().any(|known| known == id),
+        None => result["user_message_uuid"] == id,
+    }
+}
+
+/// Drops the way to Claude Code's input before its process is asked to end: held, it would keep
+/// that input open.
+struct Closing(Option<Arc<Control>>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if let Some(control) = &self.0 {
+            control.close();
+        }
+    }
+}
+
 /// The tools `system/init` must list, and the only ones allowed.
 fn allowed(view_media: bool) -> Vec<&'static str> {
     if view_media {
@@ -788,6 +868,24 @@ pub(crate) fn program() -> std::io::Result<PathBuf> {
     }
 }
 
+/// The daemon enables this only on a new session whose transcript it can edit safely.
+pub(crate) const EXPLICIT_RULES: &str = "ORCHARNESS_BASH_EXPLICIT_RULES";
+pub(crate) const HISTORY_POLICY: &str = "explicit-rules-v1";
+
+fn protected_session() -> bool {
+    std::env::var_os(crate::daemon::WATCH_PARENT).is_some()
+        && std::env::var_os(EXPLICIT_RULES).is_some()
+}
+
+/// Keep the same sources of context as the Claude bridge. Bash already supplies the
+/// user's and project's explicit instructions through its rules module. Native notes
+/// generated by the CLI could otherwise survive the replacement of a conversation.
+pub(crate) fn explicit_rules(command: &mut Command) {
+    command
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+}
+
 /// The same executable and login for a turn or its background title.
 pub(crate) fn base_command(account_home: Option<&Path>) -> std::io::Result<Command> {
     let mut cmd = Command::new(program()?);
@@ -815,6 +913,9 @@ impl Claude {
     ) -> std::io::Result<Command> {
         let cfg = h.cfg;
         let mut cmd = base_command(cfg.account_home.as_deref())?;
+        if protected_session() {
+            explicit_rules(&mut cmd);
+        }
         // A session of its own either way: Stop kills its group, and nothing it
         // signals reaches the runner's terminal, group or session.
         if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
@@ -835,6 +936,9 @@ impl Claude {
         );
         offer(&mut args, &native(cfg), !cfg.delegates.is_empty());
         cmd.args(args);
+        if let Some(file) = cfg.import.as_ref().filter(|_| !cfg.resume && !restarted) {
+            cmd.args(crate::import::claude_args(file));
+        }
         if cfg.subagents {
             // A child lives and reports in its parent's turn, which is this run.
             cmd.env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
@@ -1108,7 +1212,7 @@ impl Claude {
         // Not the model's failure: the bench reads `claude_error` as infrastructure.
         let mut s = match self
             .command(h, system_file, restarted)
-            .and_then(Session::spawn)
+            .and_then(|command| Session::spawn(command, instead(h.cfg)))
         {
             Ok(s) => s,
             Err(e) => {
@@ -1116,6 +1220,7 @@ impl Claude {
                 return Ok("claude_error".into());
             }
         };
+        let _closing = Closing(h.control.clone());
         if !h.cfg.subagents {
             return self.converse(h, &mut s, system_file, restarted, then);
         }
@@ -1138,6 +1243,11 @@ impl Claude {
             let (content, is_error) =
                 ran.unwrap_or_else(|| (json!([{"type": "text", "text": "error: not run"}]), true));
             let reply = tool_content(&message["id"], content, is_error);
+            // Cut by the Stop: Claude Code reads that first (`unsent`, in `converse`).
+            let until = Instant::now() + STOP_READ;
+            while h.cfg.stopping() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let line = json!({"type": "control_response", "response": {"subtype": "success",
                 "request_id": msg["request_id"], "response": {"mcp_response": reply}}});
             if let Some(stdin) = &stdin {
@@ -1161,7 +1271,13 @@ impl Claude {
             .ok()
             .and_then(|s| s.parse().ok())
             .map(Duration::from_secs);
-        let init_id = s.request(json!({"subtype": "initialize", "sdkMcpServers": [SERVER]}));
+        let mut init = json!({"subtype": "initialize", "sdkMcpServers": [SERVER]});
+        if h.cfg.subagents {
+            // `Task`, its name before.
+            init["hooks"] = json!({"PreToolUse": [
+                {"matcher": "Agent|Task", "hookCallbackIds": [AGENT_HOOK]}]});
+        }
+        let init_id = s.request(init);
         let (mut checked, mut seen) = (false, Vec::<String>::new());
         // Claude Code's auto mode is on: its classifier judged each command (`classified`).
         let mut judging = false;
@@ -1181,12 +1297,25 @@ impl Claude {
         let mut switched: Option<(Value, Value)> = None;
         let mut refused: Option<u32> = None;
         let cfg = h.cfg;
+        let control = h.control.clone();
+        // The id of the first message, by which a result says that it holds this one alone.
+        let first = control.as_ref().and_then(|_| crate::os::uuid().ok());
+        // The turn ended on this reason, but a message that came during it is still to be read.
+        let mut answered: Option<&'static str> = None;
+        // The result of a command that the Stop cut, for after the interrupt: Claude Code would
+        // ask the model again on it, a request that is paid and whose words come after the Stop.
+        let mut unsent: Option<(Value, Value)> = None;
         // Stop for `why`: Claude Code ends its turn and sends its result.
         let interrupt =
             |s: &mut Session, stop: &mut Option<String>, at: &mut Option<Instant>, why| {
                 if stop.is_none() {
                     *stop = Some(String::from(why));
-                    s.request(json!({"subtype": "interrupt"}));
+                    let mut request = json!({"subtype": "interrupt"});
+                    // Else Claude Code would answer it after the Stop.
+                    if control.as_ref().is_some_and(|control| control.pending()) {
+                        request["cancel_queued"] = json!(true);
+                    }
+                    s.request(request);
                     *at = Some(Instant::now());
                 }
             };
@@ -1197,6 +1326,8 @@ impl Claude {
                 let lag = age
                     .and_then(|t| t.elapsed().ok())
                     .map_or(0, |d| d.as_millis());
+                interrupt(s, &mut stop, &mut interrupted, "stopped");
+                // Gone once Claude Code was told: the calls of its sub-agents wait for that.
                 let _ = std::fs::remove_file(file);
                 // Between two calls, jobs left in the background stop with the turn.
                 h.sandbox.end_background(false);
@@ -1204,9 +1335,16 @@ impl Claude {
                     family.children.stop();
                 }
                 h.write(json!({"role": "stop", "turn": h.totals.turns, "lag_ms": lag as u64}))?;
-                interrupt(s, &mut stop, &mut interrupted, "stopped");
+                if answered.is_some() || !s.asked {
+                    // Before its first turn, or between two: no result ends what has not begun.
+                    break;
+                }
             }
-            let silence = stall.unwrap_or(if checked { TURN_STALL } else { INIT_STALL });
+            if let Some((id, reply)) = unsent.take() {
+                s.mcp_reply(&id, reply);
+            }
+            let begun = checked && answered.is_none();
+            let silence = stall.unwrap_or(if begun { TURN_STALL } else { INIT_STALL });
             let deadline = interrupted.map_or(progress + silence, |t| t + INTERRUPT_GRACE);
             let mut wait = deadline.saturating_duration_since(Instant::now());
             if cfg.stop_file.is_some() {
@@ -1219,6 +1357,11 @@ impl Claude {
             let msg = match next {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+                // It did not go on: the turn ends on the answer it has.
+                Err(_) if answered.is_some() => {
+                    stop = answered.map(str::to_owned);
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) if interrupted.is_none() => {
                     let phase = if checked { "turn" } else { "initialize" };
                     let error =
@@ -1250,9 +1393,12 @@ impl Claude {
             if handled.contains(&kind) {
                 progress = Instant::now();
             }
+            if matches!(kind, "system" | "assistant" | "stream_event") {
+                answered = None;
+            }
             match kind {
                 "control_response" if msg["response"]["request_id"] == init_id.as_str() => {
-                    if stop.is_some() || cfg.stop_file.as_ref().is_some_and(|file| file.exists()) {
+                    if stop.is_some() || cfg.stopping() {
                         continue;
                     }
                     if msg["response"]["subtype"] != "success" {
@@ -1261,35 +1407,47 @@ impl Claude {
                         stop = Some("claude_error".into());
                         break;
                     }
-                    let mut text = h.first_message(!h.cfg.resume || restarted);
+                    let mut text = h.first_message(!h.cfg.resume || restarted)?;
                     if restarted {
                         text = format!("{RESTART_NOTE}\n\n{text}");
                     }
-                    s.send(
-                        &json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
-                        "message": {"role": "user", "content": [{"type": "text", "text": text}]}}),
-                    );
+                    let mut message = json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
+                        "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
+                    if let Some(id) = &first {
+                        message["uuid"] = json!(id);
+                    }
+                    s.send(&message);
+                    s.asked = true;
+                    if let (Some(control), Some(stdin)) = (&control, s.stdin.clone()) {
+                        control.open(Box::new(move |id, text| {
+                            match stdin.send(during(id, text).to_string()) {
+                                Ok(()) => SteerStatus::Steered,
+                                Err(_) => SteerStatus::Unavailable,
+                            }
+                        }));
+                    }
                     last_sent = Instant::now();
                 }
                 "system" if msg["subtype"] == "init" => {
                     let tools = &msg["tools"];
                     let system_bytes = std::fs::metadata(system_file).map_or(0, |m| m.len());
-                    h.start(
-                        json!({
-                            "backend": "claude",
-                            "claude_code_version": msg["claude_code_version"],
-                            "model": msg["model"],
-                            "api_key_source": msg["apiKeySource"],
-                            "session_id": msg["session_id"],
-                            "tools": tools,
-                            "cache_ttl": h.cfg.cache_ttl,
-                            "effort": h.cfg.effort,
-                            "system_bytes": system_bytes,
-                            "tools_bytes": crate::tools::definitions(cfg).to_string().len(),
-                            "engine_compaction": "off (DISABLE_AUTO_COMPACT)",
-                        }),
-                        &crate::agent::tools(cfg),
-                    )?;
+                    let mut start = json!({
+                        "backend": "claude",
+                        "claude_code_version": msg["claude_code_version"],
+                        "model": msg["model"],
+                        "api_key_source": msg["apiKeySource"],
+                        "session_id": msg["session_id"],
+                        "tools": tools,
+                        "cache_ttl": h.cfg.cache_ttl,
+                        "effort": h.cfg.effort,
+                        "system_bytes": system_bytes,
+                        "tools_bytes": crate::tools::definitions(cfg).to_string().len(),
+                        "engine_compaction": "off (DISABLE_AUTO_COMPACT)",
+                    });
+                    if protected_session() {
+                        start["history_policy"] = json!(HISTORY_POLICY);
+                    }
+                    h.start(start, &crate::agent::tools(cfg))?;
                     let mut expected = ours(cfg);
                     expected.extend(native(cfg));
                     let listed = tools
@@ -1523,7 +1681,12 @@ impl Claude {
                                         }
                                         h.write(json!({"role":"sdk_tool_result","turn":h.totals.turns,"id":rpc_id,"content":traced,"is_error":is_error}))?;
                                     }
-                                    s.mcp_reply(&id, tool_content(&rpc_id, content, is_error))
+                                    let reply = tool_content(&rpc_id, content, is_error);
+                                    if cfg.stopping() {
+                                        unsent = Some((id, reply));
+                                    } else {
+                                        s.mcp_reply(&id, reply);
+                                    }
                                 }
                                 None => {
                                     let text = "error: not run, the tool-call limit is reached";
@@ -1538,6 +1701,14 @@ impl Claude {
                         "mcp_message" if req["server_name"] == SERVER => {
                             let reply = mcp_answer(cfg, &req["message"]);
                             s.mcp_reply(&id, reply);
+                        }
+                        // Answered as it was read (`Session::spawn`).
+                        "hook_callback" if req["callback_id"] == AGENT_HOOK => {
+                            let isolation = &req["input"]["tool_input"]["isolation"];
+                            if !isolation.is_null() {
+                                h.write(json!({"role": "denied", "source": "harness",
+                                    "tool": AGENT, "isolation": isolation}))?;
+                            }
                         }
                         "can_use_tool" if req["tool_name"] == TOOL && judging && stop.is_none() => {
                             let stopped = cfg.stop_file.clone();
@@ -1626,7 +1797,32 @@ impl Claude {
                             let error = "a success without system/init: tools never checked";
                             h.write(json!({"role": "error", "error": error}))?;
                         }
+                        // Not read by this turn, nor cancelled: Claude Code goes on with it.
+                        let waits = msg["queued_turn_count"].as_u64().is_some_and(|n| n > 0)
+                            || first.as_ref().is_some_and(|id| names(&msg, id));
+                        if let Some(control) = &control
+                            && control.ended(|id| names(&msg, id), why == "end_turn" && waits)
+                        {
+                            // Its answer is no longer the run's last word: the thread tells it.
+                            let last = done.last();
+                            let text = msg["result"]
+                                .as_str()
+                                .filter(|text| !text.trim().is_empty())
+                                .or(last.map(|request| request.text.as_str()))
+                                .unwrap_or_default();
+                            if !text.trim().is_empty() {
+                                h.write(json!({"role": "said", "turn": h.totals.turns,
+                                    "text": text, "message_id": last.map(|r| &r.id)}))?;
+                            }
+                            answered = Some(why);
+                            (assistant_error, refused) = (None, None);
+                            last_sent = Instant::now();
+                            progress = last_sent;
+                            continue;
+                        }
                         stop = Some(why.into());
+                    } else if let Some(control) = &control {
+                        control.ended(|id| names(&msg, id), false);
                     }
                     // `--then`: the second message, in the same session, after a finished or stopped turn.
                     if let Some(text) = then

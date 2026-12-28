@@ -64,14 +64,26 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
 /// Parses `git diff` output; stops keeping lines after `max_lines`.
 pub fn parse(diff: &str, max_lines: usize) -> (Vec<FileChange>, bool) {
     let mut files: Vec<FileChange> = Vec::new();
-    let (mut a, mut b) = (0u32, 0u32);
+    let mut hunk = None;
     let mut kept = 0usize;
     let mut truncated = false;
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = rest.split_once(" b/").map_or(rest, |(_, p)| p).to_string();
+            hunk = None;
+            // `a/<path> b/<path>`: the separator also occurs in valid paths. Renames
+            // supply their destination separately, in `rename to` below.
+            let path = rest
+                .strip_prefix("a/")
+                .and_then(|names| {
+                    let middle = names.len().checked_sub(3)? / 2;
+                    let name = names.get(..middle)?;
+                    (names[middle..].strip_prefix(" b/") == Some(name)).then_some(name)
+                })
+                .unwrap_or_else(|| rest.split_once(" b/").map_or(rest, |(_, name)| name))
+                .to_string();
             files.push(FileChange {
                 path,
+                old_path: None,
                 status: "M".into(),
                 add: 0,
                 del: 0,
@@ -87,34 +99,38 @@ pub fn parse(diff: &str, max_lines: usize) -> (Vec<FileChange>, bool) {
             file.status = "A".into();
         } else if line.starts_with("deleted file mode") {
             file.status = "D".into();
+        } else if let Some(from) = line.strip_prefix("rename from ") {
+            // This text-only parser cannot decode a quoted name reliably.
+            // Session reads replace both names from the raw Git record below.
+            file.old_path = (!from.starts_with('"')).then(|| from.to_owned());
         } else if let Some(to) = line.strip_prefix("rename to ") {
             file.status = "R".into();
             file.path = to.to_string();
         } else if line.starts_with("Binary files ") {
             file.binary = true;
         } else if line.starts_with("@@") {
-            if let Some((old, new)) = hunk_start(line) {
-                (a, b) = (old, new);
-            }
-        } else if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with('\\') {
-            continue;
-        } else if let Some(kind) = line.chars().next().filter(|c| matches!(c, ' ' | '+' | '-')) {
+            hunk = hunk_start(line);
+        } else if let Some((a, b)) = &mut hunk {
+            // Inside a hunk, `--- ` and `+++ ` are ordinary changes, not file headers.
+            let Some(kind) = line.chars().next().filter(|c| matches!(c, ' ' | '+' | '-')) else {
+                continue;
+            };
             let text = line[1..].to_string();
             let (left, right) = match kind {
                 '+' => {
                     file.add += 1;
-                    b += 1;
-                    (None, Some(b - 1))
+                    *b += 1;
+                    (None, Some(*b - 1))
                 }
                 '-' => {
                     file.del += 1;
-                    a += 1;
-                    (Some(a - 1), None)
+                    *a += 1;
+                    (Some(*a - 1), None)
                 }
                 _ => {
-                    a += 1;
-                    b += 1;
-                    (Some(a - 1), Some(b - 1))
+                    *a += 1;
+                    *b += 1;
+                    (Some(*a - 1), Some(*b - 1))
                 }
             };
             if kept < max_lines {
@@ -133,6 +149,68 @@ pub fn parse(diff: &str, max_lines: usize) -> (Vec<FileChange>, bool) {
     (files, truncated)
 }
 
+/// The patch's paths can be quoted, contain " b/" or even carry literal newlines.
+/// Only the NUL-delimited names from the very same Git command are authoritative.
+fn history_diff(bytes: &[u8]) -> Result<(Vec<FileChange>, bool), String> {
+    if bytes.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let bad = || "Git did not identify every file of the session diff".to_owned();
+    let split = bytes
+        .windows(2)
+        .position(|pair| pair == [0, 0])
+        .ok_or_else(bad)?;
+    let mut fields = bytes[..split].split(|b| *b == 0);
+    let patch = std::str::from_utf8(&bytes[split + 2..]).map_err(|_| bad())?;
+    let (files, mut truncated) = parse(patch, MAX_LINES);
+    let mut files = files.into_iter();
+    let mut result = Vec::new();
+    let visible = |path: &str, renamed: bool| {
+        // A single name comes from a NUL-delimited field. Both ends of a
+        // rename must also be suitable for use as a review anchor.
+        !path
+            .chars()
+            .any(|c| c.is_control() && (renamed || !matches!(c, '\n' | '\r' | '\t')))
+            && path.split('/').all(|name| {
+                !matches!(name, "" | "." | "..")
+                    && !name.eq_ignore_ascii_case(".git")
+                    && !name.eq_ignore_ascii_case(".orcharness-attachments")
+                    && !name.eq_ignore_ascii_case(".termorcharness-attachments")
+            })
+            && orcharness_kernel_core::taint::secret_location(path).is_none()
+    };
+    while let Some(header) = fields.next() {
+        let code = header
+            .strip_prefix(b":")
+            .and_then(|h| h.rsplit(|c| *c == b' ').next())
+            .and_then(|status| status.first())
+            .ok_or_else(bad)?;
+        let mut name = || std::str::from_utf8(fields.next().ok_or_else(bad)?).map_err(|_| bad());
+        let old = (*code == b'R').then(&mut name).transpose()?;
+        let path = name()?;
+        // A mode change between a link and an ordinary file has two patch headers.
+        for _ in 0..if *code == b'T' { 2 } else { 1 } {
+            let mut file = files.next().ok_or_else(bad)?;
+            if old.is_some() != (file.status == "R") {
+                return Err(bad());
+            }
+            if !visible(path, old.is_some())
+                || old.is_some_and(|old| !visible(old, true) || old == path)
+            {
+                truncated = true;
+                continue;
+            }
+            file.path = path.into();
+            file.old_path = old.map(str::to_owned);
+            result.push(file);
+        }
+    }
+    if files.next().is_some() {
+        return Err(bad());
+    }
+    Ok((result, truncated))
+}
+
 /// `Changes` lives in `orcharness_rpc`: its empty constructor is a function of its own here.
 fn empty(state: ChangesState, repo: String, base: String, applied: Option<String>) -> Changes {
     Changes {
@@ -144,6 +222,7 @@ fn empty(state: ChangesState, repo: String, base: String, applied: Option<String
         apply_recovery: None,
         files: Vec::new(),
         truncated: false,
+        roots: None,
     }
 }
 
@@ -206,17 +285,28 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         changes.apply_recovery = recovery;
         return Ok(changes);
     };
-    let diff = read(&[
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--find-renames",
-        &base,
-        &commit,
-    ])
+    let diff = orcharness_kernel_git::read_history_bytes(
+        Path::new(&repo),
+        git_dir,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--submodule=short",
+            "--ignore-submodules=dirty",
+            "--find-renames",
+            "--patch-with-raw",
+            "-z",
+            &base,
+            &commit,
+            "--",
+        ],
+    )
     .map_err(|e| e.to_string())?;
-    let (files, truncated) = parse(&diff, MAX_LINES);
+    let (files, truncated) = history_diff(&diff)?;
     Ok(Changes {
         state: ChangesState::Ready,
         repo,
@@ -226,6 +316,7 @@ pub fn task_changes(journal: &Journal, task_id: &str) -> Result<Changes, String>
         apply_recovery: recovery,
         files,
         truncated,
+        roots: None,
     })
 }
 
@@ -292,12 +383,170 @@ Binary files /dev/null and b/logo.png differ
     }
 
     #[test]
+    fn file_markers_inside_a_hunk_are_counted_as_code() {
+        let diff = format!(
+            "diff --git a/long.txt b/long.txt\n--- a/long.txt\n+++ b/long.txt\n@@ -1 +1,6000 @@\n--- old\n{}",
+            "+++ new\n".repeat(6_000)
+        );
+        let (files, truncated) = parse(&diff, 5_000);
+        assert!(truncated);
+        let file = &files[0];
+        assert_eq!((file.add, file.del, file.lines.len()), (6_000, 1, 5_000));
+        assert_eq!(file.lines[0].text, "-- old");
+        assert_eq!(file.lines[1].text, "++ new");
+    }
+
+    #[test]
     fn lines_beyond_the_limit_are_counted_but_not_kept() {
         let (files, truncated) = parse(DIFF, 2);
         assert!(truncated);
         assert_eq!(files[0].lines.len(), 2);
         assert_eq!(files[1].lines.len(), 0);
         assert_eq!(files[1].add, 2);
+    }
+
+    #[test]
+    fn dev_ins_257_a_single_name_is_delimited_by_nul_not_whitespace() {
+        let diff = |path: &str| {
+            let raw = format!(
+                ":000000 100644 000 111 A\0{path}\0\0diff --git a/source b/target\nnew file mode 100644\n--- /dev/null\n+++ b/target\n@@ -0,0 +1 @@\n+ok\n"
+            );
+            history_diff(raw.as_bytes()).unwrap()
+        };
+        let path = "dossier/été\nretour\rligne\t2.txt";
+        let (files, partial) = diff(path);
+        assert!(!partial);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
+        assert_eq!(files[0].add, 1);
+        for secret in [".env", ".ssh/key\n1", "a/.git/x\n", "../file", "a\u{1b}b"] {
+            assert_eq!(diff(secret), (vec![], true));
+        }
+    }
+
+    #[test]
+    fn dev_ins_88_private_or_ambiguous_origins_cannot_be_attributed() {
+        let diff = |old: &str, new: &str| {
+            let raw = format!(
+                ":100644 100644 111 111 R100\0{old}\0{new}\0\0diff --git a/source b/target\nrename from source\nrename to target\n"
+            );
+            history_diff(raw.as_bytes()).unwrap()
+        };
+        let (files, partial) = diff("before", "after");
+        assert!(!partial);
+        assert_eq!(files[0].old_path.as_deref(), Some("before"));
+        assert_eq!(files[0].path, "after");
+        assert!(files[0].lines.is_empty());
+        for secret in [
+            ".env",
+            ".git/config",
+            ".orcharness-attachments/lot/image",
+            "../file",
+            "/outside",
+            "bad\nname",
+        ] {
+            assert_eq!(diff(secret, "after"), (vec![], true));
+            assert_eq!(diff("before", secret), (vec![], true));
+        }
+        assert!(history_diff(b":100644 100644 111 111 R100\0source\0\0").is_err());
+        assert!(history_diff(b":100644 100644 111 111 R100\0\xff\0target\0\0diff --git a/src b/target\nrename to target\n").is_err());
+    }
+
+    #[test]
+    fn dev_ins_88_git_reports_the_source_of_a_renamed_and_edited_file() {
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let old = "calculs b/été \"A\".py";
+        let new = "tarifs printemps.py";
+        run(&["init", "-q"]);
+        std::fs::create_dir(repo.join("calculs b")).unwrap();
+        let text = (1..=81).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(repo.join(old), &text).unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "base"]);
+        let base = run(&["rev-parse", "HEAD"]);
+        std::fs::remove_file(repo.join(old)).unwrap();
+        std::fs::write(repo.join(new), text.replace("line 3\n", "new line\n")).unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "rename"]);
+        let journal = Journal::open(project.path().join("journal.sqlite3")).unwrap();
+        journal
+            .append(
+                "desk-f",
+                None,
+                "task.created",
+                serde_json::json!({"repo":repo, "base":base, "checkpointRef":"HEAD"}),
+            )
+            .unwrap();
+        let changes = task_changes(&journal, "desk-f").unwrap();
+        assert_eq!(changes.files.len(), 1);
+        let file = &changes.files[0];
+        assert_eq!(file.path, new);
+        assert_eq!(file.status, "R");
+        assert_eq!(serde_json::to_value(file).unwrap()["oldPath"], old);
+        assert_eq!((file.add, file.del), (1, 1));
+        assert!(file.lines.iter().any(|l| l.a == Some(3) && l.b.is_none()));
+    }
+
+    #[test]
+    fn a_nested_repository_keeps_its_name_and_only_its_commit() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let run = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(root, &["init", "-q"]);
+        run(root, &["commit", "-qm", "base", "--allow-empty"]);
+        let base = run(root, &["rev-parse", "HEAD"]);
+        // The name itself contains the separator between the two paths of a patch.
+        let name = "lib b/dépôt à part";
+        let nested = root.join(name);
+        std::fs::create_dir_all(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("inside.txt"), "nested content\n").unwrap();
+        run(&nested, &["add", "."]);
+        run(&nested, &["commit", "-qm", "nested"]);
+        let point = run(&nested, &["rev-parse", "HEAD"]);
+        run(root, &["add", name]);
+        run(root, &["commit", "-qm", "checkpoint"]);
+        run(root, &["config", "diff.submodule", "diff"]);
+        let journal = Journal::open(root.join("journal.sqlite3")).unwrap();
+        journal
+            .append(
+                "t",
+                None,
+                "task.created",
+                serde_json::json!({"repo": root, "base": base, "checkpointRef": "HEAD"}),
+            )
+            .unwrap();
+        for prefix in ["false", "true"] {
+            run(root, &["config", "diff.noprefix", prefix]);
+            let changes = task_changes(&journal, "t").unwrap();
+            assert_eq!(changes.files.len(), 1);
+            let file = &changes.files[0];
+            assert_eq!(file.path, name);
+            assert_eq!(file.lines.len(), 1);
+            assert_eq!(file.lines[0].text, format!("Subproject commit {point}"));
+        }
     }
 
     #[test]

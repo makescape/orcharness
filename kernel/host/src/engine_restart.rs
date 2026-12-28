@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod adopted;
+
 /// Longest wait for an update of the engine's program before starting it again: an
 /// update is refused during a turn and a turn during an update, so this only covers
 /// one begun between the two checks.
@@ -128,6 +130,9 @@ impl Launch {
         recap: Option<String>,
         ahead: bool,
     ) -> Result<Box<dyn Engine>, String> {
+        harness
+            .check_conversation(task)
+            .map_err(|e| e.to_string())?;
         let (identity, resolved) = self.bound.identity(&self.data_dir)?;
         providers::mask(harness, task, &self.bound, &resolved)?;
         if self.engine.is_native() && !task.kernel_config().extra_directories.is_empty() {
@@ -160,7 +165,7 @@ impl Launch {
         }
         // `runtime.context` restores the history itself, which never holds what removed
         // features left behind: the engine reads that here, as it would in the recap.
-        let recap = match recap {
+        let recap = match recap.filter(|text| !text.is_empty()) {
             Some(_) if task.runtime_options().context => {
                 let events = harness
                     .journal()
@@ -306,8 +311,9 @@ impl Models {
                 .and_then(|applied| applied.model.as_deref())
                 != choice.model.as_deref()
         {
+            let name = choice.model.as_deref().unwrap_or("default");
             harness
-                .note_claude_model_change(&task.id, choice.model.as_deref().unwrap_or("default"))
+                .note_claude_model_change(&task.id, name, engine.resolved_model(&choice).as_deref())
                 .map_err(|error| error.to_string())?;
         }
         if let Err(error) = self.apply(engine, &choice) {
@@ -315,7 +321,7 @@ impl Models {
             return Err(error);
         }
         if engine.confirms_model_in_turn() {
-            task.await_model_selection();
+            task.await_requested_model(choice);
             return Ok(());
         }
         self.session = Some(choice.clone());
@@ -417,8 +423,13 @@ impl LiveEngine {
                 eprintln!("[orcharness] transcripts not deleted: {error}");
             }
         }
-        // A session loaded again needs an engine that has started nothing yet.
-        let mut engine = launch.connect(harness, task, recap, ahead && !reopened)?;
+        let adopted = adopted::connect(&launch, harness, task, recap.clone())?;
+        let ordinary = adopted.is_none();
+        let mut engine = match adopted {
+            Some(adopted) => adopted.engine,
+            // A session loaded again needs an engine that has started nothing yet.
+            None => launch.connect(harness, task, recap, ahead && !reopened)?,
+        };
         // A reopened session goes on with the model and effort last chosen on this
         // engine, set with its first turn that names none.
         let events = harness
@@ -429,7 +440,7 @@ impl LiveEngine {
         let session = journaled_model(&events, id)?;
         if reopened {
             require_original_account(&events, engine.as_ref())?;
-            if engine.loads_sessions() {
+            if ordinary && engine.loads_sessions() {
                 resume_natively(harness, task, id, engine.as_mut());
             }
         }
@@ -471,6 +482,9 @@ impl LiveEngine {
     /// The engine for the next turn: a new one, from a recap, when the process of the
     /// last one ended, within the budget. Refused: a message that says what to do.
     pub fn ready(&mut self, harness: &Harness, task: &mut Task) -> Result<&mut dyn Engine, String> {
+        harness
+            .check_conversation(task)
+            .map_err(|e| e.to_string())?;
         if self
             .prepared_resume_mode
             .is_some_and(|mode| mode != task.mode())
@@ -509,6 +523,15 @@ impl LiveEngine {
         self.engine
             .as_ref()
             .is_none_or(|engine| engine.execution_confirmed_stopped())
+    }
+
+    /// An edit between turns already dropped the previous process (`renew`).
+    /// A process that disappeared for an unknown reason gives no such proof.
+    pub(crate) fn supports_fresh(&self) -> bool {
+        crate::session::fresh::supported(&self.launch.flags)
+            && self.engine.as_ref().map_or(self.renew, |engine| {
+                engine.supports_runtime() && !engine.uses_native_tools()
+            })
     }
 
     /// The engine the session runs on now, and its provider instance.
@@ -627,11 +650,20 @@ impl LiveEngine {
             .task_events(&task.id)
             .map_err(|e| e.to_string())?;
         let recap = orcharness_kernel_core::harness::renewed_recap(&events);
+        let fresh = recap.is_empty();
         self.models.applied = None;
-        let mut engine = self
-            .launch
-            .connect(harness, task, Some(recap), false)
+        let mut engine = adopted::connect(&self.launch, harness, task, Some(recap.clone()))
+            .and_then(|adopted| match adopted {
+                Some(adopted) => Ok(adopted.engine),
+                None => self.launch.connect(harness, task, Some(recap), false),
+            })
             .map_err(|error| {
+                if fresh {
+                    return format!(
+                        "{} could not start a fresh conversation ({error}). The next message tries again.",
+                        self.launch.engine.name()
+                    );
+                }
                 format!(
                     "{} could not start again after the folder restore ({error}). The \
                      next message tries again.",
@@ -678,7 +710,11 @@ impl LiveEngine {
         let recap =
             (task.turn() > 0).then(|| orcharness_kernel_core::harness::restart_recap(&events));
         self.launch.wait_for_update()?;
-        let mut next = self.launch.connect(harness, task, recap, false)?;
+        // Its conversation goes with it, for a task that took one in.
+        let mut next = match adopted::connect(&self.launch, harness, task, recap.clone())? {
+            Some(adopted) => adopted.engine,
+            None => self.launch.connect(harness, task, recap, false)?,
+        };
         require_original_account(&events, next.as_ref())?;
         next.set_model(choice).map_err(|e| e.to_string())?;
         if !task.runtime_options().context {
@@ -810,17 +846,23 @@ impl LiveEngine {
             .engine_restart_recap(&task.id)
             .map_err(|e| e.to_string())?;
         self.models.applied = None;
-        let started = self
-            .launch
-            .connect(harness, task, Some(recap.clone()), false)
-            .and_then(|mut engine| {
+        let started = adopted::connect(&self.launch, harness, task, Some(recap.clone()))
+            .and_then(|adopted| match adopted {
+                Some(adopted) => Ok((adopted.engine, Some(adopted.loaded))),
+                None => self
+                    .launch
+                    .connect(harness, task, Some(recap.clone()), false)
+                    .map(|engine| (engine, None)),
+            })
+            .and_then(|(mut engine, adopted)| {
                 let events = harness
                     .journal()
                     .task_events(&task.id)
                     .map_err(|error| error.to_string())?;
                 require_original_account(&events, engine.as_ref())?;
-                let native =
-                    engine.loads_sessions() && resume_natively(harness, task, id, engine.as_mut());
+                let native = adopted.unwrap_or_else(|| {
+                    engine.loads_sessions() && resume_natively(harness, task, id, engine.as_mut())
+                });
                 self.models
                     .apply_session(harness, task, engine.as_mut())
                     .map(|()| (engine, native))

@@ -78,6 +78,8 @@ pub(super) struct TurnHandler<'a> {
     /// ([`crate::engine::Engine::judges_cells`], [`super::Task::set_attended`]).
     pub judged: bool,
     pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
+    /// What no process of the task writes, for the host writes in an additional folder.
+    pub write_denied: Vec<PathBuf>,
     pub harness: &'a Harness,
     pub task_id: String,
     pub turn: u32,
@@ -85,6 +87,8 @@ pub(super) struct TurnHandler<'a> {
     pub tool_id: String,
     pub worktree: PathBuf,
     pub placement: &'a orcharness_kernel_git::Worktree,
+    /// The user's folder the task's is a copy of (`Task::copied_from`).
+    pub copied_from: Option<&'a Path>,
     /// The git places of worktree tasks the folder holds (`Task::held`): never written.
     pub held: &'a [String],
     /// The protected paths the task may write (`Task::created`).
@@ -367,6 +371,39 @@ impl TurnHandler<'_> {
         Ok(Value::Null.into())
     }
 
+    /// The place of an `fs.write` in an additional folder with rights of its own, if that is
+    /// where it goes. A refusal costs no card.
+    fn root_site(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<Option<super::roots::RootSite>, String> {
+        let Some(path) = (method == "fs.write")
+            .then(|| params["path"].as_str())
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let Some(site) = super::roots::RootSite::find(&self.extra_directories, path).transpose()?
+        else {
+            return Ok(None);
+        };
+        // The git places of other sessions beneath that folder, as in the project.
+        let root = site.grant.path();
+        let asked = self.harness.config.policy.write_protected(root, self.mode);
+        let target = root.join(&site.path);
+        if self
+            .write_denied
+            .iter()
+            .any(|denied| !asked.contains(denied) && target.starts_with(denied))
+        {
+            return Err(format!(
+                "{path}: git repository of another session, which this one cannot write"
+            ));
+        }
+        Ok(Some(site))
+    }
+
     /// The refusal of an `fs.write` beneath a held git place, compared as the policy
     /// compares its protected paths (case and Unicode aliases included). Checked when
     /// the write is authorized and again when it runs.
@@ -553,8 +590,13 @@ impl TurnHandler<'_> {
                 let (server, tool) = (field("server")?, field("tool")?);
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 let named = crate::taint::secret_files_in_value(&arguments);
+                let watch = super::roots::Watch::open(&self.extra_directories);
                 let value = hub.call(server, tool, arguments, stopped);
                 self.record_mcp_events();
+                // Failed or not: what it moved before it failed is there.
+                for (kind, said) in watch.close(server, tool) {
+                    self.record(kind, said);
+                }
                 let mut value = value?;
                 self.attach_mcp_images(server, tool, &mut value);
                 self.taint_mcp_images(&named, &value);
@@ -791,6 +833,10 @@ impl ExecHandler for TurnHandler<'_> {
         self.turn_control.stopped().is_some()
     }
 
+    fn skip_cell(&self) -> bool {
+        self.turn_control.turn_stopped().is_some()
+    }
+
     fn on_output(&mut self, stream: Stream, text: &str) {
         // At once, for a host call later in this cell. A secret cut between two
         // chunks is found in the whole output, once the cell returns.
@@ -937,6 +983,7 @@ impl TurnHandler<'_> {
             )?),
             false => None,
         };
+        let root_site = self.root_site(method, params)?;
         // Docker is a method of its own, whatever name the cell called.
         let method = host_command
             .as_ref()
@@ -946,6 +993,13 @@ impl TurnHandler<'_> {
             (Some(command), _) => command.shown(),
             (None, "image.show") => show_params_summary(params),
             _ => params.clone(),
+        };
+        let seen = match &root_site {
+            Some(site) => json!({
+                "path": site.path, "text": params["text"], "rootId": site.name.id,
+                "root": site.name.path,
+            }),
+            None => seen,
         };
         // A tool's or a resource's server and name or URI reach its card, its rule and the
         // journal: one that could hide or rewrite a line there is refused before any of them.
@@ -1154,6 +1208,19 @@ impl TurnHandler<'_> {
                 true,
                 false,
             )
+        } else if let Some(site) = &root_site {
+            self.harness.authorize_write(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                self.taint.sources(),
+                request,
+                super::authorize::WriteSite {
+                    root: site.grant.path(),
+                    created: &[],
+                    asked: Some(site),
+                },
+            )
         } else if let Some(refusal) = (method == "fs.write")
             .then(|| self.held_write(params))
             .flatten()
@@ -1169,6 +1236,7 @@ impl TurnHandler<'_> {
                 super::authorize::WriteSite {
                     root: &self.worktree,
                     created: self.created,
+                    asked: None,
                 },
             )
         } else if method == "mcp.call" {
@@ -1196,7 +1264,7 @@ impl TurnHandler<'_> {
             let project_rule = (self.mode == PermissionMode::Auto)
                 .then(|| {
                     super::project_grants::candidate(
-                        self.placement,
+                        super::trust::project_of_copy(self.copied_from, self.placement).ok()?,
                         self.mcp.as_deref()?,
                         &request.input,
                     )
@@ -1258,6 +1326,22 @@ impl TurnHandler<'_> {
         let mut answer_excerpt = None;
         let mut result = match decision {
             Decision::Deny { reason } => Err(reason),
+            Decision::Allow if root_site.is_some() => {
+                let site = root_site.as_ref().expect("checked by the guard");
+                let text = params["text"].as_str();
+                match text.map(|text| {
+                    self.harness
+                        .write_in_root(&self.task_id, self.turn, &self.tool_id, site, text)
+                }) {
+                    None => Err("missing `text` parameter".into()),
+                    Some(Ok(written)) => written.map(Reply::from),
+                    Some(Err(error)) => {
+                        let said = format!("{}: write not recorded: {error}", site.path);
+                        self.failure = Some(error);
+                        Err(said)
+                    }
+                }
+            }
             Decision::Allow if host_command.is_some() => {
                 let command = host_command.as_ref().expect("checked by the guard");
                 let result = command.run(

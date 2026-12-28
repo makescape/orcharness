@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOME = os.environ["HOME"]
@@ -42,7 +43,7 @@ state = {"id": 100, "prompts": 0, "server": None}
 
 def log(record):
     with open(os.path.join(HOME, "acp.log"), "a") as f:
-        f.write(json.dumps(record) + "\n")
+        f.write(json.dumps({**record, "at": time.time()}) + "\n")
 
 
 def send(message):

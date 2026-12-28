@@ -78,6 +78,10 @@ impl Daemon {
             .arg(&setup.data)
             .env("ORCHARNESS_KERNEL_CLAUDE", &setup.claude)
             .env("ORCHARNESS_KERNEL_CODEX", &setup.codex)
+            // A real difference between the user's MCP configurations legitimately
+            // adds a capabilities note to the next prompt. Keep both test homes empty.
+            .env("CLAUDE_CONFIG_DIR", setup.data.join("claude-config"))
+            .env("CODEX_HOME", setup.data.join("codex-home"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

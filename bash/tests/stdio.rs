@@ -11,6 +11,11 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "stdio/history.rs"]
+mod history;
+#[path = "stdio/task_files.rs"]
+mod task_files;
+
 struct Trial(PathBuf);
 
 impl Drop for Trial {
@@ -95,6 +100,8 @@ impl Trial {
             .arg("--stdio")
             .env("ORCHARNESS_BASH_CLAUDE", self.0.join("claude"))
             .env("HOME", self.0.join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -151,12 +158,17 @@ impl Daemon {
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("not a JSON line: {line}"))
     }
 
-    fn reply(&mut self, method: &str, params: Value) -> Value {
+    /// Sends a call without waiting for its answer.
+    fn ask(&mut self, method: &str, params: Value) {
         self.id += 1;
         let request = json!({"id": self.id, "method": method, "params": params});
         let input = self.input.as_mut().expect("open stdin");
         writeln!(input, "{request}").unwrap();
         input.flush().unwrap();
+    }
+
+    fn reply(&mut self, method: &str, params: Value) -> Value {
+        self.ask(method, params);
         loop {
             let frame = self.next();
             if frame.get("event").is_some() {
@@ -337,6 +349,53 @@ fn a_client_calls_the_daemon_it_started_on_its_standard_streams() {
         .unwrap();
     assert!(!second.status.success());
     assert!(second.stdout.is_empty());
+}
+
+#[test]
+fn a_structured_goal_never_starts_an_ordinary_bash_turn() {
+    let trial = Trial::new(json!({"steps": [{"text": "OK."}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let key = json!({"idempotencyKey": "goal-attempt"});
+    let mut call = auto(&trial, "scope");
+    call["idempotencyKey"] = key["idempotencyKey"].clone();
+    call["consigne"] = json!("An ordinary sentence");
+    call["goal"] = json!({"objective": "A goal", "limits": {"continuations": 1}});
+    let refused = daemon.reply("harness_start", call.clone());
+    let read = daemon.call("harness_start_admission", key);
+    assert_eq!(
+        read["admitted"], false,
+        "start: {refused}, admission: {read}"
+    );
+    let reason = "Goals are unavailable in Orcharness Bash";
+    assert_eq!(refused["error"], reason);
+    call["consigne"] = json!("");
+    assert_eq!(daemon.reply("harness_start", call.clone())["error"], reason);
+    assert_eq!(daemon.call("subscribe", Value::Null)["tasks"], json!([]));
+
+    // An older client can serialize its absent optional goal as null. The refusal
+    // above reserved neither the key nor the task.
+    call["goal"] = Value::Null;
+    call["consigne"] = json!("An ordinary sentence");
+    let started = daemon.call("harness_start", call.clone());
+    assert_eq!(started["taskId"], "scope");
+    assert!(daemon.finish_turn("scope").0["error"].is_null());
+    assert_eq!(daemon.call("harness_start", call.clone()), started);
+    call["idempotencyKey"] = json!("new-attempt");
+    call["goal"] = json!({"objective": "Another goal"});
+    for method in ["harness_send", "harness_resume"] {
+        assert_eq!(daemon.reply(method, call.clone())["error"], reason);
+    }
+    let events = daemon.call("harness_journal", json!({"taskId": "scope"}));
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "turn.started")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1450,16 +1509,32 @@ fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
     git(&["-C", detached, "add", "."]);
     git(&["-C", detached, "commit", "-qm", "Made"]);
 
-    for task in ["in-place", "apart", "clean", "ahead", "alone"] {
-        assert!(
-            rpc.call("harness_delete", json!({"taskId": task}))
-                .is_null()
-        );
+    for (task, stays) in [
+        ("in-place", None),
+        (
+            "apart",
+            Some((&apart, "it has uncommitted files: made.txt")),
+        ),
+        ("clean", None),
+        (
+            "ahead",
+            Some((&ahead, "it has commits that are on no branch")),
+        ),
+        ("alone", None),
+    ] {
+        let answer = rpc.call("harness_delete", json!({"taskId": task}));
+        let told = stays.map_or(Value::Null, |(id, reason)| {
+            let path = worktrees.join(format!("bash-{id}"));
+            match reason.contains("files") {
+                true => json!({"path": path, "code": "files", "reason": reason,
+                        "files": ["made.txt"]}),
+                false => json!({"path": path, "code": "commits", "reason": reason}),
+            }
+        });
+        assert_eq!(answer["keptCopy"], told, "{task}: {answer}");
         // Asked twice, it changes nothing.
-        assert!(
-            rpc.call("harness_delete", json!({"taskId": task}))
-                .is_null()
-        );
+        let again = rpc.call("harness_delete", json!({"taskId": task}));
+        assert_eq!(again, answer, "{task}");
         let gone = rpc.reply("harness_transcript", json!({"taskId": task}));
         assert!(gone.get("error").is_some(), "{gone}");
     }
@@ -1504,6 +1579,141 @@ fn a_deleted_session_leaves_nothing_and_never_touches_the_project() {
     let tasks = rpc.call("subscribe", Value::Null)["tasks"].clone();
     assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
     assert_eq!(tasks[0]["taskId"], "kept");
+}
+
+/// The Stop, or a deletion, asked while the engine starts: nothing is awaited from it.
+#[test]
+fn a_turn_stopped_as_its_engine_starts_ends_at_once_and_says_so() {
+    let trial = Trial::new(json!({"hang_init": true, "steps": [{"text": "never"}]}));
+    let mut rpc = trial.start();
+    rpc.call("subscribe", Value::Null);
+    let task = json!({"taskId": "early", "repo": trial.project(), "placement": "folder",
+        "consigne": "Go", "permissionMode": "auto"});
+    rpc.call("harness_start", task);
+    let log = trial.0.join("log.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(&log).is_ok_and(|log| log.contains("initialize")) {
+        assert!(Instant::now() < deadline, "the engine did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = Instant::now();
+    rpc.call("harness_stop", json!({"taskId": "early"}));
+    assert!(asked.elapsed() < Duration::from_secs(15), "{asked:?}");
+    let thread = rpc.call("harness_transcript", json!({"taskId": "early"}));
+    let kinds = |entry: &Value| entry["content"][0]["kind"].clone();
+    let told: Vec<_> = thread.as_array().unwrap().iter().map(kinds).collect();
+    assert_eq!(told, [Value::Null, json!("turn.interrupted")], "{thread}");
+}
+
+/// Whatever the Stop cuts before the engine has its message, the sandbox's own check included, is
+/// no breakdown: the session says that it was interrupted, and the engine never heard of it.
+#[test]
+fn a_stop_at_any_moment_before_the_engine_starts_is_an_interruption() {
+    let trial = Trial::new(json!({"hang_init": true, "steps": [{"text": "never"}]}));
+    let mut rpc = trial.start();
+    for (n, wait) in [0, 10, 40, 80, 120, 180, 250, 400].into_iter().enumerate() {
+        let task = format!("early-{n}");
+        rpc.call(
+            "harness_start",
+            json!({"taskId": task, "repo": trial.project(), "placement": "folder",
+                "consigne": "Go", "permissionMode": "auto"}),
+        );
+        std::thread::sleep(Duration::from_millis(wait));
+        let asked = Instant::now();
+        rpc.call("harness_interrupt", json!({"taskId": task}));
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(8), "{wait} ms: {took:?}");
+        let failed = json!({"taskId": task, "kind": "turn.failed"});
+        assert_eq!(rpc.call("harness_journal", failed), json!([]), "{wait} ms");
+        let thread = rpc.call("harness_transcript", json!({"taskId": task}));
+        let kinds = |entry: &Value| entry["content"][0]["kind"].clone();
+        let told: Vec<_> = thread.as_array().unwrap().iter().map(kinds).collect();
+        assert_eq!(
+            told,
+            [Value::Null, json!("turn.interrupted")],
+            "{wait} ms: {thread}"
+        );
+    }
+    let log = fs::read_to_string(trial.0.join("log.jsonl")).unwrap_or_default();
+    assert!(!log.contains("\"prompt\""), "{log}");
+}
+
+/// The next frame that answers `id`, or an event that `wanted` accepts.
+fn frame(rpc: &mut Daemon, wanted: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let frame = rpc.next();
+        if wanted(&frame) {
+            return frame;
+        }
+    }
+}
+
+/// A Stop waits for its turn: the client's other calls, and its other sessions, do not.
+#[test]
+fn a_stop_that_takes_time_keeps_no_other_call_waiting() {
+    let trial = Trial::new(json!({
+        // Deaf to the interrupt: its turn ends once the harness gives up on it.
+        "steps": [{"hang": true, "started": true}],
+    }));
+    let mut rpc = trial.start();
+    rpc.call("subscribe", Value::Null);
+    let start = |task: &str| {
+        json!({"taskId": task, "repo": trial.project(), "placement": "folder",
+            "consigne": "Go", "permissionMode": "auto"})
+    };
+    rpc.call("harness_start", start("slow"));
+    let log = trial.0.join("log.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read_to_string(&log).is_ok_and(|log| log.contains("\"prompt\"")) {
+        assert!(Instant::now() < deadline, "the turn did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for method in ["harness_interrupt", "harness_stop", "harness_delete"] {
+        rpc.ask(method, json!({"taskId": "slow"}));
+    }
+    let asked = Instant::now();
+    assert_eq!(rpc.call("harness_status", Value::Null)["available"], true);
+    let thread = rpc.call("harness_transcript", json!({"taskId": "slow"}));
+    assert_eq!(thread.as_array().unwrap().len(), 1, "{thread}");
+    rpc.call("harness_start", start("other"));
+    let listed = rpc.call("subscribe", Value::Null)["tasks"].clone();
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let states: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["state"])
+        .collect();
+    assert_eq!(states, ["running", "running"], "{listed}");
+}
+
+/// The client that holds the MCP servers is asked for them as a turn starts. Its answer may come
+/// behind its Stop, or not at all: the turn ends all the same.
+#[test]
+fn a_stop_does_not_wait_for_the_clients_mcp_servers() {
+    for answers in [true, false] {
+        let trial = Trial::new(json!({"steps": [{"text": "never"}]}));
+        let mut rpc = trial.start();
+        rpc.call("subscribe", Value::Null);
+        rpc.call("harness_mcp_serve", Value::Null);
+        rpc.ask(
+            "harness_start",
+            json!({"taskId": "early", "repo": trial.project(), "placement": "folder",
+                "consigne": "Go", "permissionMode": "auto"}),
+        );
+        let asked = frame(&mut rpc, |f| f["event"]["type"] == "mcpRequest");
+        let stopped = Instant::now();
+        rpc.ask("harness_interrupt", json!({"taskId": "early"}));
+        if answers {
+            let servers = json!({"id": asked["event"]["id"], "result": {"servers": []}});
+            rpc.ask("harness_mcp_reply", servers);
+        }
+        let idle = frame(&mut rpc, |f| f["event"]["state"] == "idle");
+        let took = stopped.elapsed();
+        assert!(took < Duration::from_secs(5), "answers {answers}: {took:?}");
+        assert!(idle["event"]["error"].is_null(), "{idle}");
+    }
 }
 
 /// A session with no title (it started before titles, or with nobody there) gets one at its next

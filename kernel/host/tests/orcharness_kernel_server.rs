@@ -7,6 +7,9 @@
 //! Without it, or with `ORCHARNESS_KERNEL_SANDBOX=host`, it falls back to the account's rights,
 //! says why, and refuses Plan.
 //!
+//! Its build is the one compiled into it, wherever it is installed, and `attach` starts a
+//! daemon that outlives the connection.
+//!
 //! Linux only, built with `--features server`. In Docker, as a user who is not root,
 //! with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined` for
 //! Landlock, or without them for the fallback (`docs/agents/remote-hosts.md`).
@@ -28,7 +31,8 @@ const FAKE: &str = concat!(
 );
 const WAIT: Duration = Duration::from_secs(60);
 
-/// What the kernel tries: a canary in a secret store of the home, then a write in its folder. Each line
+/// What the kernel tries: a canary in a secret store of the home, then a write in its folder, below
+/// its root: the partial confinement creates nothing at the root itself (`docs/agents/linux.md`). Each line
 /// it prints is joined at run time, so the cell's source in the transcript never
 /// matches what the test looks for.
 const CELL: &str = "\
@@ -38,7 +42,7 @@ try:
 except OSError as error:
     print('CANARY', type(error).__name__)
 try:
-    open('written.txt', 'w').write('x')
+    open('out/written.txt', 'w').write('x')
     print('WROTE', 'OK')
 except OSError as error:
     print('WRITE', type(error).__name__)
@@ -220,7 +224,7 @@ fn connect(server: &Server) -> Connection {
 
 fn folder(dir: &Path, name: &str) -> PathBuf {
     let folder = dir.join(name);
-    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(folder.join("out")).unwrap();
     std::fs::write(folder.join("a.txt"), "a\n").unwrap();
     folder
 }
@@ -338,7 +342,7 @@ fn orcharness_kernel_server_keeps_landlock_or_says_why_it_runs_without_sandbox()
     let auto = reply(&window, "desk-esc86-auto");
     assert!(auto.contains(canary), "{auto}");
     assert!(auto.contains("WROTE OK"), "{auto}");
-    assert!(work.join("written.txt").exists());
+    assert!(work.join("out/written.txt").exists());
 
     // Plan, refused on `host`: here the kernel is read-only.
     let plan = folder(dir.path(), "plan");
@@ -346,7 +350,7 @@ fn orcharness_kernel_server_keeps_landlock_or_says_why_it_runs_without_sandbox()
     let read_only = reply(&window, "desk-esc86-plan");
     assert!(read_only.contains(canary), "{read_only}");
     assert!(read_only.contains("WRITE PermissionError"), "{read_only}");
-    assert!(!plan.join("written.txt").exists());
+    assert!(!plan.join("out/written.txt").exists());
 
     window.call("server_shutdown", Value::Null).unwrap();
 }
@@ -390,4 +394,115 @@ fn orcharness_kernel_server_asked_for_host_runs_with_the_account_rights_and_refu
     let auto = reply(&window, "desk-esc86-host");
     assert!(auto.contains("CANARY READ"), "{auto}");
     window.call("server_shutdown", Value::Null).unwrap();
+}
+
+/// The server where a package puts it, `bin/`, which named its build before.
+fn installed(dir: &Path) -> PathBuf {
+    let bin = dir.join("package").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("orcharness-kernel-server");
+    std::fs::copy(SERVER, &program).unwrap();
+    program
+}
+
+/// What `program args` prints with `home` as its HOME, once it succeeded in silence.
+fn printed(program: &Path, args: &[&str], home: &Path) -> String {
+    let output = Command::new(program)
+        .args(args)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim_end().into()
+}
+
+#[test]
+fn the_version_and_protocol_flags_answer_from_the_binary_and_touch_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let program = installed(dir.path());
+
+    let build = printed(&program, &["version"], &home);
+    assert!(
+        build.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")),
+        "{build}"
+    );
+    assert_eq!(
+        printed(&program, &["--version"], &home),
+        format!("orcharness-kernel-server {build}")
+    );
+    for args in [&["--rpc-protocol"][..], &["attach", "--rpc-protocol"]] {
+        assert_eq!(
+            printed(&program, args, &home),
+            orcharness_rpc::PROTOCOL_VERSION.to_string()
+        );
+    }
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+}
+
+/// Ends the daemon `attach` started, which is nobody's child, whatever the test's outcome.
+struct Detached(PathBuf);
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        if let Ok(stream) = UnixStream::connect(&self.0) {
+            if let Ok(window) = Connection::open(stream, |_| {}, || {}) {
+                let _ = window.call("server_shutdown", Value::Null);
+            }
+        }
+    }
+}
+
+#[test]
+fn attach_starts_a_daemon_of_its_build_that_outlives_the_connection() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let home = home(dir.path(), "home", false);
+    let program = installed(dir.path());
+    let socket = home.join(".orcharness").join("server.sock");
+    let _daemon = Detached(socket.clone());
+
+    let mut attach = Command::new(&program)
+        .arg("attach")
+        .env("HOME", &home)
+        .env("ORCHARNESS_KERNEL_SANDBOX", "host")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = attach.stdin.take().unwrap();
+    let mut lines = BufReader::new(attach.stdout.take().unwrap()).lines();
+    let mut call = |id: u64, method: &str| -> Value {
+        let request = json!({"id": id, "method": method, "params": null});
+        writeln!(input, "{request}").unwrap();
+        loop {
+            let line = lines.next().expect("attach ended").unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                return message["result"].clone();
+            }
+        }
+    };
+    let status = call(1, "harness_status");
+    assert_eq!(
+        status["rpcProtocol"],
+        orcharness_rpc::PROTOCOL_VERSION,
+        "{status}"
+    );
+    assert_eq!(
+        call(2, "server_version"),
+        printed(&program, &["version"], &home)
+    );
+
+    // The connection ends, as a lost SSH session does: the daemon still answers.
+    drop(input);
+    assert!(attach.wait().unwrap().success());
+    let window = Connection::open(UnixStream::connect(&socket).unwrap(), |_| {}, || {}).unwrap();
+    assert_eq!(
+        window.call("harness_status", Value::Null).unwrap()["available"],
+        true
+    );
 }

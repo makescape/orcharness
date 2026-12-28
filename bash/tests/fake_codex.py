@@ -11,13 +11,19 @@ harness makes and, on `turn/start`, plays the steps of `scenario.json` next to i
   {"native": "<item type>"}  `item/started` of a Codex tool of its own;
   {"ticks": n, "every": s}  n `item/agentMessage/delta` notifications, s seconds apart;
   {"sleep": s}  silence;
+  {"await_steer": n}  waits until n messages in all came during the turn (`turn/steer`), which are answered
+      whenever they come, a tool call at work or not: with `steer_error` of `options.json`, refused so;
   {"frames": [..]}  these notifications and calls as they are, one after the other;
   {"await": n}  waits for the answers of n of those calls;
   {"answer": "<text>"}  the final message, then `turn/completed`.
+`account` of `options.json` is what `account/read` says besides, `refuse_items` refuses
+`thread/inject_items`; a thread is `thr_fake`, the items it is given are logged ({"items": ..}).
+With a file `setup-hangs` next to it, `debug models` writes its pid to `setup-pid`, then hangs.
 `features list` names the feature that hands our tools to a sub-agent.
 Everything it receives or sends to the model is appended to `codex.log` (JSON lines).
 """
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -32,6 +38,9 @@ def log(record):
 
 
 if args[:2] == ["debug", "models"]:
+    if (here / "setup-hangs").exists():
+        (here / "setup-pid").write_text(str(os.getpid()))
+        time.sleep(60)
     print(json.dumps({"models": [{"slug": "gpt-fake", "base_instructions": "B" * 1234,
                                   "tool_mode": "native", "apply_patch_tool_type": "freeform",
                                   "multi_agent_version": "v2"}]}))
@@ -65,6 +74,9 @@ def wait_for(request_id):
 
 
 thread, turn = "thr_fake", "turn_fake"
+steered = []
+options = here / "options.json"
+options = json.loads(options.read_text()) if options.exists() else {}
 
 
 def play():
@@ -102,6 +114,12 @@ def play():
             for _ in range(step["await"]):
                 reply = read()
                 log({"child_result": reply["id"], "result": reply.get("result")})
+        elif "await_steer" in step:
+            while len(steered) < step["await_steer"]:
+                answer(read())
+            for text in steered:
+                item = {"type": "userMessage", "id": "item-steer", "content": [{"type": "text", "text": text}]}
+                send({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": item}})
         elif "sleep" in step:
             time.sleep(step["sleep"])
         elif "answer" in step:
@@ -121,15 +139,28 @@ def answer(message):
     elif method == "config/read":
         send({"id": request_id, "result": {"config": {"mcp_servers": {}}}})
     elif method == "account/read":
-        send({"id": request_id, "result": {"account": {"type": "chatgpt"}}})
+        send({"id": request_id, "result": {"account": {"type": "chatgpt"}, **options.get("account", {})}})
+    elif method == "thread/inject_items" and "refuse_items" not in options:
+        log({"items": params["items"], "to": params["threadId"]})
+        send({"id": request_id, "result": {}})
     elif method in ("thread/start", "thread/resume"):
         log({"thread": method, "config": params.get("config"),
-             "tools": [tool["name"] for tool in params.get("dynamicTools", [])]})
+             "tools": [tool["name"] for tool in params.get("dynamicTools", [])],
+             "engines": [tool["inputSchema"]["properties"]["agents"]["items"]["properties"]["engine"]["enum"]
+                         for tool in params.get("dynamicTools", []) if tool["name"] == "delegate"]})
         send({"id": request_id, "result": {"thread": {"id": thread}, "model": "gpt-fake"}})
     elif method == "turn/start":
         log({"input": params["input"]})
         send({"id": request_id, "result": {"turn": {"id": turn}}})
         play()
+    elif method == "turn/steer":
+        log({"steer": params})
+        if "steer_error" in options:
+            send({"id": request_id, "error": options["steer_error"]})
+        else:
+            assert params["expectedTurnId"] == turn and params["threadId"] == thread, params
+            steered.append(params["input"][0]["text"])
+            send({"id": request_id, "result": {"turnId": turn}})
     elif method == "turn/interrupt":
         log({"interrupted": True})
         send({"id": request_id, "result": {}})

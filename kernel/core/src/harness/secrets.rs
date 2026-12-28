@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, MutexGuard, OnceLock};
 
 /// Folders walked below the root: `.env`, `apps/web/.env`, `deploy/prod/app/.env`.
 /// A secret file deeper than that is not known.
@@ -81,7 +81,7 @@ pub(super) struct SecretFiles {
     provided: Vec<(String, Vec<String>)>,
     /// `found` then `provided`: what `values` is built from.
     known: Vec<(String, Vec<String>)>,
-    values: Arc<SecretValues>,
+    values: OnceLock<Arc<SecretValues>>,
     /// The folders of the last walk and the secret files, as last seen.
     watch: Watch,
 }
@@ -230,7 +230,10 @@ impl SecretView {
 
 impl SecretFiles {
     pub fn values(&self) -> Arc<SecretValues> {
-        Arc::clone(&self.values)
+        Arc::clone(
+            self.values
+                .get_or_init(|| Arc::new(SecretValues::for_task(&self.known))),
+        )
     }
 
     /// What a cell running in `root` watches and reads of these files. `named`: the files
@@ -368,7 +371,7 @@ impl SecretFiles {
             .chain(own)
             .cloned()
             .collect();
-        self.values = Arc::new(SecretValues::new(&self.known));
+        self.values.take();
     }
 }
 
@@ -378,7 +381,7 @@ pub(super) fn with_seen(
     seen: &[(String, Vec<String>)],
 ) -> SecretValues {
     let all: Vec<(String, Vec<String>)> = found.iter().chain(seen).cloned().collect();
-    SecretValues::new(&all)
+    SecretValues::for_task(&all)
 }
 
 /// Which files [`Harness::refresh_secrets`] reads.
@@ -398,7 +401,7 @@ impl Harness {
         task: &mut Task,
         look: Look<'_>,
     ) -> Result<(), HarnessError> {
-        let root = task.worktree.path.clone();
+        let root = task.kernel.config.worktree.clone();
         let mut paths: Vec<String> = task.secrets.files.iter().map(|(p, _)| p.clone()).collect();
         let mut cut = task.secrets.cut;
         let add = |paths: &mut Vec<String>, path: &String| {
@@ -675,6 +678,74 @@ pub(super) fn read(root: &Path, path: &str) -> Option<(String, [u8; 32], Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "set ORCHARNESS_MASK_HOST=1 with the login environment of the real account"]
+    fn real_directory_listing_hides_the_local_owner() {
+        use std::process::Command;
+
+        assert_eq!(std::env::var("ORCHARNESS_MASK_HOST").as_deref(), Ok("1"));
+        let id = Command::new("id").arg("-un").output().unwrap();
+        assert!(id.status.success());
+        let login = std::str::from_utf8(&id.stdout).unwrap().trim();
+        assert!(!login.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), "pass\n").unwrap();
+        let ls = Command::new("ls")
+            .current_dir(dir.path())
+            .args(["-l", "app.py"])
+            .output()
+            .unwrap();
+        assert!(ls.status.success());
+        let listing = std::str::from_utf8(&ls.stdout).unwrap();
+        assert!(listing.contains(login));
+        let clean = SecretFiles::default().values().sanitize(listing).text;
+        assert!(clean.contains("app.py") && !clean.contains(login));
+    }
+
+    #[test]
+    fn local_identity_is_masked_in_opted_in_tool_results() {
+        // Keep the runner's identity and environment out of the test data.
+        if std::env::var("USER").as_deref() != Ok("noya")
+            || std::env::var("ORCHARNESS_MASK_HOST").as_deref() != Ok("1")
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("USER", "noya")
+                .env("LOGNAME", "noya")
+                .env("HOME", "/home/noya")
+                .env("EMAIL", "test@example.invalid")
+                .env("ORCHARNESS_MASK_HOST", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let line = "-rw-r--r-- 1 noya staff 40 app.py\n/home/noya test@example.invalid";
+        let mut files = SecretFiles::default();
+        let safe = files.values().sanitize(line);
+        assert!(safe.text.contains("app.py") && !safe.text.contains("noya"));
+        assert!(!safe.text.contains("/home") && !safe.text.contains("@example"));
+        let mut stream = crate::secret_values::StreamMasker::default();
+        let (mut text, _) = stream.push(&files.values(), 0, "1 no");
+        text.push_str(&stream.push(&files.values(), 0, "ya staff").0);
+        for (_, tail, _) in stream.finish(&files.values()) {
+            text.push_str(&tail);
+        }
+        assert!(!text.contains("noya"));
+        files
+            .provided
+            .push(("source".into(), vec!["fixture-value".into()]));
+        files.rebuild();
+        for values in [
+            files.values(),
+            files.values_with(&[("a".into(), vec!["seen-value".into()])]),
+        ] {
+            let safe = values.sanitize("noya fixture-value");
+            assert!(!safe.text.contains("noya") && !safe.text.contains("fixture-value"));
+        }
+    }
 
     #[test]
     fn the_walk_finds_secret_files_within_its_bounds() {

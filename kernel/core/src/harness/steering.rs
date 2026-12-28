@@ -1,22 +1,34 @@
-//! Steering: a message the user adds to the running turn (`harness_steer`). One message may
-//! wait at a time; the turn's loop hands it to the engine between two steps and journals the
-//! outcome.
-use crate::engine::{EngineError, SteeringResult};
+//! Steering: messages the user adds to the running turn (`harness_steer`). They reach the
+//! engine in their order and their outcome is journaled, by whichever thread is free:
+//! - the turn's own, from the engine's receive loop ([`ActiveTurn::poll`]);
+//! - while that one works for the turn (a cell, a card, sub-agents), another, by the
+//!   engine's own line ([`ActiveTurn::during`]). A cell can run for hours: a message that
+//!   waited for its end would come too late.
+use crate::engine::{EngineError, SteeringLine, SteeringResult};
 use orcharness_kernel_store::journal::Event;
-use serde_json::json;
-use std::collections::BTreeSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Submission handle shared with the host for adding input to an active turn.
 #[derive(Clone, Default)]
-pub struct Steering(Arc<Mutex<Option<Active>>>);
+pub struct Steering(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    active: Mutex<Option<Active>>,
+    /// A message waits, or the host's work ended.
+    changed: Condvar,
+}
 
 struct Active {
     turn: u32,
     supported: bool,
-    pending: Option<Request>,
+    waiting: VecDeque<Request>,
+    /// The turn's thread works, and another hands over what waits ([`ActiveTurn::during`]).
+    works: bool,
 }
 
 struct Request {
@@ -42,6 +54,18 @@ impl Drop for ActiveTurn<'_> {
     }
 }
 
+/// The host's work is over, a panic included: the thread that hands over messages ends.
+struct Work<'a>(&'a Steering);
+
+impl Drop for Work<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.0.active().as_mut() {
+            active.works = false;
+        }
+        self.0 .0.changed.notify_all();
+    }
+}
+
 /// Only settled inputs enter a rebuilt conversation. A disconnect can leave
 /// an offer without either receipt. Older journals have no provisional flag.
 pub(super) fn replayable(events: &[Event]) -> impl Fn(&Event) -> bool {
@@ -55,9 +79,54 @@ pub(super) fn replayable(events: &[Event]) -> impl Fn(&Event) -> bool {
     }
 }
 
+/// The events that close the messages of `turn`, which the host's own end cut: one the engine
+/// got and nothing settled, one that was leaving. Neither is sent again, and the user is told.
+pub(super) fn cut(events: &[Event], turn: u32) -> Vec<(&'static str, Value)> {
+    let mut offered = Vec::new();
+    let mut leaving = None;
+    for event in events.iter().filter(|event| event.turn == Some(turn)) {
+        let text = || preview(event.payload["text"].as_str().unwrap_or_default());
+        match event.kind.as_str() {
+            "turn.steer_requested" => leaving = Some(text()),
+            "turn.steer_refused" => leaving = None,
+            "turn.steered" => {
+                leaving = None;
+                if event.payload["pendingConfirmation"] == true {
+                    offered.push((event.seq, text()));
+                }
+            }
+            "turn.steer_confirmed" | "turn.steer_unconfirmed" => {
+                offered.retain(|(seq, _)| event.payload["messageSeq"] != *seq);
+            }
+            _ => {}
+        }
+    }
+    let unsettled = offered.into_iter().map(|(seq, preview)| {
+        (
+            "turn.steer_unconfirmed",
+            json!({"messageSeq": seq, "preview": preview}),
+        )
+    });
+    let left = leaving.map(|preview| {
+        (
+            "turn.steer_refused",
+            json!({"status": SteeringResult::Uncertain.as_str(), "preview": preview}),
+        )
+    });
+    unsettled.chain(left).collect()
+}
+
+/// The line that names a message whose delivery is unknown.
+fn preview(text: &str) -> String {
+    super::shown::text(text).chars().take(100).collect()
+}
+
 impl Steering {
     fn active(&self) -> MutexGuard<'_, Option<Active>> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     pub(super) fn open<'a>(
@@ -70,7 +139,8 @@ impl Steering {
         *self.active() = Some(Active {
             turn,
             supported,
-            pending: None,
+            waiting: VecDeque::new(),
+            works: false,
         });
         ActiveTurn {
             steering: self.clone(),
@@ -81,7 +151,9 @@ impl Steering {
         }
     }
 
-    /// Offers input to the specified turn and waits briefly for the provider's decision.
+    /// Offers input to the specified turn and waits for the provider's decision. Nobody takes
+    /// it within two seconds only when no provider turn runs (a request that failed and is
+    /// waited out, a review): `Busy`, and nothing was sent.
     pub fn submit(&self, turn: u32, text: String) -> SteeringResult {
         self.submit_with_wait(turn, text, Duration::from_secs(2))
     }
@@ -97,14 +169,12 @@ impl Steering {
             if !active.supported {
                 return SteeringResult::Unsupported;
             }
-            if active.pending.is_some() {
-                return SteeringResult::Busy;
-            }
-            active.pending = Some(Request {
+            active.waiting.push_back(Request {
                 id: id.clone(),
                 text,
                 reply,
             });
+            self.0.changed.notify_all();
         }
         match result.recv_timeout(wait) {
             Ok(result) => result,
@@ -114,20 +184,36 @@ impl Steering {
                 let Some(active) = state.as_mut().filter(|active| active.turn == turn) else {
                     return result.try_recv().unwrap_or(SteeringResult::Unavailable);
                 };
-                // A sender has no equality operation. The pending request carries the
+                // A sender has no equality operation. The waiting request carries the
                 // same identity token as its waiter.
-                if active
-                    .pending
-                    .as_ref()
-                    .is_some_and(|request| Arc::ptr_eq(&request.id, &id))
-                {
-                    active.pending = None;
+                let left = active.waiting.len();
+                active
+                    .waiting
+                    .retain(|request| !Arc::ptr_eq(&request.id, &id));
+                if active.waiting.len() != left {
                     return SteeringResult::Busy;
                 }
                 drop(state);
                 result.recv().unwrap_or(SteeringResult::Uncertain)
             }
         }
+    }
+
+    /// The next message, once there is one; `None` when the host's work ends first.
+    fn next_during(&self) -> Option<Request> {
+        let mut active = self
+            .0
+            .changed
+            .wait_while(self.active(), |active| {
+                active
+                    .as_ref()
+                    .is_some_and(|active| active.works && active.waiting.is_empty())
+            })
+            .unwrap_or_else(|error| error.into_inner());
+        active
+            .as_mut()
+            .filter(|active| active.works)
+            .and_then(|active| active.waiting.pop_front())
     }
 }
 
@@ -150,19 +236,76 @@ impl ActiveTurn<'_> {
         Ok(())
     }
 
+    /// Hands the engine what waits, from its receive loop.
     pub(super) fn poll(
         &mut self,
         send: &mut dyn FnMut(&str) -> SteeringResult,
     ) -> Result<(), EngineError> {
-        let (harness, task_id, turn) = (self.harness, self.task.as_str(), self.turn);
-        let request = self
-            .steering
-            .active()
-            .as_mut()
-            .and_then(|active| active.pending.take());
-        let Some(Request { text, reply, .. }) = request else {
-            return Ok(());
+        loop {
+            let request = self
+                .steering
+                .active()
+                .as_mut()
+                .and_then(|active| active.waiting.pop_front());
+            let Some(request) = request else {
+                return Ok(());
+            };
+            self.deliver(request, send)?;
+        }
+    }
+
+    /// Runs `work`, what the host does for the turn, on this thread. Meanwhile another hands
+    /// each message to the engine by `line`; `over` says that the turn ends with this work (a
+    /// stop, a revoked system), and a message is then refused as after its end. Both are done
+    /// when this returns, so nothing reaches the engine beside its next call. `Err`: the
+    /// journal did not take a message.
+    pub(super) fn during<T>(
+        &mut self,
+        line: Option<SteeringLine>,
+        over: &(dyn Fn() -> bool + Sync),
+        work: impl FnOnce() -> T,
+    ) -> Result<T, EngineError> {
+        let Some(line) = line else {
+            return Ok(work());
         };
+        let steering = self.steering.clone();
+        if let Some(active) = steering.active().as_mut() {
+            active.works = true;
+        }
+        let messages = &mut *self;
+        std::thread::scope(|scope| {
+            let working = Work(&steering);
+            let helper = std::thread::Builder::new()
+                .name("orcharness-steering".into())
+                .spawn_scoped(scope, move || {
+                    while let Some(request) = messages.steering.next_during() {
+                        if over() {
+                            let _ = request.reply.send(SteeringResult::Unavailable);
+                        } else {
+                            messages.deliver(request, &mut |text| line(text))?;
+                        }
+                    }
+                    Ok(())
+                });
+            let done = work();
+            drop(working);
+            match helper {
+                Ok(helper) => helper
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?,
+                // No thread left on this machine: what waits goes with the next poll.
+                Err(error) => eprintln!("orcharness: steering during a tool: {error}"),
+            }
+            Ok(done)
+        })
+    }
+
+    fn deliver(
+        &mut self,
+        Request { text, reply, .. }: Request,
+        send: &mut dyn FnMut(&str) -> SteeringResult,
+    ) -> Result<(), EngineError> {
+        let (harness, task_id, turn) = (self.harness, self.task.as_str(), self.turn);
         let note = harness.secret_values(task_id).map_or_else(
             || orcharness_kernel_store::redact::redact(&text),
             |values| values.sanitize(&text).text,
@@ -183,12 +326,6 @@ impl ActiveTurn<'_> {
             ));
         }
         let outcome = send(&note);
-        let preview = || {
-            super::shown::text(&note)
-                .chars()
-                .take(100)
-                .collect::<String>()
-        };
         let event = if outcome == SteeringResult::Steered {
             harness
                 .record(
@@ -197,11 +334,11 @@ impl ActiveTurn<'_> {
                     "turn.steered",
                     json!({"text": note, "pendingConfirmation":true}),
                 )
-                .inspect(|event| self.offered.push((event.seq, preview())))
+                .inspect(|event| self.offered.push((event.seq, preview(&note))))
         } else {
             let mut payload = json!({"status": outcome.as_str()});
             if outcome == SteeringResult::Uncertain {
-                payload["preview"] = json!(preview());
+                payload["preview"] = json!(preview(&note));
             }
             harness.record(task_id, Some(turn), "turn.steer_refused", payload)
         };
@@ -215,6 +352,9 @@ impl ActiveTurn<'_> {
             .map_err(|error| EngineError(error.to_string()))
     }
 }
+
+#[cfg(test)]
+mod work_tests;
 
 #[cfg(test)]
 mod tests {
@@ -243,7 +383,7 @@ mod tests {
                 while steering
                     .active()
                     .as_ref()
-                    .is_some_and(|s| s.pending.is_none())
+                    .is_some_and(|s| s.waiting.is_empty())
                 {
                     assert!(!rpc.is_finished());
                     std::thread::yield_now();
@@ -303,7 +443,7 @@ mod tests {
             while steering
                 .active()
                 .as_ref()
-                .is_some_and(|active| active.pending.is_none())
+                .is_some_and(|active| active.waiting.is_empty())
             {
                 assert!(
                     !rpc.is_finished(),

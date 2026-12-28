@@ -546,6 +546,7 @@ fn reset_denies_pending_cards_before_joining_sessions() {
     let card = std::thread::spawn(move || {
         worker.decide(&Card {
             secret_request: None,
+            root: None,
             project: None,
             id: "reset-card".into(),
             task_id: "card-task".into(),

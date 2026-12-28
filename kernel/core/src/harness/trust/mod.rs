@@ -121,6 +121,24 @@ pub fn project_of(worktree: &Worktree) -> Result<PathBuf, HarnessError> {
     }
 }
 
+/// [`project_of`] a task: that of the user's folder for one in a copy of it, where every
+/// declaration is still compared with what the user trusted.
+pub(super) fn project_of_task(task: &Task) -> Result<PathBuf, HarnessError> {
+    project_of_copy(task.copied_from.as_deref(), &task.worktree)
+}
+
+/// [`project_of_task`], the user's folder its own is a copy of given apart.
+pub(super) fn project_of_copy(
+    copied_from: Option<&Path>,
+    worktree: &Worktree,
+) -> Result<PathBuf, HarnessError> {
+    match copied_from {
+        Some(folder) => Ok(orcharness_kernel_platform::canonicalize(folder)
+            .unwrap_or_else(|_| folder.to_path_buf())),
+        None => project_of(worktree),
+    }
+}
+
 /// The checkout that holds `common`, a `.git` folder; `None` for a bare repository.
 fn repository_of(common: &Path) -> Option<PathBuf> {
     let repo = common.parent().filter(|_| common.ends_with(".git"))?;
@@ -154,7 +172,7 @@ impl Harness {
         if found.is_empty() {
             return Ok(Settled::Nothing);
         }
-        let project = project_of(&task.worktree)?;
+        let project = project_of_task(task)?;
         let record = store::read(&self.config.data_dir, &project)?;
         if record
             .as_ref()
@@ -216,7 +234,7 @@ impl Harness {
         if self.declined(task)? {
             return Ok(Vec::new());
         }
-        self.trusted_of(task_declarations(task), || project_of(&task.worktree))
+        self.trusted_of(task_declarations(task), || project_of_task(task))
     }
 
     /// The declarations of `task`'s project the user last trusted, whatever its folder
@@ -225,7 +243,7 @@ impl Harness {
         &self,
         task: &Task,
     ) -> Result<Vec<Declaration>, HarnessError> {
-        let Ok(project) = project_of(&task.worktree) else {
+        let Ok(project) = project_of_task(task) else {
             return Ok(Vec::new());
         };
         Ok(store::read(&self.config.data_dir, &project)?
@@ -429,6 +447,7 @@ fn trust_card(
         .collect();
     Card {
         secret_request: None,
+        root: None,
         project: None,
         id,
         task_id: task.id.clone(),

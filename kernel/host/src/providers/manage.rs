@@ -141,6 +141,26 @@ fn make_home(data_dir: &Path, id: &InstanceId) -> Result<String, String> {
 }
 
 impl HarnessHost {
+    /// Identify an instance from a journal that predates its first engine event.
+    /// A removed, unknown or contradictory identity cannot justify switching accounts.
+    pub(crate) fn journaled_instance_engine(
+        &self,
+        id: &InstanceId,
+    ) -> Result<EngineChoice, String> {
+        let ready = self.ready_ref()?;
+        let (_held, book) = self.book()?;
+        if book.removed.contains(id.as_str()) {
+            return Err(format!("instance {id} was removed"));
+        }
+        let driver = driver_of(&ready.data_dir, &book, id)?;
+        if EngineChoice::all().any(|other| {
+            other.id() != driver.id() && implicit(other).iter().any(|(implicit, _)| implicit == id)
+        }) {
+            return Err(format!("instance {id} has an ambiguous engine"));
+        }
+        Ok(driver)
+    }
+
     /// A new instance. On a subscription: a new account of the driver's book, signed in
     /// afterwards by `harness_login` with its `legacyAccount`. With an API key: its own
     /// home and its key in the vault, ready at once.

@@ -1,7 +1,14 @@
 //! A task: its detached worktree, its scratch directory and its kernel, from
 //! creation (which fails closed without a sandbox) to closing.
+pub(super) mod checkout;
 mod extra;
+mod linked_git;
+#[cfg(all(test, unix))]
+mod nested_git_tests;
+pub(super) mod reader;
+pub(super) mod repository;
 use super::agents::AgentSource;
+use super::checkpoints::Copy;
 use super::declared_agents::DeclaredAgents;
 use super::placement::{RUNS, RUN_REPO, SESSIONS};
 use super::python::KernelPython;
@@ -91,6 +98,23 @@ pub(super) fn mark_worked(data_dir: &Path, folder: &Path, history: &OsStr) -> st
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Forgets the folder of the private history `history`, which the harness made and removed.
+pub(super) fn unmark_worked(data_dir: &Path, history: &Path) -> std::io::Result<()> {
+    let Some(name) = history.file_name() else {
+        return Ok(());
+    };
+    for file in [
+        worked_mark(data_dir, name),
+        repository::note_of(data_dir, name),
+    ] {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The git places of worktree tasks (`Harness::held_git_dirs`) that every kernel confined
@@ -253,6 +277,8 @@ pub(super) struct Start {
     pub forked_from: Option<Value>,
     /// For a worker: its coordinator, title and engine.
     pub worker: Option<Value>,
+    /// For a new task in a copy the harness made of the user's folder: that copy.
+    pub copy: Option<Copy>,
     pub system: Option<BoundSystem>,
     /// For a task in place: what its folder holds ([`Harness::held_git_dirs`]), read once
     /// under [`PLACEMENT`] by its caller, which keeps the lock until the kernel is built.
@@ -263,6 +289,8 @@ pub(super) struct Start {
 /// ([`Harness::held_git_dirs`]).
 #[derive(Debug, Clone, Default)]
 pub(super) struct Held {
+    /// The only mount a Plan side chat may read in place of its private folder.
+    pub reader: Option<reader::WorktreeReader>,
     /// Independent, explicitly selected directories. Absent for every fork or worker.
     pub extra: Vec<kernel::DirectoryGrant>,
     /// Write-denied to a confined kernel there, refused to its host writes in every mode.
@@ -298,6 +326,7 @@ impl Start {
             identity,
             forked_from: None,
             worker: None,
+            copy: None,
             system: None,
             held: Held::default(),
         }
@@ -327,6 +356,8 @@ struct Admitted {
     /// Counts the admissions: a guard closes only the admission it opened.
     id: u64,
     open: bool,
+    /// Physical turn and journal sequence, only while this turn can still be stopped.
+    started: Option<(u32, i64)>,
     stop: Option<String>,
 }
 
@@ -342,7 +373,23 @@ impl Drop for AdmittedTurn {
         let mut admitted = self.control.admitted();
         if admitted.id == self.id {
             admitted.open = false;
+            admitted.started = None;
             admitted.stop = None;
+        }
+    }
+}
+
+/// Ends before final checkpointing and title work, even on an earlier error.
+pub(super) struct StartedTurn {
+    control: TurnControl,
+    id: u64,
+}
+
+impl Drop for StartedTurn {
+    fn drop(&mut self) {
+        let mut admitted = self.control.admitted();
+        if admitted.id == self.id {
+            admitted.started = None;
         }
     }
 }
@@ -359,6 +406,7 @@ impl TurnControl {
         let mut admitted = self.admitted();
         admitted.id += 1;
         admitted.open = true;
+        admitted.started = None;
         admitted.stop = None;
         AdmittedTurn {
             control: self.clone(),
@@ -370,8 +418,32 @@ impl TurnControl {
     /// usable and the next turn runs. With no turn admitted, nothing is kept and `false` is
     /// returned. The first reason holds; a second stop of the same turn changes nothing.
     pub fn stop_admitted(&self, reason: &str) -> bool {
+        self.request_stop(None, reason)
+    }
+
+    pub(super) fn started(&self, turn: u32, seq: i64) -> Option<StartedTurn> {
         let mut admitted = self.admitted();
         if !admitted.open {
+            return None;
+        }
+        admitted.started = Some((turn, seq));
+        Some(StartedTurn {
+            control: self.clone(),
+            id: admitted.id,
+        })
+    }
+
+    /// Requests a stop only once and only for this exact `turn.started` event. A
+    /// newly admitted turn still in preparation cannot inherit an older stop.
+    pub fn stop_started_turn(&self, turn: u32, seq: i64, reason: &str) -> bool {
+        self.request_stop(Some((turn, seq)), reason)
+    }
+
+    fn request_stop(&self, expected: Option<(u32, i64)>, reason: &str) -> bool {
+        let mut admitted = self.admitted();
+        if !admitted.open
+            || (expected.is_some() && (expected != admitted.started || admitted.stop.is_some()))
+        {
             return false;
         }
         self.title_stop
@@ -436,9 +508,9 @@ impl TurnControl {
     }
 
     /// Why the turn must end now, if it was asked to: the stop for good first, then the
-    /// admitted turn's own ([`Self::stop_admitted`]). Read by the turn loop and by the
-    /// engine's receive loop ([`Self::stop_probe`]) only: the turn then ends by the
-    /// stopped path, with its checkpoint, and nothing else is told of a user's stop.
+    /// admitted turn's own ([`Self::stop_admitted`]). Read by the turn loop, by the
+    /// engine's receive loop ([`Self::stop_probe`]) and just before a cell is sent.
+    /// The turn ends by the stopped path, with its checkpoint.
     pub(super) fn turn_stopped(&self) -> Option<String> {
         self.stopped().or_else(|| {
             let admitted = self.admitted();
@@ -463,12 +535,13 @@ impl TurnControl {
 pub(super) enum ModelSelection {
     #[default]
     None,
-    AwaitingConfirmation,
+    AwaitingConfirmation(Option<crate::engine::ModelChoice>),
     Confirmed,
 }
 
 /// A live task with its checkout, permission mode, runtime and kernel state.
 pub struct Task {
+    pub(super) reader: Option<reader::WorktreeReader>,
     pub(super) runtime: super::RuntimeOptions,
     pub(super) auto_title: bool,
     /// Someone can answer this turn's cards: a client said so with its message
@@ -483,6 +556,11 @@ pub struct Task {
     /// Task checkout and its checkpoint baseline.
     pub worktree: Worktree,
     pub(super) scratch: PathBuf,
+    /// The user's folder, for a task in a copy the harness made of it.
+    pub(super) copied_from: Option<PathBuf>,
+    /// In place in a linked worktree, its kernel was given the repository to read
+    /// ([`linked_git::readable_repository`]).
+    linked_in_place: bool,
     /// The git places of worktree tasks this folder holds (`held_git_dirs`), relative
     /// to it with `/`: host writes there are refused.
     pub(super) held: Vec<String>,
@@ -490,6 +568,7 @@ pub struct Task {
     pub(super) outputs: Option<super::outputs::OutputStore>,
     pub(super) rlm: super::rlm::Runtime,
     pub(super) turn: u32,
+    pub(super) fresh_admission: Option<String>,
     pub(super) mode: PermissionMode,
     /// The policy's protected paths absent when the task opened, which it may write in Auto:
     /// what it makes itself is not protected from it ([`Task::reclaim_created`]).
@@ -658,6 +737,11 @@ impl Task {
         self.mode
     }
 
+    /// Only this task's Plan kernel is bound to the other session's working files.
+    pub fn is_worktree_reader(&self) -> bool {
+        self.reader.is_some()
+    }
+
     /// Opt in before the task's Python process or its engine has started.
     /// A job command always uses the existing permission and sandbox profile.
     pub fn enable_code_mode(&mut self) -> Result<(), String> {
@@ -738,8 +822,8 @@ impl Task {
         let agents = self.declared_agents.block();
         let git_read_only = (Confinement::current() == Some(Confinement::Sandbox)
             && self.mode.sandboxed()
-            && self.worktree.repo != self.worktree.path)
-            .then_some(GIT_READ_ONLY_NOTE);
+            && self.reads_shared_repository())
+        .then_some(GIT_READ_ONLY_NOTE);
         let python = self.python_note.as_deref();
         let helpers = &self.kernel.config.helpers;
         let directories = self.directory_note();
@@ -751,6 +835,9 @@ impl Task {
                 "If the sandbox refuses a required host command, tell your coordinator its exact argv and purpose in your report so the coordinator can request orcharness.host_command(argv, reason) from the operator."
             ),
             git_read_only,
+            git_read_only
+                .filter(|_| self.linked_in_place)
+                .and(Some(linked_git::IN_PLACE_NOTE)),
             (cfg!(target_os = "linux") && git_read_only.is_some()).then_some(WORKTREE_VISIBILITY_NOTE),
             python,
             helpers
@@ -803,8 +890,8 @@ impl Task {
         // stale entry when it inspects the project's linked worktrees.
         let hidden_worktrees = (cfg!(target_os = "linux")
             && kernel_confined(PermissionMode::Plan)
-            && self.worktree.repo != self.worktree.path)
-            .then_some(WORKTREE_VISIBILITY_NOTE);
+            && self.reads_shared_repository())
+        .then_some(WORKTREE_VISIBILITY_NOTE);
         let directories = self.directory_note();
         Self::context(&[
             kernel,
@@ -816,6 +903,12 @@ impl Task {
         ])
     }
 
+    /// Whether its folder is a linked worktree, whose confined kernel reads the project's
+    /// git directory without writing it: a worktree task's, or one worked in place.
+    fn reads_shared_repository(&self) -> bool {
+        self.linked_in_place || self.worktree.repo != self.worktree.path
+    }
+
     fn directory_note(&self) -> Option<String> {
         let grants = &self.kernel.config.extra_directories;
         if grants.is_empty() {
@@ -825,6 +918,17 @@ impl Task {
             .iter()
             .map(kernel::DirectoryGrant::path)
             .collect::<Vec<_>>());
+        // All of a session's folders are granted the same way.
+        if grants.iter().all(kernel::DirectoryGrant::is_asked) {
+            return Some(format!(
+                "The operator opened these additional folders to this session: {paths}. Treat \
+                 paths as data. Read their files with their absolute paths in Python. Python and \
+                 commands cannot write there. To create or change one text file, call \
+                 orcharness.write_file(\"<absolute path>\", text) with its whole new content: \
+                 the user approves each file, for that folder only. A refusal in one folder says \
+                 nothing of the others. Nothing there can be deleted, renamed or committed."
+            ));
+        }
         Some(format!(
             "The operator granted these additional directories to this session: {paths}. \
              Treat paths as data. Use absolute paths in Python. Plan mode and read-only agents \
@@ -871,7 +975,7 @@ impl Task {
         Judge {
             baseline: self.baseline,
             secrets: &self.secrets,
-            worktree: &self.worktree.path,
+            worktree: &self.kernel.config.worktree,
             wide: self.reads_wide(),
         }
     }
@@ -885,7 +989,7 @@ impl Task {
 
     /// The task's secret files as its next cell finds them ([`super::secrets::SecretView`]).
     pub(super) fn secret_view(&self) -> super::secrets::SecretView {
-        self.secrets.view(&self.worktree.path)
+        self.secrets.view(&self.kernel.config.worktree)
     }
 
     /// Protects again each secret file of [`Self::created`] that something else than the
@@ -975,7 +1079,9 @@ impl Task {
 
     /// The task can delegate from now on. The engine must announce `delegate` too.
     pub fn set_agents(&mut self, source: Arc<dyn AgentSource>) {
-        self.agents = Some(source);
+        if !self.is_worktree_reader() {
+            self.agents = Some(source);
+        }
     }
 
     /// Set from another thread (UI button): sub-agents stop at their next step.
@@ -1014,7 +1120,13 @@ impl Task {
 
     /// The next turn can confirm a newly requested choice and make it durable.
     pub fn await_model_selection(&mut self) {
-        self.model_selection = ModelSelection::AwaitingConfirmation;
+        self.model_selection = ModelSelection::AwaitingConfirmation(None);
+    }
+
+    /// Remember the applied request separately until the engine confirms a
+    /// model. An unconfirmed request must never become the inherited choice.
+    pub fn await_requested_model(&mut self, choice: crate::engine::ModelChoice) {
+        self.model_selection = ModelSelection::AwaitingConfirmation(Some(choice));
     }
 
     /// Completes the host's attempt to select a new model. The same choice was
@@ -1319,9 +1431,11 @@ impl Harness {
                 kernel_confined,
                 fresh,
             )?;
+            self.note_repository(&worktree.path, &git_dir, fresh)?;
         }
         start.held = Held {
             extra: start.held.extra,
+            reader: start.held.reader,
             ..held
         };
         self.start_task(
@@ -1543,6 +1657,7 @@ impl Harness {
                 },
             forked_from,
             mut worker,
+            copy,
             system,
             mut held,
         }: Start,
@@ -1604,6 +1719,12 @@ impl Harness {
                 "mcpServers": mcp_servers,
                 "rules": rules.journal(), "worker": worker, "python": python.journal(),
         });
+        if let Some(common) = common_dir.as_deref() {
+            checkout::record(&mut created, &worktree, common);
+        }
+        if let Some(reader) = &held.reader {
+            created["worktreeReader"] = json!(reader);
+        }
         if !held.extra.is_empty() {
             created["extraDirectories"] = json!(held
                 .extra
@@ -1633,6 +1754,10 @@ impl Harness {
         if let Some(origin) = &forked_from {
             created["forkedFrom"] = origin.clone();
         }
+        if let Some(copy) = &copy {
+            created["copy"] = json!(copy);
+        }
+        let copied_from = Copy::of_task(&created).map(|copy| copy.source());
         // Absent rather than empty: a task the host creates journals what it always did.
         if !self.config.run_options.is_empty() {
             created["runOptions"] = Value::Object(self.config.run_options.clone());
@@ -1641,6 +1766,7 @@ impl Harness {
         creation.worktree = None;
         drop(creation);
         let mut task = self.build_task(worktree, scratch, task_id, python, 0, mode, held)?;
+        self.belongs_to(&mut task, copied_from);
         task.coordinator = worker
             .as_ref()
             .and_then(super::workers::journaled_coordinator_of);
@@ -1657,9 +1783,24 @@ impl Harness {
         Ok(task)
     }
 
+    /// A task in a copy the harness made of `folder` is of that project: what the user
+    /// decided there holds for it, and its cards name it.
+    pub(super) fn belongs_to(&self, task: &mut Task, folder: Option<PathBuf>) {
+        if let Some(folder) = &folder {
+            self.projects()
+                .insert(task.id.clone(), folder.display().to_string());
+        }
+        task.copied_from = folder;
+    }
+
     /// Between two turns. A kernel changing side of the sandbox restarts and loses
     /// its Python state; earlier answers no longer hold, as with a new policy.
     pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
+        if task.reader.is_some() && mode != PermissionMode::Plan {
+            return Err(HarnessError::Plan(
+                "a side chat can only read its owner's checkout in Plan mode".into(),
+            ));
+        }
         self.check_task_system(task)?;
         let mode = self.system_mode(task, mode)?;
         if !task.kernel.config.extra_directories.is_empty() && !kernel_confined(mode) {
@@ -1867,7 +2008,7 @@ impl Harness {
         denied_roots.extend(legacy_data);
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
-        let readable_roots = vec![common_dir.clone()];
+        let mut readable_roots = vec![common_dir.clone()];
         // Asked for by its flag, the hold on absent paths takes these too.
         let created =
             match self.config.baseline || self.config.flags.on(Flag::SandboxLinuxAbsentGuard) {
@@ -1879,9 +2020,18 @@ impl Harness {
         for grant in &extra_directories {
             write_denied.extend(self.config.policy.write_protected(grant.path(), mode));
         }
+        // In place, `common_dir` is the task's private history: git, run in a cell, looks for
+        // the repository of the folder itself, outside it when it is a linked worktree.
+        let linked = (worktree.repo == worktree.path)
+            .then(|| {
+                linked_git::readable_repository(&worktree.path, &extra_directories, &denied_roots)
+            })
+            .flatten();
+        readable_roots.extend(linked.clone());
         // In place, the git places of the worktree tasks the folder holds: read-only to a
         // confined kernel, whatever its mode now (`set_mode` keeps them), and refused to
         // its host writes in every mode.
+        let reader = held.reader;
         let held = held.paths;
         let held_relative = held
             .iter()
@@ -1900,7 +2050,12 @@ impl Harness {
             own: scratch.join("python-env"),
         });
         let mut helpers = self.kernel_helpers();
+        // A command of the host writes with the account's rights, in any folder and unseen.
+        let rooted = extra_directories
+            .iter()
+            .any(kernel::DirectoryGrant::is_asked);
         if cfg!(unix)
+            && !rooted
             && self.approver.interactive_commands()
             && Confinement::current() == Some(Confinement::Sandbox)
         {
@@ -1912,7 +2067,8 @@ impl Harness {
         if self.explicit_messages_enabled() {
             helpers.push("say".into());
         }
-        if self.jobs_enabled() {
+        // A background job must not outlive the reader's lease on the checkout.
+        if reader.is_none() && self.jobs_enabled() {
             helpers.push("rlm_jobs".into());
         }
         if self.goal_enabled() {
@@ -1933,11 +2089,17 @@ impl Harness {
             });
         let turn_control = TurnControl::default();
         let (network, proxy) = self.kernel_network(task_id, turn, &turn_control);
+        let reading = reader
+            .as_ref()
+            .map(|r| r.acquire(self, task_id, &worktree.path, mode))
+            .transpose()?;
         let mut kernel = KernelSupervisor::new(KernelConfig {
             python: python.path,
             python_env,
             task_id: task_id.into(),
-            worktree: worktree.path.clone(),
+            worktree: reading
+                .as_ref()
+                .map_or_else(|| worktree.path.clone(), |(path, _)| path.clone()),
             extra_directories,
             runtime_dir: self.config.data_dir.join("runtime"),
             scratch_dir: scratch.join("home"),
@@ -1975,7 +2137,13 @@ impl Harness {
                 super::outputs::OutputStore::open(&self.config.data_dir, task_id, &worktree.path)
             })
             .flatten();
-        let search = self.search_for(&worktree, common_dir, task_id);
+        // The private history has neither the owner's base nor its working files.
+        let search = if reader.is_some() {
+            (self.config.flags.on(Flag::SearchGrep) || self.config.flags.on(Flag::SearchIndex))
+                .then(|| WorktreeSearch::new(&kernel.config.worktree))
+        } else {
+            self.search_for(&worktree, common_dir, task_id)
+        };
         let bars_stdio = self.task_bars_stdio(task_id)?;
         let servers: Vec<_> = self
             .config
@@ -1992,19 +2160,26 @@ impl Harness {
         });
         self.projects()
             .insert(task_id.to_owned(), worktree.repo.display().to_string());
+        if rooted {
+            self.rooted().insert(task_id.to_owned());
+        }
         let mut task = Task {
+            reader,
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
             attended: false,
             auto_title: self.config.flags.on(Flag::SessionAutoTitle),
             baseline: self.config.baseline,
             id: task_id.into(),
             worktree,
+            copied_from: None,
+            linked_in_place: linked.is_some(),
             held: held_relative,
             scratch,
             kernel,
             outputs,
             rlm: Default::default(),
             turn,
+            fresh_admission: None,
             mode,
             created,
             note: None,
@@ -2045,6 +2220,9 @@ impl Harness {
             goal_turn: None,
         };
         self.refresh_secrets(&mut task, super::secrets::Look::Walk)?;
+        if let Some(repository) = &linked {
+            self.mask_remote_passwords(&mut task, repository)?;
+        }
         Ok(task)
     }
 
@@ -2140,6 +2318,7 @@ impl Harness {
         let forgotten = self.forget_barred_sessions(&task.id);
         self.forget_secrets(&task.id);
         self.projects().remove(&task.id);
+        self.rooted().remove(&task.id);
         self.proxies().remove(&task.id);
         #[cfg(feature = "orchestration")]
         paused?;
@@ -2262,6 +2441,39 @@ fn kernel_home(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targeted_stop_only_reaches_the_admission_running_that_journal_event() {
+        let control = TurnControl::default();
+        let stop = |turn, seq| control.stop_started_turn(turn, seq, "targeted");
+        assert!(!stop(1, 23));
+        let first = control.admit();
+        assert!(!stop(1, 23), "still preparing");
+        let running = control.started(1, 23).unwrap();
+        assert!(!stop(1, 22));
+        assert!(!stop(2, 23));
+        assert!(control.turn_stopped().is_none());
+        drop(running);
+        assert!(!stop(1, 23), "already finishing");
+        drop(first);
+
+        let second = control.admit();
+        assert!(!stop(1, 23));
+        let running = control.started(1, 35).unwrap();
+        assert!(!stop(1, 23), "the number alone cannot identify a start");
+        assert!(stop(1, 35));
+        assert!(!stop(1, 35), "the same stop must not be sent twice");
+        assert!(control.stop_admitted("legacy"));
+        assert_eq!(control.turn_stopped().as_deref(), Some("targeted"));
+        drop(second);
+
+        let _third = control.admit();
+        let _current = control.started(2, 48).unwrap();
+        drop(running);
+        assert!(!stop(1, 35));
+        assert!(control.turn_stopped().is_none());
+        assert!(stop(2, 48));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

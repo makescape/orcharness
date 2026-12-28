@@ -8,6 +8,7 @@
 //! - [`engine_env`]: the variables of orcharness's environment an engine process never gets
 //! - [`engine_tools`]: the tools beside `run_code`: `delegate` and the worker tools
 //! - [`engine_program`]: which version of an engine's program orcharness runs
+//! - [`conversation`]: a conversation of a provider's own CLI, read for a task to go on in it
 //! - [`semver`]: stable versions and the version ranges of the compatibility manifest
 //! - [`permissions`]: policy, cards, approver
 //! - [`taint`]: a task that may hold a secret, and the requests that leave the machine
@@ -23,6 +24,10 @@
 #![deny(missing_docs)]
 pub mod analysis;
 pub mod compat;
+/// The conversations of a provider's own CLI that a task may go on in, as every engine that can
+/// reads them.
+#[path = "../../../shared/native_import.rs"]
+pub mod conversation;
 pub mod engine;
 pub mod engine_env;
 pub mod engine_exit;
@@ -42,6 +47,23 @@ pub mod secret_values;
 pub mod semver;
 pub mod taint;
 pub mod usage;
+
+/// One file of the user's folder, looked at or replaced beneath it.
+#[cfg(unix)]
+#[path = "../../../shared/folder_file.rs"]
+pub(crate) mod folder_file;
+/// Replacing a file beneath a folder, never through a link, is only written for Unix.
+#[cfg(not(unix))]
+#[path = "harness/checkpoints/in_place/unsupported.rs"]
+pub(crate) mod folder_file;
+#[path = "../../../shared/folder_watch.rs"]
+pub(crate) mod folder_watch;
+#[path = "../../../shared/root_ledger.rs"]
+pub(crate) mod root_ledger;
+#[path = "../../../shared/secret_names.rs"]
+pub(crate) mod secret_names;
+#[path = "../../../shared/write_preview.rs"]
+pub(crate) mod write_preview;
 
 #[cfg(all(test, unix, feature = "orchestration"))]
 #[path = "../../cli/tests/support/executable.rs"]

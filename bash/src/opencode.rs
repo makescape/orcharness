@@ -140,8 +140,7 @@ fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
 /// The version of `program`, refused below [`MIN_VERSION`]. Run in the private `root`,
 /// data home included: even `--version` opens OpenCode's log and database folder.
 fn check_version(program: &Path, root: &Path) -> Result<String, String> {
-    let output = command(program, &root.join("tmp"), root)?
-        .arg("--version")
+    let output = crate::os::detach(command(program, &root.join("tmp"), root)?.arg("--version"))
         .output()
         .map_err(|error| format!("OpenCode CLI could not start: {error}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -185,7 +184,7 @@ fn model_arg(model: &str, effort: Option<&str>) -> Result<Option<String>, String
 }
 
 /// A session id as OpenCode mints them (`ses_` and letters or digits), safe as an argument.
-fn session_id(id: &str) -> Option<&str> {
+pub(crate) fn session_id(id: &str) -> Option<&str> {
     let rest = id.strip_prefix("ses_")?;
     (!rest.is_empty() && rest.len() <= 64 && rest.chars().all(|c| c.is_ascii_alphanumeric()))
         .then_some(id)
@@ -333,9 +332,19 @@ fn scratch() -> Result<agent::RunDir, String> {
     Ok(root)
 }
 
-fn side(program: &Path, data: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+fn side(
+    program: &Path,
+    data: &Path,
+    local: Option<&local::Local>,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
     let root = scratch()?;
     let mut command = command(program, data, &root.0)?;
+    if let Some(local) = local {
+        let mut content = json!({});
+        local.add_to(&mut content);
+        command.env("OPENCODE_CONFIG_CONTENT", content.to_string());
+    }
     command.args(args).stdout(Stdio::piped());
     let mut agent = Agent::spawn(&mut command)?;
     let mut stdout = agent.0.stdout.take().expect("piped output");
@@ -362,10 +371,15 @@ fn resolve() -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Providers with at least one connection (`auth list`, no secret in it).
-fn connected(program: &Path, data: &Path) -> Result<Vec<String>, String> {
+fn connected(
+    program: &Path,
+    data: &Path,
+    local: Option<&local::Local>,
+) -> Result<Vec<String>, String> {
     let listed = side(
         program,
         data,
+        local,
         &["auth", "list", "--standalone", "--format", "json"],
     )?;
     let providers: Value =
@@ -385,7 +399,7 @@ pub fn account() -> Result<bool, String> {
 }
 
 fn account_with(program: &Path, data: &Path) -> Result<bool, String> {
-    Ok(!connected(program, data)?.is_empty())
+    Ok(!connected(program, data, local::load(data)?.as_ref())?.is_empty())
 }
 
 pub fn models() -> Result<Vec<Value>, String> {
@@ -396,7 +410,8 @@ pub fn models() -> Result<Vec<Value>, String> {
 /// `models`: one `provider/model` per line, those of every connected provider and,
 /// without a sign-in, OpenCode Zen's free models.
 fn models_with(program: &Path, data: &Path) -> Result<Vec<Value>, String> {
-    let listed = side(program, data, &["models", "--standalone"])?;
+    let local = local::load(data)?;
+    let listed = side(program, data, local.as_ref(), &["models", "--standalone"])?;
     let models: Vec<Value> = String::from_utf8_lossy(&listed)
         .lines()
         .map(str::trim)
@@ -621,7 +636,22 @@ impl Backend for OpenCode {
             Some(data) => data.clone(),
             None => data_home().ok_or("OpenCode needs HOME to find its login")?,
         };
-        let model = model_arg(&h.cfg.model, h.cfg.effort.as_deref())?;
+        // Resolve once for both the login check and this request. A named external
+        // model is never rerouted to the local service.
+        let local = local::load(&data)?;
+        let selected = match local::select(local.as_ref(), &h.cfg.model)? {
+            Some(selected) => {
+                if !connected(&program, &data, local.as_ref())?
+                    .iter()
+                    .any(|id| id == local::PROVIDER)
+                {
+                    return Err("Connect orcharness-local with opencode auth login first.".into());
+                }
+                selected
+            }
+            None => h.cfg.model.clone(),
+        };
+        let model = model_arg(&selected, h.cfg.effort.as_deref())?;
         let root = match (&h.cfg.session, h.cfg.journal.parent()) {
             (Some(_), Some(dir)) if !dir.as_os_str().is_empty() => dir.join("opencode"),
             _ => h.engine_dir.join("opencode"),
@@ -629,23 +659,33 @@ impl Backend for OpenCode {
         create_dirs(&root)?;
         // The OpenCode session of this Bash session, once OpenCode has named it.
         let session_file = h.cfg.session.as_ref().map(|_| root.join("session"));
-        let mut session = session_file
-            .as_ref()
-            .and_then(|file| std::fs::read_to_string(file).ok())
-            .and_then(|text| session_id(text.trim()).map(str::to_owned));
+        let bound =
+            crate::daemon::guarded_thread("opencode", session_file.as_deref(), h.cfg.resume)?;
+        let mut session = bound.clone().or_else(|| {
+            session_file
+                .as_ref()
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .and_then(|text| session_id(text.trim()).map(str::to_owned))
+        });
         let version = check_version(&program, &root)?;
         let (sender, messages) = mpsc::channel();
         let server = Server::start(sender.clone())?;
         h.sandbox.close_port(server.port);
-        let zen = zen(&h.cfg.model);
+        let zen = zen(&selected);
         let delegates = !h.cfg.delegates.is_empty();
-        let content = config(
+        let mut content = config(
             &instructions(system, &h.cfg.workdir, delegates),
             &server.url(),
             &server.token,
             zen,
             delegates,
         );
+        if let Some(local) = local {
+            h.sandbox.close_port(local.port);
+            if selected == local.id() {
+                local.add_to(&mut content);
+            }
+        }
         let log = root.join("opencode.stderr");
         let stderr = std::fs::File::create(&log).map_err(|e| format!("OpenCode log: {e}"))?;
         let mut command = command(&program, &data, &root)?;
@@ -661,9 +701,12 @@ impl Backend for OpenCode {
         if let Some(id) = &session {
             command.args(["--session", id]);
         }
+        // The call that the Stop cut, unanswered until OpenCode is gone (dropped after it): it would
+        // ask its model again on any answer.
+        let mut _unanswered = None;
         let mut agent = Agent::spawn(&mut command)?;
         let mut input = agent.0.stdin.take().expect("piped input");
-        let task = h.first_message(session.is_none());
+        let task = h.first_message(session.is_none())?;
         // A task larger than the pipe never blocks the loop.
         std::thread::spawn(move || {
             let _ = input.write_all(task.as_bytes());
@@ -727,6 +770,10 @@ impl Backend for OpenCode {
                         (step, text) = (Some(h.next_turn()), String::new());
                     }
                     let (response, stop) = tools::answer(h, &request)?;
+                    if h.cfg.stopping() {
+                        _unanswered = Some(reply);
+                        continue;
+                    }
                     let _ = reply.send(response);
                     progress = Instant::now();
                     match stop {
@@ -759,6 +806,12 @@ impl Backend for OpenCode {
                 }
                 Msg::Event(event) => event,
             };
+            if let Some(expected) = &bound
+                && let Some(actual) = event.get("sessionID")
+                && actual != expected
+            {
+                return Err("OpenCode did not resume the requested conversation.".into());
+            }
             if session.is_none()
                 && let (Some(file), Some(id)) = (
                     &session_file,
@@ -807,7 +860,7 @@ impl Backend for OpenCode {
                         turn,
                         &counts,
                         &Value::Null,
-                        json!({"model": (!h.cfg.model.is_empty()).then(|| h.cfg.model.clone()), "message_id": part["messageID"],
+                        json!({"model": (!selected.is_empty()).then(|| selected.clone()), "message_id": part["messageID"],
                             "request_tokens": total, "reasoning_tokens": reasoning,
                             "stop_reason": part["reason"], "cost_usd": part["cost"]}),
                     )?;
@@ -837,5 +890,6 @@ impl Backend for OpenCode {
     }
 }
 
+mod local;
 #[cfg(test)]
 mod tests;

@@ -132,6 +132,19 @@ impl CodexConfig {
         Ok(settings)
     }
 
+    /// The tokens a conversation may hold on this model, by the catalog given to the app-server;
+    /// `None` when it does not say.
+    pub(crate) fn usable_window(&self, model: &str, selected: Option<u64>) -> Option<u64> {
+        let bytes = std::fs::read(self.codex_home.join(MODEL_CATALOG_FILE)).ok()?;
+        let catalog: Value = serde_json::from_slice(&bytes).ok()?;
+        let model = listed_models(&catalog)
+            .into_iter()
+            .find(|m| m.id == model)?;
+        let window = selected.or(model.context_window)?;
+        let percent = model.context_options.effective_context_window_percent;
+        Some(percent.map_or(window, |pct| window.saturating_mul(u64::from(pct)) / 100))
+    }
+
     /// The models Codex lists to a user, in its order.
     pub fn models(&self) -> std::io::Result<Vec<ModelInfo>> {
         Ok(listed_models(&self.catalog()?))

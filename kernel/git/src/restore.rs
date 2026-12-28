@@ -114,7 +114,7 @@ impl Worktree {
             // The index of the folder as `backup` saw it, with the stat of each
             // file: git then rewrites only what the target changes.
             git(&self.path, ["read-tree", &backup], &env)?;
-            add_all(&self.path, &env)?;
+            add_all(&self.path, &env)?.check_target(&self.path, &backup, &target)?;
             let now = git(&self.path, ["write-tree"], &env)?;
             if now != backup_tree {
                 return Err(refused(

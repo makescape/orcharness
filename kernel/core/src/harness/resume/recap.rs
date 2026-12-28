@@ -1,6 +1,8 @@
 //! The recap of the earlier turns given to an engine that starts a new conversation.
 
+use crate::harness::checkpoints::kept_files;
 use orcharness_kernel_store::journal::Event;
+use orcharness_kernel_store::turn_edits::{change, TurnEdits};
 use serde_json::Value;
 
 /// Longest recap given to the engine; the oldest turns go first.
@@ -155,6 +157,12 @@ fn restored_part(payload: &Value) -> String {
     )
 }
 
+/// Turns taken back with the files left as they were, where they stood: the engine is not told
+/// what they said, only that the folder may hold more than the turns it reads.
+const TAKEN_BACK: &str = "Then the user took back what came next in the conversation. The task \
+    folder was left as it was: it may hold changes the turns shown here do not explain. Read a \
+    file before relying on it.\n";
+
 /// What happened in a task, in order: its turns and the restores between them.
 enum Part {
     Turn(PastTurn),
@@ -187,6 +195,11 @@ const RENEWED: &str = "Your earlier conversation was ended because the task fold
     what the journal kept of it. The worktree holds the files as they are now. The Python \
     kernel may be new: inspect its state before relying on earlier variables.";
 
+const EDITED: &str = "Your earlier conversation was ended because the user changed which turns it \
+    holds. Below is what the journal kept of the turns that remain. The task folder was left as \
+    it was. The Python kernel is new: variables, imports and files kept in memory by earlier \
+    cells are gone.";
+
 /// Share of a reopened fork's recap given to the recap it started with.
 const FORKED_MAX_CHARS: usize = RECAP_MAX_CHARS / 3;
 
@@ -210,9 +223,18 @@ pub(in crate::harness) fn side_question_recap(events: &[Event]) -> String {
 }
 
 /// The recap a new engine reads after a checkpoint restore or a rebase of an open task
-/// ended the conversation of the one before.
+/// ended the conversation of the one before, or after the user changed its turns alone.
 pub fn renewed_recap(events: &[Event]) -> String {
-    recap_after(RENEWED, events)
+    let ended = events
+        .iter()
+        .rev()
+        .find(|e| matches!(e.kind.as_str(), "checkpoint.restored" | "task.rebased"));
+    let head = if ended.is_some_and(kept_files) {
+        EDITED
+    } else {
+        RENEWED
+    };
+    recap_after(head, events)
 }
 
 /// The recap the engine a session switched to between two turns reads: the same turns as
@@ -235,7 +257,18 @@ fn recap_after(head: &str, events: &[Event]) -> String {
 }
 
 fn recap_snapshot(head: &str, events: &[Event], current: bool) -> String {
-    let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
+    let events = crate::harness::fresh::conversation(events);
+    let edits = TurnEdits::read(events);
+    if events.first().is_some_and(crate::harness::fresh::boundary) {
+        let pending = crate::harness::mail::undispatched_turns(events);
+        if !events.iter().any(|e| {
+            e.kind == "turn.started"
+                && edits.keeps(e)
+                && e.turn.is_some_and(|turn| !pending.contains(&turn))
+        }) {
+            return String::new();
+        }
+    }
     let events: Vec<_> = events
         .iter()
         .filter(|event| edits.keeps(event))
@@ -276,6 +309,7 @@ fn recap_snapshot(head: &str, events: &[Event], current: bool) -> String {
 /// wait for it or rely on it. Counted in the recap's budget, never the messages' text.
 /// Also read by a session with `runtime.context`, whose engine gets no recap.
 pub fn left_behind(events: &[Event]) -> String {
+    let events = crate::harness::fresh::conversation(events);
     let mut notes = String::new();
     let mail = crate::harness::mail::undelivered_mail(events);
     if !mail.is_empty() {
@@ -307,7 +341,40 @@ pub fn fork_recap(events: &[Event], source: &str, at: &str) -> String {
          that checkpoint. The Python kernel is new: variables, imports and files kept in memory \
          by earlier cells are gone."
     );
-    compose(&head, None, events, "", false)
+    compose(
+        &head,
+        None,
+        crate::harness::fresh::conversation(events),
+        "",
+        false,
+    )
+}
+
+/// The recap a variant starts with: the turns of task `source` up to `turn` (`events`, cut
+/// there), with the files of that moment or a copy of the source's current ones (`kept`).
+pub fn variant_recap(events: &[Event], source: &str, turn: u32, kept: bool) -> String {
+    let at = match turn {
+        0 => "its start".to_owned(),
+        turn => format!("the end of its turn {turn}"),
+    };
+    let files = if kept {
+        "The task folder holds a copy of the files that task has now: it may hold changes the \
+         turns shown here do not explain. Read a file before relying on it."
+    } else {
+        "The task folder holds the files of that moment."
+    };
+    let head = format!(
+        "This task goes on from task {source}, back to {at}. That conversation is gone; below is \
+         what its journal kept up to that point. {files} The Python kernel is new: variables, \
+         imports and files kept in memory by earlier cells are gone."
+    );
+    compose(
+        &head,
+        None,
+        crate::harness::fresh::conversation(events),
+        "",
+        false,
+    )
 }
 
 /// `after`: notes that end the recap, within its budget.
@@ -334,6 +401,7 @@ fn compose(
     let replayable = crate::harness::steering::replayable(events);
     let mut changes = None;
     let undispatched = crate::harness::mail::undispatched_turns(events);
+    let edits = TurnEdits::read(events);
     for event in events
         .iter()
         .filter(|event| event.turn.is_none_or(|turn| !undispatched.contains(&turn)))
@@ -404,6 +472,16 @@ fn compose(
                     turn.ended = true;
                 }
             }
+            // Only the conversation changed: nothing to tell once the turn is back, and
+            // several turns taken back in a row are told once.
+            "checkpoint.restored" if kept_files(event) => {
+                let gone = change(event).is_some_and(|(turn, _)| edits.is_reverted(turn));
+                let told = matches!(past.last(), Some(Part::Restored(text)) if text == TAKEN_BACK);
+                if gone && !told {
+                    past.push(Part::Restored(TAKEN_BACK.to_owned()));
+                }
+                changes = Some(changed(&event.payload));
+            }
             "checkpoint.restored" => {
                 past.push(Part::Restored(restored_part(&event.payload)));
                 changes = Some(changed(&event.payload));
@@ -469,6 +547,146 @@ mod tests {
     use super::*;
     use crate::harness::resume::tests::event;
     use serde_json::json;
+
+    #[test]
+    fn fresh_context_excludes_the_prefix_even_before_dispatch_or_after_undo() {
+        let mut events = vec![
+            event(
+                1,
+                None,
+                "task.created",
+                json!({"forkedFrom":{"recap":"OLD-FORK"}}),
+            ),
+            event(
+                2,
+                Some(1),
+                "turn.started",
+                json!({"consigne":"OLD-REQUEST"}),
+            ),
+            event(3, Some(1), "engine.message", json!({"text":"OLD-REPLY"})),
+            event(4, Some(1), "turn.finished", json!({})),
+            event(
+                5,
+                None,
+                "turn.queued_by_user",
+                json!({"admissionId":"a","freshContext":true}),
+            ),
+        ];
+        assert!(recap(&events[..4]).contains("OLD-REQUEST"));
+        assert!(recap(&events).is_empty(), "{}", recap(&events));
+        for kind in ["turn.admission_failed", "turn.interrupted"] {
+            let mut failed = events.clone();
+            failed.push(event(
+                6,
+                Some(2),
+                "turn.started",
+                json!({"admissionId":"a","admissionPending":true,"consigne":"NOT-SENT"}),
+            ));
+            failed.push(event(7, Some(2), kind, json!({"admissionId":"a"})));
+            assert!(recap(&failed).is_empty());
+            assert!(restart_recap(&failed).is_empty());
+        }
+        events.extend([
+            event(
+                6,
+                Some(2),
+                "turn.started",
+                json!({"consigne":"FRESH","freshContext":true}),
+            ),
+            event(7, Some(2), "engine.message", json!({"text":"NEW-REPLY"})),
+            event(8, Some(2), "turn.finished", json!({})),
+        ]);
+        for text in [
+            recap(&events),
+            restart_recap(&events),
+            renewed_recap(&events),
+            side_question_recap(&events),
+            switched_recap(&events, "Claude", "Codex"),
+            variant_recap(&events, "source", 2, true),
+            fork_recap(&events, "source", "point"),
+        ] {
+            assert!(!text.contains("OLD-"), "{text}");
+            assert!(
+                text.contains("FRESH") && text.contains("NEW-REPLY"),
+                "{text}"
+            );
+        }
+        for reverted in [true, false] {
+            events.push(event(
+                if reverted { 9 } else { 10 },
+                None,
+                "checkpoint.restored",
+                json!({"turnEdit":{"turn":2,"reverted":reverted,"files":"kept"}}),
+            ));
+            let text = renewed_recap(&events);
+            assert!(!text.contains("OLD-"), "{text}");
+            assert_eq!(text.contains("FRESH"), !reverted);
+        }
+    }
+
+    /// The user changed the turns and left the files: the engine is told the folder may hold
+    /// more, once, and never what the turns taken back said.
+    #[test]
+    fn a_turn_taken_back_with_its_files_kept_is_told_without_its_text() {
+        let turn = |seq: i64, n: u32| {
+            [
+                event(
+                    seq,
+                    Some(n),
+                    "turn.started",
+                    json!({ "consigne": format!("Request {n}.") }),
+                ),
+                event(
+                    seq + 1,
+                    Some(n),
+                    "engine.message",
+                    json!({ "text": format!("Answer {n}.") }),
+                ),
+                event(seq + 2, Some(n), "turn.finished", json!({})),
+            ]
+        };
+        let edit = |seq: i64, n: u32, reverted: bool, files: &str| {
+            event(
+                seq,
+                None,
+                "checkpoint.restored",
+                json!({ "target": "b1", "turn": null, "backup": "b1", "commit": "b1", "files": [],
+                        "changes": [{ "status": "A", "path": "left.txt" }],
+                        "turnEdit": { "turn": n, "reverted": reverted, "files": files } }),
+            )
+        };
+        let mut events = vec![event(1, None, "task.created", json!({}))];
+        for (seq, n) in [(2, 1), (5, 2), (8, 3)] {
+            events.extend(turn(seq, n));
+        }
+        events.push(edit(11, 3, true, "kept"));
+        events.push(edit(12, 2, true, "kept"));
+        let told = renewed_recap(&events);
+        assert!(told.starts_with(EDITED), "{told}");
+        assert!(told.contains("Request 1.") && told.contains("Answer 1."));
+        assert!(
+            !told.contains("Request 2.") && !told.contains("Answer 3."),
+            "{told}"
+        );
+        assert_eq!(told.matches(TAKEN_BACK.trim_end()).count(), 1, "{told}");
+        assert!(told.contains("A left.txt"), "{told}");
+        // Reopened later: the same, under the head of a reopening.
+        assert!(recap(&events).contains(TAKEN_BACK.trim_end()));
+
+        events.push(edit(13, 2, false, "kept"));
+        events.push(edit(14, 3, false, "kept"));
+        let back = renewed_recap(&events);
+        assert!(
+            back.contains("Request 2.") && back.contains("Answer 3."),
+            "{back}"
+        );
+        assert!(!back.contains("took back"), "{back}");
+        // Its files restored, a turn taken back reads as any return to a checkpoint.
+        events.push(edit(15, 3, true, "restored"));
+        let restored = renewed_recap(&events);
+        assert!(restored.starts_with(RENEWED), "{restored}");
+        assert!(!restored.contains("Request 3."), "{restored}");
+    }
 
     /// Mail an earlier version left pending, and Python data it saved, will never come
     /// back: the recap says so, without the text of the messages.

@@ -4,6 +4,7 @@
 
 pub(crate) mod children;
 mod code_mode;
+pub(crate) mod control;
 pub(crate) mod delegate;
 
 use crate::context::{self, Files};
@@ -12,7 +13,7 @@ use crate::{bash, meter::Meter, proxy};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -72,6 +73,19 @@ pub struct Config {
     /// The daemon's socket for MCP calls, and the servers the session may name.
     pub mcp_socket: Option<PathBuf>,
     pub mcp_servers: Vec<String>,
+    /// The additional folders of the session, read-only (`folders`): `put` asks the daemon, on
+    /// the same socket, to write a file there.
+    pub folders: Vec<PathBuf>,
+    /// Where the daemon speaks to the turn while it works (`agent::control`).
+    pub control_socket: Option<PathBuf>,
+    /// The start of this session was admitted under a key (`daemon::starts`): its journal says on
+    /// the disk that the message goes before it does.
+    pub admitted: bool,
+    /// Where the runs of a session keep the copies of its repository that its sub-agents write
+    /// in (`copies`).
+    pub copies: Option<PathBuf>,
+    /// For a sub-agent in such a copy, the run's own folder: closed to its engine as the copy is.
+    pub project: Option<PathBuf>,
     /// Where the runs of a session keep what its task made (`guards.rs`).
     pub created: Option<PathBuf>,
     /// The session's package caches (`Sandbox::cache`).
@@ -87,6 +101,9 @@ pub struct Config {
     /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
     pub session: Option<String>,
     pub resume: bool,
+    /// The copy of a conversation held in the engine's own CLI, which a new session starts from
+    /// (`import`).
+    pub import: Option<PathBuf>,
     /// The Stop: when this file appears, the turn is interrupted (and the file removed).
     pub stop_file: Option<PathBuf>,
     /// A second user message, sent in the same process once the first turn has ended.
@@ -112,6 +129,13 @@ pub struct Config {
     pub web_search: bool,
     pub trace: bool,
     pub python_rule: bool,
+}
+
+impl Config {
+    /// The user asked for the Stop, and the turn has not read it yet.
+    pub fn stopping(&self) -> bool {
+        self.stop_file.as_ref().is_some_and(|file| file.exists())
+    }
 }
 
 /// `max_turns` without a cap.
@@ -144,6 +168,35 @@ pub struct Totals {
     pub models: Value,
 }
 
+// Opt in only on machines running disposable scenarios. No environment
+// names or values come from the worktree or a harness request.
+fn local_identity() -> Vec<String> {
+    if std::env::var("ORCHARNESS_MASK_HOST").as_deref() != Ok("1") {
+        return Vec::new();
+    }
+    let mut values: Vec<String> = [
+        "HOME",
+        "USERPROFILE",
+        "LOGNAME",
+        "USER",
+        "USERNAME",
+        "NAME",
+        "EMAIL",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok())
+    .filter(|s| !s.trim().is_empty() && s != "/")
+    .collect();
+    // A login can occur inside the home folder and the email address.
+    values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
 /// Replaces every known secret value with a marker before text reaches the
 /// model or the journal.
 #[derive(Clone)]
@@ -154,15 +207,26 @@ impl Redactor {
     /// body echoing the key would contain.
     pub fn new(secrets: &[&str]) -> Self {
         let mut out = Vec::new();
-        for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        let host = local_identity();
+        for secret in secrets
+            .iter()
+            .copied()
+            .chain(host.iter().map(String::as_str))
+            .filter(|s| !s.is_empty())
+        {
             let escaped = json!(secret).to_string();
             let escaped = &escaped[1..escaped.len() - 1];
-            if escaped != *secret {
+            if escaped != secret {
                 out.push(escaped.to_owned());
             }
             out.push(secret.to_string());
         }
         Redactor(out)
+    }
+
+    /// One more secret, made since.
+    fn learn(&mut self, secret: &str) {
+        self.0.push(secret.to_owned());
     }
 
     pub fn apply(&self, text: &str) -> String {
@@ -397,6 +461,12 @@ pub struct Harness<'a> {
     batches: Arc<AtomicU32>,
     /// Claude Code's token, empty for the machine's login.
     token: String,
+    /// What the daemon asks of the turn; none for a run that no daemon started, and for a
+    /// sub-agent, which nobody speaks to.
+    pub(crate) control: Option<Arc<control::Control>>,
+    /// What accompanies the user's message once: unfinished sub-agent work, or the
+    /// current visible prefix after an edit. These must never be combined.
+    left: Option<String>,
 }
 
 impl Harness<'_> {
@@ -417,13 +487,29 @@ impl Harness<'_> {
 
     /// The user's text of this run: the environment lines then the task for a new
     /// session (`new_session`), the task alone for a session the engine continues.
-    pub fn first_message(&mut self, new_session: bool) -> String {
-        self.new_session = new_session;
-        if new_session {
-            context::first_message(&self.environment, &self.cfg.task)
-        } else {
-            self.cfg.task.clone()
+    ///
+    /// For the daemon, `sent` is journaled before: from there on the engine may have it.
+    pub fn first_message(&mut self, new_session: bool) -> Result<String, String> {
+        if self.cfg.control_socket.is_some() && self.stamp.is_none() {
+            self.write(json!({"role": "sent"}))?;
+            if self.cfg.admitted {
+                let journal = self.journal.lock().unwrap();
+                let synced = journal.out.get_ref().sync_all();
+                let dir = self.cfg.journal.parent().unwrap_or(Path::new("."));
+                synced
+                    .and_then(|()| crate::os::sync_dir(dir))
+                    .map_err(|error| format!("journal not on the disk, nothing sent: {error}"))?;
+            }
         }
+        self.new_session = new_session;
+        let task = match self.left.take() {
+            Some(left) => format!("{left}\n{}", self.cfg.task),
+            None => self.cfg.task.clone(),
+        };
+        Ok(match new_session {
+            true => context::first_message(&self.environment, &task),
+            false => task,
+        })
     }
 
     /// The `start` line: the backend's `record` with the comparison profile, the tools
@@ -893,16 +979,88 @@ fn with_rules(
         cfg.python_rule,
         rules.as_deref(),
     );
-    if cfg.mcp_socket.is_some() {
+    if !cfg.mcp_servers.is_empty() {
         system.push_str(&crate::mcp::prompt(&cfg.mcp_servers));
+    }
+    if !cfg.folders.is_empty() {
+        system.push_str(&crate::folders::prompt(&cfg.folders));
     }
     Ok((system, rules.map(|rules| rules.len())))
 }
 
+/// The name of a run's private folder starts so, by its process.
+fn run_name(pid: u32) -> String {
+    // Short: programs put Unix sockets in its `tmp`, whose paths hold 103 bytes on macOS.
+    format!("obash-{pid}-")
+}
+
+/// Removes the private folder of the run `pid`, killed before it could.
+pub fn forget_run(pid: u32) {
+    let name = run_name(pid);
+    for entry in std::fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.file_name().to_string_lossy().starts_with(&name) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// One turn: how it ended, and its summary.
 pub fn run(
     cfg: &Config,
     backend: &mut dyn Backend,
     credential: &str,
+) -> Result<(String, Value), String> {
+    let mut journaled = false;
+    match attempt(cfg, backend, credential, &mut journaled) {
+        // The Stop cut what prepares the engine (the sandbox's check, a file read there): nothing
+        // is broken.
+        Err(error) if cfg.stopping() => {
+            eprintln!("stopped before the engine started: {error}");
+            stopped(cfg, journaled)
+        }
+        ended => ended,
+    }
+}
+
+/// The end of a run that the Stop cut before its engine started.
+fn stopped(cfg: &Config, journaled: bool) -> Result<(String, Value), String> {
+    let mut options = OpenOptions::new();
+    match journaled {
+        true => options.append(true),
+        false => options.write(true).create_new(true),
+    };
+    let file = crate::os::private(&mut options)
+        .open(&cfg.journal)
+        .map_err(|e| format!("cannot write journal {}: {e}", cfg.journal.display()))?;
+    let mut journal = Journal {
+        out: BufWriter::new(file),
+        redactor: Redactor::new(&[]),
+        turn: 0,
+        proxy_denied: 0,
+    };
+    let mut summary = json!({"role": "summary", "stop": "stopped", "turns": 0,
+        "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "tool_calls": 0, "tool_errors": 0});
+    journal
+        .write(&mut json!({"role": "stop", "turn": 0}))
+        .and_then(|()| journal.write(&mut summary))
+        .map_err(|e| format!("journal write failed: {e}"))?;
+    if let Some(file) = &cfg.stop_file {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(("stopped".into(), summary))
+}
+
+/// `journaled`: set once the journal of this run exists.
+fn attempt(
+    cfg: &Config,
+    backend: &mut dyn Backend,
+    credential: &str,
+    journaled: &mut bool,
 ) -> Result<(String, Value), String> {
     let started = Instant::now();
     let mut secrets: Vec<&str> = cfg
@@ -915,9 +1073,8 @@ pub fn run(
 
     // Private directory for the proxy socket, removed on every exit path.
     let run_dir = RunDir(std::env::temp_dir().join(format!(
-        // Short: programs put Unix sockets in its `tmp`, whose paths hold 103 bytes on macOS.
-        "obash-{}-{:x}",
-        std::process::id(),
+        "{}{:x}",
+        run_name(std::process::id()),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos())
@@ -928,7 +1085,8 @@ pub fn run(
     let socket = run_dir.0.join("proxy.sock");
     // Empty until the journal exists: the proxy forwards nothing before.
     let events: proxy::Events = Arc::new(Mutex::new(None));
-    let docker = cfg.sandbox.isolated().then(|| {
+    // Docker has the account's rights: it would write in an additional folder without its card.
+    let docker = (cfg.sandbox.isolated() && cfg.folders.is_empty()).then(|| {
         let approval = cfg.approval_socket.as_deref();
         let unattended = cfg.unattended;
         crate::docker::Docker::find(
@@ -984,7 +1142,9 @@ pub fn run(
         .taken_ports
         .clone()
         .map_or_else(sandbox::taken_ports, Ok);
-    sandbox.mcp = cfg.mcp_socket.is_some();
+    sandbox.copies = cfg.copies.clone();
+    sandbox.mcp = !cfg.mcp_servers.is_empty();
+    sandbox.open_folders(&cfg.folders);
     sandbox.docker = docker.is_some();
     // The folder also holds the count of the user's answers (`proxy::WAITED`), which the
     // commands' timers read: there whenever someone can be asked, kept outputs or not.
@@ -1021,12 +1181,21 @@ pub fn run(
     let file = crate::os::private(OpenOptions::new().write(true).create_new(true))
         .open(&cfg.journal)
         .map_err(|e| format!("cannot create journal {}: {e}", cfg.journal.display()))?;
+    *journaled = true;
     let journal = Arc::new(Mutex::new(Journal {
         out: BufWriter::new(file),
         redactor: Redactor::new(&secrets),
         turn: 0,
         proxy_denied: 0,
     }));
+    let control = cfg.control_socket.as_ref().map(|socket| {
+        let control = Arc::new(control::Control::new(Arc::clone(&journal)));
+        // The turn works without it: its client is told that nobody answers.
+        if let Err(error) = control.listen(socket) {
+            eprintln!("warning: this turn takes no message while it works: {error}");
+        }
+        control
+    });
     let shared = Arc::clone(&journal);
     *events.lock().unwrap() = Some(Box::new(move |mut ev: Value| {
         let mut journal = shared.lock().unwrap();
@@ -1048,6 +1217,9 @@ pub fn run(
         repository.as_deref(),
         SystemTime::now(),
     );
+    let daemon = std::env::var_os(crate::daemon::WATCH_PARENT).is_some();
+    let recap = daemon && std::env::var_os(crate::daemon::RECAP).is_some();
+    let fresh = daemon && std::env::var_os(crate::daemon::FRESH_CONTEXT).is_some();
     let mut h = Harness {
         cfg,
         redactor: Redactor::new(&secrets),
@@ -1072,14 +1244,38 @@ pub fn run(
         report: None,
         batches: Arc::default(),
         token: token.to_owned(),
+        control,
+        // Plan writes nothing, a patch neither: the next turn that may tells it.
+        left: (cfg.copies.as_ref())
+            .filter(|_| !cfg.read_only && !recap && !fresh)
+            .and_then(|dir| crate::copies::untold(dir, &cfg.workdir)),
     };
-    if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
+    if daemon {
         h.write(json!({"role":"input", "text": cfg.task}))?;
+        if (recap || fresh)
+            && (cfg.resume
+                || cfg.session.is_none()
+                || std::env::var_os(crate::claude::EXPLICIT_RULES).is_none()
+                || recap == fresh
+                || std::env::var_os(crate::daemon::HANDOFF_FILE).is_some() != recap)
+        {
+            return Err("Cannot verify the new Bash conversation and its initial context.".into());
+        }
         if let Some(path) = std::env::var_os(crate::daemon::HANDOFF_FILE) {
             let handoff = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            system.push_str("\n\n");
-            system.push_str(&h.redactor.apply(&handoff));
+            if recap {
+                // This revision belongs only in the first user message, not in the stable
+                // system prompt or the task that a future handoff could read from disk.
+                h.left = Some(h.redactor.apply(&handoff));
+            } else {
+                system.push_str("\n\n");
+                system.push_str(&h.redactor.apply(&handoff));
+            }
         }
+    }
+    if cfg.import.is_some() {
+        let left = h.left.take().unwrap_or_default();
+        h.left = Some(format!("{}\n\n{left}", crate::import::NOTE));
     }
     h.start_facts = json!({
         "system_bytes": system.len(),
@@ -1095,7 +1291,13 @@ pub fn run(
     if let Some(rules) = rules {
         h.start_facts["rules_bytes"] = json!(rules);
     }
-    let stop = backend.run(&mut h, &system);
+    let stop = match cfg.stopping() {
+        true => Ok("stopped".into()),
+        false => backend.run(&mut h, &system),
+    };
+    if let Some(control) = &h.control {
+        control.close();
+    }
     let Harness {
         mut sandbox,
         journal,
@@ -1114,7 +1316,14 @@ pub fn run(
     if let Err(error) = guards.keep(cfg.read_only) {
         eprintln!("warning: the files of this turn will be protected in the next one: {error}");
     }
-    let stop = stop?;
+    let stop = match stop {
+        // What an engine says of its end once it was asked to stop is no breakdown.
+        Err(error) if cfg.stopping() => {
+            eprintln!("stopped: {error}");
+            "stopped".into()
+        }
+        stop => stop?,
+    };
     // From here the proxy forwards nothing; every request it let out is already journaled.
     events.lock().unwrap().take();
     totals.proxy_denied = journal.lock().unwrap().proxy_denied;
@@ -1178,6 +1387,11 @@ pub mod tests {
             taken_ports: None,
             mcp_socket: None,
             mcp_servers: Vec::new(),
+            folders: Vec::new(),
+            control_socket: None,
+            admitted: false,
+            copies: None,
+            project: None,
             created: None,
             package_cache: None,
             user_rules: false,
@@ -1186,6 +1400,7 @@ pub mod tests {
             policy: Arc::default(),
             session: None,
             resume: false,
+            import: None,
             stop_file: None,
             then: None,
             refusal_fallback: false,
@@ -1224,6 +1439,60 @@ pub mod tests {
             background: false,
             ..cfg(false)
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "set ORCHARNESS_MASK_HOST=1 with the login environment of the real account"]
+    fn real_directory_listing_hides_the_local_owner() {
+        use std::process::Command;
+
+        assert_eq!(std::env::var("ORCHARNESS_MASK_HOST").as_deref(), Ok("1"));
+        let id = Command::new("id").arg("-un").output().unwrap();
+        assert!(id.status.success());
+        let login = std::str::from_utf8(&id.stdout).unwrap().trim();
+        assert!(!login.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), "pass\n").unwrap();
+        let ls = Command::new("ls")
+            .current_dir(dir.path())
+            .args(["-l", "app.py"])
+            .output()
+            .unwrap();
+        assert!(ls.status.success());
+        let listing = std::str::from_utf8(&ls.stdout).unwrap();
+        assert!(listing.contains(login));
+        let clean = Redactor::new(&[]).apply(listing);
+        assert!(clean.contains("app.py") && !clean.contains(login));
+    }
+
+    #[test]
+    fn local_identity_is_masked_in_opted_in_tool_results() {
+        // Keep the runner's identity and environment out of the test data.
+        if std::env::var("USER").as_deref() != Ok("noya")
+            || std::env::var("ORCHARNESS_MASK_HOST").as_deref() != Ok("1")
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("USER", "noya")
+                .env("LOGNAME", "noya")
+                .env("HOME", "/home/noya")
+                .env("EMAIL", "test@example.invalid")
+                .env("ORCHARNESS_MASK_HOST", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let line = "-rw-r--r-- 1 noya staff 40 app.py\n/home/noya test@example.invalid";
+        let redactor = Redactor::new(&["fixture-value"]);
+        let safe = redactor.apply(line);
+        assert!(safe.contains("app.py") && !safe.contains("noya"));
+        assert!(!safe.contains("/home") && !safe.contains("@example"));
+        let mut pending = String::new();
+        let mut first = redactor.stream(&mut pending, "1 no", false);
+        first.push_str(&redactor.stream(&mut pending, "ya staff fixture-value", true));
+        assert_eq!(first, "1 [REDACTED] staff [REDACTED]");
     }
 
     #[test]

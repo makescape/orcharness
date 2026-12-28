@@ -39,9 +39,10 @@ to the project's `origin`, then a draft pull request or the address to open one.
 - No `origin`; `origin` unreachable; commit, branch or push failure. A failed push removes the local branch it
   just created (only if it still points at the new commit) and the refusal says so: a retry starts clean.
 - The repository's own configuration (`.git/config`, `config.worktree`, and the files they include) names a program
-  git would start on the network (`PROGRAM_KEYS` of `orcharness-kernel-git`: `core.sshCommand`, `core.gitProxy`,
-  `core.alternateRefsCommand`, a `credential.*helper`, `remote.*.receivepack`, `uploadpack` or `vcs`, a
-  `protocol.*allow`). Checked before anything is written, then again before `ls-remote` and `push`. A task working
+  git would start on the network (`names_a_program` in `publish.rs` of `orcharness-kernel-git`: `core.sshCommand`, `core.gitProxy`,
+  `core.askPass` (added on 25/12/2026: it runs without a terminal too), `core.alternateRefsCommand`, a `credential.*helper`, `remote.*.receivepack`, `uploadpack` or `vcs`, a
+  `protocol.*allow`). Checked before anything is written, then again before `ls-remote` and `push`, which follow the
+  settings that were checked and not the file again (`frozen.rs`; not on Windows). A task working
   in place on a folder around the project can write that file, and the program would run outside the sandbox
   (escape found on 30/11/2026: each of these ran a program of the test's choice, `insteadOf` included to reach ssh).
   The system and global files are the user's and keep their say. A user who set one of these for this repository
@@ -88,11 +89,14 @@ without override first.
   same ref on `origin`. Read: the task's journal, its checkpoint ref, `origin`'s configuration.
 - Never touched: the working copy, the index, HEAD, the current branch, existing branches and tags. Checkpoint
   commits (`refs/orcharness/checkpoints/<task>`) are never pushed. Hooks never run (`core.hooksPath` names no
-  folder: `/dev/null`, `//./NUL` on Windows).
+  folder: `/dev/null`, `//./NUL` on Windows; those a configuration declares, `hook.<name>.command` since git 2.54,
+  are turned off by their name).
 - An `origin` on this machine (a path or `file://`, after `insteadOf`) is reached with orcharness's own
   `--receive-pack` and `--upload-pack` (`hardened_remote`): git runs them in that repository, which a task can make
   and name `origin`. Its hooks, fsmonitor, automatic gc and alternates command do not run, and a push to the branch
-  it has checked out is refused rather than written through its working copy and filters.
+  it has checked out is refused rather than written through its working copy and filters. One whose own configuration
+  declares hooks, or includes another file, takes no push: `core.hooksPath` leaves those hooks, and their names are
+  only known there (`hardened_receive`).
 - Git runs in the project (never from a worktree), with the filter overrides of `orcharness-kernel-git` and
   `--end-of-options` before user-influenced refs; object ids are checked hexadecimal before use.
 

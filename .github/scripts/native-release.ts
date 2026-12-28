@@ -1,6 +1,6 @@
 // Exercise the exact archives staged by the job using the shipped installer.
 import assert from 'node:assert/strict'
-import { mergeSums, readPackage } from '../../scripts-release'
+import { mergeSums, readPackage, SERVER_TARGET, serverAssetNames } from '../../scripts-release'
 import { checkWorkspace } from '../../scripts/dev-version'
 import { PROTOCOL_VERSION } from '../../packages/harness-client/src/contract'
 import { spawn, spawnSync } from 'node:child_process'
@@ -8,12 +8,14 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
 const windows = process.platform === 'win32'
 const suffix = windows ? '.exe' : ''
-const { NATIVE_TARGET: target, ORCHARNESS_ARCHIVE: archivePath } = process.env
+const { NATIVE_TARGET: target, ORCHARNESS_ARCHIVE: archivePath, ORCHARNESS_SERVER_ARCHIVE: serverPath } = process.env
 assert(target && archivePath, 'The native build must provide the target and harness archive')
+assert.equal(Boolean(serverPath), target === SERVER_TARGET, `Only ${SERVER_TARGET} ships a server archive, and always does`)
 const archive = resolve(archivePath)
 const cliBuild = resolve('native-build/orcli')
 const assets = resolve('native-artifacts')
@@ -65,12 +67,15 @@ const tag = 'v' + releaseVersion
 const base = releaseVersion + '+' + orcharnessSha.slice(0, 7)
 const local = process.argv.slice(2).length === 1 && process.argv[2] === '--local'
 assert(!local || !process.env.GITHUB_ACTIONS, '--local cannot be used to stage CI releases')
-const build: string = manifest.version
-if (local && build !== base) {
-  assert(build.startsWith(base) && /^\.dirty\.\d{8}T\d{6}$/.test(build.slice(base.length)), 'Local build must match the checkout')
-} else {
-  assert.equal(build, base, 'Orcharness build ID')
+function checkedBuild(build: string): string {
+  if (local && build !== base) {
+    assert(build.startsWith(base) && /^\.dirty\.\d{8}T\d{6}$/.test(build.slice(base.length)), 'Local build must match the checkout')
+  } else {
+    assert.equal(build, base, 'Orcharness build ID')
+  }
+  return build
 }
+const build = checkedBuild(manifest.version)
 const verified = readPackage(archive, build, PROTOCOL_VERSION)
 assert.equal(manifest.target, target, 'Orcharness package target')
 assert(Number.isSafeInteger(manifest.rpcProtocol) && manifest.rpcProtocol > 0, 'Orcharness RPC protocol')
@@ -84,7 +89,21 @@ const installers = windows ? ['install.ps1', 'install.cmd'] : ['install.sh']
 for (const name of [cliArchive, ...installers]) copyFileSync(join(cliBuild, name), join(harnessAssets, name))
 copyFileSync(archive, join(harnessAssets, harnessArchive))
 writeFileSync(join(harnessAssets, harnessManifest), manifestBytes)
-const harnessHashes = Object.fromEntries([harnessArchive, harnessManifest].map(name => [name, sha256(join(harnessAssets, name))]))
+const harnessNames = [harnessArchive, harnessManifest]
+const serverNames = serverAssetNames(target)
+let serverBuild: string | undefined
+if (serverPath) {
+  const source = resolve(serverPath)
+  // A dirty local build stamps each package with its own time; CI requires one build ID for all.
+  serverBuild = checkedBuild(JSON.parse(run(tar, ['-xOf', source, 'harness.json']).toString()).version)
+  const server = readPackage(source, serverBuild, PROTOCOL_VERSION)
+  assert(server.server && server.target === target, 'Expected the server package of this target')
+  copyFileSync(source, join(harnessAssets, serverNames.archive))
+  assert.equal(sha256(join(harnessAssets, serverNames.archive)), server.digest, 'Server package changed after verification')
+  writeFileSync(join(harnessAssets, serverNames.manifest), server.manifest)
+  harnessNames.push(serverNames.archive, serverNames.manifest)
+}
+const harnessHashes = Object.fromEntries(harnessNames.map(name => [name, sha256(join(harnessAssets, name))]))
 assert.equal(harnessHashes[harnessArchive], verified.digest, 'Package changed after verification')
 assert.equal(sha256(join(harnessAssets, cliArchive)), shipped, 'CLI changed after verification')
 const installerHashes = Object.fromEntries(installers.map(name => [name, sha256(join(harnessAssets, name))]))
@@ -162,6 +181,49 @@ async function diagnoseWindowsStdio() {
     clearTimeout(deadline)
   }
 }
+
+/** The staged server as `ssh <host> <launch>` runs it, on a HOME of its own: its build, and one connection. */
+async function exerciseServer(expected: string) {
+  const dir = join(work, 'server')
+  const home = join(work, 'server-home')
+  const flags = join(home, '.orcharness', 'data')
+  mkdirSync(dir)
+  mkdirSync(flags, { recursive: true })
+  writeFileSync(join(flags, 'flags.json'), JSON.stringify({ 'kernel.python_env': false }))
+  run(tar, ['-xzf', join(harnessAssets, serverNames.archive), '-C', dir])
+  const program = join(dir, 'bin', 'orcharness-kernel-server')
+  const serverOptions = { cwd: home, env: { ...env, HOME: home } }
+  assert.equal(run(program, ['--version'], serverOptions).toString().trim(), 'orcharness-kernel-server ' + expected)
+  assert.equal(run(program, ['--rpc-protocol'], serverOptions).toString().trim(), String(PROTOCOL_VERSION))
+
+  const child = spawn(program, ['attach'], { ...serverOptions, stdio: ['pipe', 'pipe', 'inherit'] })
+  child.stdin.on('error', () => {})
+  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  const deadline = setTimeout(() => child.kill(), 60_000)
+  let id = 0
+  const call = async (method: string) => {
+    child.stdin.write(JSON.stringify({ id: ++id, method, params: null }) + '\n')
+    for (;;) {
+      const { value, done } = await replies.next()
+      assert(!done, `orcharness-kernel-server closed the connection during ${method}`)
+      const reply = JSON.parse(value)
+      if (reply.id !== id) continue
+      assert(!reply.error, `${method}: ${reply.error}`)
+      return reply.result
+    }
+  }
+  try {
+    const status = await call('harness_status')
+    assert.equal(status.available, true, status.sandboxReason ?? 'The server is unavailable')
+    assert.equal(status.rpcProtocol, PROTOCOL_VERSION, 'running server RPC protocol')
+    assert.equal(await call('server_version'), expected, 'running server build ID')
+    return { build: expected, rpcProtocol: status.rpcProtocol, sandbox: status.sandbox }
+  } finally {
+    // It outlives its connection: stopped before its folder is removed.
+    await call('server_shutdown').catch(error => console.error('The server did not stop:', error.message))
+    clearTimeout(deadline)
+  }
+}
 try {
   mkdirSync(project)
   writeFileSync(releaseList, JSON.stringify([{
@@ -210,6 +272,7 @@ try {
   assert.equal(result.result, 'ORCLI_NATIVE_RELEASE_OK')
   assert(result.taskId, 'Expected a daemon task ID')
   if (!windows) run(cli, ['call', 'server_shutdown'], options)
+  const server = serverBuild ? await exerciseServer(serverBuild) : undefined
 
   writeFileSync(join(assets, 'provenance.json'), JSON.stringify({
     target,
@@ -231,6 +294,7 @@ try {
     rpcProtocol: status.rpcProtocol,
     transport: windows ? 'stdio' : 'unix-socket',
     turn: { engine: result.engine, result: result.result, isError: result.isError },
+    server,
   }, null, 2) + '\n')
   console.log(`Native smoke passed: ${cliVersion}, ${build}, RPC ${status.rpcProtocol}, ${result.result}`)
 } finally {

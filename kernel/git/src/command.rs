@@ -1,7 +1,9 @@
 //! Git hardened against what a repository can make it run: the registry of work trees whose git dir
 //! is orcharness's own, the filters it empties, the command helpers.
 
+use crate::frozen::{Git, Listing, Sections, Settled};
 use crate::GitError;
+use std::borrow::BorrowMut;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -53,8 +55,42 @@ pub fn forget_separate(git_dir: &Path) {
     registry.retain(|known| known.git_dir != git_dir);
 }
 
+/// The private history orcharness keeps for the folder `dir`, registered here.
+pub(crate) fn own_git_dir(dir: &Path) -> Option<PathBuf> {
+    separate_git_dir(dir)
+        .filter(|known| known.own)
+        .map(|known| known.git_dir)
+}
+
+thread_local! {
+    /// What [`read_as_linked`] has this thread see, over [`SEPARATE`].
+    static LINKED: std::cell::RefCell<Option<Separate>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `act` with this thread's git commands beneath `work_tree` on `git_dir`, that of the
+/// linked worktree it is in its repository. The copy a session works in place in is registered
+/// with the session's private history, which every other thread keeps seeing meanwhile.
+pub(crate) fn read_as_linked<T>(work_tree: &Path, git_dir: PathBuf, act: impl FnOnce() -> T) -> T {
+    struct Before(Option<Separate>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            LINKED.set(self.0.take());
+        }
+    }
+    let _before = Before(LINKED.replace(Some(Separate {
+        work_tree: work_tree.to_path_buf(),
+        git_dir,
+        own: false,
+    })));
+    act()
+}
+
 fn separate_git_dir(dir: &Path) -> Option<Separate> {
     let dir = orcharness_kernel_platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let linked = LINKED.with_borrow(Clone::clone);
+    if let Some(linked) = linked.filter(|linked| dir.starts_with(&linked.work_tree)) {
+        return Some(linked);
+    }
     let registry = SEPARATE.lock().unwrap_or_else(|p| p.into_inner());
     // The nearest one: a task may work inside the folder of another.
     registry
@@ -71,38 +107,118 @@ pub(crate) fn resolved(printed: String) -> PathBuf {
 }
 
 /// `git -C dir` with no repository-provided code: hooks, fsmonitor and
-/// pagers are disabled, unknown filters emptied, and git never takes optional
-/// locks. A registered work tree gets its git dir: git does not search it from `dir`.
+/// pagers are disabled, unknown filters emptied, submodules never entered by a
+/// checkout or a patch (a command that compares files also needs
+/// [`crate::submodules::SHALLOW`]), and git never takes optional locks. A registered work tree gets its git dir: git does not search it from `dir`.
 /// The user's repository and its worktrees get the known filters of the system's
-/// configuration ([`system_filters`]).
-pub(crate) fn command(dir: &Path) -> Result<Command, GitError> {
+/// configuration ([`system_filters`]). The settings are read once ([`crate::frozen`]).
+pub(crate) fn command(dir: &Path) -> Result<Git, GitError> {
     command_for(dir, separate_git_dir(dir))
 }
 
 /// For a real repository, as [`git_direct`], when the caller drives the process itself.
-pub(crate) fn command_direct(dir: &Path) -> Result<Command, GitError> {
+pub(crate) fn command_direct(dir: &Path) -> Result<Git, GitError> {
     command_for(dir, None)
 }
 
-/// For a real repository, with the whole configuration, the system's included,
-/// for commands that run no filter.
-pub(crate) fn command_whole(dir: &Path) -> Result<Command, GitError> {
-    let overrides = filter_overrides(bare(dir, None), false)?;
-    let mut command = bare(dir, None);
-    command.args(overrides).env_remove("GIT_CONFIG_NOSYSTEM");
-    Ok(command)
+/// Beneath a registered work tree or not, for a command that starts no program whatever the
+/// settings say ([`starts_nothing`]), or that writes them.
+pub(crate) fn plain(dir: &Path) -> Command {
+    let separate = separate_git_dir(dir);
+    let pair = separate
+        .as_ref()
+        .map(|known| (known.work_tree.as_path(), known.git_dir.as_path()));
+    bare(dir, pair)
 }
 
-/// The filters are read each time, whoever may have written the configuration since.
-fn command_for(dir: &Path, separate: Option<Separate>) -> Result<Command, GitError> {
+/// A real repository for a publication: with its remotes, and the whole configuration, the
+/// system's included, for commands that run no filter.
+pub(crate) fn settled_whole(dir: &Path) -> Result<Settled, GitError> {
+    let listing = Listing::read(bare(dir, None))?;
+    let overrides = settings_for(&listing.of(names_a_program), false)?;
+    let common = common_dir_of(dir, None)?;
+    let common = common.as_deref().map(|common| (common, Sections::Remotes));
+    Settled::new(dir, None, listing, overrides, common)
+}
+
+/// The settings are read each time, whoever may have written them since.
+fn command_for(dir: &Path, separate: Option<Separate>) -> Result<Git, GitError> {
     let own = separate.as_ref().is_some_and(|known| known.own);
     let pair = separate
         .as_ref()
         .map(|known| (known.work_tree.as_path(), known.git_dir.as_path()));
-    let overrides = filter_overrides(bare(dir, pair), !own)?;
-    let mut command = bare(dir, pair);
-    command.args(overrides);
-    Ok(command)
+    let listing = Listing::read(bare(dir, pair))?;
+    let overrides = settings_for(&listing.of(names_a_program), !own)?;
+    // No task writes the settings of a history orcharness keeps.
+    let common = match own {
+        true => None,
+        false => common_dir_of(dir, pair)?,
+    };
+    let common = common.as_deref().map(|common| (common, Sections::Files));
+    Ok(Settled::new(dir, pair, listing, overrides, common)?.into())
+}
+
+/// The common directory of the repository around `dir`, or of the git dir given with it. `None`
+/// where [`crate::frozen`] has no use for it.
+fn common_dir_of(
+    dir: &Path,
+    separate: Option<(&Path, &Path)>,
+) -> Result<Option<PathBuf>, GitError> {
+    if !cfg!(unix) {
+        return Ok(None);
+    }
+    let common = match separate {
+        // As git reads it: a linked worktree says there where its repository is.
+        Some((_, git_dir)) => match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(named) => git_dir.join(named.trim_end_matches(['\r', '\n'])),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir.to_owned(),
+            Err(e) => return Err(GitError::Spawn(e)),
+        },
+        None => {
+            let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            PathBuf::from(run(bare(dir, None), args, &[])?)
+        }
+    };
+    orcharness_kernel_platform::canonicalize(common)
+        .map(Some)
+        .map_err(GitError::Spawn)
+}
+
+/// Whether [`settings_for`] looks at `key`.
+fn names_a_program(key: &[u8]) -> bool {
+    [
+        &b"filter."[..],
+        b"hook.",
+        b"lfs.extension.",
+        b"lfs.customtransfer.",
+    ]
+    .iter()
+    .any(|section| key.starts_with(section))
+        || (key.starts_with(b"url.") && key.ends_with(b".insteadof"))
+}
+
+/// Whether the git command `args` starts no program, whatever the settings name: it reads
+/// objects, references or settings, or writes only those. It runs on the repository as it is:
+/// it says where it is, or changes its settings.
+pub(crate) fn starts_nothing(args: &[std::ffi::OsString]) -> bool {
+    const READS: [&str; 11] = [
+        "cat-file",
+        "config",
+        "diff-tree",
+        "for-each-ref",
+        "init",
+        "ls-tree",
+        "merge-base",
+        "remote",
+        "rev-list",
+        "rev-parse",
+        "show-ref",
+    ];
+    let is = |at: usize, names: &[&str]| {
+        args.get(at)
+            .is_some_and(|word| names.iter().any(|name| word == name))
+    };
+    is(0, &READS) || (is(0, &["worktree"]) && is(1, &["list", "prune", "remove"]))
 }
 
 /// As [`command_direct`], for a command that reads or writes the files of the
@@ -110,14 +226,21 @@ fn command_for(dir: &Path, separate: Option<Separate>) -> Result<Command, GitErr
 /// Windows sets `core.autocrlf` in its system configuration, which [`bare`]
 /// leaves out: a file their git checked out in CRLF would read as modified. Not
 /// for orcharness's work trees and folders, written and read without it.
-pub(crate) fn command_checkout(repo: &Path) -> Result<Command, GitError> {
-    let line_endings = line_ending_overrides(bare(repo, None))?;
-    let mut command = command_direct(repo)?;
-    command.args(line_endings);
+pub(crate) fn command_checkout(repo: &Path) -> Result<Git, GitError> {
+    with_line_endings(repo, None)
+}
+
+/// [`command_checkout`], of the linked worktree `pair` when given: its files and its git dir.
+pub(crate) fn with_line_endings(dir: &Path, pair: Option<(&Path, &Path)>) -> Result<Git, GitError> {
+    let listing = Listing::read(bare(dir, pair))?;
+    let mut overrides = settings_for(&listing.of(names_a_program), true)?;
+    overrides.extend(line_endings_in(&listing));
     // Nothing is stored in the repository from these files, and git's warning
     // about a conversion it could not undo would read as a command that failed.
-    command.args(["-c", "core.safecrlf=false"]);
-    Ok(command)
+    overrides.extend(["-c".to_owned(), "core.safecrlf=false".to_owned()]);
+    let common = common_dir_of(dir, pair)?;
+    let common = common.as_deref().map(|common| (common, Sections::Files));
+    Ok(Settled::new(dir, pair, listing, overrides, common)?.into())
 }
 
 /// Where git looks for hooks: a place no file can be. On Windows `/dev/null` is a
@@ -150,15 +273,29 @@ pub(crate) fn bare(dir: &Path, separate: Option<(&Path, &Path)>) -> Command {
             "gc.auto=0",
             "-c",
             "maintenance.auto=false",
+            // Either would start a git in a submodule, on settings a task may have written:
+            // for a checkout, and for a patch that shows what changed inside.
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "diff.submodule=short",
+            // Told in the settings of the repository, which are not there to write
+            // ([`crate::frozen`]); and orcharness reads the path from there.
+            "-c",
+            "worktree.useRelativePaths=false",
         ])
         // It would send `git config` to another file than the one git then follows.
         .env_remove("GIT_CONFIG")
         // Inherited, they would point git at another repository than `dir`.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        // A missing object is never fetched: a promisor remote would run its upload-pack (git 2.45+).
+        // A missing object is never fetched: a promisor remote would run its upload-pack. Git
+        // knows the first since 2.45; before, the second is enough: no transport is allowed.
+        // `publish.rs` takes it back for what goes to the network.
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C");
@@ -206,6 +343,24 @@ fn lfs_filters(listed: &[u8]) -> Option<Vec<String>> {
     filters_where(listed, |command| program(command) == "git-lfs")
 }
 
+/// Names of the hooks a configuration declares (`hook.<name>.command`, git 2.54), from the
+/// records `key LF value NUL`: git runs them wherever [`NO_HOOKS`] sends it. `None` when a name
+/// is not UTF-8.
+fn declared_hooks(listed: &[u8]) -> Option<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for record in listed.split(|b| *b == 0) {
+        let key = record.split(|b| *b == b'\n').next().unwrap_or_default();
+        let Some(key) = key.strip_prefix(b"hook.") else {
+            continue;
+        };
+        // `hook.<name>.<variable>`: a key without a name declares none.
+        if let Some(dot) = key.iter().rposition(|b| *b == b'.') {
+            names.insert(std::str::from_utf8(&key[..dot]).ok()?.to_owned());
+        }
+    }
+    Some(names)
+}
+
 /// Names of the filters with a command `wanted` takes, from
 /// `git config -z --get-regexp`: `key LF value NUL` records.
 /// `None` when a name is not UTF-8: it could not be named back to git.
@@ -236,13 +391,11 @@ fn filters_where(listed: &[u8], wanted: impl Fn(&str) -> bool) -> Option<Vec<Str
     Some(names)
 }
 
-/// `-c` settings about the filters, for the repository `bare` runs in
+/// `-c` settings about the filters and the hooks, for the repository `bare` runs in
 /// ([`settings_for`]), from the records of every file of its configuration.
-fn filter_overrides(mut bare: Command, from_system: bool) -> Result<Vec<String>, GitError> {
-    // The system's file is read here to tell what it adds: `bare`'s command does not.
-    bare.env_remove("GIT_CONFIG_NOSYSTEM");
-    let pattern = r"^(filter\.|lfs\.(extension|customtransfer)\.|url\..*\.insteadof$)";
-    settings_for(&configured(bare, &["--show-scope"], pattern)?, from_system)
+pub(crate) fn filter_overrides(bare: Command, from_system: bool) -> Result<Vec<String>, GitError> {
+    // With the system's file, to tell what it adds: `bare`'s command does not read it.
+    settings_for(&Listing::read(bare)?.of(names_a_program), from_system)
 }
 
 /// The settings a command gets from `listed`, `scope NUL record NUL`. They empty
@@ -252,15 +405,22 @@ fn filter_overrides(mut bare: Command, from_system: bool) -> Result<Vec<String>,
 /// the sandbox. Such files are then stored as they are on disk. So are those of
 /// git-lfs when its settings would have it run more ([`lfs_runs_more`]);
 /// otherwise it is kept offline ([`lfs_offline`]). With `from_system`, they also
-/// repeat [`system_filters`].
+/// repeat [`system_filters`]. No hook the configuration declares runs either.
 fn settings_for(listed: &[u8], from_system: bool) -> Result<Vec<String>, GitError> {
     let (seen, whole) = by_scope(listed);
     let mut overrides = Vec::new();
-    let unexpected = |name: &str| GitError::Failed {
+    let unexpected = |what: &str, name: &str| GitError::Failed {
         command: "config".into(),
-        stderr: format!("git filter with an unexpected name: {name}"),
+        stderr: format!("git {what} with an unexpected name: {name}"),
     };
-    let unreadable = || unexpected("(non UTF-8)");
+    let unreadable = || unexpected("filter", "(non UTF-8)");
+    for name in declared_hooks(&whole).ok_or_else(|| unexpected("hook", "(non UTF-8)"))? {
+        // As for a filter below.
+        if name.contains('=') {
+            return Err(unexpected("hook", &name));
+        }
+        overrides.extend(["-c".to_owned(), format!("hook.{name}.enabled=false")]);
+    }
     let more = lfs_runs_more(listed);
     let mut emptied = unknown_filters(&seen).ok_or_else(unreadable)?;
     if more {
@@ -273,7 +433,7 @@ fn settings_for(listed: &[u8], from_system: bool) -> Result<Vec<String>, GitErro
     for name in emptied {
         // `-c` splits at the first `=`: such a name could not be emptied.
         if name.contains('=') {
-            return Err(unexpected(&name));
+            return Err(unexpected("filter", &name));
         }
         for variable in ["clean", "smudge", "process"] {
             overrides.extend(["-c".to_owned(), format!("filter.{name}.{variable}=")]);
@@ -397,16 +557,21 @@ fn by_scope(listed: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (seen, whole)
 }
 
-/// `-c` settings repeating the `core.autocrlf` and `core.eol` of the whole
-/// configuration of `bare`'s repository, the system's included. These two keys
+/// `-c` settings repeating the `core.autocrlf` and `core.eol` of a whole
+/// configuration, the system's included. These two keys
 /// only, which name no program: the filters and every other key of the system
 /// configuration stay out of the command they are given to.
-fn line_ending_overrides(mut bare: Command) -> Result<Vec<String>, GitError> {
-    bare.env_remove("GIT_CONFIG_NOSYSTEM");
-    Ok(repeated(&configured(bare, &[], r"^core\.(autocrlf|eol)$")?))
+fn line_endings_in(listing: &Listing) -> Vec<String> {
+    let (_, whole) = by_scope(&listing.of(|key| matches!(key, b"core.autocrlf" | b"core.eol")));
+    repeated(&whole)
 }
 
-/// `-c` settings from the records of [`configured`], in the order git reads them:
+/// [`line_endings_in`] the configuration of `bare`'s repository.
+pub(crate) fn line_ending_overrides(bare: Command) -> Result<Vec<String>, GitError> {
+    Ok(line_endings_in(&Listing::read(bare)?))
+}
+
+/// `-c` settings from records `key LF value NUL`, in the order git reads them:
 /// the last one of a key wins, as it did there. A key written without `=` is
 /// true, as `-c key` alone is.
 fn repeated(listed: &[u8]) -> Vec<String> {
@@ -418,22 +583,6 @@ fn repeated(listed: &[u8]) -> Vec<String> {
             ["-c".to_owned(), setting]
         })
         .collect()
-}
-
-/// The entries of the configuration of `bare`'s repository whose key matches
-/// `pattern`: `key LF value NUL` records, `key NUL` for a key written without `=`,
-/// each after what `options` ask git to say first.
-fn configured(mut bare: Command, options: &[&str], pattern: &str) -> Result<Vec<u8>, GitError> {
-    let mut args = vec!["config", "-z"];
-    args.extend(options);
-    args.extend(["--get-regexp", pattern]);
-    let output = bare.args(&args).output().map_err(GitError::Spawn)?;
-    // 1: no such key. Anything else: the configuration could not be read.
-    if !output.status.success() && output.status.code() != Some(1) {
-        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
-        return Err(failed(&args, &output.stderr));
-    }
-    Ok(output.stdout)
 }
 
 pub(crate) fn failed(args: &[std::ffi::OsString], stderr: &[u8]) -> GitError {
@@ -454,10 +603,11 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    let output = command(dir)?
-        .args(&args)
-        .output()
-        .map_err(GitError::Spawn)?;
+    let output = match starts_nothing(&args) {
+        true => plain(dir).args(&args).output(),
+        false => command(dir)?.args(&args).output(),
+    }
+    .map_err(GitError::Spawn)?;
     if !output.status.success() {
         return Err(failed(&args, &output.stderr));
     }
@@ -482,7 +632,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run(command(dir)?, args, envs)
+    let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    match starts_nothing(&args) {
+        true => run(plain(dir), args, envs),
+        false => run(command(dir)?, args, envs),
+    }
 }
 
 /// For a real repository: a folder task on the same folder, or around it, must
@@ -496,7 +650,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run(command_for(dir, None)?, args, envs)
+    let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    match starts_nothing(&args) {
+        true => run(bare(dir, None), args, envs),
+        false => run(command_direct(dir)?, args, envs),
+    }
 }
 
 /// [`git_direct`] with [`command_checkout`]: for the files of the user's checkout.
@@ -533,7 +691,7 @@ where
 }
 
 pub(crate) fn run<I, S>(
-    mut command: Command,
+    mut command: impl BorrowMut<Command>,
     args: I,
     envs: &[(&str, &OsStr)],
 ) -> Result<String, GitError>
@@ -542,6 +700,7 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let command = command.borrow_mut();
     command.args(&args);
     for (key, value) in envs {
         command.env(key, value);
@@ -691,6 +850,201 @@ mod tests {
         Worktree::reopen(&repo, &path, "t-1", &worktree.base).unwrap();
         remove_task(&repo, &path, "t-1").unwrap();
         assert!(!ran.exists(), "the filter ran later");
+    }
+
+    /// A task can make a repository where there was none, opened as a project later: none of
+    /// the programs its settings name runs, whatever orcharness does there.
+    #[test]
+    fn a_repository_of_the_task_s_own_runs_none_of_the_programs_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let identity: Vec<(&str, &OsStr)> =
+            IDENTITY.iter().map(|(k, v)| (*k, OsStr::new(*v))).collect();
+        // Two sides of a merge that ask for its driver.
+        let commit = |text: &str| {
+            std::fs::write(repo.join("README.md"), text).unwrap();
+            git_direct(&repo, ["commit", "-qam", text], &identity).unwrap();
+            git_direct(&repo, ["rev-parse", "HEAD"], &[]).unwrap()
+        };
+        let base = git_direct(&repo, ["rev-parse", "HEAD"], &[]).unwrap();
+        let theirs = commit("theirs\n");
+        git_direct(&repo, ["reset", "-q", "--hard", &base], &[]).unwrap();
+        let ours = commit("ours\n");
+
+        // Each leaves a file of its own.
+        let ran = dir.path().join("ran");
+        std::fs::create_dir(&ran).unwrap();
+        let program = |name: &str| {
+            let marker = ran.join(name).to_string_lossy().replace('\\', "/");
+            format!("touch '{marker}'; cat >/dev/null; false")
+        };
+        let set = |key: &str, value: &str| {
+            git_direct(&repo, ["config", "--add", key, value], &[]).unwrap();
+        };
+        for key in [
+            "core.fsmonitor",
+            "core.sshCommand",
+            "core.askPass",
+            "core.pager",
+            "core.editor",
+            "core.alternateRefsCommand",
+            "credential.helper",
+            "gpg.program",
+            "gpg.ssh.program",
+            "diff.external",
+            "diff.own.command",
+            "diff.own.textconv",
+            "merge.own.driver",
+            "filter.own.clean",
+            "filter.own.smudge",
+            "filter.own.process",
+            "gc.recentObjectsHook",
+            "uploadpack.packObjectsHook",
+        ] {
+            set(key, &program(key));
+        }
+        for command in [
+            "status",
+            "add",
+            "diff",
+            "commit-tree",
+            "read-tree",
+            "rev-parse",
+        ] {
+            set(
+                &format!("alias.{command}"),
+                &format!("!{}", program(command)),
+            );
+            set(&format!("pager.{command}"), &program(command));
+        }
+        for (key, value) in [
+            // Of the user, for what is published.
+            ("user.name", "t"),
+            ("user.email", "t@example.invalid"),
+            ("commit.gpgSign", "true"),
+            ("log.showSignature", "true"),
+            ("filter.own.required", "true"),
+            ("submodule.recurse", "true"),
+            ("diff.submodule", "diff"),
+        ] {
+            set(key, value);
+        }
+        std::fs::write(
+            repo.join(".git/info/attributes"),
+            "* filter=own diff=own merge=own\n",
+        )
+        .unwrap();
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for event in [
+            "reference-transaction",
+            "post-index-change",
+            "post-checkout",
+        ] {
+            let script = hooks.join(event);
+            std::fs::write(&script, format!("#!/bin/sh\n{}\n", program(event))).unwrap();
+            #[cfg(unix)]
+            {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                std::fs::set_permissions(&script, mode).unwrap();
+            }
+            // Git 2.54 runs these wherever `core.hooksPath` leads.
+            set(&format!("hook.own-{event}.event"), event);
+            let declared = program(&format!("declared-{event}"));
+            set(&format!("hook.own-{event}.command"), &declared);
+        }
+
+        let nothing_ran = |what: &str| {
+            let ran: Vec<_> = std::fs::read_dir(&ran)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(ran.is_empty(), "{what}: {ran:?} ran");
+        };
+        // Opened, listed, compared.
+        assert!(crate::is_repository(&repo).unwrap() && crate::has_commit(&repo).unwrap());
+        crate::current_branch(&repo).unwrap();
+        crate::config_includes(&crate::common_dir(&repo).unwrap()).unwrap();
+        assert_eq!(crate::project_head(&repo).unwrap(), ours);
+        crate::files::checkout(&repo).unwrap();
+        crate::files::list(&repo).unwrap();
+        crate::files::changed_since(&repo, &base).unwrap();
+        crate::files::ignored(&repo, &["README.md".into()]).unwrap();
+        std::fs::write(repo.join("README.md"), "0urs\n").unwrap();
+        assert_eq!(crate::dirty_files(&repo).unwrap(), ["README.md"]);
+        nothing_ran("a reading");
+        let show = format!("{ours}:README.md");
+        for args in [
+            &["diff", "--no-ext-diff", "--no-textconv", &base, &ours][..],
+            &["show", "--no-textconv", &show][..],
+        ] {
+            crate::read_history(&repo, None, args).unwrap();
+        }
+        crate::worker_diff_preview(&repo, &base, &ours, 1 << 20).unwrap();
+        nothing_ran("a diff");
+        let merged = crate::merge_trees(&repo, &base, &ours, &theirs).unwrap();
+        assert_eq!(merged.conflicts, ["README.md"]);
+        nothing_ran("a merge");
+        // Worked in, apart and in place.
+        let scratch = dir.path();
+        let worktree = Worktree::create(&repo, &dir.path().join("wt"), "t-1", "HEAD").unwrap();
+        nothing_ran("a worktree");
+        std::fs::write(worktree.path.join("new.txt"), "x\n").unwrap();
+        let first = worktree.checkpoint("turn 1", scratch).unwrap();
+        worktree
+            .snapshot_strict(&scratch.join("strict.index"))
+            .unwrap();
+        worktree
+            .restore(&worktree.base, &first.commit, "back", scratch)
+            .unwrap();
+        worktree
+            .inventory(&first.commit, &scratch.join("inventory.index"), &|_| false)
+            .unwrap();
+        worktree.remove().unwrap();
+        nothing_ran("the session of a worktree");
+        let checkout = crate::Checkout::around(&repo, &repo).unwrap().unwrap();
+        let files = checkout.now(&[], &|_| false, "copy", scratch).unwrap();
+        let root = dir.path().join("repo.worktrees/one");
+        checkout.add(&root, &files.commit).unwrap();
+        crate::remove_copy(&repo, &root, &files.commit).unwrap();
+        nothing_ran("a copy");
+        let place = Worktree::in_place(&repo, &dir.path().join("history"), "t-2").unwrap();
+        place.checkpoint("turn 1", scratch).unwrap();
+        nothing_ran("a session in place");
+        // Applied, then published.
+        git_direct(&repo, ["read-tree", "--reset", "-u", "HEAD"], &[]).unwrap();
+        crate::apply_changes(&repo, &worktree.base, &first.commit).unwrap();
+        nothing_ran("an apply");
+        let timeout = std::time::Duration::from_secs(60);
+        let tree = crate::publish::tree_of(&repo, &first.commit).unwrap();
+        let made = crate::publish::commit_change(&repo, &tree, &ours, "change", timeout).unwrap();
+        crate::publish::create_branch(&repo, "refs/heads/orcharness/x", &made).unwrap();
+        assert!(crate::publish::origin_url(&repo).is_err());
+        nothing_ran("a publication");
+    }
+
+    #[test]
+    fn every_hook_a_configuration_declares_is_turned_off_by_its_name() {
+        let given = |records: &[(&str, &str)]| settings_for(&listed(records), true);
+        assert_eq!(
+            given(&[
+                ("local", "hook.lint.event\npre-commit"),
+                ("local", "hook.lint.command\nsh -c x"),
+                ("global", "hook.A b.c.command\nx"),
+                ("system", "hook.all.command\nx"),
+                // No name.
+                ("local", "hook.jobs\n2"),
+            ])
+            .unwrap(),
+            flags(&[
+                "hook.A b.c.enabled=false",
+                "hook.all.enabled=false",
+                "hook.lint.enabled=false",
+            ])
+        );
+        // A name `-c` could not turn off: no command runs there.
+        assert!(given(&[("local", "hook.a=b.command\nx")]).is_err());
+        assert!(settings_for(b"local\0hook.\xff.command\nx\0", true).is_err());
     }
 
     #[test]

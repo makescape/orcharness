@@ -52,6 +52,16 @@ fn one_interrupt_raises_once() {
 }
 
 #[test]
+fn an_interrupt_between_receiving_and_starting_a_cell_skips_only_that_cell() {
+    protocol_case("test_interrupt_while_queued");
+}
+
+#[test]
+fn a_late_interrupt_cannot_reach_the_next_cell() {
+    protocol_case("test_late_interrupt");
+}
+
+#[test]
 fn a_cell_raising_sigint_still_gets_keyboard_interrupt() {
     protocol_case("test_a_cell_raising_sigint_still_gets_keyboard_interrupt");
 }

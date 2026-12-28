@@ -4,11 +4,12 @@
 //! tree is read and written with the line endings of the user's git.
 
 use crate::command::{command_checkout, command_direct, git_checkout, git_direct, run};
+use crate::entries::fed;
+use crate::frozen::Git;
 use crate::limits::{bounded_stdout, check_patch_size};
+use crate::submodules::{self, SHALLOW};
 use crate::GitError;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// An application refused before the task's patch could land in the project.
 #[derive(Debug, thiserror::Error)]
@@ -53,16 +54,12 @@ fn dirty(repo: &Path, paths: &[String]) -> Result<Vec<String>, GitError> {
         "-z".to_owned(),
         "--untracked-files=all".to_owned(),
         "--no-renames".to_owned(),
+        SHALLOW.to_owned(),
         "--".to_owned(),
     ];
     args.extend(paths.iter().map(|path| format!(":(literal){path}")));
     let listed = git_checkout(repo, args, &[])?;
-    Ok(listed
-        .split('\0')
-        .filter_map(|entry| entry.get(3..))
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .collect())
+    submodules::with_changed(repo, &listed, paths)
 }
 
 fn patch(repo: &Path, from: &str, to: &str) -> Result<Vec<u8>, GitError> {
@@ -197,23 +194,13 @@ fn apply_to_tree(repo: &Path, before: &str, from: &str, to: &str) -> Result<Stri
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
     git_direct(repo, ["read-tree", before], &env)?;
     let bytes = patch(repo, from, to)?;
-    let mut child = command_direct(repo)?
-        .env("GIT_INDEX_FILE", &index)
-        .args(["apply", "--cached", "--whitespace=nowarn"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(GitError::Spawn)?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
-    let output = child.wait_with_output().map_err(GitError::Spawn)?;
-    let _ = writer.join();
-    if !output.status.success() {
-        return Err(ApplyError::Conflict(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
+    let mut command = command_direct(repo)?;
+    command.env("GIT_INDEX_FILE", &index);
+    applied(
+        command,
+        &["apply", "--cached", "--whitespace=nowarn"],
+        &bytes,
+    )?;
     Ok(git_direct(repo, ["write-tree"], &env)?)
 }
 
@@ -263,7 +250,7 @@ pub fn matches_apply_image(repo: &Path, tree: &str, paths: &[String]) -> Result<
 
 /// [`matches_apply_image`], the files of `repo` read by the git `reader` makes.
 fn matches_image(
-    reader: fn(&Path) -> Result<Command, GitError>,
+    reader: fn(&Path) -> Result<Git, GitError>,
     repo: &Path,
     tree: &str,
     paths: &[String],
@@ -289,9 +276,14 @@ fn matches_image(
     // Seeding the private index also tracks additions absent from HEAD.
     let mut diff = vec!["diff".to_owned(), "--name-only".into(), "-z".into()];
     diff.extend(DIFF_OPTIONS.map(str::to_owned));
-    diff.extend([tree.to_owned(), "--".into()]);
+    diff.extend([SHALLOW.to_owned(), tree.to_owned(), "--".into()]);
     diff.extend(paths.iter().map(|path| format!(":(literal){path}")));
     if !run(reader(repo)?, &diff, &env)?.is_empty() {
+        return Ok(false);
+    }
+    let mut recorded = reader(repo)?;
+    recorded.envs(env);
+    if !submodules::changed(repo, recorded, paths)?.is_empty() {
         return Ok(false);
     }
     let mut args = vec![
@@ -319,24 +311,18 @@ pub fn apply_changes(repo: &Path, from: &str, to: &str) -> Result<Vec<String>, A
         return Err(ApplyError::Dirty(dirty));
     }
     let patch = patch(repo, from, to)?;
-    let mut child = command_checkout(repo)?
-        .args(["apply", "--whitespace=nowarn"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(GitError::Spawn)?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    // A thread: git may answer on stderr before it has read a long patch.
-    let writer = std::thread::spawn(move || stdin.write_all(&patch));
-    let output = child.wait_with_output().map_err(GitError::Spawn)?;
-    // A failed write only means git stopped reading: its status says why.
-    let _ = writer.join();
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(ApplyError::Conflict(reason));
-    }
+    let command = command_checkout(repo)?;
+    applied(command, &["apply", "--whitespace=nowarn"], &patch)?;
     Ok(paths)
+}
+
+/// `git apply` of `patch`; what git says of one it does not take is a conflict.
+fn applied(command: Git, args: &[&str], patch: &[u8]) -> Result<(), ApplyError> {
+    match fed(command, args, patch) {
+        Ok(_) => Ok(()),
+        Err(GitError::Failed { stderr, .. }) => Err(ApplyError::Conflict(stderr)),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]

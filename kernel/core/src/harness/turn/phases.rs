@@ -23,9 +23,9 @@ impl Harness {
         task: &mut Task,
         engine: &dyn Engine,
     ) -> Result<(), HarnessError> {
-        if !matches!(task.model_selection, ModelSelection::AwaitingConfirmation) {
+        let ModelSelection::AwaitingConfirmation(requested) = &task.model_selection else {
             return Ok(());
-        }
+        };
         let Some(choice) = engine.confirmed_model_for_turn() else {
             return Ok(());
         };
@@ -33,7 +33,7 @@ impl Harness {
             &task.id,
             None,
             "task.model_selected",
-            choice.selection(engine.id()),
+            choice.confirmed_selection(engine.id(), requested.as_ref()),
         )?;
         task.model = choice;
         task.model_selection = ModelSelection::Confirmed;
@@ -50,10 +50,15 @@ impl Harness {
         capability_note: Option<&str>,
     ) -> Result<(), HarnessError> {
         // For the model only: the journal keeps the note with the event that made it.
+        let taken_back = match self.rooted().contains(&task.id) {
+            true => self.restored_roots_note(&task.id)?,
+            false => None,
+        };
         let notes: Vec<_> = task
             .note
             .as_deref()
             .into_iter()
+            .chain(taken_back.as_deref())
             .chain(capability_note)
             .filter(|_| !engine.uses_native_tools())
             .collect();

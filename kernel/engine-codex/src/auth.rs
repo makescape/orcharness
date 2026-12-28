@@ -1,5 +1,6 @@
 //! Sign in with ChatGPT, driven through app-server `account/*` methods.
 use super::client::{AppServer, ClientError, Message};
+use orcharness_kernel_core::conversation::Owner;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -56,6 +57,29 @@ pub fn account(server: &mut AppServer) -> Result<Account, ClientError> {
     })
 }
 
+/// The account the server runs on, as a conversation names its own: `None` for an API key, and
+/// when the user of the workspace cannot be told. `account/read` says who it is from a later
+/// version than the oldest one the harness runs (0.164.0); before, a borrowed token does.
+pub fn owner(server: &mut AppServer) -> Result<Option<Owner>, ClientError> {
+    let read = server.request("account/read", json!({ "refreshToken": false }), SHORT)?;
+    if read["account"]["type"] != "chatgpt" {
+        return Ok(None);
+    }
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let account = text(&read["workspaceRouting"]["chatgptAccountId"]);
+    let group = text(&read["userId"]);
+    let borrowed = server.borrowed_login.as_ref().and_then(CliLogin::owner);
+    // What the server says of itself is never set aside for what the token says.
+    let borrowed = borrowed.filter(|owner| {
+        account.as_ref().is_none_or(|id| *id == owner.account)
+            && group.as_ref().is_none_or(|id| *id == owner.group)
+    });
+    Ok(match (account, group) {
+        (Some(account), Some(group)) => Some(Owner { account, group }),
+        _ => borrowed,
+    })
+}
+
 /// The ChatGPT login of the Codex CLI. Only the access token leaves `auth.json`:
 /// the refresh token is single-use and stays with the CLI, its only user.
 #[derive(Clone, PartialEq)]
@@ -107,8 +131,8 @@ pub fn read_cli_login(home: &Path) -> Option<CliLogin> {
     })
 }
 
-/// `exp` of a JWT, in seconds; its signature is the server's business.
-fn jwt_expiry(token: &str) -> Option<i64> {
+/// The claims of a JWT; its signature is the server's business.
+fn jwt_claims(token: &str) -> Option<Value> {
     let (mut bytes, mut buffer, mut bits) = (Vec::new(), 0u32, 0u32);
     for c in token.split('.').nth(1)?.bytes() {
         let value = match c {
@@ -127,16 +151,27 @@ fn jwt_expiry(token: &str) -> Option<i64> {
             buffer &= (1 << bits) - 1;
         }
     }
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()?
-        .get("exp")?
-        .as_i64()
+    serde_json::from_slice(&bytes).ok()
 }
 
 impl CliLogin {
     /// UTC expiry, in seconds since the Unix epoch, when the token declares one.
     pub fn expiry(&self) -> Option<i64> {
-        jwt_expiry(&self.access_token)
+        jwt_claims(&self.access_token)?.get("exp")?.as_i64()
+    }
+
+    /// The account the token was given to, when it says all of it and agrees with the file.
+    fn owner(&self) -> Option<Owner> {
+        let claims = jwt_claims(&self.access_token)?;
+        let auth = claims.get("https://api.openai.com/auth")?;
+        let text = |key: &str| {
+            let value = auth.get(key).and_then(Value::as_str);
+            value.filter(|text| !text.is_empty()).map(str::to_owned)
+        };
+        Some(Owner {
+            account: text("chatgpt_account_id").filter(|id| *id == self.account_id)?,
+            group: text("chatgpt_user_id").or_else(|| text("user_id"))?,
+        })
     }
 
     /// An unreadable expiry counts as valid: Codex then asks for a refresh itself.
@@ -373,16 +408,44 @@ mod tests {
     #[test]
     fn the_expiry_of_a_token_is_read_from_its_claims() {
         assert_eq!(
-            jwt_expiry(&jwt(r#"{"exp":1800000000,"sub":"é"}"#)),
-            Some(1_800_000_000)
+            jwt_claims(&jwt(r#"{"exp":1800000000,"sub":"é"}"#)),
+            Some(json!({ "exp": 1_800_000_000, "sub": "é" }))
         );
-        assert_eq!(jwt_expiry("not-a-jwt"), None);
+        assert_eq!(jwt_claims("not-a-jwt"), None);
         let login = |exp: i64| CliLogin {
             access_token: jwt(&format!(r#"{{"exp":{exp}}}"#)),
             account_id: "a".into(),
         };
         assert!(login(1).expires_within(Duration::ZERO));
         assert!(!login(9_999_999_999).expires_within(Duration::from_secs(300)));
+        assert_eq!(login(1).expiry(), Some(1));
+    }
+
+    #[test]
+    fn a_token_names_its_account_whole_or_not_at_all() {
+        let owner = |auth: &str| {
+            let claims = format!(r#"{{"https://api.openai.com/auth":{auth}}}"#);
+            let login = CliLogin {
+                access_token: jwt(&claims),
+                account_id: "workspace".into(),
+            };
+            login.owner().map(|owner| (owner.account, owner.group))
+        };
+        let whole = Some(("workspace".to_owned(), "person".to_owned()));
+        let named = r#"{"chatgpt_account_id":"workspace","chatgpt_user_id":"person"}"#;
+        assert_eq!(owner(named), whole);
+        let earlier = r#"{"chatgpt_account_id":"workspace","user_id":"person"}"#;
+        assert_eq!(owner(earlier), whole);
+        for partial in [
+            "{}",
+            r#"{"chatgpt_account_id":"workspace"}"#,
+            r#"{"chatgpt_account_id":"workspace","chatgpt_user_id":""}"#,
+            r#"{"chatgpt_user_id":"person"}"#,
+            // Not the account the CLI signed in with.
+            r#"{"chatgpt_account_id":"another","chatgpt_user_id":"person"}"#,
+        ] {
+            assert_eq!(owner(partial), None, "{partial}");
+        }
     }
 
     #[test]

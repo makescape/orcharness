@@ -892,7 +892,7 @@ impl Harness {
         self.servers_of(Place {
             engine: task.engine,
             root: &task.worktree.path,
-            project: super::trust::project_of(&task.worktree)
+            project: super::trust::project_of_task(task)
                 .unwrap_or_else(|_| task.worktree.path.clone()),
             trusted: self.trusted_declarations(task)?,
             approved: self.approved_declarations(task)?,

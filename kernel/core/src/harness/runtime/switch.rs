@@ -26,6 +26,7 @@ impl Harness {
         budget: usize,
         live: Option<(&mut Task, Option<&dyn Engine>)>,
     ) -> Result<String, HarnessError> {
+        let events = crate::harness::fresh::conversation(events);
         let kernel = if live.is_some() {
             context::LIVE_KERNEL_NOTE
         } else {

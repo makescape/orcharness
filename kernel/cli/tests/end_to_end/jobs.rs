@@ -931,11 +931,12 @@ fn the_job_measurement_matches_a_real_fixture_journal() {
     crate::support::git(&root, &["add", "."]);
     crate::support::git(&root, &["commit", "-q", "-m", "ci"]);
     let mut task = h.create_task(&root, "jobs-report-fixture", "HEAD").unwrap();
+    // Let the shell resolve true: macOS has no /bin/true.
     let mut engine = ScriptedEngine::from_cells(&[
         "import time
-job = orcharness.run('/bin/true', timeout=20)
+job = orcharness.run('true', timeout=20)
 assert job.wait(5)['status'] == 'succeeded'
-orcharness.run('/bin/true', timeout=20)
+orcharness.run('true', timeout=20)
 time.sleep(1)",
         "assert 2 + 2 == 4",
     ]);
@@ -951,7 +952,11 @@ time.sleep(1)",
     let durations: Vec<u64> = events
         .iter()
         .filter(|e| e.kind == "kernel.job_finished")
-        .map(|e| e.payload["durationMs"].as_u64().unwrap())
+        .map(|e| {
+            assert_eq!(e.payload["status"], "succeeded", "{}", e.payload);
+            assert_eq!(e.payload["exitCode"], 0, "{}", e.payload);
+            e.payload["durationMs"].as_u64().unwrap()
+        })
         .collect();
     assert_eq!(durations.len(), 2);
     drop(h);

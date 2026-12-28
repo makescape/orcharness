@@ -66,7 +66,7 @@ pub fn native_session(events: &[Event], engine: &str) -> Option<NativeSession> {
     let mut found: Option<NativeSession> = None;
     let (mut seen, mut ended) = (Vec::<String>::new(), Vec::<String>::new());
     for event in events {
-        if ENDS_SESSIONS.contains(&event.kind.as_str()) {
+        if ENDS_SESSIONS.contains(&event.kind.as_str()) || crate::harness::fresh::boundary(event) {
             found = None;
             ended.append(&mut seen);
         } else if event.kind == opened {
@@ -219,6 +219,22 @@ mod tests {
             kind: kind.into(),
             payload,
         }
+    }
+
+    #[test]
+    fn fresh_context_rejects_repeated_old_session_ids_and_preserves_task_taint() {
+        let open = |id: &str| event("engine.claude.session", json!({"sessionId":id}));
+        let mut events = vec![
+            open("old"),
+            event("turn.queued_by_user", json!({"freshContext":true})),
+            open("old"),
+        ];
+        assert!(native_session(&events, "claude").is_none());
+        events.push(open("new"));
+        events.push(open("old"));
+        assert_eq!(native_session(&events, "claude").unwrap().id, "new");
+        events.insert(0, event("task.tainted", json!({})));
+        assert!(native_session(&events, "claude").is_none());
     }
 
     /// The session a reopened task loads back: the last one its engine opened, with the most

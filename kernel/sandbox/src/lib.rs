@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 
 mod backend;
+mod linked_git;
 mod seatbelt;
 /// Test support of the whole workspace: one place says why a test is skipped.
 pub mod testing;
@@ -33,6 +34,7 @@ pub use backend::{
     partial_reason, require, unsupported_reason, unwrapped, APPCONTAINER, CONTAINER,
     CONTAINER_BUILD, HOST, HOST_BUILD, LANDLOCK, NONE, SANDBOX_ENV,
 };
+pub use linked_git::{linked_directories, linked_repository};
 pub use seatbelt::{engine_home_paths, seatbelt_policy};
 pub use windows_guard::{windows_preconditions, windows_trial_launch};
 

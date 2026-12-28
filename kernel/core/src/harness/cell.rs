@@ -46,6 +46,7 @@ impl Harness {
         engine: Option<&dyn crate::engine::Engine>,
     ) -> Result<(Value, Vec<ToolImage>), HarnessError> {
         let turn = user_turn.unwrap_or(task.turn);
+        let _reading = self.reading_worktree(task)?;
         let mut state_lost = false;
         let mut restored = None;
         let mut restarted = self.prepare_secrets(task)?;
@@ -90,7 +91,8 @@ impl Harness {
         }
         self.collect_rlm_jobs(task)?;
         let jobs_before = task.rlm.jobs.launch_sequence();
-        let mut job_config = self.jobs_enabled().then(|| task.kernel.config.clone());
+        let mut job_config =
+            (task.reader.is_none() && self.jobs_enabled()).then(|| task.kernel.config.clone());
         let host_command = task.host_command_available(task.mode) && engine.is_some();
         // Judged by the engine's own classifier, which read `docker` in it (D3').
         // ... in a session someone answers: its classifier may ask them (D3'). Whatever the
@@ -114,13 +116,15 @@ impl Harness {
             host_command,
             judged,
             extra_directories: task.kernel.config.extra_directories.clone(),
+            write_denied: task.kernel.config.write_denied.clone(),
             harness: self,
             task_id: task.id.clone(),
             turn,
             mode: task.mode,
             tool_id: tool_id.into(),
-            worktree: task.worktree.path.clone(),
+            worktree: task.kernel.config.worktree.clone(),
             placement: &task.worktree,
+            copied_from: task.copied_from.as_deref(),
             held: &task.held,
             output: String::new(),
             journal_output_bytes: 0,
@@ -139,7 +143,7 @@ impl Harness {
             created: &task.created,
             // What the user runs in the task's kernel makes the user's files.
             secrets: task.secrets.cell(
-                task.worktree.path.clone(),
+                task.kernel.config.worktree.clone(),
                 if user_turn.is_some() {
                     Vec::new()
                 } else {
@@ -396,4 +400,103 @@ pub(super) fn engine_output(
             masked: cleaned.hits,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::ScriptedEngine;
+    use crate::harness::resume::tests::repo;
+    use crate::harness::{EventSink, Harness, HarnessConfig, HarnessError, TurnControl};
+    use crate::permissions::{Decision, StaticApprover};
+    use orcharness_kernel_python::Interrupter;
+    use orcharness_kernel_store::journal::Event;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct StopAtExec {
+        stop: Mutex<Option<(TurnControl, Interrupter)>>,
+        requested: Mutex<Option<Instant>>,
+    }
+
+    impl EventSink for StopAtExec {
+        fn publish(&self, event: &Event) {
+            if event.kind != "kernel.exec" {
+                return;
+            }
+            if let Some((control, interrupter)) = self.stop.lock().unwrap().take() {
+                // The window sees the running cell before Python has received its frame.
+                *self.requested.lock().unwrap() = Some(Instant::now());
+                assert!(control.stop_admitted("stopped by the user"));
+                control.interrupt();
+                assert!(!interrupter.interrupt());
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_the_first_cell_during_preparation_skips_its_code_and_keeps_the_kernel() {
+        if orcharness_kernel_sandbox::testing::backend_or_skip().is_none()
+            || orcharness_kernel_python::find_python().is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(StopAtExec::default());
+        let h = Harness::open(
+            HarnessConfig::new(dir.path().join("data")),
+            Arc::new(StaticApprover(Decision::Allow)),
+            sink.clone(),
+        )
+        .unwrap();
+        let mut task = h
+            .create_task(&repo(dir.path()), "stop-before-exec", "HEAD")
+            .unwrap();
+        let control = task.turn_control();
+        for step in 0..2 {
+            let admitted = control.admit();
+            *sink.stop.lock().unwrap() = Some((control.clone(), task.interrupter()));
+            let mut engine =
+                ScriptedEngine::from_cells(&["import time\nunwanted = True\ntime.sleep(4)"]);
+            let result = h.run_turn(&mut task, "Wait", &mut engine);
+            let delay = sink.requested.lock().unwrap().take().unwrap().elapsed();
+            drop(admitted);
+            assert!(
+                matches!(result, Err(HarnessError::Stopped(_))),
+                "{result:?}"
+            );
+            assert!(delay < Duration::from_secs(3), "Stop took {delay:?}");
+            let events = h.journal().task_events(&task.id).unwrap();
+            let last = |kind: &str| {
+                &events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == kind)
+                    .unwrap()
+                    .payload
+            };
+            assert_eq!(last("kernel.result")["outcome"]["status"], "interrupted");
+            assert_eq!(last("turn.failed")["reason"], "interrupted");
+
+            let _admitted = control.admit();
+            let mut next = ScriptedEngine::from_cells(&[if step == 0 {
+                "assert 'unwanted' not in globals()\nkept = 42"
+            } else {
+                "assert 'unwanted' not in globals() and kept == 42"
+            }]);
+            h.run_turn(&mut task, "Continue", &mut next).unwrap();
+            let events = h.journal().task_events(&task.id).unwrap();
+            let result = events
+                .iter()
+                .rev()
+                .find(|e| e.kind == "kernel.result")
+                .unwrap();
+            assert_eq!(result.payload["outcome"]["status"], "ok", "{result:?}");
+            assert_eq!(
+                events.iter().filter(|e| e.kind == "kernel.started").count(),
+                1
+            );
+        }
+        h.close_task(task).unwrap();
+    }
 }

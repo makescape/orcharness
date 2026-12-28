@@ -89,6 +89,136 @@ fn scripted_with(dir: &std::path::Path, mode: &str, env: &[(&str, &str)]) -> Opt
     })
 }
 
+/// State after writing session/prompt and consuming the session metadata. No
+/// process is attached: the stop must be seen before another read is attempted.
+fn pending_kernel_prompt(dir: &std::path::Path) -> AcpEngine {
+    let config = AcpConfig::new(&crate::opencode::OPENCODE, dir);
+    let (sender, _receiver) = rpc::channel();
+    let bridge =
+        Bridge::start(&config.work_dir, config.capabilities.clone(), sender, true).unwrap();
+    let turn_timeout = Duration::from_secs(5);
+    let mut engine = AcpEngine {
+        name: format!("orcharness-{}", config.agent.id),
+        config,
+        withheld_env: Vec::new(),
+        process: None,
+        bridge,
+        init: Value::Null,
+        cwd: None,
+        session: None,
+        opened: Vec::new(),
+        resumed: false,
+        load_tried: false,
+        turn_timeout,
+        deadline: Some(Instant::now() + turn_timeout),
+        activity_window: orcharness_kernel_core::engine::ACTIVITY_WINDOW,
+        last_activity: None,
+        prompt_accepted: false,
+        model_refused: false,
+        prompt: Some(json!(7)),
+        steps: VecDeque::new(),
+        waiting: None,
+        backlog: VecDeque::new(),
+        text: String::new(),
+        thought: String::new(),
+        message_id: None,
+        tracker: Tracker::default(),
+        strayed: Default::default(),
+        reminders: 0,
+        cut_tokens: Default::default(),
+        terminals: Terminals::default(),
+        context: None,
+        session_cost: None,
+        turn_cost: None,
+        turn_cost_from: 0.0,
+        plan: false,
+        instructions_sent: false,
+        next_tool: 0,
+        stopped: None,
+        exit: None,
+        failed: None,
+        refusal: None,
+        stop_probe: Default::default(),
+        images: Vec::new(),
+    };
+    engine.adopt("opened", &Value::Null, false);
+    engine.opened.clear();
+    engine
+}
+
+#[test]
+fn kernel_prompt_stop_does_not_wait_for_acceptance_or_acknowledge_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = pending_kernel_prompt(dir.path());
+    let probe = orcharness_kernel_core::engine::StopProbe::new(|| Some("stop this turn".into()));
+    engine.watch_stop(probe.clone());
+    let Err(error) = engine.next(None) else {
+        panic!("a stopped prompt must not finish successfully");
+    };
+    assert_eq!(error.0, "stop this turn");
+    assert_eq!(probe.take_seen().as_deref(), Some("stop this turn"));
+    assert!(probe.take_seen().is_none());
+    assert!(!engine.prompt_accepted());
+    assert!(engine.confirmed_model_for_turn().is_none());
+    assert_eq!(engine.prompt, Some(json!(7)));
+
+    // finish_runtime_turn settles the interrupted inference even without acceptance.
+    let receipt = engine.stop_with_usage(&error.0);
+    assert!(!receipt.complete && receipt.report.is_empty());
+    let exit = engine.exited().unwrap();
+    assert!(exit.cap);
+    assert_eq!(exit.reason.as_deref(), Some("stop this turn"));
+    assert!(engine.prompt.is_none() && engine.turn_deadline().is_none());
+    assert_eq!(engine.runtime_session().as_deref(), Some("opened"));
+    assert!(!engine.prompt_accepted());
+}
+
+#[test]
+fn kernel_prompt_stop_does_not_override_an_already_read_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = pending_kernel_prompt(dir.path());
+    engine
+        .handle_or_stop(Incoming::Line(json!({
+            "jsonrpc": "2.0", "id": 7,
+            "error": {"code": -32603, "message": "prompt rejected"}
+        })))
+        .unwrap();
+    let probe = orcharness_kernel_core::engine::StopProbe::new(|| Some("too late".into()));
+    engine.watch_stop(probe.clone());
+    let Err(error) = engine.next(None) else {
+        panic!("the provider refused the prompt");
+    };
+    assert!(error.0.contains("prompt rejected"));
+    assert!(probe.take_seen().is_none());
+    assert!(!engine.prompt_accepted());
+    assert!(engine.prompt.is_none() && engine.turn_deadline().is_none());
+}
+
+#[test]
+fn kernel_prompt_stop_does_not_replace_a_completed_response_or_lose_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = pending_kernel_prompt(dir.path());
+    engine
+        .handle_or_stop(Incoming::Line(json!({
+            "jsonrpc": "2.0", "id": 7,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 23, "outputTokens": 4, "totalTokens": 27}
+            }
+        })))
+        .unwrap();
+    let probe = orcharness_kernel_core::engine::StopProbe::new(|| Some("too late".into()));
+    engine.watch_stop(probe.clone());
+    let steps = drain(&mut engine);
+    assert!(steps.iter().any(|step| matches!(
+        step,
+        EngineStep::Usage(tokens) if tokens.len() == 1 && (tokens[0].input, tokens[0].output) == (23, 4)
+    )));
+    assert!(probe.take_seen().is_none());
+    assert!(engine.prompt_accepted());
+    assert!(engine.prompt.is_none() && engine.turn_deadline().is_none());
+}
+
 #[test]
 fn mail_acp_acceptance_waits_for_provider_content_and_resets_each_turn() {
     for mode in ["text", "crash"] {

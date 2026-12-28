@@ -297,9 +297,12 @@ impl Kernel {
             .extra_directories
             .iter()
             .map(|dir| dir.path().to_path_buf());
-        if !config.read_only {
-            writable.extend(extra.clone());
-        }
+        // One the user decides on file by file is written by the host alone.
+        let (asked, direct): (Vec<_>, Vec<_>) = config
+            .extra_directories
+            .iter()
+            .partition(|dir| config.read_only || dir.is_asked());
+        writable.extend(direct.into_iter().map(|dir| dir.path().to_path_buf()));
         let network = config.network_granted();
         if let Some(cache) = config.package_cache.as_ref().filter(|_| network.is_some()) {
             std::fs::create_dir_all(cache).map_err(KernelError::Spawn)?;
@@ -321,7 +324,7 @@ impl Kernel {
             readable: [config.runtime_dir.clone()]
                 .into_iter()
                 .chain(worktree)
-                .chain(extra.filter(|_| config.read_only))
+                .chain(asked.into_iter().map(|dir| dir.path().to_path_buf()))
                 .chain(python_prefix(&python))
                 .chain(config.readable_roots.iter().cloned())
                 .chain(config.home.iter().map(|home| home.path.clone()))
@@ -465,6 +468,11 @@ impl Kernel {
 /// alias of a protected file refuses the launch.
 fn with_home_checked(config: &KernelConfig) -> Result<KernelConfig, KernelError> {
     let mut config = config.clone();
+    // Gone or replaced, a folder written on approval alone leaves this launch: the session
+    // goes on in the others, and the host refuses every write there.
+    config
+        .extra_directories
+        .retain(|grant| !grant.is_asked() || grant.verify().is_ok());
     for grant in &config.extra_directories {
         if !config.sandboxed {
             return Err(SandboxError::Grant(

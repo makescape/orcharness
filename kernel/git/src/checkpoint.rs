@@ -1,7 +1,9 @@
 //! Checkpoints, snapshots and diffs of a worktree, and the history of a task.
 
-use crate::command::{bare, failed, git};
+use crate::command::{bare, command, failed, git};
+use crate::entries::fed;
 use crate::limits::bounded_stdout;
+use crate::submodules::{self, SHALLOW};
 use crate::worktree::Worktree;
 use crate::GitError;
 use serde::Serialize;
@@ -12,6 +14,16 @@ use std::path::Path;
 /// for a task whose repository orcharness keeps. For commits only: it runs no filter,
 /// and needs none of the state of a work tree.
 pub fn read_history(dir: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result<String, GitError> {
+    let bytes = read_history_bytes(dir, git_dir, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The same commit-only read, retaining Git's exact NUL-delimited path names.
+pub fn read_history_bytes(
+    dir: &Path,
+    git_dir: Option<&Path>,
+    args: &[&str],
+) -> Result<Vec<u8>, GitError> {
     let output = history_command(dir, git_dir)
         .args(args)
         .output()
@@ -20,7 +32,7 @@ pub fn read_history(dir: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result
         let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
         return Err(failed(&args, &output.stderr));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
 /// Reads only the leading bytes of a Git history command and reports truncation.
@@ -45,38 +57,74 @@ fn history_command(dir: &Path, git_dir: Option<&Path>) -> std::process::Command 
     command
 }
 
+/// Files a normal snapshot cannot represent. They must not be certified by a
+/// strict snapshot, or overwritten by moving the worktree to another tree.
+pub(crate) struct Omitted {
+    unreadable: Vec<String>,
+    repositories: Vec<Vec<u8>>,
+}
+
+mod repositories;
 /// `git add -A -- .`, leaving out the files orcharness cannot read (a task may ship
 /// execute-only binaries, mode 111): git refuses the whole add otherwise. They
 /// keep the state of the last snapshot. The paths come from git's own errors,
 /// so a file that becomes readable again is added at the next snapshot.
-pub(crate) fn add_all(dir: &Path, envs: &[(&str, &OsStr)]) -> Result<Vec<String>, GitError> {
-    // An exclusion from `git add` cannot remove entries already present in the
-    // private index. Refuse that legacy base rather than copying its blobs into
-    // another checkpoint or silently deleting the user's tracked files.
-    let mut tracked = vec!["ls-files".to_owned(), "-z".into(), "--".into()];
-    tracked.extend(
-        crate::ATTACHMENT_NAMES
-            .iter()
-            .map(|name| format!(":(top,icase){name}")),
-    );
-    if !git(dir, &tracked, envs)?.is_empty() {
-        return Err(GitError::TrackedAttachments);
-    }
+///
+/// The submodules of the index are recorded apart ([`submodules::record`]): `git add` starts
+/// a git in each, which follows the settings a task may have written there.
+pub(crate) fn add_all(dir: &Path, envs: &[(&str, &OsStr)]) -> Result<Omitted, GitError> {
+    let on_index = || {
+        let mut command = command(dir)?;
+        command.envs(envs.iter().copied());
+        Ok::<_, GitError>(command)
+    };
     let mut skipped: Vec<String> = Vec::new();
     loop {
-        let mut args: Vec<String> = vec!["add".into(), "-A".into(), "--".into(), ".".into()];
-        args.extend(
-            crate::ATTACHMENT_NAMES
-                .iter()
-                .map(|name| format!(":(top,exclude,icase){name}")),
-        );
-        args.extend(
-            skipped
-                .iter()
-                .map(|path| format!(":(exclude,literal){path}")),
-        );
-        match git(dir, &args, envs) {
-            Ok(_) => return Ok(skipped),
+        // Again after a failure: with `add.ignoreErrors`, git keeps what it added before it.
+        let entries = fed(on_index()?, &["ls-files", "--stage", "-z"], b"")?;
+        // An exclusion from `git add` cannot remove entries already present in the
+        // private index. Refuse that legacy base rather than copying its blobs into
+        // another checkpoint or silently deleting the user's tracked files.
+        let attachment = |entry: &[u8]| {
+            let tab = entry.iter().position(|byte| *byte == b'\t');
+            tab.is_some_and(|tab| {
+                crate::is_attachment_path(&String::from_utf8_lossy(&entry[tab + 1..]))
+            })
+        };
+        if entries.split(|byte| *byte == 0).any(attachment) {
+            return Err(GitError::TrackedAttachments);
+        }
+        repositories::check_index(dir, &entries)?;
+        let mut recorded = submodules::record(dir, envs, &entries)?;
+        // Without --directory, an untracked folder reported as one path
+        // ending in '/' is a repository boundary. Never ask git add to turn
+        // it into a gitlink or to resolve the HEAD of an unborn repository.
+        let others = fed(
+            on_index()?,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+            b"",
+        )?;
+        let repositories = repositories::separate(dir, envs, &others, &mut recorded)?;
+        let mut specs = b".\0".to_vec();
+        for name in crate::ATTACHMENT_NAMES {
+            specs.extend(format!(":(top,exclude,icase){name}\0").into_bytes());
+        }
+        for path in skipped
+            .iter()
+            .map(String::as_bytes)
+            .chain(recorded.iter().map(Vec::as_slice))
+            .chain(repositories.iter().map(Vec::as_slice))
+        {
+            specs.extend([b":(exclude,literal)", path, b"\0"].concat());
+        }
+        let add = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"];
+        match fed(on_index()?, &add, &specs) {
+            Ok(_) => {
+                return Ok(Omitted {
+                    unreadable: skipped,
+                    repositories,
+                })
+            }
             Err(GitError::Failed { command, stderr }) => {
                 let unreadable: Vec<String> = unreadable_paths(&stderr)
                     .into_iter()
@@ -118,6 +166,9 @@ pub struct Checkpoint {
     pub unchanged: bool,
     /// `git diff --name-status` between the task base and this checkpoint.
     pub changes: Vec<FileChange>,
+    /// Its blobs are the bytes of the files, as they were ([`Worktree::keeps_bytes`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 /// One changed path from Git's name-status output.
@@ -150,6 +201,7 @@ impl Worktree {
     /// Snapshots the whole worktree (tracked + untracked, minus ignored) with a
     /// private index, then advances the checkpoint ref with compare-and-swap.
     pub fn checkpoint(&self, message: &str, scratch: &Path) -> Result<Checkpoint, GitError> {
+        let exact = self.keeps_bytes();
         let frozen = self.freeze(message, &scratch.join("checkpoint.index"))?;
         let changes = self.diff(&self.base, &frozen.tree)?;
         if frozen.unchanged {
@@ -158,6 +210,7 @@ impl Worktree {
                 parent: frozen.parent,
                 unchanged: true,
                 changes,
+                exact,
             });
         }
         // Old value guards against a concurrent writer; an empty old value means "must not exist".
@@ -179,6 +232,7 @@ impl Worktree {
             parent: frozen.parent,
             unchanged: false,
             changes,
+            exact,
         })
     }
 
@@ -263,32 +317,39 @@ impl Worktree {
             git(&self.path, ["read-tree", &base], &env)?;
         }
         let skipped = add_all(&self.path, &env)?;
-        if !skipped.is_empty() {
+        if !skipped.repositories.is_empty() {
+            return Err(GitError::Failed {
+                command: "snapshot --strict".into(),
+                stderr: "cannot check the tree: untracked nested repository".into(),
+            });
+        }
+        if !skipped.unreadable.is_empty() {
             return Err(GitError::Failed {
                 command: "snapshot --strict".into(),
                 stderr: format!(
                     "cannot check the tree: {} unreadable file(s)",
-                    skipped.len()
+                    skipped.unreadable.len()
                 ),
             });
         }
         // A Git tree records a submodule commit, not uncommitted files inside
         // it. Likewise, a file changed while the index was being written would
         // make the captured tree differ from the worktree used by checks.
-        if !git(
+        let changed = git(
             &self.path,
             [
                 "diff",
                 "--name-only",
                 "--no-ext-diff",
                 "--no-textconv",
-                "--ignore-submodules=none",
+                SHALLOW,
                 "--",
             ],
             &env,
-        )?
-        .is_empty()
-        {
+        )?;
+        let mut captured = command(&self.path)?;
+        captured.envs(env);
+        if !changed.is_empty() || !submodules::changed(&self.path, captured, &[])?.is_empty() {
             return Err(GitError::Failed {
                 command: "snapshot --strict".into(),
                 stderr: "the folder changed during the capture or holds a modified submodule"
@@ -329,6 +390,130 @@ impl Worktree {
 mod tests {
     use super::*;
     use crate::tests::init_repo;
+
+    #[test]
+    fn a_new_nested_repository_is_not_staged_by_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let name = "lib b/dépôt [un]";
+        let inner = root.join(name);
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, ["init", "-q", "-b", "main"], &[]).unwrap();
+        std::fs::write(inner.join("private"), "not captured").unwrap();
+        std::fs::write(root.join("lib b/dépôt u"), "sibling").unwrap();
+        let parent = Worktree::in_place(&root, &dir.path().join("history"), "parent").unwrap();
+        let index = dir.path().join("capture.index");
+        let first = parent.snapshot(&index).unwrap();
+        let list =
+            |tree: &str| git(&root, ["ls-tree", "-r", "--name-only", "-z", tree], &[]).unwrap();
+        assert_eq!(list(&first), "lib b/dépôt u\0");
+        std::fs::write(root.join("ordinary.txt"), "added").unwrap();
+        std::fs::write(inner.join("private"), "changed").unwrap();
+        let next = parent.snapshot(&index).unwrap();
+        assert_eq!(list(&next), "lib b/dépôt u\0ordinary.txt\0");
+        assert_eq!(parent.diff(&first, &next).unwrap()[0].path, "ordinary.txt");
+        assert!(parent.snapshot_strict(&index).is_err());
+        assert_eq!(std::fs::read(inner.join("private")).unwrap(), b"changed");
+    }
+
+    #[test]
+    fn a_new_nested_repository_with_an_already_tracked_file_stays_opaque() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let nested = root.join("library");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("before"), "tracked by parent").unwrap();
+        let parent = Worktree::in_place(&root, &dir.path().join("history"), "parent").unwrap();
+        crate::command::git_direct(&nested, ["init", "-q", "-b", "main"], &[]).unwrap();
+        assert!(nested.join(".git").is_dir());
+        std::fs::write(nested.join("before"), "now private").unwrap();
+        std::fs::write(nested.join("new"), "also private").unwrap();
+        let snapshot = parent.snapshot(&dir.path().join("capture.index"));
+        assert!(snapshot
+            .unwrap_err()
+            .to_string()
+            .contains("nested repository"));
+        assert_eq!(
+            std::fs::read(nested.join("before")).unwrap(),
+            b"now private"
+        );
+    }
+
+    #[test]
+    fn a_new_nested_repository_without_a_commit_in_a_git_worktree_stays_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path());
+        let root = dir.path().join("wt");
+        let parent = Worktree::create(&repo, &root, "parent", "HEAD").unwrap();
+        let inner = root.join("lib b/dépôt [un]");
+        std::fs::create_dir_all(&inner).unwrap();
+        crate::command::git_direct(&inner, ["init", "-q", "-b", "main"], &[]).unwrap();
+        std::fs::write(inner.join("private"), "not captured").unwrap();
+        std::fs::write(root.join("ordinary.txt"), "added").unwrap();
+        let next = parent.checkpoint("one", dir.path()).unwrap();
+        assert_eq!(next.changes.len(), 1);
+        assert_eq!(next.changes[0].path, "ordinary.txt");
+        assert!(parent
+            .snapshot_strict(&dir.path().join("verify.index"))
+            .is_err());
+        assert_eq!(
+            std::fs::read(inner.join("private")).unwrap(),
+            b"not captured"
+        );
+    }
+
+    #[test]
+    fn a_private_history_does_not_turn_an_untracked_repository_into_a_submodule() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let inner = init_repo(&root.join("library"));
+        let parent = Worktree::in_place(&root, &dir.path().join("history"), "parent").unwrap();
+        let tree = parent.snapshot(&dir.path().join("capture.index")).unwrap();
+        assert_eq!(
+            git(&root, ["ls-tree", "-r", "--name-only", "-z", &tree], &[]).unwrap(),
+            ""
+        );
+        assert!(inner.join("README.md").is_file());
+    }
+
+    #[test]
+    fn a_restore_keeps_a_new_nested_repository_and_refuses_to_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let nested = root.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ordinary"), "one").unwrap();
+        std::fs::write(&nested, "a file before the repository").unwrap();
+        let parent = Worktree::in_place(&root, &dir.path().join("history"), "parent").unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::remove_file(&nested).unwrap();
+        let first = parent.checkpoint("one", &scratch).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        // Bypass the registered private history of the parent for fixture setup.
+        crate::command::git_direct(&nested, ["init", "-q", "-b", "main"], &[]).unwrap();
+        assert!(nested.join(".git").is_dir());
+        std::fs::write(nested.join("private"), "not captured").unwrap();
+        std::fs::write(root.join("ordinary"), "two").unwrap();
+        let backup = parent.checkpoint("two", &scratch).unwrap();
+        let restored = parent
+            .restore(&first.commit, &backup.commit, "restore", &scratch)
+            .unwrap();
+        assert_eq!(std::fs::read(root.join("ordinary")).unwrap(), b"one");
+        assert_eq!(
+            std::fs::read(nested.join("private")).unwrap(),
+            b"not captured"
+        );
+        let blocked = parent
+            .restore(&parent.base, &restored.commit, "unsafe", &scratch)
+            .unwrap_err();
+        assert!(blocked.to_string().contains("nested repository"));
+        assert!(nested.join(".git").is_dir());
+        assert_eq!(
+            std::fs::read(nested.join("private")).unwrap(),
+            b"not captured"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -9,8 +9,8 @@ use super::client::{AppServer, Message};
 use super::tools::{ToolSet, INERT_WEB_SEARCH_TOOLS};
 use super::{auth, CodexConfig, Mode, CODEX_VERSION};
 use orcharness_kernel_core::engine::{
-    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, SteeringPoll,
-    SteeringResult, StoppedUsage, ToolResult, WebSearchSandbox,
+    compose_instructions, DeltaKind, Engine, EngineError, EngineStep, ModelChoice, SteeringLine,
+    SteeringPoll, SteeringResult, StoppedUsage, ToolResult, WebSearchSandbox,
 };
 use orcharness_kernel_core::harness::AgentDeadline;
 use orcharness_kernel_core::image::ToolImage;
@@ -19,6 +19,11 @@ use orcharness_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+mod adopt;
+mod async_input;
+
+pub use adopt::{conversation_account, OTHER_ACCOUNT};
 
 /// Function name announced to Codex for running a Python cell.
 pub const TOOL_NAME: &str = "run_code";
@@ -242,8 +247,10 @@ pub struct CodexEngine {
     /// ([`MODEL_ACTIVITY`]), since `turn/start` or the last tool result: what extends the
     /// turn timeout.
     last_activity: Option<Instant>,
-    /// Server request waiting for the harness' tool result.
+    /// Server request or interactive question awaiting the harness' result.
     pending_call: Option<PendingCall>,
+    /// An agentMessage may be repeated after its answer was handed over.
+    asked_items: std::collections::HashSet<String>,
     /// Tool list of the thread, once checked (orcharness mode).
     tools: Option<ToolSet>,
     /// Sent with the next `turn/start`.
@@ -267,6 +274,8 @@ pub struct CodexEngine {
     images: Vec<ToolImage>,
     output_schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
     structured_reply: Option<String>,
+    /// The conversation of the Codex CLI that every thread of this engine starts with.
+    adopted: Option<adopt::History>,
     /// Authentication metadata read when connecting the app-server.
     pub account: auth::Account,
     /// Announced by app-server in `initialize`.
@@ -401,7 +410,9 @@ impl CodexEngine {
             activity_window,
             last_activity: None,
             pending_call: None,
+            asked_items: Default::default(),
             tools: None,
+            adopted: None,
             account,
             version,
         })
@@ -503,6 +514,8 @@ impl CodexEngine {
             .and_then(Value::as_str)
             .ok_or_else(|| EngineError(format!("thread/start without an id: {result}")))?
             .to_owned();
+        // Before it is the task's thread: without them, it is not the conversation.
+        self.inject_history(&id)?;
         self.thread_model = result
             .get("model")
             .and_then(Value::as_str)
@@ -818,13 +831,13 @@ impl CodexEngine {
                             }
                             None
                         }
-                        Some("agentMessage") => item
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .filter(|t| !t.trim().is_empty())
-                            .map(|text| EngineStep::Say {
-                                text: text.to_owned(),
-                            }),
+                        Some("agentMessage") => async_input::agent_message(
+                            &params,
+                            self.thread_id.as_deref().zip(self.turn_id.as_deref()),
+                            self.tools.as_ref().filter(|_| self.web_search.is_none()),
+                            &mut self.asked_items,
+                            &mut self.pending_call,
+                        ),
                         Some("webSearch") if self.web_search.is_some() => Some(EngineStep::Event {
                             kind: "web.search_performed".into(),
                             payload: Value::Null,
@@ -1128,6 +1141,20 @@ fn user_input(text: &str, images: &[ToolImage]) -> Value {
     Value::Array(input)
 }
 
+fn steer_params(thread: &str, turn: &str, text: &str) -> Value {
+    json!({ "threadId": thread, "expectedTurnId": turn, "input": user_input(text, &[]) })
+}
+
+fn steer_reply(turn: &str, reply: Result<Value, super::client::ClientError>) -> SteeringResult {
+    use super::client::ClientError;
+    match reply {
+        Ok(reply) if reply["turnId"] == turn => SteeringResult::Steered,
+        Err(ClientError::Rpc { code: -32601, .. }) => SteeringResult::Unsupported,
+        Err(ClientError::Rpc { .. }) => SteeringResult::Rejected,
+        _ => SteeringResult::Uncertain,
+    }
+}
+
 fn dynamic_response(success: bool, text: &str) -> Value {
     json!({ "success": success, "contentItems": [{ "type": "inputText", "text": text }] })
 }
@@ -1168,13 +1195,25 @@ fn tool_response(result: &ToolResult) -> Value {
 enum PendingCall {
     Tool(Value),
     Question(Value),
+    AsyncQuestion(async_input::Waiting),
 }
 
 impl PendingCall {
+    /// A concurrent steer could be taken as the answer. Reject it immediately
+    /// instead of letting it wait in the queue until the card closes.
+    fn steering_override(&self) -> Option<SteeringLine> {
+        match self {
+            Self::AsyncQuestion(_) => Some(Box::new(|_| SteeringResult::Busy)),
+            _ => None,
+        }
+    }
+
     fn abort(self, server: &mut AppServer) {
         let _ = match self {
             Self::Tool(id) => server.respond(&id, dynamic_response(false, "Operation aborted")),
             Self::Question(id) => server.respond_error(&id, -32000, "Operation aborted"),
+            // A notification has no server request to abort. Never steer on stop.
+            Self::AsyncQuestion(_) => return,
         };
     }
 }
@@ -1247,6 +1286,12 @@ impl Engine for CodexEngine {
         self.runtime_path = None;
         self.tools = None;
         Ok(())
+    }
+    fn adopt_conversation(
+        &mut self,
+        adopted: orcharness_kernel_core::engine::AdoptedConversation<'_>,
+    ) -> Result<(), EngineError> {
+        self.adopt(adopted)
     }
     fn takes_rules(&self) -> bool {
         self.config.mode == Mode::Orcharness
@@ -1348,6 +1393,7 @@ impl Engine for CodexEngine {
 
     fn needs_context_restart(&self, choice: &ModelChoice) -> bool {
         self.thread_id.is_some()
+            && !self.awaits_first_message()
             && (self.turn_model.model_context != choice.model_context
                 || (!choice.model_context.is_default() && self.turn_model.model != choice.model))
     }
@@ -1360,6 +1406,10 @@ impl Engine for CodexEngine {
         }
         if *choice != self.turn_model && !choice.model_context.is_default() {
             self.config.context_config(choice, self.runtime)?;
+        }
+        if self.awaits_first_message() && self.turn_model.model_context != choice.model_context {
+            // Its limits are those of its start: nothing was said there yet, another one opens.
+            self.reset_context()?;
         }
         self.turn_model = choice.clone();
         self.check_model_choice = self.web_search.is_none() && *choice != ModelChoice::default();
@@ -1439,6 +1489,9 @@ impl Engine for CodexEngine {
         self.structured_reply = None;
         let images = std::mem::take(&mut self.images);
         let thread = self.ensure_thread()?;
+        self.check_history_fits()?;
+        let noted = self.first_message(consigne);
+        let consigne = noted.as_deref().unwrap_or(consigne);
         let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
         if self
             .web_search
@@ -1501,6 +1554,8 @@ impl Engine for CodexEngine {
             .and_then(Value::as_str)
             .ok_or_else(|| EngineError(format!("turn/start without an id: {result}")))?;
         self.turn_id = Some(turn.to_owned());
+        self.first_message_sent();
+        self.asked_items.clear();
         self.last_activity = None;
         self.deadline = Some(Instant::now() + self.turn_timeout);
         self.turn_tokens.clear();
@@ -1516,6 +1571,25 @@ impl Engine for CodexEngine {
 
     fn supports_steering(&self) -> bool {
         self.web_search.is_none()
+    }
+
+    /// `turn/steer` on the running turn: Codex gives the message to its model with its next
+    /// request, after the result of the tool that runs.
+    fn steering_line(&self) -> Option<SteeringLine> {
+        if let Some(line) = self
+            .pending_call
+            .as_ref()
+            .and_then(PendingCall::steering_override)
+        {
+            return Some(line);
+        }
+        let (thread, turn) = (self.thread_id.clone()?, self.turn_id.clone()?);
+        let server = self.server.side_requests()?;
+        let timeout = self.config.request_timeout.min(Duration::from_secs(5));
+        Some(Box::new(move |text| {
+            let request = steer_params(&thread, &turn, text);
+            steer_reply(&turn, server.request("turn/steer", request, timeout))
+        }))
     }
 
     fn next_with_steering(
@@ -1584,24 +1658,9 @@ impl CodexEngine {
         })
     }
 
-    fn steer(&mut self, text: &str) -> SteeringResult {
-        use super::client::ClientError;
-        let (Some(thread), Some(turn)) = (&self.thread_id, &self.turn_id) else {
-            return SteeringResult::Unavailable;
-        };
-        let request = json!({
-            "threadId": thread, "expectedTurnId": turn, "input": user_input(text, &[]),
-        });
-        match self.server.request(
-            "turn/steer",
-            request,
-            self.config.request_timeout.min(Duration::from_secs(5)),
-        ) {
-            Ok(reply) if reply["turnId"] == *turn => SteeringResult::Steered,
-            Err(ClientError::Rpc { code: -32601, .. }) => SteeringResult::Unsupported,
-            Err(ClientError::Rpc { .. }) => SteeringResult::Rejected,
-            _ => SteeringResult::Uncertain,
-        }
+    fn steer(&self, text: &str) -> SteeringResult {
+        self.steering_line()
+            .map_or(SteeringResult::Unavailable, |line| line(text))
     }
 
     fn receive(
@@ -1622,6 +1681,12 @@ impl CodexEngine {
             self.deadline = Some(Instant::now() + self.turn_timeout);
             match pending {
                 PendingCall::Tool(id) => self.server.respond(&id, tool_response(&result)),
+                PendingCall::AsyncQuestion(waiting) => {
+                    let current = self.thread_id.as_deref().zip(self.turn_id.as_deref());
+                    let text = waiting.answer(current, &result, &self.stop_probe)?;
+                    async_input::delivered(self.steer(&text))?;
+                    Ok(())
+                }
                 PendingCall::Question(id) => match result {
                     ToolResult::Completed { output, .. } => {
                         let answers: serde_json::Map<String, Value> = output["answers"]

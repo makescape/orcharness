@@ -12,7 +12,7 @@ pub(super) const MAX_TITLE_CHARS: usize = 120;
 /// Effective display title and archive state reconstructed for one session.
 #[derive(Default)]
 pub struct SessionMetadata {
-    /// Explicit title or default inferred from an active user turn.
+    /// Explicit title, the worker's own mission, or the first active user turn.
     pub title: Option<String>,
     /// Whether the newest archive event marks the session archived.
     pub archived: bool,
@@ -21,14 +21,16 @@ pub struct SessionMetadata {
 impl SessionMetadata {
     /// Reads title and archive status from this task's ordered journal.
     pub fn read(events: &[Event]) -> Self {
-        let title = explicit_title(events).or_else(|| {
-            let edits = TurnEdits::read(events);
-            events
-                .iter()
-                .filter(|e| e.kind == "turn.started" && edits.keeps(e))
-                .filter_map(|e| e.payload["consigne"].as_str())
-                .find_map(|prompt| prompt.lines().map(str::trim).find(|line| !line.is_empty()))
-        });
+        let title = explicit_title(events)
+            .or_else(|| worker_title(events))
+            .or_else(|| {
+                let edits = TurnEdits::read(events);
+                events
+                    .iter()
+                    .filter(|e| e.kind == "turn.started" && edits.keeps(e))
+                    .filter_map(|e| e.payload["consigne"].as_str())
+                    .find_map(|prompt| prompt.lines().map(str::trim).find(|line| !line.is_empty()))
+            });
         Self {
             title: title.map(str::to_owned),
             archived: events
@@ -38,6 +40,22 @@ impl SessionMetadata {
                 .is_some_and(|e| e.payload["archived"] == true),
         }
     }
+}
+
+/// A worker keeps its own creation event when its coordinator is deleted.
+/// Never derive its name from another session or from its task id.
+fn worker_title(events: &[Event]) -> Option<&str> {
+    let created = events.iter().find(|e| e.kind == "task.created")?;
+    let worker = &created.payload["worker"];
+    let coordinator = worker["coordinator"].as_str()?;
+    if coordinator.trim().is_empty() || coordinator == created.task_id {
+        return None;
+    }
+    let title = worker["title"].as_str()?.trim();
+    (!title.is_empty()
+        && title.chars().count() <= MAX_TITLE_CHARS
+        && !title.chars().any(char::is_control))
+    .then_some(title)
 }
 
 pub(super) fn explicit_title(events: &[Event]) -> Option<&str> {
@@ -115,6 +133,54 @@ mod tests {
     use crate::permissions::{Decision, StaticApprover};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn dev_ins_228_worker_title_survives_without_parent_and_a_rename_wins() {
+        let created = Event {
+            seq: 1,
+            ts_ms: 0,
+            task_id: "desk-synthetic-w1".into(),
+            turn: None,
+            kind: "task.created".into(),
+            payload: json!({"worker": {"coordinator": "desk-synthetic", "title": "Somme"}}),
+        };
+        let prompt = Event {
+            seq: 2,
+            turn: Some(1),
+            kind: "turn.started".into(),
+            payload: json!({"consigne": "Modify a synthetic file"}),
+            ..created.clone()
+        };
+        let renamed = Event {
+            seq: 3,
+            kind: "task.title_set".into(),
+            payload: json!({"title": "My calculation"}),
+            ..created.clone()
+        };
+        let mut events = vec![created, prompt];
+        assert_eq!(
+            SessionMetadata::read(&events).title.as_deref(),
+            Some("Somme")
+        );
+        events.push(renamed);
+        assert_eq!(
+            SessionMetadata::read(&events).title.as_deref(),
+            Some("My calculation")
+        );
+        events.pop();
+        for marker in [
+            serde_json::Value::Null,
+            json!({"coordinator":"desk-synthetic", "title":" "}),
+            json!({"title":"Unverified"}),
+            json!({"coordinator":"desk-synthetic-w1", "title":"Wrong parent"}),
+        ] {
+            events[0].payload["worker"] = marker;
+            assert_eq!(
+                SessionMetadata::read(&events).title.as_deref(),
+                Some("Modify a synthetic file")
+            );
+        }
+    }
 
     struct TitleFixture {
         harness: Arc<Harness>,

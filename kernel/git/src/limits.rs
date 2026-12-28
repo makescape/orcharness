@@ -3,6 +3,7 @@
 use crate::command::{command, command_direct, failed, git};
 use crate::worktree::path_of_bytes;
 use crate::{GitError, Worktree};
+use std::borrow::BorrowMut;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Seek, Write};
@@ -195,12 +196,13 @@ pub(crate) fn check_patch_size(repo: &Path, from: &str, to: &str) -> Result<(), 
 
 /// Reads at most one byte past the limit so the caller can report truncation.
 pub(crate) fn bounded_stdout(
-    mut command: Command,
+    mut command: impl BorrowMut<Command>,
     args: &[&str],
     limit: usize,
 ) -> Result<(Vec<u8>, bool), GitError> {
     let mut stderr = tempfile::tempfile().map_err(GitError::Spawn)?;
     let mut child = command
+        .borrow_mut()
         .args(args)
         .stdout(Stdio::piped())
         .stderr(stderr.try_clone().map_err(GitError::Spawn)?)

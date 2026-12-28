@@ -401,6 +401,7 @@ fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
             "account/rateLimits/read",
             "thread/start",
             "thread/read",
+            "thread/inject_items",
             "turn/start",
             "turn/interrupt",
             "turn/steer",
@@ -468,6 +469,11 @@ fn the_app_server_protocol_still_has_what_orcharness_kernel_uses() {
     );
     expect_fields("ThreadStartResponse", &["thread", "model"]);
     expect_fields("ThreadReadParams", &["threadId", "includeTurns"]);
+    expect_fields("ThreadInjectItemsParams", &["threadId", "items"]);
+    // The items an imported conversation may hold: Codex drops any other one without a word.
+    for kind in orcharness_kernel_core::conversation::CODEX_ITEMS {
+        tagged_variant(&schemas["ResponseItem"], kind);
+    }
     // The confirmation used when journaling a restored choice lives on the thread
     // returned by thread/read. turn/start only returns the new turn.
     let read = read_schema(&out.join("v2/ThreadReadResponse.json"));
@@ -604,5 +610,177 @@ fn a_orcharness_kernel_thread_reads_no_agents_md_of_the_project() {
     assert!(
         prompt(&native).contains(MARKER),
         "control: native Codex should read the project's AGENTS.md"
+    );
+}
+
+/// One request to a provider of this test, on the loopback: its body, and `ok` as an answer.
+fn answer_once(listener: &std::net::TcpListener) -> Option<Value> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let (stream, _) = listener.accept().unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let (mut line, mut length) = (String::new(), 0);
+    let mut first = String::new();
+    while reader.read_line(&mut line).unwrap() > 2 {
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+        if first.is_empty() {
+            first.clone_from(&line);
+        }
+        line.clear();
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let mut stream = stream;
+    if !first.starts_with("POST /v1/responses") {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+        return None;
+    }
+    let reply = serde_json::json!({"type": "message", "role": "assistant", "id": "m1",
+        "content": [{"type": "output_text", "text": "ok"}]});
+    let usage = serde_json::json!({"input_tokens": 10, "input_tokens_details": null,
+        "output_tokens": 1, "output_tokens_details": null, "total_tokens": 11});
+    let events: String = [
+        serde_json::json!({"type": "response.created", "response": {"id": "r1"}}),
+        serde_json::json!({"type": "response.output_item.done", "item": reply}),
+        serde_json::json!({"type": "response.completed", "response": {"id": "r1", "usage": usage}}),
+    ]
+    .iter()
+    .map(|event| {
+        format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap()
+        )
+    })
+    .collect();
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\
+                 content-length: {}\r\n\r\n{events}",
+                events.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+/// What `CodexEngine` relies on to go on in a conversation of the CLI: an ephemeral thread with
+/// the harness's tools takes its items word for word, its model reads them between the
+/// instructions and the first message, and nothing of the thread is kept on the disk.
+#[test]
+fn an_ephemeral_thread_takes_the_items_of_another_conversation_before_its_first_message() {
+    use orcharness_kernel_engine_codex::Message;
+    use serde_json::json;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut config) = codex(dir.path()) else {
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    config.program.extend([
+        "-c".into(),
+        "model_provider=\"fixture\"".into(),
+        "-c".into(),
+        format!(
+            "model_providers.fixture={{name=\"fixture\",base_url=\"http://127.0.0.1:{port}/v1\",\
+             wire_api=\"responses\",requires_openai_auth=false}}"
+        )
+        .into(),
+    ]);
+    let (read, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || loop {
+        if let Some(body) = answer_once(&listener) {
+            let _ = read.send(body);
+            return;
+        }
+    });
+    let (mut server, _) = config.connect_versioned().unwrap();
+    const LIMIT: Duration = Duration::from_secs(30);
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let started = server
+        .request(
+            "thread/start",
+            json!({"cwd": work, "ephemeral": true, "approvalPolicy": "untrusted",
+                "sandbox": "read-only", "environments": [], "experimentalRawEvents": true,
+                "dynamicTools": [{"type": "function", "name": "run_code", "description": "Runs.",
+                    "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}}}}],
+                "developerInstructions": "RULES OF THE HARNESS"}),
+            LIMIT,
+        )
+        .unwrap();
+    let thread = started["thread"]["id"].clone();
+    let said = |role: &str, kind: &str, text: &str| json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]});
+    let items = [
+        said("user", "input_text", "Keep the word APRICOT."),
+        json!({"type": "reasoning", "summary": [], "encrypted_content": "opaque"}),
+        json!({"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": "{}"}),
+        json!({"type": "function_call_output", "call_id": "c1", "output": "done"}),
+        json!({"type": "custom_tool_call", "name": "apply_patch", "call_id": "c2", "input": "x"}),
+        json!({"type": "custom_tool_call_output", "call_id": "c2", "output": "done"}),
+        said("assistant", "output_text", "Kept."),
+        said("developer", "input_text", "RECAP"),
+    ];
+    let injected = json!({"threadId": thread, "items": items});
+    server
+        .request("thread/inject_items", injected, LIMIT)
+        .unwrap();
+    let turn = json!({"threadId": thread, "input": [{"type": "text", "text": "Which word?"}]});
+    server.request("turn/start", turn, LIMIT).unwrap();
+    let body = asked.recv_timeout(LIMIT).unwrap();
+    let input = body["input"].as_array().unwrap();
+    let place = |text: &str| {
+        let found = |item: &Value| item.to_string().contains(text);
+        input
+            .iter()
+            .position(found)
+            .unwrap_or_else(|| panic!("{text} not read: {body}"))
+    };
+    let first = place("Keep the word APRICOT.");
+    assert!(place("RULES OF THE HARNESS") < first);
+    let kinds = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| i["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let read = &input[first..first + items.len()];
+    assert_eq!(kinds(read), kinds(&items));
+    for (read, given) in read.iter().zip(&items) {
+        for field in [
+            "role",
+            "content",
+            "call_id",
+            "output",
+            "arguments",
+            "encrypted_content",
+        ] {
+            if !given[field].is_null() {
+                assert_eq!(read[field], given[field], "{field}");
+            }
+        }
+    }
+    assert_eq!(place("Which word?"), first + items.len());
+
+    // The tools of the thread are listed as those of any other one, injected items or not.
+    let mut listed = None;
+    while listed.is_none() {
+        let message = server.next_message(LIMIT).unwrap().expect("the tool list");
+        if let Message::Notification { method, params } = message {
+            if method == "rawResponseItem/completed" {
+                listed = ToolSet::from_item(&params["item"]);
+            }
+            assert_ne!(method, "turn/completed", "no tool list");
+        }
+    }
+    drop(server);
+    let kept = std::fs::read_dir(config.codex_home.join("sessions"));
+    assert!(
+        kept.is_err() || kept.unwrap().next().is_none(),
+        "a thread was kept"
     );
 }

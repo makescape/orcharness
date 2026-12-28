@@ -123,12 +123,12 @@ impl HarnessHost {
                         turn_limits_protocol: Some(1),
                     },
                     directories: orcharness_rpc::session::DirectoryCapabilities {
-                        extra_directories_protocol: (cfg!(unix)
-                            && orcharness_kernel_sandbox::host_reason().is_none()
-                            && orcharness_kernel_sandbox::backend().is_some_and(|backend| {
-                                backend != orcharness_kernel_sandbox::CONTAINER
-                            }))
-                        .then_some(1),
+                        worktree_reader_protocol: ready
+                            .harness
+                            .worktree_reader_available()
+                            .then_some(1),
+                        extra_directories_protocol: crate::roots::available().then_some(1),
+                        root_attribution_protocol: crate::roots::available().then_some(1),
                     },
                     agents: orcharness_rpc::session::AgentCapabilities {
                         codex_checklist_protocol: 1,
@@ -142,21 +142,50 @@ impl HarnessHost {
                         ephemeral_session_protocol: Some(1),
                     },
                     turn_edit_protocol: 1,
+                    turn_history: crate::turn_history::capabilities(),
+                    variant_fork: orcharness_rpc::variant_fork::VariantForkCapabilities {
+                        variant_fork_protocol: Some(1),
+                    },
                     compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                     session_metadata_protocol: 1,
                     idempotency_protocol: Some(1),
+                    start_admission: orcharness_rpc::admission::StartAdmissionCapabilities {
+                        start_admission_protocol: Some(1),
+                    },
+                    send_admission: orcharness_rpc::admission::SendAdmissionCapabilities {
+                        send_admission_protocol: Some(1),
+                    },
+                    native_import: crate::native_import::capabilities(&ready.flags),
+                    dormant_decision: orcharness_rpc::session::DormantDecisionCapabilities {
+                        dormant_decision_protocol: Some(1),
+                    },
+                    worktree_release:
+                        orcharness_rpc::worktree_release::WorktreeReleaseCapabilities {
+                            worktree_release_protocol: Some(1),
+                        },
                     plan_control_protocol: cfg!(feature = "orchestration").then_some(1),
                     missions_protocol: (cfg!(feature = "orchestration")
                         && ready.flags.on(Flag::Missions))
                     .then_some(1),
                     systems_protocol,
                     system_digest_protocol: systems_protocol,
-                    goal_protocol: ready.harness.goal_enabled().then_some(1),
+                    goal_protocol: ready.harness.goal_enabled().then_some(2),
+                    goal_identity_protocol: ready.harness.goal_enabled().then_some(1),
+                    start_goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
                     code_mode: orcharness_rpc::session::CodeModeCapabilities {
                         code_mode_protocol: ready.harness.jobs_enabled().then_some(1),
                     },
                     engine_switch_protocol: Some(1),
+                    fresh_context_protocol: crate::session::fresh::supported(&ready.flags)
+                        .then_some(1),
+                    scheduled_turn_protocol: Some(1),
+                    scheduled_time_limit_protocol: Some(1),
+                    stop_turn_protocol: Some(1),
+                    resume_after_turn_protocol: crate::sessions::resume_sandbox(&ready.flags)
+                        .map(|_| 1),
+                    host_identity_masked: std::env::var("ORCHARNESS_MASK_HOST").as_deref()
+                        == Ok("1"),
                     rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                     available: true,
                     reason: None,
@@ -206,17 +235,32 @@ impl HarnessHost {
                 },
                 retention: Default::default(),
                 turn_edit_protocol: 1,
+                turn_history: Default::default(),
+                variant_fork: Default::default(),
                 compaction_protocol: u32::from(cfg!(feature = "orchestration")),
                 session_metadata_protocol: 1,
                 idempotency_protocol: None,
+                start_admission: Default::default(),
+                send_admission: Default::default(),
+                native_import: Default::default(),
+                dormant_decision: Default::default(),
+                worktree_release: Default::default(),
                 plan_control_protocol: None,
                 missions_protocol: None,
                 systems_protocol: None,
                 system_digest_protocol: None,
                 goal_protocol: None,
+                goal_identity_protocol: None,
+                start_goal_protocol: None,
                 prepare_protocol: None,
                 code_mode: Default::default(),
                 engine_switch_protocol: None,
+                fresh_context_protocol: None,
+                scheduled_turn_protocol: None,
+                scheduled_time_limit_protocol: None,
+                stop_turn_protocol: None,
+                resume_after_turn_protocol: None,
+                host_identity_masked: std::env::var("ORCHARNESS_MASK_HOST").as_deref() == Ok("1"),
                 rpc_protocol: orcharness_rpc::PROTOCOL_VERSION,
                 available: false,
                 reason: Some(reason),
@@ -248,20 +292,44 @@ impl HarnessHost {
                 kind: workspace::Placement::Folder,
                 branch: None,
                 reason: Some(workspace::FolderReason::Missing),
+                worktree_on_request: false,
+                worktree_refused: None,
+                worker_worktree: None,
             });
         }
-        let (kind, reason) = workspace::placement_and_reason(&ready.data_dir, folder)?;
+        let (kind, reason, protected) = ready.harness.placement_and_protection(folder)?;
         let branch = if kind == workspace::Placement::Folder {
             workspace::check_size(folder)?;
             None
         } else {
             workspace::current_branch(folder)?
         };
-        Ok(workspace::FolderInfo {
+        let mut info = workspace::FolderInfo {
             kind,
             branch,
             reason,
-        })
+            worktree_on_request: false,
+            worktree_refused: None,
+            worker_worktree: (kind == workspace::Placement::Worktree).then_some(!protected),
+        };
+        if reason == Some(workspace::FolderReason::InPlace) {
+            use orcharness_kernel_core::harness::NoCopy;
+            match ready.harness.copy_on_request(folder) {
+                Ok(Ok(())) => info.worktree_on_request = true,
+                Ok(Err((NoCopy::NoRepository, _))) => {
+                    info.worktree_refused = Some(workspace::FolderReason::NoRepository);
+                }
+                Ok(Err((NoCopy::NoCommit, _))) => {
+                    info.worktree_refused = Some(workspace::FolderReason::NoCommit);
+                }
+                // Nothing is promised of a repository git cannot read; the folder is worked in
+                // place all the same.
+                Err(error) => {
+                    eprintln!("[orcharness] no copy known for this folder: {error}");
+                }
+            }
+        }
+        Ok(info)
     }
 
     /// The skills and declared agents a task started in `folder` on `engine` would get
@@ -378,7 +446,7 @@ impl HarnessHost {
             .map(|engine| format!("engine.{}.isolation", engine.id()))
             .collect();
         let mut kinds = SESSION_METADATA_KINDS.to_vec();
-        kinds.extend(["task.created", "task.engine_changed"]);
+        kinds.push("task.engine_changed");
         kinds.extend(engine_events.iter().map(String::as_str));
         let events = ready
             .harness
@@ -508,7 +576,33 @@ impl HarnessHost {
 
     /// Shows committed task changes from its recorded base to its latest checkpoint.
     pub fn changes(&self, task_id: &str) -> Result<changes::Changes, String> {
-        changes::task_changes(self.ready_ref()?.harness.journal(), task_id)
+        let mut changes = changes::task_changes(self.ready_ref()?.harness.journal(), task_id)?;
+        changes.roots = self.root_changes(task_id)?;
+        Ok(changes)
+    }
+
+    /// Read a linked worktree's identity without opening or recreating a task.
+    pub(crate) fn worktree_proof(
+        &self,
+        task_id: &str,
+    ) -> Result<orcharness_rpc::changes::WorktreeProof, String> {
+        self.refuse_held(task_id)?;
+        let checked = self
+            .ready_ref()?
+            .harness
+            .checked_worktree(task_id)
+            .ok_or("linked worktree not verified for this session")?;
+        self.refuse_held(task_id)?;
+        Ok(orcharness_rpc::changes::WorktreeProof {
+            task_id: task_id.into(),
+            created: checked.created,
+            created_ms: checked.created_ms,
+            generation: checked.generation,
+            origin: checked.origin,
+            folder: checked.folder,
+            admin_dir: checked.admin_dir,
+            identity: checked.identity,
+        })
     }
 
     /// Reads a supported file under the task's worktree with the display limit.
@@ -519,6 +613,14 @@ impl HarnessHost {
     /// Lists a directory within the task's worktree.
     pub fn list_dir(&self, task_id: &str, path: &str) -> Result<explorer::TaskDir, String> {
         explorer::list_task_dir(self.ready_ref()?.harness.journal(), task_id, path)
+    }
+
+    pub(crate) fn list_dir_for_index(
+        &self,
+        task_id: &str,
+        path: &str,
+    ) -> Result<explorer::TaskDir, String> {
+        explorer::list_for_index(self.ready_ref()?.harness.journal(), task_id, path)
     }
 
     /// Latest journal events, newest first; one task's, or one kind's, when given.
@@ -612,6 +714,7 @@ impl HarnessHost {
 }
 
 const SESSION_METADATA_KINDS: &[&str] = &[
+    "task.created",
     "turn.started",
     "checkpoint.restored",
     "task.title_set",
@@ -658,5 +761,40 @@ impl AgentSource for Listing {
 
     fn withheld(&self) -> Vec<String> {
         self.0.map_or_else(Vec::new, EngineChoice::withheld_engines)
+    }
+}
+
+#[cfg(test)]
+mod session_metadata_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dev_ins_228_subscription_projects_each_workers_own_title_in_one_batch() {
+        let make = |seq: i64, id: &str, title: &str| Event {
+            seq,
+            ts_ms: 0,
+            task_id: id.into(),
+            turn: None,
+            kind: "task.created".into(),
+            payload: json!({"worker": {"coordinator": "desk-parent", "title": title}}),
+        };
+        let mut events = vec![
+            make(1, "desk-parent-w1", "Somme"),
+            make(2, "desk-parent-w2", "Taxe"),
+        ];
+        events.push(Event {
+            seq: 3,
+            turn: Some(1),
+            kind: "turn.started".into(),
+            payload: json!({"consigne": "Work in one file"}),
+            ..events[0].clone()
+        });
+        events.retain(|e| SESSION_METADATA_KINDS.contains(&e.kind.as_str()));
+        let groups = group_session_events(events);
+        let title = |id: &str| SessionMetadata::read(&groups[id]).title;
+        assert_eq!(title("desk-parent-w1").as_deref(), Some("Somme"));
+        assert_eq!(title("desk-parent-w2").as_deref(), Some("Taxe"));
+        assert!(!groups.contains_key("desk-parent"));
     }
 }

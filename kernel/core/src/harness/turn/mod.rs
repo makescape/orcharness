@@ -7,6 +7,7 @@ mod deltas;
 mod meter;
 mod native;
 mod phases;
+pub(super) mod running;
 mod shell;
 pub use shell::UserShellResult;
 mod tools;
@@ -225,6 +226,28 @@ impl<'a> TurnOrigin<'a> {
     }
 }
 
+/// A file written by the host when it prepared the user message. The journal
+/// records its identity alongside the turn, never its body.
+#[derive(Serialize, serde::Deserialize)]
+pub struct EditorAttachment {
+    /// Name after the host's validation, before disambiguating duplicates.
+    pub name: String,
+    /// Path allocated by the host relative to the worktree.
+    pub path: String,
+    /// Decoded length.
+    pub size: u64,
+    /// Digest of the bytes the user submitted.
+    pub sha256: String,
+}
+
+/// The input before the host appended its list of file paths to the prompt.
+pub struct EditorMessage<'a> {
+    /// Original editor text.
+    pub text: &'a str,
+    /// Files in submission order.
+    pub attachments: &'a [EditorAttachment],
+}
+
 impl Harness {
     /// Runs a user prompt to completion with the supplied engine and task state.
     pub fn run_turn(
@@ -256,6 +279,27 @@ impl Harness {
         admission_id: Option<&str>,
         editor_prompt: Option<&str>,
     ) -> Result<TurnSummary, HarnessError> {
+        self.run_admitted_turn_with_editor_message(
+            task,
+            consigne,
+            engine,
+            admission_id,
+            editor_prompt.map(|text| EditorMessage {
+                text,
+                attachments: &[],
+            }),
+        )
+    }
+
+    /// Like `run_admitted_turn_with_editor_prompt`, with the host's file identities.
+    pub fn run_admitted_turn_with_editor_message(
+        &self,
+        task: &mut Task,
+        consigne: &str,
+        engine: &mut dyn Engine,
+        admission_id: Option<&str>,
+        editor_prompt: Option<EditorMessage<'_>>,
+    ) -> Result<TurnSummary, HarnessError> {
         self.run_turn_with_origin(
             task,
             consigne,
@@ -280,9 +324,47 @@ impl Harness {
         task: &mut Task,
         consigne: &str,
         engine: &mut dyn Engine,
-        editor_prompt: Option<&str>,
+        editor_prompt: Option<EditorMessage<'_>>,
         origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
+        // Until the turn is over in the journal: whoever finds it open there and this free
+        // knows that nothing runs it any more.
+        let _running = if task.fresh_admission.is_some() {
+            // A second host recovering this same admission must never race
+            // the first one to dispatch it.
+            Some(running::none_runs(&task.scratch)?.ok_or_else(|| {
+                HarnessError::Restore("another turn is running in this session".into())
+            })?)
+        } else {
+            running::runs(&task.scratch).map_err(|why| HarnessError::Restore(why.into()))?
+        };
+        self.check_conversation(task)?;
+        if task.fresh_admission.is_some() {
+            if let Some(id) = origin.admission() {
+                let events = self.journal.task_kinds(
+                    &[&task.id],
+                    &[
+                        "turn.admission_dispatched",
+                        "turn.admission_failed",
+                        "checkpoint.restored",
+                    ],
+                )?;
+                if events
+                    .iter()
+                    .any(|e| super::mail::consumed_admission(e) == Some(id))
+                {
+                    return Err(HarnessError::Mail(
+                        "this message was already handled".into(),
+                    ));
+                }
+            }
+        }
+        if task.reader.is_some() && engine.uses_native_tools() {
+            return Err(HarnessError::Plan(
+                "a worktree reader needs the read-only kernel".into(),
+            ));
+        }
+        let _reading = self.reading_worktree(task)?;
         #[cfg(feature = "orchestration")]
         {
             let turn = task
@@ -306,7 +388,7 @@ impl Harness {
         task: &mut Task,
         consigne: &str,
         engine: &mut dyn Engine,
-        editor_prompt: Option<&str>,
+        editor_prompt: Option<EditorMessage<'_>>,
         origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
         super::assembly_recovery::ensure_resolved(
@@ -379,8 +461,11 @@ impl Harness {
         if let Some(limits) = task.spend.request_limits() {
             started["turnLimits"] = limits;
         }
-        if let Some(editor_prompt) = editor_prompt {
-            started["editorPrompt"] = json!(editor_prompt);
+        if let Some(message) = editor_prompt {
+            started["editorPrompt"] = json!(message.text);
+            if !message.attachments.is_empty() {
+                started["editorAttachments"] = json!(message.attachments);
+            }
         }
         // The engine gets the message as written, and may keep it in its own transcript:
         // a value the journal masks bars its native resume (`native_resume_barred`).
@@ -402,6 +487,9 @@ impl Harness {
         if let Some(id) = origin.admission() {
             started["admissionId"] = json!(id);
             started["admissionPending"] = json!(true);
+            if task.fresh_admission.as_deref() == Some(id) {
+                started["freshContext"] = json!(true);
+            }
         }
         // Their names only, never a value (DEV-ESC-97).
         let withheld = engine.withheld_env();
@@ -412,13 +500,13 @@ impl Harness {
             &format!("orcharness {} · before turn {turn}", task.id),
             &task.scratch,
         )?;
-        self.record(
-            &task.id,
-            Some(turn),
-            "checkpoint.before_turn",
-            json!({"commit":before.commit, "base":task.worktree.base}),
-        )?;
+        let mut journaled = json!({"commit":before.commit, "base":task.worktree.base});
+        if before.exact {
+            journaled["exact"] = json!(true);
+        }
+        self.record(&task.id, Some(turn), "checkpoint.before_turn", journaled)?;
         let started = self.record(&task.id, Some(turn), "turn.started", started)?;
+        let running = task.turn_control.started(turn, started.seq);
         if let Some(request) = (turn == 1 && task.auto_title && origin.operator())
             .then(|| engine.session_title_request())
             .flatten()
@@ -451,6 +539,7 @@ impl Harness {
                 origin,
             )
         });
+        drop(running);
         // The kernel is idle until the next turn: its variables are kept for a reopening.
         self.save_kernel_state(task);
         match ran {
@@ -584,6 +673,15 @@ impl Harness {
         self.confirm_model_selection(task, engine)?;
         let steering = task.turn_control.steering();
         let mut followups = steering.open(self, &task.id, turn, engine.supports_steering());
+        // What the user adds while a tool runs is not given to an engine that will not go on.
+        let control = task.turn_control.clone();
+        let system = task.system.as_ref().map(|system| system.binding.clone());
+        let ending = || {
+            control.turn_stopped().is_some()
+                || system
+                    .as_ref()
+                    .is_some_and(|system| self.check_system_active(None, system).is_err())
+        };
         let (mut executed, mut denied, mut messages) = (0, 0, Vec::new());
         let mut last = None;
         let mut tool_calls = 0;
@@ -592,8 +690,10 @@ impl Harness {
         let mut budget_told = Vec::new();
         // Set when the budget is spent: the turn ends after its checkpoint.
         let mut stopped = None;
-        let verify =
-            task.runtime.verify && engine.supports_runtime() && !engine.uses_native_tools();
+        let verify = task.reader.is_none()
+            && task.runtime.verify
+            && engine.supports_runtime()
+            && !engine.uses_native_tools();
         let mut review = ReviewLoop::default();
         let mut explicit = (!engine.uses_native_tools() && self.explicit_messages_enabled())
             .then(ExplicitMessages::default);
@@ -1021,12 +1121,14 @@ impl Harness {
                         task.turn_control.interrupted()
                             || task.turn_control.turn_stopped().is_some()
                     };
-                    let answers = self.approver.ask(&request, &cancelled);
+                    let answers = followups.during(engine.steering_line(), &ending, || {
+                        self.approver.ask(&request, &cancelled)
+                    })?;
                     if answers.is_empty() {
                         let reason = if cancelled() {
                             "The turn was stopped before the question was answered."
                         } else {
-                            "The user did not answer the question. Do not assume a choice was approved."
+                            crate::questions::QUESTION_DISMISSED
                         };
                         self.record(
                             &task.id,
@@ -1086,8 +1188,10 @@ impl Harness {
                             LimitCheckpoint::Pending,
                         ));
                     }
-                    last =
-                        Some(self.native_permission(task, id, name, input, exit, &mut denied)?);
+                    let answer = followups.during(engine.steering_line(), &ending, || {
+                        self.native_permission(task, id, name, input, exit, &mut denied)
+                    })?;
+                    last = Some(answer?);
                 }
                 EngineStep::ToolPermission { id, name, input } => {
                     if tool_calls >= max_tool_calls {
@@ -1097,7 +1201,10 @@ impl Harness {
                         ));
                         continue;
                     }
-                    match self.tool_permission(task, id, name, input, &mut denied) {
+                    let answer = followups.during(engine.steering_line(), &ending, || {
+                        self.tool_permission(task, id, name, input, &mut denied)
+                    })?;
+                    match answer {
                         Ok(result) => {
                             // An approved call counts when it arrives as UseTool.
                             if matches!(result, ToolResult::Denied { .. }) {
@@ -1142,8 +1249,10 @@ impl Harness {
                         continue;
                     }
                     let mode = task.mode;
-                    let (mut result, stop) =
-                        self.turn_tool(task, id, name, input, explicit.as_mut(), Some(engine))?;
+                    let ran = followups.during(engine.steering_line(), &ending, || {
+                        self.turn_tool(task, id, name, input, explicit.as_mut(), Some(engine))
+                    })?;
+                    let (mut result, stop) = ran?;
                     if task.mode != mode {
                         engine.set_mode(task.mode)?;
                     }

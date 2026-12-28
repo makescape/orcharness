@@ -2,8 +2,12 @@
 //! in the session's folder, in `.orcharness-attachments`, which Git ignores, and listed after the
 //! text. The model reads them with bash, and the images with `view_media`.
 
+mod returned;
+pub(crate) use returned::Manifest;
+
 use crate::os;
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{Error, ErrorKind, Result as IoResult, Write};
 use std::path::Path;
@@ -19,6 +23,7 @@ static BATCHES: AtomicU64 = AtomicU64::new(0);
 pub struct Attachment {
     name: String,
     bytes: Vec<u8>,
+    sha256: String,
 }
 
 /// `[{name, content}]`, each content a base64 `data:` URL. Nothing is written yet.
@@ -36,36 +41,63 @@ pub fn decode(inputs: &Value) -> Result<Vec<Attachment>, String> {
     let mut files = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
         // Named by its place, never by what the client sent.
-        let bytes = input["content"]
-            .as_str()
-            .and_then(data_url)
-            .ok_or_else(|| {
-                format!("attachments[{index}].content: a base64 data: URL is expected")
-            })?;
+        let invalid = || format!("attachments[{index}].content: a base64 data: URL is expected");
+        let url = input["content"].as_str().ok_or_else(invalid)?;
+        // Bound the allocation before decoding, then count the padded final group exactly.
+        if let Some((_, body)) = url.split_once(',')
+            && body.len() > (MAX_BYTES - total).div_ceil(3) * 4
+        {
+            return Err(format!("the attachments are over {} MiB", MAX_BYTES >> 20));
+        }
+        let bytes = data_url(url).ok_or_else(invalid)?;
         total += bytes.len();
         if total > MAX_BYTES {
             return Err(format!("the attachments are over {} MiB", MAX_BYTES >> 20));
         }
         let name = safe_name(input["name"].as_str().unwrap_or_default());
-        files.push(Attachment { name, bytes });
+        // Bind the receipt to the request before the session lock, never to a later disk read.
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        files.push(Attachment {
+            name,
+            bytes,
+            sha256,
+        });
     }
     Ok(files)
 }
 
-/// Writes `files` in `folder` and returns the message that names them.
-pub fn join(folder: &Path, text: &str, files: &[Attachment]) -> Result<String, String> {
+/// The prompt for the engine and the host's ordered proof for the editor.
+pub fn join(
+    folder: &Path,
+    text: &str,
+    files: &[Attachment],
+) -> Result<(String, Vec<Value>), String> {
     if files.is_empty() {
-        return Ok(text.to_owned());
+        return Ok((text.to_owned(), Vec::new()));
     }
     let paths =
         store(folder, files).map_err(|error| format!("attachments not written: {error}"))?;
+    let prompt = render(text, &paths);
+    let manifest = files
+        .iter()
+        .zip(paths)
+        .map(|(file, path)| {
+            json!({
+                "name":file.name, "path":path, "size":file.bytes.len(), "sha256":file.sha256,
+            })
+        })
+        .collect();
+    Ok((prompt, manifest))
+}
+
+fn render(text: &str, paths: &[String]) -> String {
     let list: Vec<String> = paths.iter().map(|path| format!("- {path}")).collect();
     let (text, list) = (text.trim_end(), list.join("\n"));
-    Ok(if text.is_empty() {
+    if text.is_empty() {
         format!("Look at the files attached by the user, in the task folder:\n{list}")
     } else {
         format!("{text}\n\nFiles attached by the user, in the task folder:\n{list}")
-    })
+    }
 }
 
 /// Commands of earlier turns could write here: no link is followed and nothing is replaced.
@@ -132,10 +164,12 @@ fn safe_name(name: &str) -> String {
     let clean = clean.trim_matches([' ', '.']);
     let skipped = clean.chars().count().saturating_sub(MAX_NAME_CHARS);
     let clean: String = clean.chars().skip(skipped).collect();
+    // Truncation can expose a leading dot or space. Saved names round-trip.
+    let clean = clean.trim_matches([' ', '.']);
     if clean.is_empty() {
         "file".into()
     } else {
-        clean
+        clean.to_owned()
     }
 }
 
@@ -202,7 +236,8 @@ mod tests {
             {"name": "", "content": "data:"},
         ]))
         .unwrap();
-        let message = join(&dir, "Read \n", &files).unwrap();
+        let (message, manifest) = join(&dir, "Read \n", &files).unwrap();
+        assert_eq!(manifest.len(), 3);
         let (text, list) = message
             .split_once("\n\nFiles attached by the user, in the task folder:\n")
             .unwrap();
@@ -216,11 +251,14 @@ mod tests {
         assert_eq!(fs::read(dir.join(paths[0])).unwrap(), all);
         assert_eq!(fs::read(dir.join(paths[1])).unwrap(), b"hi");
         assert_eq!(fs::read(dir.join(DIR).join(".gitignore")).unwrap(), b"*\n");
-        let alone = join(&dir, "", &files[1..2]).unwrap();
+        let (alone, _) = join(&dir, "", &files[1..2]).unwrap();
         assert!(
             alone.starts_with("Look at the files attached by the user, in the task folder:\n- ")
         );
-        assert_eq!(join(&dir, "As is \n", &[]).unwrap(), "As is \n");
+        assert_eq!(
+            join(&dir, "As is \n", &[]).unwrap(),
+            ("As is \n".into(), vec![])
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

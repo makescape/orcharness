@@ -11,10 +11,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// Plays its cells and keeps the message of each turn as the engine got it.
-struct Listening(ScriptedEngine, Vec<String>);
+pub(crate) struct Listening(ScriptedEngine, pub(crate) Vec<String>);
 
 impl Listening {
-    fn cells(cells: &[&str]) -> Self {
+    pub(crate) fn cells(cells: &[&str]) -> Self {
         Self(ScriptedEngine::from_cells(cells), Vec::new())
     }
 }

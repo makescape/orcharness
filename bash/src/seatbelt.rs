@@ -85,6 +85,10 @@ pub struct Grants<'a> {
     pub home: &'a Path,
     /// The session's package caches, writable as `tmp` and `home` are.
     pub cache: Option<&'a Path>,
+    /// What the sub-agents did in their copies of the repository, read-only.
+    pub copies: Option<&'a Path>,
+    /// The additional folders of the session, read-only.
+    pub folders: &'a [PathBuf],
     pub outputs: Option<&'a Path>,
     pub exe: &'a Path,
     /// The proxy relay on the host's loopback.
@@ -223,18 +227,19 @@ fn filter(kind: &str, paths: &[PathBuf]) -> Result<String, String> {
 
 /// The profile of an ACP agent's own process (`acp`), whose tools are not ours: it reaches its
 /// provider, reads the system and the programs of `reads`, and has `root`, its folder, and
-/// `links`, its sign-in. Not the project, nor another program's socket (Docker's) but
+/// `links`, its sign-in. Not the `projects`, nor another program's socket (Docker's) but
 /// `socket`, where our tools are.
 pub fn agent_profile(
     root: &Path,
     links: &[PathBuf],
     reads: &[PathBuf],
-    workdir: &Path,
+    projects: &[&Path],
     socket: Option<&Path>,
 ) -> Result<String, String> {
     let own: Vec<PathBuf> = links.iter().cloned().chain([root.to_path_buf()]).collect();
     let mut denied = denied_roots();
-    denied.push(resolve(workdir));
+    let projects: Vec<PathBuf> = projects.iter().map(|project| resolve(project)).collect();
+    denied.extend(projects.iter().cloned());
     let mut ancestors: Vec<PathBuf> = own
         .iter()
         .chain(reads)
@@ -255,9 +260,11 @@ pub fn agent_profile(
         profile += &format!("(allow file-read* {})\n", filter("subpath", reads)?);
     }
     // A program folder of the project is the project's.
-    if !own.iter().any(|path| resolve(workdir).starts_with(path)) {
-        let project = filter("subpath", &[resolve(workdir)])?;
-        profile += &format!("(deny file-read* {project})\n");
+    for project in projects {
+        if !own.iter().any(|path| project.starts_with(path)) {
+            let project = filter("subpath", &[project])?;
+            profile += &format!("(deny file-read* {project})\n");
+        }
     }
     profile += &format!(
         "(allow file-read* file-write* {})\n",
@@ -277,18 +284,24 @@ pub fn agent_profile(
 }
 
 /// The profile of one session. Seatbelt applies the last rule that matches.
-pub fn profile(grants: &Grants) -> Result<String, String> {
+pub fn session(grants: &Grants) -> Result<Command, String> {
     let canonical = |path: &Path| {
         path.canonicalize()
             .map_err(|error| format!("{}: {error}", path.display()))
     };
     let workdir = canonical(grants.workdir)?;
-    let mut read = vec![canonical(grants.exe)?];
+    // macOS may report current_exe through the package's development link.
+    // Execute the very path we grant, without also granting the link's folder.
+    let exe = canonical(grants.exe)?;
+    let mut read = vec![exe.clone()];
     if grants.skills.exists() {
         read.push(canonical(grants.skills)?);
     }
-    if let Some(outputs) = grants.outputs {
-        read.push(canonical(outputs)?);
+    for folder in [grants.outputs, grants.copies].into_iter().flatten() {
+        read.push(canonical(folder)?);
+    }
+    for folder in grants.folders.iter().filter(|folder| folder.exists()) {
+        read.push(canonical(folder)?);
     }
     // Gone since the run started: Git says so, the session still opens.
     if let Some(repository) = grants.repository.filter(|path| path.exists()) {
@@ -407,7 +420,7 @@ pub fn profile(grants: &Grants) -> Result<String, String> {
             .join(" ")
     );
     profile += "(allow ipc-posix-shm-read* (ipc-posix-name \"apple.shm.notification_center\"))\n";
-    Ok(profile)
+    Ok(command(&profile, &exe))
 }
 
 /// The session's own servers, on any address of this Mac, never on a port of `taken`: to
@@ -472,7 +485,7 @@ pub fn listening() -> Result<Vec<u16>, String> {
 }
 
 /// `sandbox-exec` with `profile`, running `program` in a new session.
-pub fn command(profile: &str, program: &Path) -> Command {
+fn command(profile: &str, program: &Path) -> Command {
     let mut command = Command::new(SANDBOX_EXEC);
     command.arg("-p").arg(profile).arg(program);
     os::new_session(&mut command);
@@ -542,6 +555,49 @@ mod tests {
         drop(taken);
         assert_eq!(leak(&ports), Some(ports[0]));
         assert_eq!(leak(&[]), None);
+    }
+
+    #[test]
+    fn the_program_launched_is_the_one_granted_through_the_dev_link() {
+        let root = std::env::temp_dir().join(format!("bash-dev-link-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = crate::agent::RunDir(root.clone());
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let link = root.join("dev");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let exe = link.join("true");
+        let grants = Grants {
+            workdir: &work,
+            skills: &work,
+            read_only: true,
+            tmp: &work,
+            home: &work,
+            cache: None,
+            copies: None,
+            folders: &[],
+            outputs: None,
+            exe: &exe,
+            port: 1,
+            loopback: None,
+            guards: &[],
+            repository: None,
+        };
+        let mut runner = session(&grants).unwrap();
+        assert!(
+            runner
+                .env_clear()
+                .current_dir(&work)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            runner.get_args().last(),
+            Some(exe.canonicalize().unwrap().as_os_str())
+        );
+        std::fs::remove_file(&link).unwrap();
+        assert!(session(&grants).is_err());
     }
 
     #[test]

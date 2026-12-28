@@ -2,7 +2,8 @@
 
 ## Message queue
 
-`harness_send` and `harness_resume` accept an optional `idempotencyKey` (1 to 256 UTF-8 bytes). A client may use it
+`harness_send` and `harness_resume` accept an optional `idempotencyKey` (1 to 256 UTF-8 bytes); `harness_start` has its
+own admission ([start-admissions.md](start-admissions.md)). A client may use it
 only after `harness_status` reports `idempotencyProtocol: 1`; an older host may ignore the field. Repeating the same
 method and parameters with the same key returns the admitted result without dispatching another turn. Reusing that
 key for different parameters is refused. The key and complete request are hashed before the journal receives them.
@@ -14,6 +15,27 @@ client that lost the answer) gets its earlier success, without a new turn. The h
 the turn ends only after a stopped engine's cleanup, up to Claude Code's request timeout (30 s) after a Stop
 ([task-runtime.md](task-runtime.md#stopping-a-turn)), and every new send meanwhile is refused. The console then sends
 it once the turn ends, unless the interrupt a Stop raises paused its queue (`stopped`, below).
+
+With `sendAdmissionProtocol: 1` in `harness_status` (Kernel and Bash), a keyed `harness_send` or `harness_resume` may also
+carry `expectedTurn`, the last turn its client read in the transcript, 0 for none. The host compares it under the lock that
+admits the message, in the same journal transaction on Kernel. If the thread has another last turn (one ran since, or was
+taken back), or if an admitted message still waits for its own, the message is refused with `the session changed since the
+expected turn: read it again before sending`: nothing is admitted and the key stays free. A replay of an admitted key gets
+its earlier success, wherever the thread is now. `expectedTurn` without a key is refused.
+
+`harness_send_admission {taskId, idempotencyKey}` reads what became of a key and never sends:
+
+| Answer | Meaning |
+| --- | --- |
+| `{"admitted": false}` | This session took nothing under the key |
+| `{"admitted": true, "state": "waiting"}` | Kernel only: kept, not played yet. It runs once the session is ready or reopened |
+| `{"admitted": true, "state": "started", "turn": 4}` | Its turn started: the message may have reached the engine, once |
+| `{"admitted": true, "state": "failed"}` | Its turn could not start: the message never reached the engine |
+| an error | Unknown or deleted session: this proves nothing about an earlier request |
+
+An older host ignores `expectedTurn` and sends anyway: a client checks the announcement first. Inser relies on both for a
+message written on another computer, whose reader may be behind.
+
 When concurrent callers stage attachments for the same key, the losing directory is removed only after the journal
 confirms a duplicate or a different request already admitted under that key. Other admission failures leave staged
 bytes in place because the outcome might be uncertain; those files are not automatically garbage-collected.

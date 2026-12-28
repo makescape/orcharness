@@ -169,13 +169,19 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: Value) -> Result<Val
         "harness_provider_endpoint_add" => json(host.add_provider_endpoint(args(params)?)?),
         "harness_publish_changes" => {
             let call: orcharness_rpc::modules::PublishCall = args(params)?;
+            let task = crate::api::task_id(&call.task_id)?;
+            let root = host.published_root(&task, call.root_id.as_deref())?;
             let request = orcharness_kernel_core::harness::PublishRequest {
                 branch: call.branch,
                 message: call.message,
                 title: call.title,
                 allow_tainted: call.allow_tainted,
             };
-            json(host.publish_changes(&crate::api::task_id(&call.task_id)?, &request)?)
+            let mut published = json(host.publish_changes(&task, &request)?)?;
+            if let Some(root) = root {
+                published["rootId"] = Value::String(root);
+            }
+            Ok(published)
         }
         "harness_rebase_task" => {
             let call: orcharness_rpc::modules::RebaseCall = args(params)?;

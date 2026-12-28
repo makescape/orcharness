@@ -72,6 +72,7 @@ pub static CONTRACT: orcharness_kernel_core::compat::validation::Contract =
             orcharness_kernel_core::contract_source!("src/auth.rs"),
             orcharness_kernel_core::contract_source!("src/context.rs"),
             orcharness_kernel_core::contract_source!("src/engine/account.rs"),
+            orcharness_kernel_core::contract_source!("src/engine/adopt.rs"),
             orcharness_kernel_core::contract_source!("src/engine/catalog.rs"),
             orcharness_kernel_core::contract_source!("src/engine/control.rs"),
             orcharness_kernel_core::contract_source!("src/engine/events.rs"),
@@ -219,6 +220,13 @@ pub struct ClaudeConfig {
     pub resume_session: Option<String>,
     /// The id of the new session (`--session-id`, the SDK's `sessionId`).
     pub requested_session: Option<String>,
+    /// The file of the conversation the new session starts from (`--resume <file>
+    /// --fork-session`): Claude Code reads it and writes in the session alone.
+    pub fork_from: Option<PathBuf>,
+    /// The task goes on in a conversation of the machine's own Claude Code ([`orcharness_kernel_core::conversation`]).
+    /// On that login its sessions are kept too, beside the original, in the history the user's
+    /// CLI keeps: the only ones orcharness leaves there, removed with their task.
+    pub adopted: bool,
     /// orcharness compacts the context itself (`runtime.context`): Claude Code's own
     /// automatic compaction is off. Never only because the session is kept.
     pub harness_compaction: bool,
@@ -527,6 +535,8 @@ impl ClaudeConfig {
             cli_session_identity: None,
             resume_session: None,
             requested_session: None,
+            fork_from: None,
+            adopted: false,
             harness_compaction: false,
             auto_compact: Default::default(),
             program: vec![default_program()],
@@ -558,6 +568,7 @@ impl ClaudeConfig {
     pub fn keeps_sessions(&self) -> bool {
         self.persist_session
             && (!self.account.is_cli()
+                || self.adopted
                 || (self.cli_token_only() && self.cli_session_identity.is_some()))
     }
 
@@ -839,17 +850,23 @@ impl ClaudeConfig {
             Some(_) => ("--orcharness-sdk-session", "--orcharness-sdk-resume"),
             None => ("--session-id", "--resume"),
         };
-        if let Some(id) = self
+        let requested = self
+            .requested_session
+            .as_ref()
+            .filter(|_| self.keeps_sessions());
+        if let (Some(source), Some(id)) = (&self.fork_from, requested) {
+            // Both to the bridge: it forks.
+            command.arg(resume).arg(source).arg(session).arg(id);
+            if self.sdk_bridge.is_none() {
+                command.arg("--fork-session");
+            }
+        } else if let Some(id) = self
             .resume_session
             .as_ref()
             .filter(|_| self.keeps_sessions())
         {
             command.arg(resume).arg(id);
-        } else if let Some(id) = self
-            .requested_session
-            .as_ref()
-            .filter(|_| self.keeps_sessions())
-        {
+        } else if let Some(id) = requested {
             command.arg(session).arg(id);
         }
         if self.sdk_bridge.is_none() {

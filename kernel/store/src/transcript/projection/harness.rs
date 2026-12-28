@@ -227,7 +227,19 @@ impl Turn {
                 }
                 vec![entry]
             }
-            // `delegate`: its sub-agents, then their reports as its output.
+            // Recording a worker's report completes the call, independently of
+            // whether the coordinator will accept the reported outcome.
+            "mission.worker_report" => {
+                let id = str_of(p, "toolId");
+                match self.take(id) {
+                    Some(_) => vec![emit.result(id, "ok", "", None)],
+                    None => Vec::new(),
+                }
+            }
+            // Runtime context stores the structured observation after the actual
+            // answer. Only the latter belongs in the transcript.
+            "tool.result" if p.get("status").is_none() && p["output"].is_object() => vec![],
+            // Delegate and worker tools record a flat answer even without runtime context.
             "tool.result" => {
                 let id = str_of(p, "toolId");
                 self.take(id);
@@ -366,17 +378,47 @@ impl Turn {
             "project.trusted" | "project.trust_declined" => vec![emit.notice(declarations(p))],
             // Rules cut from the start: the user is told once, as the model is. A fork says
             // where it comes from (DEV-ESC-81), under a kind of its own.
+            // One entry for both: clients tell entries apart by their `seq`, the event's.
             "task.created" => {
-                let mut notices = Vec::new();
+                let mut said = Vec::new();
                 if p["rules"]["truncated"] == true {
-                    notices.push(emit.notice(rules(&p["rules"])));
+                    said.extend(emit.notice(rules(&p["rules"])).content);
                 }
                 let origin = &p["forkedFrom"];
                 if let Some(task) = origin["task"].as_str() {
-                    let at = checkpoint_named(&origin["turn"], &origin["checkpoint"]);
-                    notices.push(emit.notice_as("task.forked_from", format!("forked from {task} at {at}")));
+                    let at = fork_point(origin);
+                    let from = format!("forked from {task} at {at}");
+                    said.extend(emit.notice_as("task.forked_from", from).content);
                 }
-                notices
+                match said.is_empty() {
+                    true => Vec::new(),
+                    false => vec![emit.entry(Role::System, said)],
+                }
+            }
+            // A named message edit is distinct from a whole-folder restore, even with its files.
+            "checkpoint.restored"
+                if matches!(
+                    p["turnEdit"]["files"].as_str(),
+                    Some("kept" | "restored")
+                ) =>
+            {
+                let edit = &p["turnEdit"];
+                let turn = &edit["turn"];
+                let (kind, action, effect) = if edit["reverted"] == true {
+                    ("turn.undone", "undone", "reverted")
+                } else {
+                    ("turn.redone", "restored", "restored")
+                };
+                let detail = if edit["files"] == "kept" {
+                    "files kept as they were".to_owned()
+                } else {
+                    match p["files"].as_array().map_or(0, Vec::len) {
+                        0 => "no file had to change".to_owned(),
+                        1 => format!("1 file {effect}"),
+                        n => format!("{n} files {effect}"),
+                    }
+                };
+                vec![emit.notice_as(kind, format!("Message {turn} {action} · {detail}"))]
             }
             // Back to a checkpoint (DEV-ESC-48): what came back, and the backup that undoes it.
             "checkpoint.restored" => {
@@ -391,7 +433,7 @@ impl Turn {
             "task.forked" => vec![emit.notice(format!(
                 "forked to {} at {}",
                 str_of(p, "to"),
-                checkpoint_named(&p["turn"], &p["checkpoint"])
+                fork_point(p)
             ))],
             // A worker of this task (DEV-ESC-71): `engine · title · task`, `title · task`.
             "worker.spawned" => vec![emit.notice(format!(
@@ -425,6 +467,16 @@ pub(super) fn checkpoint_named(turn: &Value, commit: &Value) -> String {
         Some(0) => "the start of the task".to_owned(),
         Some(n) => format!("turn {n}"),
         None => format!("checkpoint {}", commit.as_str().unwrap_or_default()),
+    }
+}
+
+/// Where a fork leaves its source: the last turn kept and, for a session started again from a
+/// message (`variantForkProtocol`), the turn of that message. Numbers may skip.
+fn fork_point(p: &Value) -> String {
+    let kept = checkpoint_named(&p["turn"], &p["checkpoint"]);
+    match p["before"].as_u64() {
+        Some(chosen) => format!("{kept}, before turn {chosen}"),
+        None => kept,
     }
 }
 

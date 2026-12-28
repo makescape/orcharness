@@ -3,7 +3,7 @@
 // and the Claude SDK bridge beside it, with a `harness.json` manifest that pins every file
 // by sha256.
 //
-//   bun scripts-package.ts [--archive] [--out <dir>] [--sdk <dir with orcharness-kernel-claude-sdk>]
+//   bun scripts-package.ts [--server] [--archive] [--out <dir>] [--sdk <dir with orcharness-kernel-claude-sdk>]
 //
 // Prints the archive path with `--archive`, otherwise the package folder. The build id is baked
 // into `orcharness-kerneld` (`ORCHARNESS_KERNEL_BUILD_ID`) and written as the manifest's `version` for the desktop.
@@ -14,6 +14,10 @@
 // macOS and Linux packages also ship `orcharness-bash`, the minimal harness, pinned in `files` like the others:
 // a client offers it when that file is pinned. `launch.program` stays the Kernel daemon. Not on Windows yet:
 // orcharness-bash has no Windows sandbox, so the Windows package ships the Kernel only.
+//
+// `--server` builds the package of a machine reached over SSH instead, on Linux only: `orcharness-kernel-server`
+// in place of `orcharness-kerneld`, with orcharness-bash and the bridge, under the manifest id `orcharness-server`.
+// A client copies it there and runs `launch` through `ssh` (`docs/agents/remote-hosts.md`).
 import { createHash } from 'node:crypto'
 import { checkWorkspace } from './scripts/dev-version'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -51,6 +55,8 @@ const target = /^host: (.+)$/m.exec(run(['rustc', '-vV']))?.[1]
 if (!target) throw new Error('cible de rustc introuvable')
 const windows = target.includes('windows')
 const suffix = windows ? '.exe' : ''
+const server = args.includes('--server')
+if (server && !target.includes('-linux-')) throw new Error(`the server package is built on Linux, not on ${target}`)
 const bridgeExecutable = `orcharness-kernel-claude-sdk${suffix}`
 
 const sdkDir = resolve(option('--sdk') ?? join(root, 'kernel/claude-sdk', 'dist'))
@@ -72,8 +78,12 @@ const dirty = run(['git', 'status', '--porcelain', '--untracked-files=normal']) 
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const buildId = `${version}+${revision}${dirty ? `.dirty.${stamp}` : ''}`
 
-const programs: [string, string][] = [['orcharness-kernel-host', 'orcharness-kerneld']]
+const kernel = server ? 'orcharness-kernel-server' : 'orcharness-kerneld'
+const programs: [string, string][] = [['orcharness-kernel-host', kernel]]
 if (!windows) programs.push(['orcharness-bash', 'orcharness-bash'])
+// Never both hosts in one call: Cargo unifies its features, and the `host` sandbox fallback that `server` turns on
+// makes `orcharness-kerneld` refuse to start.
+const features = server ? ['--features', 'orcharness-kernel-host/server'] : []
 const binaries = new Set(programs.map(([, program]) => program))
 const builderHome = (windows ? process.env.USERPROFILE : undefined) || process.env.HOME
 const privatePath = windows && builderHome ? windowsHomePattern(builderHome) : undefined
@@ -84,7 +94,7 @@ const buildEnv = {
 console.error(`[package] ${buildId} (${target}): ${[...binaries].join(', ')}`)
 const build = run(
   ['cargo', 'build', '--release', '--locked', '--target', target,
-    ...programs.flatMap(([pkg, program]) => ['-p', pkg, '--bin', program]), '--message-format=json-render-diagnostics'],
+    ...programs.flatMap(([pkg, program]) => ['-p', pkg, '--bin', program]), ...features, '--message-format=json-render-diagnostics'],
   buildEnv, root, privatePath,
 )
 const executables = build.split('\n')
@@ -102,11 +112,13 @@ if (new Set(executables.map(([, name]) => name)).size !== binaries.size || execu
 
 // Exercise the exact executable built for this target. Neither probe starts a session.
 for (const [source, program] of executables) {
-  if (run([source, '--version']) !== program + ' ' + version) throw new Error(program + ' is not part of v' + version)
+  // The server says its whole build id: nothing else on its machine tells two builds of one version apart.
+  const expected = program === 'orcharness-kernel-server' ? buildId : version
+  if (run([source, '--version']) !== `${program} ${expected}`) throw new Error(`${program} is not part of ${expected}`)
   if (run([source, '--rpc-protocol']) !== String(PROTOCOL_VERSION)) throw new Error(program + ' speaks a different RPC protocol')
 }
 
-const id = 'orcharness'
+const id = server ? 'orcharness-server' : 'orcharness'
 const out = resolve(option('--out') ?? join(root, 'dist', 'packages'))
 const name = `${id}-${buildId}-${target}`
 const folder = join(out, name)
@@ -114,7 +126,7 @@ const staging = join(out, `.${name}.part`)
 rmSync(staging, { recursive: true, force: true })
 mkdirSync(join(staging, 'bin'), { recursive: true })
 
-const program = `bin/orcharness-kerneld${suffix}`
+const program = `bin/${kernel}${suffix}`
 const files: Record<string, { sha256: string; executable: boolean }> = {}
 const packagedPrograms = executables.map(([source, name]) => [source, `bin/${name}${suffix}`] as const)
 const bridgePath = `bin/${bridgeExecutable}`
@@ -137,7 +149,7 @@ if (shippedBridge !== sdkMetadata.sha256) throw new Error(`${sdk} matches neithe
   files[`bin/${METADATA}`] = { sha256: sha256(destination), executable: false }
 }
 // Apache-2.0, section 4: whoever receives the package receives the licence and the notice;
-// and the MIT text of the models.dev catalog, which `orcharness-kerneld` embeds.
+// and the MIT text of the models.dev catalog, which the Kernel host embeds.
 const notices = [
   ['LICENSE', 'LICENSE'],
   ['NOTICE', 'NOTICE'],
@@ -153,14 +165,14 @@ for (const [source, path] of notices) {
 const manifest = {
   format: 1,
   id,
-  name: 'Orcharness',
+  name: server ? 'Orcharness server' : 'Orcharness',
   version: buildId,
   target,
-  launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : {}) },
+  launch: { protocol: 1, program, ...(windows ? { args: ['--stdio'] } : server ? { args: ['attach'] } : {}) },
   rpcProtocol: PROTOCOL_VERSION,
   // What the window may ask of this package outside its socket: `orcharness-kerneld --factory-reset`.
-  // Not on Windows, where the harness refuses a factory reset (`reset::supported`).
-  capabilities: windows ? [] : ['factory-reset'],
+  // Not on Windows nor on an SSH machine, where the harness refuses a factory reset (`reset::supported`).
+  capabilities: windows || server ? [] : ['factory-reset'],
   components: { claudeSdk: sdkManifest.sdkVersion },
   files,
 }

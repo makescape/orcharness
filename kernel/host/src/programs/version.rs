@@ -10,8 +10,9 @@ use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Longest wait for `--version`.
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for `--version`. Longer in the tests: macOS checks each program they have just
+/// written before it runs, for more than 5 s on a busy machine.
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 /// A version line is short: the rest is not read.
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -68,6 +69,15 @@ pub(crate) fn read_engine(
 }
 
 fn run(program: &Path, scratch: &Path, acp: bool) -> Result<String, String> {
+    run_within(program, scratch, acp, TIMEOUT)
+}
+
+fn run_within(
+    program: &Path,
+    scratch: &Path,
+    acp: bool,
+    timeout: Duration,
+) -> Result<String, String> {
     let home = scratch.join("home");
     std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
     orcharness_kernel_platform::restrict_dir(scratch).map_err(|e| e.to_string())?;
@@ -94,13 +104,13 @@ fn run(program: &Path, scratch: &Path, acp: bool) -> Result<String, String> {
     ] {
         command.env(name, &home);
     }
-    let ran = crate::maintenance::process::run(command, TIMEOUT, MAX_OUTPUT)
+    let ran = crate::maintenance::process::run(command, timeout, MAX_OUTPUT)
         .map_err(|e| format!("{} does not start: {e}", program.display()))?;
     let Some(status) = ran.status else {
         return Err(format!(
             "{} --version: no answer after {} s",
             program.display(),
-            TIMEOUT.as_secs()
+            timeout.as_secs()
         ));
     };
     if !status.success() {
@@ -233,7 +243,9 @@ pub(crate) mod tests {
         assert!(read(&failing, &scratch).unwrap_err().contains("failed"));
         let hanging = fake(dir.path(), "lent", "exec sleep 30");
         let started = Instant::now();
-        assert!(read(&hanging, &scratch).unwrap_err().contains("no answer"));
+        let limit = Duration::from_secs(1);
+        let told = run_within(&hanging, &scratch, false, limit).unwrap_err();
+        assert!(told.contains("no answer after 1 s"), "{told}");
         assert!(started.elapsed() < Duration::from_secs(15));
         assert!(read(&dir.path().join("absent"), &scratch).is_err());
         // Fixed in place: read again, the failure was not kept.

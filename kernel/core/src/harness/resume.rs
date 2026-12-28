@@ -2,14 +2,16 @@
 //! checkpoints, a new kernel, and a recap of the earlier turns taken from the
 //! journal, for an engine that starts a new conversation.
 
+mod adopted;
 pub(super) mod capabilities;
 mod native;
 mod recap;
 mod reopen;
 
+pub use adopted::{adopted_session, Adopted};
 pub(super) use native::NativeSessionCleanup;
 pub use native::{native_resume_barred, native_session, NativeSession};
-pub(super) use recap::{fork_recap, side_question_recap};
+pub(super) use recap::{fork_recap, side_question_recap, variant_recap};
 pub use recap::{left_behind, recap, renewed_recap, restart_recap, switched_recap};
 pub(super) use reopen::{journaled_account, journaled_instance, journaled_mode, last_engine};
 pub use reopen::{unfinished_turn, Reopened};

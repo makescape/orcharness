@@ -96,11 +96,55 @@ fn keep_diagnostic(tail: &Mutex<String>, text: &str) {
 
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 
+/// Why the stream is closed once a writer gave up on its line.
+const WRITE_LOST: &str = "writing to Claude Code timed out";
+
+/// The child's input. Another thread may hold it, to add a message to the turn while its own
+/// runs a tool ([`ClaudeProcess::input`]): the lines go one at a time, each whole.
+#[derive(Clone)]
+pub(crate) struct Input {
+    writes: mpsc::SyncSender<WriteRequest>,
+    /// Held for as long as a line is written, never past its writer's deadline. True once one
+    /// gave up on its line: it may have been partly sent, or still be in the writer's queue.
+    lost: Arc<Mutex<bool>>,
+}
+
+impl Input {
+    /// Whether the line went before `deadline`.
+    pub(crate) fn send_until(&self, message: &Value, deadline: Instant) -> std::io::Result<bool> {
+        let mut lost = self.lost.lock().unwrap_or_else(|p| p.into_inner());
+        if *lost {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        let mut line = json_line(message).into_bytes();
+        line.push(b'\n');
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Ok(false);
+        }
+        let (answer, received) = mpsc::channel();
+        self.writes
+            .try_send((line, answer))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result.map(|()| true),
+            Err(RecvTimeoutError::Disconnected) => Err(std::io::ErrorKind::BrokenPipe.into()),
+            Err(RecvTimeoutError::Timeout) => {
+                *lost = true;
+                Ok(false)
+            }
+        }
+    }
+
+    fn lost(&self) -> bool {
+        *self.lost.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 /// A running Claude stream with its child process and queued messages.
 pub struct ClaudeProcess {
     tree: bool,
     child: Child,
-    input: mpsc::SyncSender<WriteRequest>,
+    input: Input,
     incoming: Receiver<Incoming>,
     queued: VecDeque<Value>,
     stderr: Arc<Mutex<String>>,
@@ -221,7 +265,11 @@ impl ClaudeProcess {
             StreamError::Spawn
         })?;
         let mut stdin = child.stdin.take().expect("stdin piped");
-        let (input, writes) = mpsc::sync_channel::<WriteRequest>(1);
+        let (lines, writes) = mpsc::sync_channel::<WriteRequest>(1);
+        let input = Input {
+            writes: lines,
+            lost: Arc::default(),
+        };
         std::thread::spawn(move || {
             while let Ok((line, acknowledgement)) = writes.recv() {
                 let result = stdin.write_all(&line).and_then(|_| stdin.flush());
@@ -366,6 +414,7 @@ impl ClaudeProcess {
         limit: Duration,
     ) -> Option<orcharness_kernel_core::engine::EngineExit> {
         let until = Instant::now() + limit;
+        self.see_lost_input();
         let ended = self.reaped || exited_unreaped(&mut self.child);
         if !ended && self.closed.is_none() {
             return None;
@@ -434,28 +483,27 @@ impl ClaudeProcess {
         message: &Value,
         deadline: Instant,
     ) -> Result<bool, StreamError> {
+        self.see_lost_input();
         if let Some(reason) = &self.closed {
             return Err(self.closed_error(reason, deadline));
         }
-        let mut line = json_line(message).into_bytes();
-        line.push(b'\n');
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Ok(false);
-        }
-        let (answer, received) = mpsc::channel();
-        self.input
-            .try_send((line, answer))
-            .map_err(|_| StreamError::Write(std::io::ErrorKind::BrokenPipe.into()))?;
-        match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(result) => result.map(|()| true).map_err(StreamError::Write),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(StreamError::Write(std::io::ErrorKind::BrokenPipe.into()))
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                self.closed = Some("writing to Claude Code timed out".into());
-                Ok(false)
-            }
+        let sent = self
+            .input
+            .send_until(message, deadline)
+            .map_err(StreamError::Write)?;
+        self.see_lost_input();
+        Ok(sent)
+    }
+
+    /// Its input, for a message added to the running turn from another thread.
+    pub(crate) fn input(&self) -> Input {
+        self.input.clone()
+    }
+
+    /// A line given up on, by whichever thread, closes the stream.
+    fn see_lost_input(&mut self) {
+        if self.closed.is_none() && self.input.lost() {
+            self.closed = Some(WRITE_LOST.into());
         }
     }
 
@@ -581,6 +629,7 @@ impl ClaudeProcess {
         if let Some(message) = self.next_queued() {
             return Ok(Some(message));
         }
+        self.see_lost_input();
         if let Some(reason) = &self.closed {
             return Err(self.closed_error(reason, deadline));
         }
@@ -879,6 +928,7 @@ mod shutdown_tests {
         let (answer, received) = mpsc::channel();
         process
             .input
+            .writes
             .try_send((vec![b'x'; 4 << 20], answer))
             .unwrap();
         assert!(matches!(

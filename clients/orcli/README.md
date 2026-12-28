@@ -233,6 +233,7 @@ Run `orcli review` from inside a Git worktree with one of these scopes.
   against its first parent.
 - `--uncommitted` reviews staged, unstaged and untracked changes. The turn reads the live
   worktree and index, so keep both stable while it runs. A clean worktree needs no model turn.
+  Submodules with uncommitted changes of their own are part of the review.
 - A quoted instruction sets a custom review scope, such as a directory or behavior to inspect.
 
 A review starts a new read-only Plan session at the root of the current worktree. The
@@ -249,7 +250,8 @@ code and `status` to see how the command ended.
 
 With `--json`, these outcomes include `scope`, `result`, `isError` and `error`.
 `scope.kind` is `base` (with `base`, `mergeBase` and `head` commit IDs), `commit` (with
-the `commit` ID) or `uncommitted`. An unresolved scope has `scope: null`. Turns that ran
+the `commit` ID) or `uncommitted` (with `submodules`, those with changes of their own, when
+there are some). An unresolved scope has `scope: null`. Turns that ran
 include the usual print-mode metadata. CLI argument or configuration errors, including
 conflicting scopes, exit with code 2 and a diagnostic on stderr.
 

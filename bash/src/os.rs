@@ -10,7 +10,7 @@
 //!   the kernel cannot kill it), `exec`, `self_exe`, `child_groups` (macOS);
 //!   `random_hex`;
 //! - private files and locks: `private`, `private_dir`, `set_private_dir`,
-//!   `create_in`, `nofollow`, `lock`, `owned`, `identity`, `is_executable`, `is_socket`,
+//!   `create_in`, `sync_dir`, `nofollow`, `lock`, `owned`, `identity`, `is_executable`, `is_socket`,
 //!   `abandoned_socket`, `link`;
 //! - local IPC: `Listener` and `Stream` (Unix sockets: the daemon socket, the
 //!   proxy socket, the per-turn approval sockets), `accepted`, `at_socket_path`
@@ -304,12 +304,256 @@ pub fn same_file(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
+/// Its device and inode, as the Kernel records the identity of a folder it was given.
+pub fn place(info: &Metadata) -> (u64, u64) {
+    (info.dev(), info.ino())
+}
+
 /// Tells a file or folder from another made later at the same path.
 pub fn identity(info: &Metadata) -> String {
     let born = info.created().ok();
     let born = born.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
     let born = born.map_or(0, |time| time.as_nanos());
     format!("{}:{}:{born}", info.dev(), info.ino())
+}
+
+/// Read-only RPC files. The daemon keeps the rules for the names and bounds;
+/// this module opens each component relative to an already open directory.
+pub mod preview {
+    mod managed;
+    mod release;
+
+    pub const RELEASE_SUPPORTED: bool = cfg!(target_os = "macos");
+
+    use super::*;
+    use orcharness_rpc::files::Kind;
+    use std::ffi::CStr;
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+    pub struct Dir(File);
+    type Entries = Vec<(String, Kind)>;
+
+    fn component(name: &[u8]) -> Result<CString> {
+        if matches!(name, b"" | b"." | b"..") || name.contains(&b'/') {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        CString::new(name).map_err(Error::other)
+    }
+
+    impl Dir {
+        /// Only absolute paths recorded by the daemon reach here. Do not follow
+        /// even a replaced ancestor of the session folder after a restart.
+        pub fn root(path: &Path) -> Result<Self> {
+            let mut parts = path.components();
+            if parts.next() != Some(Component::RootDir) || path.file_name().is_none() {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let mut dir = Dir(File::open("/")?);
+            for part in parts {
+                let Component::Normal(name) = part else {
+                    return Err(ErrorKind::InvalidInput.into());
+                };
+                dir = Dir(dir.open(&component(name.as_bytes())?, libc::O_DIRECTORY)?);
+            }
+            Ok(dir)
+        }
+
+        pub fn identity(&self) -> Result<String> {
+            let info = self.0.metadata()?;
+            // Without a creation time an inode may belong to a replacement
+            // by the time the daemon starts again. No preview in that case.
+            if info.created()? <= std::time::UNIX_EPOCH {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            Ok(super::identity(&info))
+        }
+
+        pub fn owned(&self) -> Result<bool> {
+            self.0.metadata().map(|info| super::owned(&info))
+        }
+
+        fn open(&self, name: &CStr, flags: c_int) -> Result<File> {
+            let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | flags;
+            // SAFETY: name is a single NUL-terminated component. No create
+            // flags, and the new fd belongs to the returned file alone.
+            let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: the successful open above gave us ownership.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+
+        pub fn child(&self, name: &str) -> Result<Self> {
+            self.open(&component(name.as_bytes())?, libc::O_DIRECTORY)
+                .map(Dir)
+        }
+
+        fn stat(&self, name: &CStr) -> Result<libc::stat> {
+            let mut info = std::mem::MaybeUninit::uninit();
+            // SAFETY: the descriptor and name live through the call, which
+            // initializes info on success. A symlink is identified as such.
+            let result = unsafe {
+                libc::fstatat(
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                    info.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if result < 0 {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: fstatat succeeded.
+            Ok(unsafe { info.assume_init() })
+        }
+
+        /// A missing inventory entry might instead have become ignored.
+        /// Do not open it or resolve a link to tell the two cases apart.
+        pub fn absent(&self, name: &str) -> bool {
+            component(name.as_bytes()).is_ok_and(|component| {
+                self.stat(&component)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            })
+        }
+
+        pub fn has_git(&self) -> Result<bool> {
+            match self.stat(c".git") {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+
+        /// Read only a settings file controlled by this login. Keep using the directory
+        /// descriptor after validation, including for the final open.
+        pub fn private_settings(&self, name: &str, max: usize) -> Result<Vec<u8>> {
+            let folder = self.0.metadata()?;
+            if !owned(&folder) || folder.mode() & 0o022 != 0 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let file = self.regular(&component(name.as_bytes())?)?;
+            let info = file.metadata()?;
+            if info.mode() & 0o177 != 0 || info.len() > max as u64 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let mut bytes = Vec::new();
+            file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != info.len() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            Ok(bytes)
+        }
+
+        /// Check before opening special files, and again on the returned
+        /// descriptor. O_NONBLOCK also handles a FIFO put there in between.
+        pub fn read(&self, name: &str, max: usize) -> Result<(Vec<u8>, bool)> {
+            let name = component(name.as_bytes())?;
+            let before = self.stat(&name)?;
+            if before.st_mode & libc::S_IFMT != libc::S_IFREG || before.st_nlink != 1 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let file = self.open(&name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
+            let info = file.metadata()?;
+            if !info.is_file() || info.nlink() != 1 {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let mut bytes = Vec::with_capacity(info.len().min(max as u64) as usize + 1);
+            file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+            let truncated = bytes.len() > max;
+            bytes.truncate(max);
+            Ok((bytes, truncated))
+        }
+
+        /// A single pass. Count even inaccessible names and non-UTF-8 names
+        /// against the bound. Never present a different, lossy path to open.
+        pub fn entries(&self, limit: usize) -> Result<(Entries, bool)> {
+            self.scan(limit, false)
+        }
+
+        /// A preview can skip unreadable names. A checkout inventory cannot
+        /// certify a tree if even a single entry was skipped.
+        pub fn inventory(&self, limit: usize) -> Result<(Entries, bool)> {
+            self.scan(limit, true)
+        }
+
+        fn scan(&self, limit: usize, strict: bool) -> Result<(Entries, bool)> {
+            struct Stream(*mut libc::DIR);
+            impl Drop for Stream {
+                fn drop(&mut self) {
+                    // SAFETY: the stream owns its descriptor, closed once here.
+                    unsafe { libc::closedir(self.0) };
+                }
+            }
+            let duplicate = if strict {
+                self.open(c".", libc::O_DIRECTORY)?
+            } else {
+                self.0.try_clone()?
+            };
+            // SAFETY: fdopendir takes ownership of the duplicate on success only.
+            let raw = unsafe { libc::fdopendir(duplicate.as_raw_fd()) };
+            if raw.is_null() {
+                return Err(Error::last_os_error());
+            }
+            std::mem::forget(duplicate);
+            let stream = Stream(raw);
+            let mut entries = Vec::new();
+            let mut scanned = 0;
+            loop {
+                // SAFETY: errno belongs to this thread. The stream is still
+                // open and the name is consumed before advancing it.
+                let entry = unsafe {
+                    #[cfg(target_os = "macos")]
+                    {
+                        *libc::__error() = 0;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        *libc::__errno_location() = 0;
+                    }
+                    libc::readdir(stream.0)
+                };
+                if entry.is_null() {
+                    let error = Error::last_os_error();
+                    return match error.raw_os_error() {
+                        Some(0) | None => Ok((entries, false)),
+                        _ => Err(error),
+                    };
+                }
+                // SAFETY: readdir returned a live entry with a terminated name.
+                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                if scanned == limit {
+                    return Ok((entries, true));
+                }
+                scanned += 1;
+                let text = match name.to_str() {
+                    Ok(text) => text,
+                    Err(_) if !strict => continue,
+                    Err(_) => return Err(ErrorKind::InvalidData.into()),
+                };
+                let info = match self.stat(name) {
+                    Ok(info) => info,
+                    Err(error) if !strict && error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let kind = match info.st_mode & libc::S_IFMT {
+                    libc::S_IFDIR => Kind::Dir,
+                    libc::S_IFLNK if !strict => Kind::Symlink,
+                    libc::S_IFREG if info.st_nlink == 1 => Kind::File,
+                    _ if strict => return Err(ErrorKind::InvalidData.into()),
+                    _ => continue,
+                };
+                entries.push((text.to_owned(), kind));
+            }
+        }
+    }
 }
 
 pub fn is_executable(info: &Metadata) -> bool {
@@ -326,6 +570,11 @@ pub fn abandoned_socket(path: &Path) -> bool {
     std::os::unix::net::UnixDatagram::unbound()
         .and_then(|socket| socket.connect(path))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+/// What was created, renamed or removed in the folder `path` is on the disk when it returns.
+pub fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 /// `link` names `target` (a symbolic link).

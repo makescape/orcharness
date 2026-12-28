@@ -16,7 +16,7 @@ impl Harness {
         engine: &str,
         summary: &TurnSummary,
     ) -> Result<(), HarnessError> {
-        if task.mode() != PermissionMode::Plan {
+        if task.mode() != PermissionMode::Plan || task.reader.is_some() {
             return Ok(());
         }
         let events = self.journal.task_kinds(&[&task.id], &["engine.plan"])?;
@@ -82,7 +82,12 @@ impl Harness {
             .filter(|e| e.payload["planId"] == plan_id)
             .ok_or_else(|| refused("the proposed plan is unknown or has been superseded"))?;
         let later = events.iter().filter(|e| e.seq > proposal.seq);
+        // A decision whose turn never started changed the mode, then put it back.
+        let undone = super::decision::undone(&events);
         let changed = later.clone().any(|e| {
+            if e.kind == "task.mode_changed" && undone.iter().any(|part| part.contains(&e.seq)) {
+                return false;
+            }
             matches!(
                 e.kind.as_str(),
                 "turn.started"

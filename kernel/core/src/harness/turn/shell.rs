@@ -26,6 +26,7 @@ impl Harness {
         task: &mut Task,
         command: &str,
     ) -> Result<UserShellResult, HarnessError> {
+        let _reading = self.reading_worktree(task)?;
         super::folders_present(task)?;
         super::super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;
         let mode = task.mode();
@@ -148,12 +149,20 @@ impl Harness {
     pub(super) fn user_shell_context(&self, task_id: &str) -> Result<Option<String>, HarnessError> {
         let events = self.journal.task_kinds(
             &[task_id],
-            &["turn.prompt_accepted", "turn.finished", "user.shell_result"],
+            &[
+                "turn.prompt_accepted",
+                "turn.finished",
+                "user.shell_result",
+                "turn.queued_by_user",
+            ],
         )?;
         let mut results = Vec::new();
         for event in events
             .iter()
             .rev()
+            .filter(|event| {
+                event.kind != "turn.queued_by_user" || crate::harness::fresh::boundary(event)
+            })
             .take_while(|event| event.kind == "user.shell_result")
             .take(8)
         {

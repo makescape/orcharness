@@ -15,7 +15,9 @@
 //! - [`usage`]: tokens of a turn and of a session
 //! - [`catalog`]: the models it declares
 //! - [`account`]: who is signed in and the quotas left, from `get_usage`
+//! - [`adopt`]: a conversation of the machine's own Claude Code gone on with
 mod account;
+mod adopt;
 mod catalog;
 mod control;
 mod events;
@@ -26,6 +28,7 @@ mod refusal;
 mod usage;
 
 pub use account::{probe, AccountProbe};
+pub use adopt::{conversation_account, OTHER_ACCOUNT};
 pub use catalog::models;
 pub use mcp::mcp_reply;
 
@@ -36,12 +39,14 @@ use mcp::{answer_during_interrupt, answer_outside_turn, tool_result, ABORTED};
 use orcharness_kernel_core::engine::AutoCompact;
 use orcharness_kernel_core::engine::{
     Engine, EngineError, EngineExit, EngineStep, ModelChoice, SessionTitleReply,
-    SessionTitleRequest, SteeringPoll, SteeringResult, StoppedUsage, TokenUsage, ToolResult,
+    SessionTitleRequest, SteeringLine, SteeringPoll, SteeringResult, StoppedUsage, TokenUsage,
+    ToolResult,
 };
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Name announced for the Python cell tool on the harness MCP server.
@@ -171,6 +176,9 @@ struct NativeResume {
     tried: bool,
     /// Loaded: its first prompt says so ([`orcharness_kernel_core::engine::RESUMED_NOTE`]).
     pending_note: bool,
+    /// Its first prompt says that the conversation comes from outside
+    /// ([`orcharness_kernel_core::engine::ADOPTED_NOTE`]).
+    adopted_note: bool,
     /// The notes of the session to load ([`Engine::set_loaded_notes`]), `Some` once given.
     notes: Option<Option<String>>,
     /// A refused load, journaled with the next turn (`engine.claude.resume`, `loaded: false`).
@@ -211,7 +219,9 @@ pub struct ClaudeEngine {
     steps: VecDeque<EngineStep>,
     session_id: Option<String>,
     prompt_id: Option<String>,
-    steer_prompt: Option<String>,
+    /// The messages added to the running turn that no result named yet, in their order.
+    /// Shared with [`Engine::steering_line`], which adds one while the turn's thread runs a tool.
+    steer_prompts: Arc<Mutex<Vec<String>>>,
     /// `total_cost_usd` of the last result: Claude Code reports the running
     /// total of the session, the journal gets each turn's share.
     session_cost_usd: Option<f64>,
@@ -634,7 +644,7 @@ impl ClaudeEngine {
                 .push_back(orcharness_kernel_core::engine::user_images(&images));
         }
         self.prompt_id = Some(prompt_id);
-        self.steer_prompt = None;
+        self.steers().clear();
         self.turn_tokens = None;
         self.steering_usage.clear();
         self.foreground_model = None;
@@ -741,7 +751,7 @@ impl ClaudeEngine {
             steps: VecDeque::new(),
             session_id,
             prompt_id: None,
-            steer_prompt: None,
+            steer_prompts: Arc::default(),
             session_cost_usd: None,
             context_read: false,
             auth_failed: false,
@@ -1049,7 +1059,10 @@ impl ClaudeEngine {
                 })
             };
             if contains("still_queued", self.prompt_id.as_deref())
-                || contains("still_queued", self.steer_prompt.as_deref())
+                || self
+                    .steers()
+                    .iter()
+                    .any(|id| contains("still_queued", Some(id)))
             {
                 // An older bridge may pass a receipt without supporting queue cancellation.
                 // Do not feed another prompt to this process while stopped work can still run.
@@ -1206,9 +1219,9 @@ impl ClaudeEngine {
             }
         }
         if self
-            .steer_prompt
-            .as_deref()
-            .is_some_and(|id| names_prompt(message, id) == Some(true))
+            .steers()
+            .iter()
+            .any(|id| names_prompt(message, id) == Some(true))
         {
             return true;
         }
@@ -1258,6 +1271,27 @@ impl ClaudeEngine {
     fn restore_with(
         &mut self,
         session: &str,
+        start: impl FnMut(
+            &ClaudeConfig,
+            &Path,
+            Duration,
+            &orcharness_kernel_core::engine::StopProbe,
+        ) -> Result<(ClaudeProcess, Value), LaunchFailure>,
+    ) -> Result<(), EngineError> {
+        let mut config = self.config.clone();
+        config.resume_session = Some(session.to_owned());
+        config.requested_session = None;
+        if let Some(notes) = &self.native.notes {
+            config.extra_instructions.clone_from(notes);
+        }
+        self.load_with(config, session, start)
+    }
+
+    /// Starts Claude Code on `config`, which names the conversation it loads: `session` then.
+    fn load_with(
+        &mut self,
+        config: ClaudeConfig,
+        session: &str,
         mut start: impl FnMut(
             &ClaudeConfig,
             &Path,
@@ -1280,12 +1314,6 @@ impl ClaudeEngine {
             .cwd
             .as_deref()
             .ok_or_else(|| EngineError("working folder not set (set_cwd)".into()))?;
-        let mut config = self.config.clone();
-        config.resume_session = Some(session.to_owned());
-        config.requested_session = None;
-        if let Some(notes) = &self.native.notes {
-            config.extra_instructions.clone_from(notes);
-        }
         let mut launched = start(&config, cwd, self.turn_timeout, &self.stop_probe);
         if launched.as_ref().is_err_and(|failure| failure.spawn_failed) {
             // The executable may be changing during an update. Retry the same native
@@ -1505,6 +1533,12 @@ impl Engine for ClaudeEngine {
             launch(config, cwd, None, timeout, stop)
         })
     }
+    fn adopt_conversation(
+        &mut self,
+        adopted: orcharness_kernel_core::engine::AdoptedConversation<'_>,
+    ) -> Result<(), EngineError> {
+        self.adopt(adopted)
+    }
     fn native_session_identity(&self) -> Option<&str> {
         self.config.cli_session_identity.as_deref()
     }
@@ -1536,6 +1570,7 @@ impl Engine for ClaudeEngine {
         self.config.requested_session = None;
         self.session_id = None;
         self.native.pending_note = false;
+        self.native.adopted_note = false;
         self.requests.clear();
         self.session_cost_usd = None;
         self.steps.clear();
@@ -1731,12 +1766,12 @@ impl Engine for ClaudeEngine {
     ) -> Result<(), EngineError> {
         self.thinking_resumptions = 0;
         // A session loaded again goes on with its history; only the kernel may be new.
-        let resumed = std::mem::take(&mut self.native.pending_note).then(|| {
-            format!(
-                "{}\n\n{consigne}",
-                orcharness_kernel_core::engine::RESUMED_NOTE
-            )
-        });
+        let loaded = std::mem::take(&mut self.native.pending_note)
+            .then_some(orcharness_kernel_core::engine::RESUMED_NOTE);
+        let note = std::mem::take(&mut self.native.adopted_note)
+            .then_some(orcharness_kernel_core::engine::ADOPTED_NOTE)
+            .or(loaded);
+        let resumed = note.map(|note| format!("{note}\n\n{consigne}"));
         self.send_turn(resumed.as_deref().unwrap_or(consigne), before_send)?;
         self.steps.extend(self.native.said.drain(..));
         Ok(())
@@ -1752,6 +1787,10 @@ impl Engine for ClaudeEngine {
 
     fn model_refused(&self) -> bool {
         self.model_refused
+    }
+
+    fn resolved_model(&self, choice: &ModelChoice) -> Option<String> {
+        catalog::resolved_model(&self.catalog_models, choice.model.as_deref())
     }
 
     fn confirms_model_in_turn(&self) -> bool {
@@ -1804,6 +1843,30 @@ impl Engine for ClaudeEngine {
         self.config.sdk_bridge.is_some()
     }
 
+    /// One more prompt on Claude Code's input: it reads it with its next request, after the
+    /// result of the tool that runs, or answers it in a turn of its own right after this one.
+    fn steering_line(&self) -> Option<SteeringLine> {
+        if !self.supports_steering() || self.deadline.is_none() {
+            return None;
+        }
+        let input = self.process.as_ref()?.input();
+        let steers = Arc::clone(&self.steer_prompts);
+        Some(Box::new(move |text| {
+            let id = client_uuid();
+            let frame = json!({
+                "type": "user", "message": { "role": "user", "content": text },
+                "uuid": id, "steer": true,
+            });
+            match input.send_until(&frame, Instant::now() + Duration::from_secs(2)) {
+                Ok(true) => {
+                    locked(&steers).push(id);
+                    SteeringResult::Steered
+                }
+                _ => SteeringResult::Uncertain,
+            }
+        }))
+    }
+
     fn next_with_steering(
         &mut self,
         last: Option<ToolResult>,
@@ -1815,6 +1878,12 @@ impl Engine for ClaudeEngine {
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         self.receive(last, &mut |_| Ok(()))
     }
+}
+
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn names_prompt(message: &Value, id: &str) -> Option<bool> {
@@ -1830,26 +1899,43 @@ fn names_prompt(message: &Value, id: &str) -> Option<bool> {
 
 impl ClaudeEngine {
     fn steer(&mut self, text: &str) -> SteeringResult {
-        if self.config.sdk_bridge.is_none() {
+        if !self.supports_steering() {
             return SteeringResult::Unsupported;
         }
-        if self.steer_prompt.is_some() {
-            return SteeringResult::Busy;
-        }
-        let Some(process) = self.process.as_mut() else {
-            return SteeringResult::Unavailable;
+        self.steering_line()
+            .map_or(SteeringResult::Unavailable, |line| line(text))
+    }
+
+    fn steers(&self) -> MutexGuard<'_, Vec<String>> {
+        locked(&self.steer_prompts)
+    }
+
+    /// What a successful `result` says of the messages added to the turn: whether Claude Code
+    /// goes on with some of them. `Err` when it says nothing of one that is left.
+    fn steers_read(&mut self, result: &Value) -> Result<bool, EngineError> {
+        let (left, last) = {
+            let mut steers = self.steers();
+            let mut last = None;
+            steers.retain(|id| {
+                let read = names_prompt(result, id) == Some(true);
+                if read {
+                    last = Some(id.clone());
+                }
+                !read
+            });
+            (steers.first().cloned(), last)
         };
-        let id = client_uuid();
-        let frame = json!({
-            "type": "user", "message": { "role": "user", "content": text },
-            "uuid": id, "steer": true,
-        });
-        match process.send_until(&frame, Instant::now() + Duration::from_secs(2)) {
-            Ok(true) => {
-                self.steer_prompt = Some(id);
-                SteeringResult::Steered
-            }
-            _ => SteeringResult::Uncertain,
+        let named = last.is_some()
+            || names_prompt(result, self.prompt_id.as_deref().unwrap_or_default()) == Some(true);
+        if last.is_some() {
+            self.prompt_id = last;
+        }
+        match left {
+            None => Ok(false),
+            Some(_) if named || result["queued_turn_count"].as_u64().unwrap_or(0) > 0 => Ok(true),
+            Some(_) => Err(EngineError(
+                "Claude Code did not confirm the steering message".into(),
+            )),
         }
     }
 
@@ -2001,29 +2087,22 @@ impl ClaudeEngine {
                 }
                 let fresh = events::fresh_output(&message);
                 let mut queued_steer = false;
-                if message["type"] == "result" {
-                    if let Some(id) = &self.steer_prompt {
-                        if message["is_error"] == true {
-                            let prompt = self.steer_prompt.take();
-                            self.steps.push_back(EngineStep::Event {
+                if message["type"] == "result" && !self.steers().is_empty() {
+                    if message["is_error"] == true {
+                        let lost = std::mem::take(&mut *self.steers());
+                        self.steps
+                            .extend(lost.into_iter().map(|prompt| EngineStep::Event {
                                 kind: "claude.steering_undelivered".into(),
                                 payload: json!({ "promptId": prompt }),
-                            });
-                        } else if names_prompt(&message, id) == Some(true) {
-                            self.prompt_id = self.steer_prompt.take();
-                        } else if message["is_error"] == false
-                            && (message["queued_turn_count"].as_u64().unwrap_or(0) > 0
-                                || names_prompt(
-                                    &message,
-                                    self.prompt_id.as_deref().unwrap_or_default(),
-                                ) == Some(true))
-                        {
-                            queued_steer = true;
-                        } else {
-                            let reason = "Claude Code did not confirm the steering message";
-                            self.stop(reason, false);
-                            return Err(EngineError(reason.into()));
-                        }
+                            }));
+                    } else {
+                        queued_steer = match self.steers_read(&message) {
+                            Ok(goes_on) => goes_on,
+                            Err(error) => {
+                                self.stop(&error.0, false);
+                                return Err(error);
+                            }
+                        };
                     }
                 }
                 if let Err(error) = self.handle(message, false) {
@@ -2038,7 +2117,8 @@ impl ClaudeEngine {
                     // Keep the harness turn active and retain usage from the first result.
                     self.steps.retain(|step| !matches!(step, EngineStep::Done));
                     self.steering_usage = self.turn_tokens.take().unwrap_or_default();
-                    self.prompt_id.clone_from(&self.steer_prompt);
+                    let next = self.steers().first().cloned();
+                    self.prompt_id = next;
                     self.last_progress = Instant::now();
                     self.last_activity = None;
                     self.deadline = Some(self.last_progress + self.turn_timeout);

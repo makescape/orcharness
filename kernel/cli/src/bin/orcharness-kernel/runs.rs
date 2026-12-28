@@ -35,7 +35,7 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
         config.user_rules = orcharness_kernel::harness::user_rules_path();
         config.native_user_rules = orcharness_kernel::harness::native_user_rules();
     }
-    Harness::open(
+    let harness = Harness::open(
         config,
         Arc::new(Prompt {
             yes: options.yes,
@@ -43,7 +43,10 @@ pub fn harness(options: &Options) -> Result<Harness, String> {
         }),
         Arc::new(Terminal),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    orcharness_kernel_git::keep_settings_beneath(&options.data_dir())
+        .map_err(|e| format!("{}: {e}", options.data_dir().display()))?;
+    Ok(harness)
 }
 
 /// Local time as `2026-10-29_21-35-12` (file name) and ISO 8601 with offset.

@@ -12,6 +12,7 @@
 //! - [`delete`]: a task deleted by the user, from its data to its journal
 //! - [`checkpoints`]: back to a checkpoint, or a new task forked from one
 //! - [`rebase`]: a task's change replayed on the project's current commit (`changes.rebase`)
+//! - [`release`]: a closed task's worktree removed only as its user saw it
 //! - [`publish`]: a task's change pushed as one commit on a new branch (flag `changes.publish`)
 //! - [`turn`]: one turn, the engine loop and its checkpoint
 //! - [`authorize`]: policy, cards and decisions, all journaled
@@ -47,9 +48,11 @@ mod catalog;
 mod cell;
 mod checkpoints;
 mod config;
+mod decision;
 mod declared_agents;
 mod delete;
 mod engine_restart;
+mod fresh;
 mod fs;
 mod goal;
 mod grants;
@@ -88,10 +91,13 @@ mod plan_approval;
 mod publish;
 mod python;
 mod rebase;
+mod release;
 mod resume;
 mod retention;
+pub use release::{CopyRelease, CopyState, Kept, Publication, ReleaseReceipt, WorktreeCopy};
 pub use retention::WorktreeRelease;
 mod rlm;
+mod roots;
 mod rules;
 mod runtime;
 mod web;
@@ -109,7 +115,7 @@ mod shown;
 mod sink;
 mod steering;
 pub use steering::Steering;
-pub use turn::UserShellResult;
+pub use turn::{EditorAttachment, EditorMessage, UserShellResult};
 mod skills;
 pub mod systems;
 mod taint;
@@ -127,17 +133,28 @@ pub use budget::{
     WARNING_RATIO,
 };
 pub use catalog::{CatalogAgent, CatalogSkill, FolderCatalog};
-pub use checkpoints::{CheckpointRestored, Forked, TurnEdit};
+pub use checkpoints::{
+    CheckpointRestored, CopyKept, FileEffect, Forked, HistoryPreview, KeptCopy, NoCopy, RequestKey,
+    RestorePreview, TurnChange, TurnEdit, TurnFiles, TurnFilesEffect, TurnHistory,
+    TurnHistoryLookup, TurnHistoryOutcome, TurnHistoryReceipt, TurnHistoryRefusal,
+    TurnHistoryRefused, TurnRef, VariantFiles, VariantFork, VariantLookup, VariantOutcome,
+    VariantReceipt, VariantRefusal,
+};
 pub use config::{toolchain, HarnessConfig, HarnessError, HarnessStatus, LimitCheckpoint};
+pub use decision::{left_question_prompt, DecisionState, DecisionSubject};
 pub use declared_agents::{
     user_agents_path, AgentOrigin, AgentWarning, DeclaredAgent, DeclaredAgents, Resolved, Role,
     AGENTS_LIMIT,
 };
+pub use fresh::FreshContext;
 pub use fs::{
     list_beneath, read_beneath, write_attachment, write_attachment_new, write_beneath, Entry,
     EntryKind,
 };
-pub use goal::{GoalAction, GoalLimits, GoalMessage, GoalSpec, GoalState, GoalStatus, GoalStep};
+pub use goal::{
+    GoalAction, GoalKey, GoalLimits, GoalMessage, GoalRequest, GoalSpec, GoalState, GoalStatus,
+    GoalStep,
+};
 pub use hooks::user_hooks_path;
 pub use mcp_servers::{
     native_mcp_files, opencode_mcp_files, McpFileView, McpGateway, McpGatewayDecision,
@@ -155,8 +172,12 @@ pub use publish::{GhProgram, PublishRequest, PublishTools, Published, PullReques
 pub use python::{KernelPython, PythonEnvOutcome, PythonSource};
 pub use rebase::{moves_base, task_base, unresolved_rebase, Bases, Conflicted, Rebased};
 pub use resume::{
-    left_behind, native_resume_barred, native_session, recap, renewed_recap, restart_recap,
-    switched_recap, unfinished_turn, NativeSession, Reopened,
+    adopted_session, left_behind, native_resume_barred, native_session, recap, renewed_recap,
+    restart_recap, switched_recap, unfinished_turn, Adopted, NativeSession, Reopened,
+};
+pub use roots::{
+    primary_root, root_id, root_name, RootFile, RootName, RootObserved, RootOutcome, RootRefusal,
+    RootRestored, RootState, RootView, PRIMARY_ROOT,
 };
 pub use rules::{
     native_user_rules, read_user, user_rules_path, Audience, NativeUserRules, Origin, RuleFile,
@@ -177,7 +198,8 @@ pub use skills::{
     SkillWarning, Skills, SKILLS_LIMIT,
 };
 pub use task::{
-    folder_history, written_by_a_task, AdmittedTurn, Identity, Task, TurnControl, Written,
+    folder_history, reader::WorktreeReader, written_by_a_task, AdmittedTurn, Identity, Task,
+    TurnControl, Written,
 };
 pub use trust::{
     project_of, Declaration, DeclarationKind, Declarations, ProjectTrust, Settled,
@@ -226,6 +248,8 @@ pub struct HarnessState {
     secrets: Mutex<HashMap<String, Arc<crate::secret_values::SecretValues>>>,
     /// The folder of each open task, which its cards name (`Card::project`).
     projects: Mutex<HashMap<String, String>>,
+    /// The open tasks with rights by folder: their cards name one ([`roots`]).
+    rooted: Mutex<std::collections::HashSet<String>>,
     /// The proxy of each task that has one: a new secret closes its tunnels ([`network`]).
     proxies: Mutex<HashMap<String, std::sync::Weak<network::TaskProxy>>>,
     /// The tasks a command of the user's runs in now, in the upcoming turn: their cards say
@@ -279,6 +303,7 @@ impl Harness {
             places,
             secrets: Mutex::default(),
             projects: Mutex::default(),
+            rooted: Mutex::default(),
             proxies: Mutex::default(),
             shells: Mutex::default(),
             python_env_rebuild: AtomicBool::new(false),
@@ -321,17 +346,23 @@ impl Harness {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Announces the observed Claude cache prefix before the host changes the chosen model.
+    /// Announces the observed Claude cache prefix before the host changes the chosen model to
+    /// `next_model`, which runs on `resolved`. Unknown, or the model that already ran: nothing
+    /// is known to change, and nothing is said.
     pub fn note_claude_model_change(
         &self,
         task_id: &str,
         next_model: &str,
+        resolved: Option<&str>,
     ) -> Result<(), HarnessError> {
+        let Some(resolved) = resolved else {
+            return Ok(());
+        };
         let estimate = self
             .cache_watch
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .claude_model_change(task_id, next_model);
+            .claude_model_change(task_id, resolved);
         if let Some((from, tokens)) = estimate {
             self.record(
                 task_id,

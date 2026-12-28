@@ -37,7 +37,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] | ["list"] => {
-            let found = ask(&json!({"op": "servers"}))?;
+            let found = ask(HOST, &json!({"op": "servers"}))?;
             let names = found["servers"].as_array().into_iter().flatten();
             let mut out: String = names
                 .filter_map(|s| Some(format!("{}\n", s["name"].as_str()?)))
@@ -48,11 +48,11 @@ pub fn command(args: &[String]) -> Result<String, String> {
             Ok(out)
         }
         ["list", server] => {
-            let tools = ask(&json!({"op": "tools", "server": server}))?;
+            let tools = ask(HOST, &json!({"op": "tools", "server": server}))?;
             Ok(tools.as_array().into_iter().flatten().map(line).collect())
         }
         ["help", server, tool] => {
-            let tools = ask(&json!({"op": "tools", "server": server}))?;
+            let tools = ask(HOST, &json!({"op": "tools", "server": server}))?;
             let mut tools = tools.as_array().into_iter().flatten();
             let found = tools.find(|t| t["name"] == *tool);
             let found = found.ok_or_else(|| format!("{server} has no tool {tool}"))?;
@@ -81,7 +81,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
             }
             let call =
                 json!({"op": "call", "server": server, "tool": tool, "arguments": arguments});
-            result(&ask(&call)?)
+            result(&ask(HOST, &call)?)
         }
         _ => Err(USAGE.into()),
     }
@@ -148,15 +148,16 @@ pub fn post(host: &str, body: &str) -> Result<std::net::TcpStream, String> {
     Ok(stream)
 }
 
-/// One request through the run's proxy, waiting as long as the answer takes.
-fn ask(request: &Value) -> Result<Value, String> {
-    let mut stream = post(HOST, &request.to_string())?;
+/// One request through the run's proxy to the daemon, by one of its names (`put` has its own),
+/// waiting as long as the answer takes.
+pub fn ask(host: &str, request: &Value) -> Result<Value, String> {
+    let mut stream = post(host, &request.to_string())?;
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).map_err(|e| e.to_string())?;
     let answer = String::from_utf8_lossy(&answer);
     let (head, body) = answer
         .split_once("\r\n\r\n")
-        .ok_or("no answer from the MCP proxy")?;
+        .ok_or("no answer from the harness")?;
     if !head.starts_with("HTTP/1.1 200") {
         return Err(body.trim().into());
     }

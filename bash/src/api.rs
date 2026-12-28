@@ -282,7 +282,7 @@ impl Backend for Client {
             .transpose()
             .map_err(|e| format!("open editable context: {e}"))?;
         let tools = tool_definitions(cfg);
-        let text = h.first_message(true);
+        let text = h.first_message(true)?;
         h.start(
             json!({"backend": "api", "model": cfg.model, "cache_ttl": cfg.cache_ttl,
                 "system_bytes": system.len(), "tools_bytes": tools.to_string().len(),

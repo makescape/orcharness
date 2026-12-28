@@ -2,6 +2,7 @@
 
 use super::super::{Harness, HarnessError, Task};
 use crate::engine::DEFAULT_ACCOUNT;
+use crate::harness::checkpoints::Copy;
 use crate::harness::resume::recap::recap;
 use crate::harness::runtime::context::{pending_engine_handoff, LIVE_KERNEL_NOTE, NEW_KERNEL_NOTE};
 use crate::harness::task::{kernel_confined, narrow_trust, Held, FOLDER_HISTORY, PLACEMENT};
@@ -94,6 +95,8 @@ impl Harness {
                 HarnessError::Reopen(format!("task.created without {name} for {task_id}"))
             })
         };
+        // Released, the copy the harness made of the user's folder is made again.
+        self.recreate_copy(task_id, p)?;
         // The project's folder (the task's own, for a task run in place), gone
         // since: said as such before git is asked about it.
         let project = PathBuf::from(field(if git_dir.is_some() {
@@ -110,6 +113,27 @@ impl Harness {
         let mode = system.as_ref().map_or(mode, |system| system.mode(mode));
         let confined = mode.sandboxed() || crate::engine::engine_sandboxed(&self.config.flags);
         let folder = PathBuf::from(field("worktree")?);
+        let reader: Option<crate::harness::WorktreeReader> = p
+            .get("worktreeReader")
+            .map(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|_| HarnessError::Reopen("invalid worktree reader".into()))
+            })
+            .transpose()?;
+        if reader.is_some()
+            && (git_dir.is_none()
+                || !extra.is_empty()
+                || system.is_some()
+                || field("repo")? != field("worktree")?)
+        {
+            return Err(HarnessError::Reopen(
+                "invalid worktree reader placement".into(),
+            ));
+        }
+        let _reading = reader
+            .as_ref()
+            .map(|r| r.acquire(self, task_id, &folder, mode))
+            .transpose()?;
         let git = match git_dir {
             Some(git_dir) => PathBuf::from(git_dir),
             None => orcharness_kernel_git::common_dir(&PathBuf::from(field("repo")?))?,
@@ -158,6 +182,9 @@ impl Harness {
         let turn = events.iter().filter_map(|e| e.turn).max().unwrap_or(0);
         // The app stopped mid-turn: that turn is closed in the journal before the next one.
         if let Some(cut) = unfinished_turn(events) {
+            for (kind, payload) in crate::harness::steering::cut(events, cut) {
+                self.record(task_id, Some(cut), kind, payload)?;
+            }
             self.record(
                 task_id,
                 Some(cut),
@@ -175,6 +202,7 @@ impl Harness {
             None => Held::default(),
         };
         held.extra = extra;
+        held.reader = reader;
         self.hold_extra_directories(&worktree.repo, mode, &mut held, false)?;
         held.refuse(kernel_confined(mode))?;
         self.recover_rlm_jobs(task_id, events)?;
@@ -195,8 +223,17 @@ impl Harness {
         if !rules.same_as(journaled_rules(events)) {
             self.record(task_id, None, "task.rules_changed", rules.journal())?;
         }
+        if let Some(git_dir) = git_dir {
+            let _history = FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner());
+            self.note_repository(&worktree.path, Path::new(git_dir), false)?;
+        }
         let mut task =
             self.build_task(worktree, scratch, task_id, python, turn, mode, held.clone())?;
+        task.fresh_admission = events
+            .iter()
+            .rfind(|event| crate::harness::fresh::boundary(event))
+            .and_then(|event| event.payload["admissionId"].as_str())
+            .map(str::to_owned);
         // What this kernel holds narrows what the folder's mark trusts (`narrow_trust`),
         // still under `PLACEMENT`: no worktree task passes the mark in between.
         if let Some(history) = git_dir.and_then(|git_dir| Path::new(git_dir).file_name()) {
@@ -205,6 +242,7 @@ impl Harness {
             narrow_trust(&self.config.data_dir, history, &held.paths, confined, false)?;
         }
         drop(placement);
+        self.belongs_to(&mut task, Copy::of_task(p).map(|copy| copy.source()));
         task.rules = rules;
         task.advertised_capabilities = super::capabilities::previous(events);
         task.refresh_capabilities = true;
@@ -291,7 +329,7 @@ impl Harness {
     /// `instance`: says so in the journal (`task.engine_changed`, with `fromAccount`,
     /// `toAccount`, `fromInstance` and `toInstance`) if any is not the one that ran it. A
     /// task that no engine ran yet changes nothing, unless its account or instance
-    /// changes. Codex has one account, the default one.
+    /// changes.
     ///
     /// `alias` gives the instance of an engine and account, for a journal that names
     /// none (older than the instances): the host owns that mapping, orcharness knows no
@@ -311,7 +349,9 @@ impl Harness {
 
     /// [`Self::record_engine_change`] with `extra` fields merged into the event, for an
     /// engine switched in an open session (`inSession`, `afterTurn`, the `recap` the new
-    /// engine reads) or a switch taken back (`reverted`, `error`). Says whether it wrote one.
+    /// engine reads) or a switch taken back (`reverted`, `error`). Before the first
+    /// engine event the host can supply `from` with the exact `fromInstance` it
+    /// identified. Journaled identities take precedence. Says whether it wrote one.
     pub fn record_engine_change_with(
         &self,
         task_id: &str,
@@ -329,19 +369,33 @@ impl Harness {
             || from_account != account
             || journaled.is_some_and(|from| from != instance);
         if changed {
+            let from = from
+                .or_else(|| {
+                    let source = extra.as_ref()?;
+                    let id = journaled?;
+                    if id.is_empty() || source["fromInstance"].as_str()? != id {
+                        return None;
+                    }
+                    source["from"]
+                        .as_str()
+                        .filter(|name| !name.trim().is_empty())
+                })
+                .unwrap_or(engine);
             let from_instance = match journaled {
                 Some(journaled) => Some(journaled.to_owned()),
-                None => alias(from.unwrap_or(engine), from_account),
+                None => alias(from, from_account),
             };
             let mut payload = json!({
-                "from": from.unwrap_or(engine), "to": engine,
+                "from": from, "to": engine,
                 "fromAccount": from_account, "toAccount": account,
                 "fromInstance": from_instance, "toInstance": instance,
             });
             if let (Some(serde_json::Value::Object(extra)), Some(fields)) =
                 (extra, payload.as_object_mut())
             {
-                fields.extend(extra);
+                for (key, value) in extra {
+                    fields.entry(key).or_insert(value);
+                }
             }
             self.record(task_id, None, "task.engine_changed", payload)?;
         }
@@ -1492,6 +1546,78 @@ mod tests {
             .unwrap();
         assert_eq!(harness.task_instance("inst-1").unwrap(), None);
         assert_eq!(harness.task_account("inst-1").unwrap(), "perso-2");
+    }
+
+    #[test]
+    fn engine_source_uses_only_the_matching_instance_before_the_first_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness(dir.path());
+        for (task, extra, expected) in [
+            (
+                "valid",
+                json!({"from":"claude","fromInstance":"source"}),
+                "claude",
+            ),
+            (
+                "stale",
+                json!({"from":"claude","fromInstance":"elsewhere"}),
+                "codex",
+            ),
+            ("absent", json!({"from":"claude"}), "codex"),
+            ("empty", json!({"from":"","fromInstance":"source"}), "codex"),
+        ] {
+            harness
+                .record(
+                    task,
+                    None,
+                    "task.created",
+                    json!({"instance":"source","account":"work"}),
+                )
+                .unwrap();
+            assert!(harness
+                .record_engine_change_with(task, "codex", "work", "codex-work", alias, Some(extra))
+                .unwrap());
+            assert_eq!(
+                changes(&harness, task),
+                [json!({
+                    "from":expected,"to":"codex","fromAccount":"work","toAccount":"work",
+                    "fromInstance":"source","toInstance":"codex-work"
+                })],
+                "{task}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_source_never_overrides_an_executed_engine_or_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness(dir.path());
+        let task = "ran";
+        harness
+            .record(
+                task,
+                None,
+                "task.created",
+                json!({"instance":"source","account":"work"}),
+            )
+            .unwrap();
+        harness
+            .record(task, Some(1), "engine.claude.init", json!({}))
+            .unwrap();
+        let extra = json!({
+            "from":"other","fromInstance":"source","fromAccount":"other","to":"other",
+            "toInstance":"other","toAccount":"other","inSession":true,"afterTurn":1
+        });
+        assert!(harness
+            .record_engine_change_with(task, "codex", "work", "codex-work", alias, Some(extra))
+            .unwrap());
+        assert_eq!(
+            changes(&harness, task),
+            [json!({
+                "from":"claude","to":"codex","fromAccount":"work","toAccount":"work",
+                "fromInstance":"source","toInstance":"codex-work","inSession":true,"afterTurn":1
+            })]
+        );
     }
 
     /// An engine switched in an open session carries its extra fields; a switch taken back

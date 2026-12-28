@@ -43,6 +43,8 @@ pub static CONTRACT: Contract = Contract::new(
         contract_source!("src/config.rs"),
         contract_source!("src/client.rs"),
         contract_source!("src/engine.rs"),
+        contract_source!("src/engine/adopt.rs"),
+        contract_source!("src/engine/async_input.rs"),
         contract_source!("src/tools.rs"),
         contract_source!("src/catalog.rs"),
         contract_source!("src/auth.rs"),

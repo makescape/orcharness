@@ -45,12 +45,14 @@ fn wake_count(events: &[Event], now: i64) -> usize {
         .count()
 }
 
-/// The admission closed by a dispatch or a settled failure. Older journals
-/// consumed admissions at `turn.started`, before a dispatch marker existed.
+/// The admission closed by a dispatch or a settled failure, or taken back with the turn a
+/// stop cut before its dispatch. Older journals consumed admissions at `turn.started`,
+/// before a dispatch marker existed.
 pub fn consumed_admission(event: &Event) -> Option<&str> {
     match event.kind.as_str() {
         "turn.admission_dispatched" | "turn.admission_failed" => {}
         "turn.started" if event.payload["admissionPending"] != true => {}
+        "checkpoint.restored" => return event.payload["turnEdit"]["admissionId"].as_str(),
         _ => return None,
     }
     event.payload["admissionId"].as_str()
@@ -79,6 +81,18 @@ impl Harness {
     /// A failed preparation settled the admission before its prompt could leave.
     /// Never replay it on reopen; retain the reason alongside its stable id.
     pub fn fail_queued_turn(&self, task: &str, id: &str, reason: &str) -> Result<(), HarnessError> {
+        // The loser of a race to recover the same fresh message must not
+        // declare it failed while another process is about to dispatch it.
+        let _idle = if self.journal.fresh_admission(task)?.as_deref() == Some(id) {
+            orcharness_kernel_git::validate_task_id(task)?;
+            Some(
+                super::turn::running::none_runs(&self.scratch(task)?)?.ok_or_else(|| {
+                    HarnessError::Mail("another process is handling the fresh message".into())
+                })?,
+            )
+        } else {
+            None
+        };
         let events = self.journal.task_events(task)?;
         if events.iter().any(|e| consumed_admission(e) == Some(id)) {
             return Ok(());
@@ -101,7 +115,111 @@ impl Harness {
         task: &str,
         key_digest: &str,
         request_digest: &str,
+        request: serde_json::Value,
+    ) -> Result<(Event, bool), HarnessError> {
+        self.queue_user_turn_at(task, key_digest, request_digest, request, None)
+    }
+
+    /// Admit just the new message of a verified closed session. Nothing older
+    /// may be silently recovered ahead of it. The host checks the original
+    /// binding and last turn under its session lock, then this transaction
+    /// checks that the same snapshot still holds across journal connections.
+    pub fn queue_closed_turn_at(
+        &self,
+        task: &str,
+        key: &str,
+        digest: &str,
+        request: serde_json::Value,
+        expected_seq: i64,
+    ) -> Result<(Event, bool), HarnessError> {
+        orcharness_kernel_git::validate_task_id(task)?;
+        let changed =
+            || HarnessError::Mail("session changed or busy: reload before resuming".into());
+        if expected_seq <= 0
+            || request["attended"] != true
+            || request["permissionMode"] != "auto"
+            || request["admissionId"].as_str().is_none_or(str::is_empty)
+            || request["consigne"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            || self.journal.is_ephemeral(task)
+            || self.shells().contains(task)
+        {
+            return Err(changed());
+        }
+        let events = self.journal.task_events(task)?;
+        if events.last().is_none_or(|e| e.seq != expected_seq)
+            || super::checkpoints::pending_restore(&events).is_some()
+            || super::checkpoints::busy(&events).is_some()
+            || super::goal::GoalState::fold(&events).is_some_and(|g| g.status.open())
+            || super::decision::left_question(&events).is_some()
+            || !super::rlm::pending_jobs(&events, false).is_empty()
+            || events.iter().any(|e| {
+                e.kind == "turn.queued_by_user"
+                    && e.payload["admissionId"].as_str().is_none_or(str::is_empty)
+            })
+        {
+            return Err(changed());
+        }
+        super::assembly_recovery::ensure_resolved(&events)?;
+        let _idle = super::turn::running::none_runs(&self.scratch(task)?)?.ok_or_else(changed)?;
+        self.queue_user_turn_at(task, key, digest, request, Some(expected_seq))
+    }
+
+    /// Whether `expected` is still the last turn of the thread (0: it has none), with no
+    /// message waiting for its own; then the sequence of the last event this was read at.
+    /// A turn taken back no longer counts.
+    pub fn stands_at_turn(&self, task: &str, expected: u32) -> Result<Option<i64>, HarnessError> {
+        let events = self.journal.task_events(task)?;
+        let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(&events);
+        let last = events
+            .iter()
+            .rfind(|event| event.kind == "turn.started" && edits.keeps(event))
+            .and_then(|event| event.turn)
+            .unwrap_or(0);
+        let consumed: HashSet<_> = events.iter().filter_map(consumed_admission).collect();
+        let waiting = events.iter().any(|event| {
+            event.kind == "turn.queued_by_user"
+                && event.payload["admissionId"]
+                    .as_str()
+                    .is_none_or(|id| !consumed.contains(id))
+        });
+        let seq = events.last().map(|event| event.seq);
+        Ok(seq.filter(|_| last == expected && !waiting))
+    }
+
+    /// [`Self::queue_user_turn_idempotent`] for a client that saw the thread up to the turn
+    /// `expected`: `None`, with nothing admitted, when the thread went on since. An event
+    /// that is no turn (a background command that ends) may come in between: read again.
+    pub fn queue_turn_after(
+        &self,
+        task: &str,
+        key_digest: &str,
+        request_digest: &str,
+        request: serde_json::Value,
+        expected: u32,
+    ) -> Result<Option<(Event, bool)>, HarnessError> {
+        use orcharness_kernel_store::journal::JournalError;
+        for _ in 0..8 {
+            let Some(seq) = self.stands_at_turn(task, expected)? else {
+                return Ok(None);
+            };
+            let request = request.clone();
+            match self.queue_user_turn_at(task, key_digest, request_digest, request, Some(seq)) {
+                Err(HarnessError::Journal(JournalError::AdmissionChanged)) => {}
+                admitted => return admitted.map(Some),
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn queue_user_turn_at(
+        &self,
+        task: &str,
+        key_digest: &str,
+        request_digest: &str,
         mut request: serde_json::Value,
+        expected_seq: Option<i64>,
     ) -> Result<(Event, bool), HarnessError> {
         let valid = |digest: &str| {
             digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -114,9 +232,13 @@ impl Harness {
         if let Some(values) = self.secret_values(task) {
             values.sanitize_value(&mut request);
         }
-        let (event, created) =
-            self.journal
-                .append_idempotent_turn(task, key_digest, request_digest, request)?;
+        let (event, created) = self.journal.append_idempotent_turn_at(
+            task,
+            key_digest,
+            request_digest,
+            request,
+            expected_seq,
+        )?;
         if created {
             self.transcripts.append(&self.journal, &event);
             self.sink.publish(&event);

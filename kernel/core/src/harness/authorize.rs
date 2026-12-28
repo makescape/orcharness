@@ -24,6 +24,34 @@ impl Harness {
         self.projects.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(super) fn rooted(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.rooted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The folder a request writes in, for the card of a session with rights by folder: the
+    /// one of an approved write, or the project for a cell and for a write in it. A web or
+    /// an MCP call writes in none.
+    fn root_asked(
+        &self,
+        task_id: &str,
+        request: &PermissionRequest,
+        write: Option<WriteSite<'_>>,
+    ) -> Option<super::RootName> {
+        if !self.rooted().contains(task_id) {
+            return None;
+        }
+        if let Some(asked) = write.and_then(|site| site.asked) {
+            return Some(asked.name.clone());
+        }
+        matches!(
+            request.key().as_str(),
+            "tool:run_code" | "host:fs.write" | "host:rlm.job_start"
+        )
+        .then(|| self.project_of(task_id))
+        .flatten()
+        .map(|project| super::primary_root(&project))
+    }
+
     fn project_of(&self, task_id: &str) -> Option<String> {
         self.projects().get(task_id).cloned()
     }
@@ -90,7 +118,11 @@ impl Harness {
         request: PermissionRequest,
         site: WriteSite<'_>,
     ) -> Result<Decision, HarnessError> {
-        let grouping = Some(request.key());
+        let key = request.key();
+        // An answer given for one folder covers that folder alone.
+        let grouping = Some(site.asked.map_or(key.clone(), |asked| asked.grouping(&key)));
+        // Its card goes with the folder: nobody approves a write in one that is gone.
+        let lost = || site.asked.is_some_and(|asked| !asked.present());
         self.decide(
             task_id,
             turn,
@@ -104,7 +136,7 @@ impl Harness {
             Some(site),
             None,
             None,
-            None,
+            site.asked.is_some().then_some(&lost),
         )
     }
 
@@ -414,6 +446,11 @@ impl Harness {
             evaluation.rule = Rule::Ask;
             evaluation.groupable = false;
         }
+        // Outside the project, no mode and no rule stands for the user's decision.
+        if evaluation.rule == Rule::Allow && write.is_some_and(|site| site.asked.is_some()) {
+            evaluation.rule = Rule::Ask;
+            evaluation.groupable = true;
+        }
         evaluation.groupable &= grouping.is_some();
         let grouping = grouping.unwrap_or_else(|| key.clone());
         // What may come back many times in a turn: a refusal holds for the turn. A host the
@@ -513,8 +550,12 @@ impl Harness {
                     }
                 }
                 redact_card_input(&mut full_input, &sanitize);
+                let root = self.root_asked(task_id, &request, write);
                 let summary = evaluation.reason.map_or_else(
-                    || summarize(kind, name, &full_input),
+                    || match root.as_ref().filter(|root| !root.primary) {
+                        Some(root) => write_elsewhere(&full_input, &root.path),
+                        None => summarize(kind, name, &full_input),
+                    },
                     |reason| sanitize(&reason),
                 );
                 let mut payload = CardPayload::from_redacted(&full_input);
@@ -535,6 +576,7 @@ impl Harness {
                     taint: label.clone(),
                     secret_request: self.secret_request(&request),
                     project: self.project_of(task_id),
+                    root,
                 };
                 // The card is on disk before anyone can answer it.
                 let mut journaled = serde_json::to_value(&card).unwrap_or(Value::Null);
@@ -670,6 +712,8 @@ impl Harness {
 pub(super) struct WriteSite<'a> {
     pub root: &'a std::path::Path,
     pub created: &'a [std::path::PathBuf],
+    /// Set for an additional folder with rights of its own ([`super::roots`]).
+    pub asked: Option<&'a super::roots::RootSite>,
 }
 
 /// What decides an `mcp.call` besides its card: its permission action
@@ -746,6 +790,17 @@ fn marked(
         payload["nativeExit"] = json!(true);
     }
     payload
+}
+
+/// A file of an additional folder: the only call whose card names a folder that is not the project.
+fn write_elsewhere(input: &Value, folder: &str) -> String {
+    let name = std::path::Path::new(folder)
+        .file_name()
+        .map_or_else(|| folder.into(), |name| name.to_string_lossy());
+    format!(
+        "Write {} in the folder {name}",
+        input.get("path").and_then(Value::as_str).unwrap_or("?")
+    )
 }
 
 fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {

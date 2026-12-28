@@ -20,9 +20,9 @@ transcript) goes on with that engine from this message on, and the new engine re
 - `engine`: an engine id, as `harness_start` takes it. Absent, `null`, or the session's own engine with no `account` or
   `instance`: an ordinary send, unchanged. The session's own engine with an `account` or `instance` that binds to its
   current instance: ordinary send too.
-- `account`, `instance`: the new engine's, only beside `engine` (alone: refused, "`account` et `instance` accompagnent
-  `engine` : nomme le moteur"). Absent: the instance this task last ran on with that engine, else its default one
-  (`resume_instance`, `resume_account`, as `harness_resume` does).
+- `account` and `instance` require `engine`. An explicit instance takes precedence over an account. When both
+  are absent, `resume_target` keeps the current identity on the same engine and uses the new engine's default
+  on a switch. Account names are local to an engine, even when two engines have a login with the same name.
 - `model`, `effort`, `fast` of that message are the new engine's. They are handed to the new engine before the switch
   (`Engine::set_model`); an engine that refuses them there refuses the switch ("Claude Code refuse le modèle ou l’effort
   choisi (…) : choisis-en un de ce moteur, ou n’en nomme aucun pour ses réglages par défaut"), and the session stays on
@@ -39,11 +39,25 @@ ignores `engine` on `harness_send` (no `deny_unknown_fields`): it would send the
 engine. A client checks the field before naming an engine, and otherwise falls back on close then `harness_resume`.
 `PROTOCOL_VERSION` is unchanged: only optional fields were added.
 
-**`harness_resume`.** It already took `engine`; the field is now optional. Absent, the task reopens on the engine its
-journal names last (`Harness::task_engine`: the last `task.engine_changed`, else the last engine that signed an event);
-a task no engine ran yet is refused ("no engine has run for this task yet: name `engine`"). Named
-otherwise than the journal's engine, it is the existing switch by reopening (new kernel, reopen recap). A task still
-open is refused by `harness_resume` as before: an open session switches through `harness_send`.
+**`harness_resume`** accepts an optional `engine`. By default the latest `task.engine_changed` or signed
+`engine.<id>.*` event determines which engine to resume. Choosing another engine reopens the task on a new
+kernel with a recap. Use `harness_send` for a session that is still open.
+
+### A fork before its first turn
+
+Name `engine` explicitly when the journal has no engine event yet. A newly forked task can already name an
+instance in `task.created`, even after its worktree was released. The host checks the provider registry and
+exact built-in instance IDs to identify its owner. On that same engine it keeps the instance. On a switch it
+binds the chosen engine's default unless the caller named an account or instance. Every target must be ready.
+An unknown, removed or ambiguous source instance requires an explicit target identity. The same applies to
+a named account without either a recorded engine or an instance. A legacy task with neither uses the default.
+
+For a change before the first engine event, the host supplies the proven engine and instance together. The
+core checks the instance against the journal before using the engine in `task.engine_changed.from`. An existing
+engine event always takes precedence. A first switch from Claude Code to Codex therefore projects as
+`claude>codex` without creating a handoff for a turn that never ran. Older entries remain unchanged. When the
+caller explicitly selects a target and no source can be established, the historical format repeats the target
+in `from`. In that case the notice alone cannot identify the previous engine.
 
 ### Refusals
 
@@ -52,6 +66,7 @@ Each refusal admits nothing: the client keeps its message.
 | Case | Where | Message |
 | --- | --- | --- |
 | Unknown engine | `engine_named`, before anything | `engine … is not plugged into the harness (…)` |
+| Named account without a known engine or instance | `resume_target` | `the saved account has no known engine: choose an account or instance explicitly` |
 | Instance unknown, removed, disabled, of another engine, signed out | `bind_instance` | the instance's own reason (`instance … unavailable: …`, `instance … was removed`, …) |
 | Program of that engine being updated | `refuse_during_update` | the update's refusal |
 | Session not open here, prepared and unclaimed, closed | `send_on` | as for a send (`task … unknown in this app window`, …) |

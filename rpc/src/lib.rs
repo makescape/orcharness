@@ -9,28 +9,42 @@
 //!
 //! - [`envelope`]: `Request`, `Response` and the event frame
 //! - [`methods`]: each method and whether it starts work
+//! - [`admission`]: a start admitted once under the client's key, a message bound to a turn
+//! - [`worktree_release`]: a worktree released against a preview of it
+//! - [`kept_copies`]: the worktrees a deleted session leaves (Bash)
+//! - [`roots`]: a session in several folders, with rights folder by folder
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
-//!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`]
+//!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`], [`turn_history`],
+//!   [`variant_fork`], [`native_import`]
 
 #![deny(missing_docs)]
 
 pub mod accounts;
 pub mod activity;
+pub mod admission;
 pub mod changes;
+pub mod conversation_fork;
+pub mod conversation_history;
 pub mod envelope;
 pub mod files;
+pub mod kept_copies;
 pub mod mcp;
 pub mod methods;
 pub mod models;
 pub mod modules;
+pub mod native_import;
 pub mod programs;
 pub mod providers;
 pub mod reset;
+pub mod roots;
 pub mod session;
 pub mod systems;
+pub mod turn_history;
 #[cfg(test)]
 mod typescript;
 pub mod usage;
+pub mod variant_fork;
+pub mod worktree_release;
 
 pub use envelope::{Event, Request, Response};
 pub use methods::{Method, METHODS, STARTS_WORK};

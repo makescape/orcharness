@@ -138,6 +138,37 @@ class InterruptProtocol(unittest.TestCase):
         self.addCleanup(kernel.close)
         return kernel
 
+    def test_interrupt_while_queued(self):
+        kernel = self.fixture('default')
+        # Hold the main thread in a host call while the reader processes the next
+        # exec and its interrupt. The reply guarantees their order without sleeps.
+        kernel.start("kept = 42\norcharness.call('barrier')")
+        barrier = kernel.receive(2)
+        self.assertEqual(barrier['type'], 'host_call', barrier)
+        kernel.start('kept = 0')
+        kernel.send({'type': 'interrupt', 'id': kernel.id})
+        kernel.send({'type': 'host_reply', 'id': barrier['id'], 'ok': True, 'result': None})
+        first = kernel.receive(2)
+        self.assertEqual(first['exec_id'], barrier['exec_id'], first)
+        self.assertEqual(first['status'], 'ok', first)
+        result = kernel.result(2)
+        self.assertEqual(result['status'], 'interrupted', result)
+        self.assertEqual(kernel.exec('kept')['value'], '42')
+
+    def test_late_interrupt(self):
+        kernel = self.fixture('default')
+        previous = kernel.exec('kept = 41')['exec_id']
+        # Neither a finished cell nor an id not yet received can leave a pending interrupt.
+        kernel.send({'type': 'interrupt', 'id': previous})
+        kernel.send({'type': 'interrupt', 'id': previous + 1})
+        kernel.start("orcharness.call('barrier')\nkept + 1")
+        barrier = kernel.receive(2)
+        self.assertEqual(barrier['type'], 'host_call', barrier)
+        kernel.send({'type': 'interrupt', 'id': previous})
+        kernel.send({'type': 'host_reply', 'id': barrier['id'], 'ok': True, 'result': None})
+        result = kernel.result(2)
+        self.assertEqual((result['status'], result['value']), ('ok', '42'), result)
+
     def test_a_loop_in_an_imported_module_is_interrupted_and_keeps_state(self):
         # A pure-Python loop that never ends, in a module the cell wrote and imported, with a
         # structure that keeps growing: interrupted, the kernel and its variables stay.

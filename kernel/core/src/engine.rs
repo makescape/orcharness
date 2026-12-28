@@ -314,6 +314,26 @@ pub const RESUMED_NOTE: &str = "This conversation was resumed in a new engine pr
     conversation above is restored, but the Python kernel may be new. Inspect its state before \
     relying on earlier variables; never replay past actions to recreate them.";
 
+/// Said with the first message after a conversation taken from the engine's own CLI
+/// ([`Engine::adopt_conversation`]): the history is its own, the tools and the folder may not be.
+pub const ADOPTED_NOTE: &str = "The conversation above was held outside this harness, in the \
+    provider's own command line, and goes on here from a copy of it. The tools it used are gone: \
+    only those you have now exist, and their Python kernel is new. You may work in another folder \
+    than it did, and files may have changed since: read them again before relying on what it says \
+    of them, and never replay its past actions.";
+
+/// A conversation held in an engine's own CLI that a task goes on in.
+#[derive(Debug, Clone, Copy)]
+pub struct AdoptedConversation<'a> {
+    /// The harness's copy of it, as it was checked and taken in. The original is never given.
+    pub copy: &'a std::path::Path,
+    /// The session of its own the task already opened from that copy: loaded again. `None`:
+    /// the engine opens one, and leaves the copy as it is.
+    pub session: Option<&'a str>,
+    /// The digest of the account it belongs to: any other one is refused.
+    pub account: &'a str,
+}
+
 /// Native mode: only what both harnesses share, so the comparison is about the harness.
 pub const NATIVE_INSTRUCTIONS: &str =
     "Reply in the language of the user's request, concisely, and end with a \
@@ -853,6 +873,23 @@ impl ModelChoice {
         selected["engine"] = json!(engine);
         selected
     }
+
+    /// Claude can confirm a concrete model but omit its default effort.
+    /// A queued message needs to distinguish an unchanged request from a
+    /// later change of settings without inferring an effort on replay.
+    pub(crate) fn confirmed_selection(&self, engine: &str, requested: Option<&Self>) -> Value {
+        let mut selected = self.selection(engine);
+        if engine == "claude" && self.effort.is_none() {
+            if let Some(request) = requested.filter(|r| r.effort.is_some()) {
+                selected["requested"] = json!({
+                    "model": request.model,
+                    "effort": request.effort,
+                    "fast": request.fast,
+                });
+            }
+        }
+        selected
+    }
 }
 
 /// A faster way to run a model, as the engine's catalog declares it.
@@ -1063,6 +1100,10 @@ impl SteeringResult {
 pub type SteeringPoll<'a> =
     dyn FnMut(&mut dyn FnMut(&str) -> SteeringResult) -> Result<(), EngineError> + 'a;
 
+/// Hands one user message to the running provider turn, from another thread than the turn's
+/// own ([`Engine::steering_line`]), and says what became of it.
+pub type SteeringLine = Box<dyn Fn(&str) -> SteeringResult + Send>;
+
 /// A tool-free title request bound to the session's engine and login.
 pub type SessionTitleRequest =
     Box<dyn FnOnce(String, &dyn Fn() -> bool) -> SessionTitleReply + Send>;
@@ -1182,6 +1223,14 @@ pub trait Engine: Send {
     /// The notes ([`Self::session_notes`], journaled) of the session [`Self::restore_session`]
     /// loads next, in place of the ones it was connected with: kept only once it is loaded.
     fn set_loaded_notes(&mut self, _notes: Option<String>) {}
+    /// Goes on in a conversation of the engine's own CLI, before anything started: from its
+    /// copy in a new session ([`Self::runtime_session`] names it then), or in the one the
+    /// task opened from it. Refused when it cannot: the caller never goes on without it.
+    fn adopt_conversation(&mut self, _: AdoptedConversation<'_>) -> Result<(), EngineError> {
+        Err(EngineError(
+            "this engine cannot go on in a conversation held outside the harness".into(),
+        ))
+    }
     /// Starts new provider context when the existing conversation cannot continue.
     fn reset_context(&mut self) -> Result<(), EngineError> {
         Err(EngineError("context rebuild unavailable".into()))
@@ -1244,6 +1293,11 @@ pub trait Engine: Send {
     /// Applies to this turn and the next ones. An engine without a choice ignores it.
     fn set_model(&mut self, _choice: &ModelChoice) -> Result<(), EngineError> {
         Ok(())
+    }
+    /// The model `choice` runs on, named as the provider reports it, when the engine knows:
+    /// its catalog names some by an alias (`opus`).
+    fn resolved_model(&self, _choice: &ModelChoice) -> Option<String> {
+        None
     }
     /// The engine applies or verifies model selection during a turn. A successful
     /// `set_model` only stages the choice for engines with this capability.
@@ -1359,6 +1413,14 @@ pub trait Engine: Send {
         _poll: &mut SteeringPoll<'_>,
     ) -> Result<EngineStep, EngineError> {
         self.next(last)
+    }
+
+    /// The way to its running turn while the host works for it (a tool, a card, sub-agents)
+    /// and nothing calls [`Self::next_with_steering`]: the message must reach the provider at
+    /// once, which gives it to its model with its next request. Used only until that work
+    /// ends, never beside another call of the engine. `None`: a message waits for the next poll.
+    fn steering_line(&self) -> Option<SteeringLine> {
+        None
     }
 
     /// The stop of the turn about to run, given before its first request. The engine
@@ -1651,6 +1713,44 @@ pub(crate) fn orcharness_kernel_beside_sandbox(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::permissions::{Confinement, KernelReach};
+
+    #[test]
+    fn claude_selection_distinguishes_the_requested_and_reported_efforts() {
+        let request = ModelChoice {
+            model: Some("haiku".into()),
+            effort: Some("medium".into()),
+            ..Default::default()
+        };
+        let mut actual = ModelChoice {
+            model: Some("claude-haiku-5-5".into()),
+            ..Default::default()
+        };
+        let event = actual.confirmed_selection("claude", Some(&request));
+        assert_eq!(
+            event["requested"],
+            json!({"model":"haiku", "effort":"medium", "fast":null})
+        );
+        assert_eq!(event["model"], "claude-haiku-5-5");
+        assert!(event["effort"].is_null());
+        // Restoring the model must still use only the engine's report.
+        assert_eq!(
+            serde_json::from_value::<ModelChoice>(event).unwrap(),
+            actual
+        );
+        assert_eq!(
+            actual.confirmed_selection("claude", None),
+            actual.selection("claude")
+        );
+        assert_eq!(
+            actual.confirmed_selection("codex", Some(&request)),
+            actual.selection("codex")
+        );
+        actual.effort = Some("low".into());
+        assert_eq!(
+            actual.confirmed_selection("claude", Some(&request)),
+            actual.selection("claude")
+        );
+    }
 
     #[test]
     fn generic_prompt_removes_only_the_digit_rule_in_both_environments() {

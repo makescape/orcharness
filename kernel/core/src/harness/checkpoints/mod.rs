@@ -4,13 +4,40 @@
 //!
 //! - [`restore`]: the folder of the task back to a checkpoint, after a backup
 //! - [`fork`]: a new task from a checkpoint, with a recap of the turns before it
+//! - [`history`]: one named turn taken back or put back, its files kept or restored
+//! - [`in_place`]: those files, one by one, in the folder of the user
+//! - [`preview`]: what the files would become, before anything is asked
+//! - [`variant`]: a fork from a message, asked for by a request that can be repeated
+//! - [`copy`]: the worktree beside the user's repository such a fork works in
+//! - [`start`]: a new task in such a copy, for a folder that sessions already work in
 
+mod copy;
 mod fork;
+mod history;
+mod in_place;
+mod preview;
 mod restore;
+mod start;
+mod variant;
 
+pub(super) fn busy(events: &[Event]) -> Option<String> {
+    history::running_reason(events, None)
+}
+
+pub(super) use copy::Copy;
+pub use copy::{CopyKept, KeptCopy, NoCopy};
 pub use fork::Forked;
+pub(super) use history::kept_files;
+pub use history::{
+    RequestKey, TurnChange, TurnFiles, TurnFilesEffect, TurnHistory, TurnHistoryLookup,
+    TurnHistoryOutcome, TurnHistoryReceipt, TurnHistoryRefusal, TurnHistoryRefused, TurnRef,
+};
+pub use preview::{FileEffect, HistoryPreview, RestorePreview};
 pub(super) use restore::pending_restore;
 pub use restore::{CheckpointRestored, TurnEdit};
+pub use variant::{
+    VariantFiles, VariantFork, VariantLookup, VariantOutcome, VariantReceipt, VariantRefusal,
+};
 
 use super::HarnessError;
 use orcharness_kernel_store::journal::Event;

@@ -16,7 +16,7 @@ case "$1" in
   exec) if [ "$2" = -i ]; then cat; else echo "accepting connections"; fi ;;
   fail) exit 7 ;;
   cp|import) echo "$1 read $(cat | wc -c | tr -d ' ')" ;;
-  slow) sleep 6; echo built ;;
+  slow) sleep "$2"; echo built ;;
   build)
     if [ "$2" = --pull ]; then echo "build read $(cat | wc -c | tr -d ' ')"; exit; fi
     # The second line only once the first one was seen.

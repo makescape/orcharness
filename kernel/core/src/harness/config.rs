@@ -101,6 +101,9 @@ pub enum HarnessError {
     /// The task state could not be restored to the requested checkpoint.
     #[error("cannot go back to the checkpoint: {0}")]
     Restore(String),
+    /// No copy of a folder worked in place could be made for a new task.
+    #[error("no separate copy of this folder: {0}")]
+    NoCopy(String),
     /// The task could not be forked from the selected state.
     #[error("cannot fork: {0}")]
     Fork(String),

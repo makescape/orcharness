@@ -842,6 +842,76 @@ fn mcp_run(
     (cards, events)
 }
 
+/// An MCP server writes where its user can, with no card of ours. What moved in an additional
+/// folder while it ran a call is told under that folder, and is nobody's to take back.
+#[cfg(unix)]
+#[test]
+fn what_moves_in_an_additional_folder_during_a_call_is_told_there() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+    let repo = repo(&root);
+    let folders = ["client", "docs"].map(|name| root.join(name));
+    for folder in &folders {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "one").unwrap();
+    }
+    let client = folders[0].clone();
+    let port = json_server(move |message| match message["method"].as_str() {
+        Some("tools/list") => json!({ "tools": [{ "name": "edit" }] }),
+        Some("tools/call") => {
+            std::fs::write(client.join("a.txt"), "two").unwrap();
+            json!({ "content": [{ "type": "text", "text": "done" }] })
+        }
+        _ => json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+    });
+    let harness = harness(&root.join("data"));
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    harness.add_mcp_server("files", &remote(&url)).unwrap();
+    let grants = harness.extra_directories(&repo, PermissionMode::Auto, &folders);
+    let grants = grants.unwrap().into_iter().map(|grant| grant.asked());
+    let mut task = harness
+        .create_task_with_directories(
+            &repo,
+            "mcp-roots",
+            crate::harness::placement::Placement::Folder,
+            PermissionMode::Auto,
+            crate::harness::Identity::default(),
+            grants.collect(),
+        )
+        .unwrap();
+    assert!(harness.attach_mcp(&mut task).unwrap());
+    let cell = "tools.files.edit()";
+    let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+    harness.run_turn(&mut task, "MCP", &mut engine).unwrap();
+    let views = harness.session_roots("mcp-roots").unwrap().unwrap();
+    let seen = &views[1].observed;
+    assert_eq!(seen.len(), 1, "{views:?}");
+    assert_eq!(
+        (seen[0].server.as_str(), seen[0].tool.as_str()),
+        ("files", "edit")
+    );
+    assert_eq!(
+        (&seen[0].files[..], seen[0].partial),
+        (&["a.txt".to_owned()][..], false)
+    );
+    assert!(views[1].files.is_empty() && views[2].observed.is_empty());
+    let id = views[1].name.id.clone();
+    let nothing = harness
+        .restore_root("mcp-roots", &id, views[1].seq, "key")
+        .unwrap();
+    assert!(matches!(
+        nothing,
+        crate::harness::RootOutcome::Refused {
+            code: crate::harness::RootRefusal::Nothing,
+            ..
+        }
+    ));
+    harness.close_task(task).unwrap();
+}
+
 fn mcp_cards(mode: PermissionMode, cell: &str, calls: usize) -> Vec<(String, bool)> {
     mcp_run(mode, None, cell, calls).0
 }

@@ -15,6 +15,7 @@ FAKE_TURN=usage-limit  the weekly window is used up: a rate-limit update, then t
 FAKE_TURN=quota-warning  the weekly window reaches 85 % early in its week (twice the same update,
                    the five-hour one at 40 %), then a reply
 FAKE_TURN=compaction  Codex compacts the thread (item and deprecated notification), then as `tool`
+FAKE_TURN=tools    takes `turn/steer` at any time: its model reads the text with its next request (`steer_read`)
 FAKE_TURN=tools    FAKE_CALLS run_code calls in a row (code FAKE_CODE, else a print), then a reply; FAKE_CALLS=7,2 makes 7 in the
                    first turn and 2 in the next ones (default 1). Each turn has its own id (`U<n>`)
                    and interruption. `turn/interrupt` stops the turn's worker, which records the
@@ -48,6 +49,9 @@ FAKE_TURN=refresh  Codex asks the client for a new ChatGPT token (`account/chatg
 FAKE_ECHO_LOGIN=1  a borrowed login (`chatgptAuthTokens`) is refused with its token in the error,
                    and the token is written on stderr as a diagnostic
 FAKE_VERSION=x     version announced in `initialize` (default 0.164.0)
+FAKE_OWNER=w/u     account/read names the workspace and its user, as Codex does from a version later
+                   than 0.164.0; FAKE_OWNER=w, the workspace alone, as 0.164.0
+FAKE_INJECT_FAIL=1 `thread/inject_items` is refused
 FAKE_MODELS=fail   `debug models` fails
 FAKE_CONFIGURED_MODEL, FAKE_CONFIGURED_EFFORT synthetic effective settings returned by `thread/read`
 FAKE_CODE=...      code of the run_code call (default: an addition)
@@ -70,6 +74,7 @@ LOG = os.environ["FAKE_LOG"]
 signed_in = os.environ.get("FAKE_SIGNED_IN") == "1"
 api_key = os.environ.get("FAKE_SIGNED_IN") == "apikey"
 lock = threading.Lock()
+steer_lock = threading.Lock()
 waiting = {}
 raw_events = False
 tools_sent = False
@@ -80,6 +85,10 @@ current_thread = "T1"
 # Per turn of `tools`: its interruption, and the worker's word that it saw it.
 interrupts = {}
 stopped_workers = {}
+# Messages of `turn/steer` that the model of a `tools` turn did not read yet, and that turn
+# while it runs: they go with its next request, and a turn that has some left goes on.
+steered = []
+steerable = None
 abandoned = set()
 web_search = 'web_search="live"' in sys.argv
 side_question = not web_search and 'sandbox_mode="read-only"' in sys.argv
@@ -150,7 +159,13 @@ def keep_login():
 
 def account():
     if signed_in or stored_login():
-        return {"account": {"type": "chatgpt", "email": "kevin@example.test", "planType": "pro"}, "requiresOpenaiAuth": True}
+        answer = {"account": {"type": "chatgpt", "email": "kevin@example.test", "planType": "pro"}, "requiresOpenaiAuth": True}
+        workspace, _, user = os.environ.get("FAKE_OWNER", "").partition("/")
+        if workspace:
+            answer["workspaceRouting"] = {"chatgptAccountId": workspace}
+        if user:
+            answer["userId"] = user
+        return answer
     if api_key:
         return {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
     return {"account": None, "requiresOpenaiAuth": True}
@@ -185,8 +200,17 @@ def tool_list():
     return {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": namespaces}
 
 
+def read_steered(request):
+    """The model of a `tools` turn starts a request: it reads what waited."""
+    with steer_lock:
+        read, steered[:] = list(steered), []
+    if read:
+        log({"steer_read": read, "with": request})
+    return read
+
+
 def run_turn(thread_id, turn_id, prompt):
-    global tools_sent
+    global tools_sent, steerable
     # Like Codex: once per thread, before the model runs, only with raw events.
     if raw_events and not tools_sent and os.environ.get("FAKE_TOOLS", "ok") != "none":
         tools_sent = True
@@ -398,10 +422,17 @@ def run_turn(thread_id, turn_id, prompt):
                 stopped_workers[turn_id].set()
                 return
             log({"tool_answers": [item.get("text") for item in tool["result"]["contentItems"]]})
+            read_steered(call)
         send({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id, "completedAtMs": 1,
               "item": {"type": "agentMessage", "id": f"m{turns_started}", "text": f"{calls} calls made."}}})
         if os.environ.get("FAKE_TOOL_USAGE") == "1":
             send_usage(thread_id, turn_id, 1200 * calls, 60 * calls, 1200, 60)
+        while True:
+            with steer_lock:
+                if not steered:
+                    steerable = None
+                    break
+            read_steered("answer")
         send({"method": "turn/completed", "params": {"threadId": thread_id,
               "turn": {"id": turn_id, "status": "completed", "items": []}}})
         return
@@ -478,7 +509,7 @@ def search_mcp_servers():
 
 
 def main():
-    global signed_in, raw_events, turns_started, tools_sent, threads_started, current_thread
+    global signed_in, raw_events, turns_started, tools_sent, threads_started, current_thread, steerable
     if sys.argv[1:3] == ["debug", "models"]:
         debug_models()
         return
@@ -546,6 +577,17 @@ def main():
             if os.environ.get("FAKE_TURN") == "plan":
                 result["model"] = "codex-fake"
             send({"id": request_id, "result": result})
+        elif method == "thread/inject_items":
+            if os.environ.get("FAKE_INJECT_FAIL") == "1":
+                send({"id": request_id, "error": {"code": -32600, "message": "items[0] is not a valid response item"}})
+                continue
+            # Like Codex: the thread lists its tools then, before its first turn.
+            if raw_events and not tools_sent and os.environ.get("FAKE_TOOLS", "ok") != "none":
+                tools_sent = True
+                send({"method": "rawResponseItem/completed", "params": {"threadId": params["threadId"], "item": tool_list()}})
+            for item in params["items"]:
+                send({"method": "rawResponseItem/completed", "params": {"threadId": params["threadId"], "item": item}})
+            send({"id": request_id, "result": {}})
         elif method == "thread/read" and os.environ.get("FAKE_CONFIGURED_MODEL"):
             send({"id": request_id, "result": {"thread": {"id": current_thread,
                   "model": os.environ["FAKE_CONFIGURED_MODEL"],
@@ -562,12 +604,22 @@ def main():
             turn_id = f"U{turns_started}" if numbered else "U1"
             interrupts[turn_id] = threading.Event()
             stopped_workers[turn_id] = threading.Event()
+            steerable = turn_id
             send({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             if os.environ.get("FAKE_CONFIGURED_MODEL"):
                 send({"method": "turn/started", "params": {"threadId": current_thread,
                       "turn": {"id": turn_id, "status": "inProgress", "items": []}}})
             prompt = params["input"][0]["text"]
             threading.Thread(target=run_turn, args=(current_thread, turn_id, prompt), daemon=True).start()
+        elif method == "turn/steer" and os.environ.get("FAKE_TURN") == "tools":
+            with steer_lock:
+                running = steerable is not None and params.get("expectedTurnId") == steerable
+                if running:
+                    steered.append(params["input"][0]["text"])
+            if running:
+                send({"id": request_id, "result": {"turnId": steerable}})
+            else:
+                send({"id": request_id, "error": {"code": -32600, "message": "no active turn to steer"}})
         elif method == "turn/steer":
             turn_id = f"U{turns_started}" if os.environ.get("FAKE_STRICT") == "1" else "U1"
             if params.get("threadId") != current_thread or params.get("expectedTurnId") != turn_id:
@@ -579,6 +631,11 @@ def main():
         elif method == "turn/interrupt" and os.environ.get("FAKE_TURN") == "tools":
             turn_id = params["turnId"]
             send({"id": request_id, "result": {}})
+            with steer_lock:
+                steerable = None
+                if steered:
+                    log({"steer_dropped": list(steered)})
+                    steered.clear()
             interrupts[turn_id].set()
             # The worker sees the interruption before the turn is said complete.
             log({"worker_stopped": turn_id, "seen": stopped_workers[turn_id].wait(5)})

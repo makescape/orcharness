@@ -179,10 +179,23 @@ fn line(path: &Path) -> Option<String> {
     Some(text.trim_end_matches(['\n', '\r']).to_owned())
 }
 
+/// The files of the user's keys beneath `root`, a folder the session only reads.
+pub fn keys(root: &Path) -> impl Iterator<Item = PathBuf> {
+    let found = found(root).into_iter();
+    found.filter(|(_, private)| *private).map(|(path, _)| path)
+}
+
 fn found(root: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = Vec::new();
     project_guards(root, root, &mut out);
     out
+}
+
+/// A file of this name holds the user's keys.
+pub fn private(name: &str) -> bool {
+    name == ".env"
+        || name.starts_with(".env.")
+            && !matches!(name, ".env.example" | ".env.sample" | ".env.template")
 }
 
 /// Links are resolved: one that leaves the project is not ours to hide.
@@ -194,12 +207,7 @@ fn project_guards(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, bool)>) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let path = entry.path();
-        let private = name == ".env"
-            || name.starts_with(".env.")
-                && !matches!(
-                    name.as_ref(),
-                    ".env.example" | ".env.sample" | ".env.template"
-                );
+        let private = private(&name);
         if private || name == ".git" {
             if let Ok(real) = path.canonicalize()
                 && real.starts_with(root)

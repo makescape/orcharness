@@ -8,6 +8,7 @@ use crate::command::{command_direct, failed, git, git_checkout, git_direct};
 use crate::merge_tree::{
     self, base_by, parse_version, write_tree, LIST_DRIVERS, MERGE_TREE_MIN_GIT,
 };
+use crate::submodules::{self, SHALLOW};
 use crate::worktree::Worktree;
 use crate::GitError;
 use std::ffi::OsStr;
@@ -126,15 +127,11 @@ pub fn dirty_files(repo: &Path) -> Result<Vec<String>, GitError> {
             "-z",
             "--untracked-files=all",
             "--no-renames",
+            SHALLOW,
         ],
         &[],
     )?;
-    Ok(listed
-        .split('\0')
-        .filter_map(|entry| entry.get(3..))
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .collect())
+    submodules::with_changed(repo, &listed, &[])
 }
 
 /// Paths among `paths` whose file in `commit` still holds one of `markers` at
@@ -211,7 +208,7 @@ impl Worktree {
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let result = (|| {
             git(&self.path, ["read-tree", &backup], &env)?;
-            add_all(&self.path, &env)?;
+            add_all(&self.path, &env)?.check_target(&self.path, &backup, tree)?;
             let now = git(&self.path, ["write-tree"], &env)?;
             if now != backup_tree {
                 return Err(refused(

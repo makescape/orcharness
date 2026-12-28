@@ -34,6 +34,20 @@ pub struct UiApprover {
     timeout: Duration,
     pending: Mutex<HashMap<String, Pending>>,
     questions: Mutex<HashMap<String, PendingQuestion>>,
+    stopping: Mutex<HashMap<String, (u32, &'static str)>>,
+}
+
+/// Kept by the session until it finishes the stopped turn. A card already journaled
+/// but not yet registered with the approver must not start waiting after the stop.
+pub(crate) struct TurnDenial {
+    approver: Arc<UiApprover>,
+    task: String,
+}
+
+impl Drop for TurnDenial {
+    fn drop(&mut self) {
+        self.approver.stopping().remove(&self.task);
+    }
 }
 
 impl UiApprover {
@@ -44,6 +58,7 @@ impl UiApprover {
             timeout,
             pending: Mutex::default(),
             questions: Mutex::default(),
+            stopping: Mutex::default(),
         }
     }
 
@@ -77,11 +92,45 @@ impl UiApprover {
 
     /// Delivers a decision to the worker waiting on this card.
     pub fn answer(&self, card_id: &str, answer: Answer) -> Result<(), String> {
+        self.answer_seen(card_id, None, answer)
+    }
+
+    /// [`Self::answer`] from a client that says which folder the user was shown. Checked
+    /// under the same lock as the card is consumed: an answer for another folder, or an
+    /// approval that names none, leaves it waiting. Refusing never needs the name.
+    pub(crate) fn answer_in_root(
+        &self,
+        card_id: &str,
+        root_id: Option<&str>,
+        answer: Answer,
+    ) -> Result<(), String> {
+        self.answer_seen(card_id, Some(root_id), answer)
+    }
+
+    fn answer_seen(
+        &self,
+        card_id: &str,
+        seen: Option<Option<&str>>,
+        answer: Answer,
+    ) -> Result<(), String> {
         let mut pending = self.pending();
         let card = pending
             .get(card_id)
             .filter(|card| card.deadline > Instant::now())
             .ok_or("card already handled or unknown")?;
+        if let Some(seen) = seen {
+            let asked = card.card.root.as_ref().map(|root| root.id.as_str());
+            let named = seen.is_some() || answer.decision == Decision::Allow;
+            if named && seen != asked {
+                return Err(match asked {
+                    Some(_) => {
+                        "this request writes in one folder: approve it with that folder's rootId"
+                    }
+                    None => "this request names no folder: answer it without rootId",
+                }
+                .into());
+            }
+        }
         if answer.scope == Scope::Project
             && (answer.decision != Decision::Allow || card.payload.project_rule.is_none())
         {
@@ -140,30 +189,25 @@ impl UiApprover {
 
     /// Sends the answers to the call waiting on this question ID.
     pub fn answer_question(&self, id: &str, answers: QuestionAnswers) -> Result<(), String> {
+        self.answer_question_for(None, id, answers)
+    }
+
+    /// Check the task and consume the question under the same lock, even for a dismissal.
+    /// Only clients predating the dormant decision protocol omit the task.
+    pub(crate) fn answer_question_for(
+        &self,
+        task_id: Option<&str>,
+        id: &str,
+        answers: QuestionAnswers,
+    ) -> Result<(), String> {
         let mut pending = self.questions();
         let unknown = || format!("question {id} already handled or unknown");
         let question = pending
             .get(id)
+            .filter(|question| task_id.is_none_or(|task| task == question.request.task_id))
             .filter(|question| question.deadline > Instant::now())
             .ok_or_else(unknown)?;
-        for (key, values) in &answers {
-            let item = question
-                .request
-                .questions
-                .iter()
-                .find(|item| item.id == *key)
-                .ok_or_else(|| format!("unknown question identifier: {key}"))?;
-            let max = if item.multi_select { 4 } else { 1 };
-            if !(1..=max).contains(&values.len()) {
-                return Err(format!("invalid number of answers for question {key}"));
-            }
-            if values
-                .iter()
-                .any(|value| value.chars().take(2001).count() > 2000)
-            {
-                return Err(format!("answer over 2,000 characters for question {key}"));
-            }
-        }
+        check_answers(&question.request, &answers)?;
         let question = pending
             .remove(id)
             .expect("pending question checked under lock");
@@ -172,23 +216,78 @@ impl UiApprover {
 
     /// Refuses the cards and dismisses the questions of the task (interrupt, closing).
     pub fn deny_task(&self, task_id: &str, reason: &str) {
+        self.deny_matching(task_id, None, reason);
+    }
+
+    fn stopping(&self) -> MutexGuard<'_, HashMap<String, (u32, &'static str)>> {
+        self.stopping.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn stopping_reason(&self, task: &str, turn: u32) -> Option<&'static str> {
+        let &(stopped, reason) = self.stopping().get(task)?;
+        (stopped == turn).then_some(reason)
+    }
+
+    /// Called only under the session's admission lock after the turn accepted a stop.
+    pub(crate) fn deny_turn(
+        self: &Arc<Self>,
+        task: &str,
+        turn: u32,
+        cause: crate::sessions::TargetedStop,
+    ) -> TurnDenial {
+        let reason = cause.denial();
+        self.stopping().insert(task.to_owned(), (turn, reason));
+        self.deny_matching(task, Some(turn), reason);
+        TurnDenial {
+            approver: Arc::clone(self),
+            task: task.to_owned(),
+        }
+    }
+
+    fn deny_matching(&self, task_id: &str, turn: Option<u32>, reason: &str) {
+        let matches = |task: &str, number| task == task_id && turn.is_none_or(|t| t == number);
         let ids: Vec<String> = self
             .pending()
             .values()
-            .filter(|p| p.card.task_id == task_id)
+            .filter(|p| matches(&p.card.task_id, p.card.turn))
             .map(|p| p.card.id.clone())
             .collect();
         for id in ids {
             let _ = self.answer(&id, deny(reason));
         }
         self.questions().retain(|_, pending| {
-            if pending.request.task_id != task_id {
+            if !matches(&pending.request.task_id, pending.request.turn) {
                 return true;
             }
             let _ = pending.reply.send(QuestionAnswers::new());
             false
         });
     }
+}
+
+/// Whether the answers fit what was asked: known questions, as many choices as each takes.
+pub(crate) fn check_answers(
+    request: &QuestionRequest,
+    answers: &QuestionAnswers,
+) -> Result<(), String> {
+    for (key, values) in answers {
+        let item = request
+            .questions
+            .iter()
+            .find(|item| item.id == *key)
+            .ok_or_else(|| format!("unknown question identifier: {key}"))?;
+        let max = if item.multi_select { 4 } else { 1 };
+        if !(1..=max).contains(&values.len()) {
+            return Err(format!("invalid number of answers for question {key}"));
+        }
+        if values
+            .iter()
+            .any(|value| value.chars().take(2001).count() > 2000)
+        {
+            return Err(format!("answer over 2,000 characters for question {key}"));
+        }
+    }
+    Ok(())
 }
 
 fn deny(reason: &str) -> Answer {
@@ -227,15 +326,21 @@ impl Approver for UiApprover {
         let gone = gone.unwrap_or(&|| false);
         let deadline = Instant::now() + self.timeout;
         let (reply, answer) = mpsc::channel();
-        self.pending().insert(
-            card.id.clone(),
-            Pending {
-                card: card.clone(),
-                payload,
-                deadline,
-                reply,
-            },
-        );
+        {
+            let mut pending = self.pending();
+            if let Some(reason) = self.stopping_reason(&card.task_id, card.turn) {
+                return Ok(deny(reason));
+            }
+            pending.insert(
+                card.id.clone(),
+                Pending {
+                    card: card.clone(),
+                    payload,
+                    deadline,
+                    reply,
+                },
+            );
+        }
         self.hub.send(Update::Card { card: card.clone() });
         // The reason goes back to the model: it stays in English.
         let answer = loop {
@@ -269,7 +374,11 @@ impl Approver for UiApprover {
         let deadline = Instant::now() + self.timeout;
         {
             let mut pending = self.questions();
-            if cancelled() {
+            if cancelled()
+                || self
+                    .stopping_reason(&request.task_id, request.turn)
+                    .is_some()
+            {
                 return QuestionAnswers::new();
             }
             pending.insert(
@@ -318,6 +427,7 @@ mod tests {
     fn card(id: &str, task: &str) -> Card {
         Card {
             secret_request: None,
+            root: None,
             project: None,
             id: id.into(),
             task_id: task.into(),
@@ -482,6 +592,75 @@ mod tests {
             "questions": [{"id": "0", "header": "Place", "question": "Where?", "multiSelect": false,
                 "options": [{"label": "Here", "description": "Stay"}, {"label": "There", "description": "Go"}]}]
         })).unwrap()
+    }
+
+    #[test]
+    fn scheduled_time_limit_labels_pending_and_late_cards_on_the_same_turn() {
+        let approver = Arc::new(UiApprover::new(Arc::default(), Duration::from_secs(5)));
+        let child = Arc::clone(&approver);
+        let pending = thread::spawn(move || child.decide(&card("c1", "t1")));
+        wait_for_card(&approver);
+        let stop = approver.deny_turn("t1", 1, crate::sessions::TargetedStop::ScheduledTimeLimit);
+        for answer in [pending.join().unwrap(), approver.decide(&card("c2", "t1"))] {
+            assert_eq!(
+                answer.decision,
+                deny("scheduled time limit reached").decision
+            );
+        }
+        assert!(approver.waiting().is_empty());
+        drop(stop);
+    }
+
+    #[test]
+    fn targeted_stop_dismisses_only_its_turn_including_cards_still_being_registered() {
+        let hub = Arc::new(Hub::default());
+        let (send, receive) = mpsc::channel();
+        hub.subscribe(move |update| send.send(update).is_ok());
+        let approver = Arc::new(UiApprover::new(hub, Duration::from_secs(5)));
+        let child = Arc::clone(&approver);
+        let asker = thread::spawn(move || child.ask(&question(), &|| false));
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Update::Question { .. }
+        ));
+        let child = Arc::clone(&approver);
+        let next = thread::spawn(move || {
+            let mut other = card("c2", "t1");
+            other.turn = 2;
+            child.decide(&other)
+        });
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Update::Card { .. }
+        ));
+        let stop = approver.deny_turn("t1", 1, crate::sessions::TargetedStop::User);
+        assert!(asker.join().unwrap().is_empty());
+        assert!(approver.waiting_questions().is_empty());
+        assert_eq!(approver.waiting()[0].id, "c2");
+        assert!(matches!(
+            approver.decide(&card("c1", "t1")).decision,
+            Decision::Deny { reason } if reason == "the user interrupted the task"
+        ));
+        assert!(approver.ask(&question(), &|| false).is_empty());
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Update::QuestionClosed { .. })
+        ));
+        assert!(receive.try_recv().is_err(), "late prompts must not open");
+        drop(stop);
+        approver.answer("c2", deny("second decision")).unwrap();
+        assert_eq!(
+            next.join().unwrap().decision,
+            deny("second decision").decision
+        );
+        let child = Arc::clone(&approver);
+        let reused = thread::spawn(move || child.decide(&card("c3", "t1")));
+        wait_for_card(&approver);
+        approver.answer("c3", deny("another session")).unwrap();
+        assert_eq!(
+            reused.join().unwrap().decision,
+            deny("another session").decision
+        );
     }
 
     #[test]

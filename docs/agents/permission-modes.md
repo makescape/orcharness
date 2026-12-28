@@ -179,6 +179,29 @@ On Linux, the sandbox can hide other Orcharness worktrees in the data directory.
 kernel can therefore see them as `prunable` in Git even when those folders still exist.
 The linked worktree's context tells the model about that restricted view.
 
+**A linked worktree worked in place** (one the client made with `git worktree add`, then opened as a folder;
+25/12/2026). Its `.git` is a file that names a folder of the project's `.git`, outside the session's folder: denied, so
+git found no repository in a cell, and the model asked through `orcharness.host_command` for each `git status`. The
+kernel, its background commands and its sub-agents now read that git directory in Auto and Plan, as a worktree task's
+kernel always read its own (`readable_repository` in `harness/task/linked_git.rs`, added to `readable_roots` by
+`build_task`). `git status`, `diff`, `log` and `show` work without a card; the directory is never writable, so
+`git add`, `git commit` and the like fail there as in a worktree task, and the context says both (`GIT_READ_ONLY_NOTE`
+and `IN_PLACE_NOTE`). It is opened under conditions, or stays closed as before:
+
+- `sandbox::linked_repository` reads the files itself, without git. The folder that `.git` names must name this
+  worktree back (`gitdir`), and lie in the `worktrees` of the repository its `commondir` names; none of the files that
+  say so is a link. A forged `.git` therefore opens nothing of another project;
+- neither a repository beneath the worktree or an extra folder (read there already, and a cell could put a link in its
+  place before the next launch), nor a bare repository around its worktrees (the others would open with it);
+- nor one that is, holds or lies in orcharness's data or a secret store of the home (`SECRET_STORES`).
+
+The rest of the project's checkout stays closed, and a link in the repository opens nothing it leads to. The passwords
+of its remotes' URLs are masked as those of a `.git/config` in the folder, but read once, when the session opens.
+Linux had the same gap for a project outside the home (the kernel reads the home). Windows is unchanged: the repository
+stays closed. The check is made when the session opens: a repository moved or removed meanwhile refuses the kernel's
+next start (`path not found`) until the session is reopened. Tests: `harness/task/linked_git.rs` (real sandbox) and
+`kernel/sandbox/src/linked_git.rs`.
+
 ### What the model reads about its kernel (DEV-ESC-101)
 
 08/11/2026. `INSTRUCTIONS` promised everyone "The network is off and the home directory is unreadable" and "an isolated

@@ -71,6 +71,15 @@ impl State {
             .find(|(e, _)| e == engine)
     }
 
+    fn take(&mut self, engine: &str, task: &str) -> Result<(), (usize, usize)> {
+        if self.first_waiting(engine).is_none() && self.free(engine) {
+            self.held.push((engine.to_owned(), task.to_owned()));
+            return Ok(());
+        }
+        let running = self.held.iter().filter(|(e, _)| e == engine).count();
+        Err((running, self.limits.get(engine).copied().unwrap_or(0)))
+    }
+
     fn leave(&mut self, me: &(String, String)) {
         self.line.retain(|(entry, _)| entry != me);
     }
@@ -116,13 +125,23 @@ impl Places {
     /// A place for `task` now, unless the engine's are all taken or others wait
     /// before it: then `(running, limit)`.
     pub(super) fn try_take(&self, engine: &str, task: &str) -> Result<(), (usize, usize)> {
+        self.lock().take(engine, task)
+    }
+
+    /// [`Self::try_take`], in line at once without a place: whoever learns that the turn waits
+    /// finds it in the line. Then [`Self::wait_in_line`], or [`Self::leave_line`].
+    fn take_or_join(&self, engine: &str, task: &str) -> Result<(), (usize, usize)> {
         let mut state = self.lock();
-        if state.first_waiting(engine).is_none() && state.free(engine) {
-            state.held.push((engine.to_owned(), task.to_owned()));
-            return Ok(());
-        }
-        let running = state.held.iter().filter(|(e, _)| e == engine).count();
-        Err((running, state.limits.get(engine).copied().unwrap_or(0)))
+        state.take(engine, task).inspect_err(|_| {
+            state
+                .line
+                .push_back(((engine.to_owned(), task.to_owned()), now_ms()));
+        })
+    }
+
+    fn leave_line(&self, engine: &str, task: &str) {
+        self.lock().leave(&(engine.to_owned(), task.to_owned()));
+        self.freed.notify_all();
     }
 
     /// Waits in line for a place; `false` when `stop` is set first, out of the line.
@@ -139,8 +158,20 @@ impl Places {
         stop: impl Fn() -> bool,
     ) -> bool {
         let me = (engine.to_owned(), task.to_owned());
+        self.lock().line.push_back((me, now_ms()));
+        self.wait_in_line(engine, task, deadline, stop)
+    }
+
+    /// The wait of a turn already in line.
+    fn wait_in_line(
+        &self,
+        engine: &str,
+        task: &str,
+        deadline: Option<Instant>,
+        stop: impl Fn() -> bool,
+    ) -> bool {
+        let me = (engine.to_owned(), task.to_owned());
         let mut state = self.lock();
-        state.line.push_back((me.clone(), now_ms()));
         loop {
             if deadline.is_some() && stop() {
                 state.leave(&me);
@@ -321,7 +352,7 @@ impl Harness {
             places: &self.places,
             task: task.id.clone(),
         };
-        let (running, limit) = match self.places.try_take(engine, &task.id) {
+        let (running, limit) = match self.places.take_or_join(engine, &task.id) {
             Ok(()) => return Ok(place()),
             Err(full) => full,
         };
@@ -333,9 +364,10 @@ impl Harness {
             Some(turn),
             "turn.queued",
             json!({ "engine": engine, "limit": limit, "running": running }),
-        )?;
+        )
+        .inspect_err(|_| self.places.leave_line(engine, &task.id))?;
         let stopped = || stop.load(Ordering::SeqCst) || task.turn_control.stopped().is_some();
-        if !self.places.wait_take_until(engine, &task.id, None, stopped) {
+        if !self.places.wait_in_line(engine, &task.id, None, stopped) {
             return Err(match task.turn_control.stopped() {
                 Some(reason) => HarnessError::Stopped(reason),
                 None => HarnessError::Queued(engine.to_owned()),
@@ -466,6 +498,22 @@ mod tests {
         places.give_back("busy");
         assert!(places.wait_take_until("codex", "worker", Some(Instant::now()), || false));
         assert_eq!(places.view()[0].running, ["worker"]);
+    }
+
+    #[test]
+    fn a_turn_without_a_place_is_in_line_before_it_is_told() {
+        let places = places(1);
+        assert_eq!(places.take_or_join("codex", "a"), Ok(()));
+        assert_eq!(places.take_or_join("codex", "b"), Err((1, 1)));
+        assert_eq!(places.view()[0].queued[0].task, "b");
+        // Told or not, it keeps its turn, and leaves the line when nothing can be told.
+        places.give_back("a");
+        assert_eq!(places.try_take("codex", "c"), Err((0, 1)));
+        assert!(places.wait_in_line("codex", "b", None, || false));
+        assert_eq!(places.view()[0].running, ["b"]);
+        assert_eq!(places.take_or_join("codex", "c"), Err((1, 1)));
+        places.leave_line("codex", "c");
+        assert!(places.view()[0].queued.is_empty());
     }
 
     #[test]

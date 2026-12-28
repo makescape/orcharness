@@ -30,6 +30,11 @@ pub(crate) struct Queue {
     pub dir: PathBuf,
 }
 
+enum AdmissionGuard<'a> {
+    Fresh(orcharness_kernel_core::harness::FreshContext<'a>),
+    AfterTurn(i64),
+}
+
 impl Queue {
     /// Admit the resume request before any recovered turn can run. A crash during
     /// those turns must not lose the new instruction or its attachment bytes.
@@ -111,6 +116,51 @@ impl Queue {
         identity: &RequestIdentity,
         response: Option<&Value>,
     ) -> Result<(String, bool), String> {
+        self.accept(task, turn, identity, response, None)
+    }
+
+    pub(super) fn accept(
+        &self,
+        task: &str,
+        turn: &Turn,
+        identity: &RequestIdentity,
+        response: Option<&Value>,
+        fresh: Option<orcharness_kernel_core::harness::FreshContext<'_>>,
+    ) -> Result<(String, bool), String> {
+        self.accept_guarded(
+            task,
+            turn,
+            identity,
+            response,
+            fresh.map(AdmissionGuard::Fresh),
+        )
+    }
+
+    pub(crate) fn accept_after_turn(
+        &self,
+        task: &str,
+        turn: &Turn,
+        identity: &RequestIdentity,
+        expected_seq: i64,
+    ) -> Result<bool, String> {
+        self.accept_guarded(
+            task,
+            turn,
+            identity,
+            None,
+            Some(AdmissionGuard::AfterTurn(expected_seq)),
+        )
+        .map(|(_, created)| created)
+    }
+
+    fn accept_guarded(
+        &self,
+        task: &str,
+        turn: &Turn,
+        identity: &RequestIdentity,
+        response: Option<&Value>,
+        guard: Option<AdmissionGuard<'_>>,
+    ) -> Result<(String, bool), String> {
         if let Some(existing) = self.lookup(task, identity)? {
             return Ok((existing, false));
         }
@@ -148,16 +198,32 @@ impl Queue {
         if let Some(response) = response {
             request["idempotentResponse"] = response.clone();
         }
-        let admitted = self.harness.queue_user_turn_idempotent(
-            task,
-            &identity.key_digest,
-            &identity.request_digest,
-            request,
-        );
-        // Only a duplicate or a confirmed conflict proves that this new
-        // attachment directory was not admitted. Other failures can be
+        if let Some(decision) = &identity.decision {
+            request["decision"] = decision.clone();
+        }
+        let (key, digest) = (&identity.key_digest, &identity.request_digest);
+        // `None`: the thread went on since the turn the client saw, nothing was admitted.
+        let admitted = match (guard, identity.expected_turn) {
+            (Some(AdmissionGuard::AfterTurn(seq)), _) => self
+                .harness
+                .queue_closed_turn_at(task, key, digest, request, seq)
+                .map(Some),
+            (Some(AdmissionGuard::Fresh(guard)), _) => self
+                .harness
+                .queue_fresh_turn(task, key, digest, request, guard)
+                .map(Some),
+            (None, Some(expected)) => self
+                .harness
+                .queue_turn_after(task, key, digest, request, expected),
+            (None, None) => self
+                .harness
+                .queue_user_turn_idempotent(task, key, digest, request)
+                .map(Some),
+        };
+        // Only a duplicate, a confirmed conflict or a thread that went on proves that this
+        // new attachment directory was not admitted. Other failures can be
         // ambiguous after a commit and must leave the bytes in place.
-        let discarded = matches!(&admitted, Ok((_, false)))
+        let discarded = matches!(&admitted, Ok(None | Some((_, false))))
             || matches!(
                 &admitted,
                 Err(orcharness_kernel_core::HarnessError::Journal(
@@ -170,7 +236,9 @@ impl Queue {
                 eprintln!("[orcharness] attachments of a repeated admission not removed: {error}");
             }
         }
-        let (event, created) = admitted.map_err(|error| error.to_string())?;
+        let (event, created) = admitted
+            .map_err(|error| error.to_string())?
+            .ok_or(orcharness_rpc::admission::EXPECTED_TURN_CHANGED)?;
         let admitted = event.payload["admissionId"]
             .as_str()
             .ok_or("admission without an identifier")?;
@@ -313,7 +381,9 @@ impl Queue {
         } else {
             decode(&p["permissionMode"])?
         };
-        if !p["model"].is_null() && !newer_model {
+        // A fresh start belongs to the exact message that established the
+        // boundary, even if a different choice accompanies a later resume.
+        if !p["model"].is_null() && (!newer_model || p["freshContext"] == true) {
             turn.model = Some(decode(&p["model"])?);
         }
         Ok(turn)

@@ -44,7 +44,7 @@ impl Harness {
         Ok(granted)
     }
 
-    fn check_extra_directories(
+    pub(in crate::harness) fn check_extra_directories(
         &self,
         project: &Path,
         mode: PermissionMode,
@@ -82,7 +82,12 @@ impl Harness {
         );
         let denied = sandbox::default_denied_roots();
         for (index, grant) in grants.iter().enumerate() {
-            grant.verify()?;
+            // Gone, a folder written on approval alone holds nothing back: no process and no
+            // host write reaches it ([`crate::harness::roots`]).
+            match grant.verify() {
+                Err(_) if grant.is_asked() => continue,
+                verified => verified?,
+            }
             let path = grant.path();
             if path
                 .components()
@@ -144,6 +149,9 @@ impl Harness {
         let _history =
             (!history_locked).then(|| FOLDER_HISTORY.lock().unwrap_or_else(|p| p.into_inner()));
         for grant in &held.extra {
+            if grant.is_asked() && grant.verify().is_err() {
+                continue;
+            }
             let path = grant.path();
             let mut guards = self.held_git_dirs(path)?;
             guards.refuse(true)?;
@@ -183,7 +191,7 @@ impl Held {
         {
             return Err(refused("directory list does not match the recorded grants"));
         }
-        for grant in &grants {
+        for grant in grants.iter().filter(|grant| !grant.is_asked()) {
             grant.verify()?;
         }
         Ok(grants)

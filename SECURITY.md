@@ -148,6 +148,13 @@ the kernel starts can be created in an extra folder too (on Linux without user n
 experimental flag `sandbox.linux_absent_guard`, off by default, holds such a path with an empty placeholder file in
 the worktree, at known costs that keep it off ([Linux](docs/agents/linux.md)).
 
+An additional folder granted with rights folder by folder (`rootAttributionProtocol`) is read-only to every process of
+the task, `.git` and protected paths included. The host writes there, one regular file per approval that names the
+folder back, and only if the file is still the one shown. A folder replaced since the start loses its rights. Host
+commands, Docker included, are off in such a session. This holds for the Kernel and for Orcharness Bash. MCP servers
+keep their own rights: what moves in such a folder during a call is told, neither prevented nor attributed with
+certainty ([session placement](docs/agents/session-placement.md#rights-folder-by-folder)).
+
 The worktree's `.git` (`git_protected` of `SandboxProfile`, when `.git` is in the policy's `denied_paths`, the
 default) is guarded against a confined cell so that git, run later by the user's IDE or shell prompt, is not handed code
 by it. The rule is made of fixed names under the worktree root: nothing is read from the checkout, and no link is
@@ -187,12 +194,33 @@ followed. The rest of a `.git` directory stays writable, so a cell commits in pl
   without a Windows machine and never run, exists behind the experimental flag `sandbox.windows_guard`, off by default
   ([Windows](docs/agents/windows.md)).
 
+A linked worktree worked in place (macOS and Linux) also gives its kernel the git directory of its repository, outside
+the folder, to read and never to write: neither `config`, `hooks`, `refs` nor `objects`. Only if that repository names
+the worktree back, whatever the worktree's `.git` says, and never from orcharness's data or a secret store
+([permission modes](docs/agents/permission-modes.md)).
+
 Not covered anywhere: a `.git`, or a setting, that is a link (git reads what it leads to, which keeps its own rules);
 a `commondir` or `core.hooksPath` that already pointed into a writable place before the cell ran; nested repositories
 and submodules (a `.git` in a sub-folder, `.git/modules/…`); hard links to a protected file that already exist (a cell
 cannot make new ones); on Linux, entries absent at launch or replaced by the host while the kernel runs. The host still
 passes the git directory explicitly on every command ([session placement](docs/agents/session-placement.md), [kernel
 Python](docs/agents/kernel-python.md#what-the-macos-profile-allows-besides-files), [Linux](docs/agents/linux.md)).
+
+What a cell can write there reaches the user's own git, not orcharness's, which runs outside the sandbox: it never
+enters a repository beneath the folder. To say whether a submodule changed, git starts another git in it, which runs the
+filters its settings name; until 25/12/2026 the snapshot that follows each cell (`git add -A`) did so, in place, in a
+worktree and in a copy, for a repository the cell had made itself. A submodule is now compared by its commit, and where
+its files matter they are read with settings of orcharness's own (`submodules.rs` of `orcharness-kernel-git`); one that
+cannot be read counts as changed. In the folder's own repository, filters orcharness does not know, hooks (those a
+configuration declares since git 2.54, `hook.<name>.command`, included), fsmonitor, external diffs and text conversions
+do not run either, and nothing is downloaded for a missing object.
+
+These are turned off by their name, from settings read just before. A process a cell left in the background could write
+others in between: on Linux, in place, where a `.git/commondir` absent at launch can be created, it won 27 times of 200
+(25/12/2026; never in a worktree, nor in place on macOS, where a cell writes no setting). So the settings are read once:
+the command gets a common directory of orcharness's own, a link to each entry of the repository's with a copy of those
+settings (`frozen.rs`). Not on Windows, for want of links: two readings there. The terminal client reads the folder it
+is started in with the same precautions (`clients/orcli/src/checkout.rs`).
 
 ### What the confined engine can do
 

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { assetNames, mergeSums, REPOSITORY, SUMS } from '../../scripts-release'
+import { assetNames, mergeSums, REPOSITORY, SERVER_TARGET, serverAssetNames, SUMS } from '../../scripts-release'
 import { checkWorkspace, devTag } from '../../scripts/dev-version'
 import { PROTOCOL_VERSION } from '../../packages/harness-client/src/contract'
 
@@ -61,18 +61,26 @@ export function assemble(input: string, output: string, expected: Expected) {
       assert.equal(smoke.cliVersion, p.orcli.version)
       assert.deepEqual(smoke.turn, { engine: 'codex', result: 'ORCLI_NATIVE_RELEASE_OK', isError: false })
 
-      const { archive, manifest } = assetNames(target)
+      const packages = [{ id: 'orcharness', ...assetNames(target) }]
+      if (target === SERVER_TARGET) {
+        packages.push({ id: 'orcharness-server', ...serverAssetNames(target) })
+        assert.equal(smoke.server?.build, build, 'Expected a server that answered as this build')
+        assert.equal(smoke.server.rpcProtocol, PROTOCOL_VERSION)
+      }
+      const packaged = packages.flatMap(({ archive, manifest }) => [archive, manifest])
       const cli = 'orcli-' + target + '.tar.gz'
-      const names = [archive, manifest, cli, ...(windows ? ['install.ps1', 'install.cmd'] : ['install.sh'])]
+      const names = [...packaged, cli, ...(windows ? ['install.ps1', 'install.cmd'] : ['install.sh'])]
       const release = join(dir, 'release')
       assert(lstatSync(release).isDirectory(), 'Expected a release directory')
       assert.deepEqual(readdirSync(release).sort(), [...names, SUMS].sort())
-      const pkg = JSON.parse(read(join(release, manifest)))
-      assert.equal(pkg.format, 1)
-      assert.equal(pkg.id, 'orcharness')
-      assert.equal(pkg.version, build)
-      assert.equal(pkg.target, target)
-      assert.equal(pkg.rpcProtocol, PROTOCOL_VERSION)
+      for (const { id, manifest } of packages) {
+        const pkg = JSON.parse(read(join(release, manifest)))
+        assert.equal(pkg.format, 1)
+        assert.equal(pkg.id, id)
+        assert.equal(pkg.version, build)
+        assert.equal(pkg.target, target)
+        assert.equal(pkg.rpcProtocol, PROTOCOL_VERSION)
+      }
       const hashes: Record<string, string> = {}
       for (const name of names) {
         const source = join(release, name)
@@ -89,7 +97,7 @@ export function assemble(input: string, output: string, expected: Expected) {
         hashes[name] = hash
       }
       assert.equal(p.orcli.sha256[cli], hashes[cli])
-      for (const name of [archive, manifest]) assert.equal(p.orcharness.sha256[name], hashes[name])
+      for (const name of packaged) assert.equal(p.orcharness.sha256[name], hashes[name])
       assert.equal(read(join(release, SUMS)), mergeSums('', hashes))
     }
     writeFileSync(join(temp, SUMS), mergeSums('', assets))

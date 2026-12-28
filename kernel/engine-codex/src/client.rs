@@ -4,12 +4,12 @@
 use orcharness_kernel_core::engine_exit::{masked_tail, EngineExit};
 use orcharness_kernel_core::harness::AgentDeadline;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MAX_LINE: usize = 64 * 1024 * 1024;
@@ -78,18 +78,117 @@ pub enum Message {
 }
 
 enum Incoming {
-    Response {
-        id: Value,
-        outcome: Result<Value, (i64, String)>,
-    },
+    Response { id: Value, outcome: Outcome },
     Message(Message),
     Closed(String),
+}
+
+type Outcome = Result<Value, (i64, String)>;
+
+/// Who waits, by its id, for the answer to a request made beside the owner of the server
+/// ([`SideRequests`]): the reader hands it over instead of queueing it.
+#[derive(Default)]
+struct Replies {
+    asked: u64,
+    waiting: HashMap<String, mpsc::Sender<Outcome>>,
+}
+
+/// Requests to a running server from another thread, while its owner reads nothing of it.
+#[derive(Clone)]
+pub(crate) struct SideRequests {
+    stdin: Arc<Mutex<ChildStdin>>,
+    replies: Arc<Mutex<Replies>>,
+}
+
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl SideRequests {
+    /// As [`AppServer::request`]; nothing else the server sends is taken from its owner.
+    pub(crate) fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ClientError> {
+        let (sender, answer) = mpsc::channel();
+        let id = {
+            let mut replies = locked(&self.replies);
+            replies.asked += 1;
+            // Never one of the owner's, which are numbers.
+            let id = format!("side-{}", replies.asked);
+            replies.waiting.insert(id.clone(), sender);
+            id
+        };
+        let sent = write_line(
+            &self.stdin,
+            &json!({ "id": id, "method": method, "params": params }),
+        );
+        let answered = sent.map(|()| answer.recv_timeout(timeout));
+        locked(&self.replies).waiting.remove(&id);
+        match answered? {
+            Ok(outcome) => outcome.map_err(|(code, message)| ClientError::Rpc {
+                method: method.into(),
+                code,
+                message,
+            }),
+            Err(RecvTimeoutError::Timeout) => Err(ClientError::Timeout {
+                method: method.into(),
+                seconds: timeout.as_secs(),
+            }),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(ClientError::Closed("reader stopped".into()))
+            }
+        }
+    }
+}
+
+/// The reader's end of [`Replies`]. Gone with it, which tells whoever still waits.
+struct SideAnswers(Arc<Mutex<Replies>>);
+
+impl SideAnswers {
+    /// The message, unless it answers a request made beside the owner.
+    fn take(&self, message: Incoming) -> Option<Incoming> {
+        let Incoming::Response {
+            id: Value::String(id),
+            outcome,
+        } = message
+        else {
+            return Some(message);
+        };
+        // Nobody left: a late answer, dropped as those of the owner's requests are.
+        if let Some(waiting) = locked(&self.0).waiting.remove(&id) {
+            let _ = waiting.send(outcome);
+        }
+        None
+    }
+}
+
+impl Drop for SideAnswers {
+    fn drop(&mut self) {
+        locked(&self.0).waiting.clear();
+    }
+}
+
+/// One JSON line, whole, whoever else writes.
+fn write_line(stdin: &Mutex<ChildStdin>, message: &Value) -> Result<(), ClientError> {
+    let mut line = serde_json::to_vec(message).expect("JSON values serialize");
+    line.push(b'\n');
+    let mut stdin = locked(stdin);
+    stdin
+        .write_all(&line)
+        .and_then(|()| stdin.flush())
+        .map_err(ClientError::Write)
 }
 
 /// Running Codex child with its JSON-RPC stream, reply queue and account state.
 pub struct AppServer {
     child: Child,
     stdin: Input,
+    replies: Arc<Mutex<Replies>>,
     deadline: Option<AgentDeadline>,
     incoming: Receiver<Incoming>,
     queued: VecDeque<Message>,
@@ -104,7 +203,7 @@ pub struct AppServer {
 type WriteRequest = (Vec<u8>, mpsc::Sender<std::io::Result<()>>);
 
 enum Input {
-    Direct(ChildStdin),
+    Direct(Arc<Mutex<ChildStdin>>),
     Bounded(mpsc::Sender<WriteRequest>),
 }
 
@@ -178,6 +277,8 @@ impl AppServer {
         });
 
         let (sender, incoming) = mpsc::channel();
+        let replies = Arc::<Mutex<Replies>>::default();
+        let side = SideAnswers(Arc::clone(&replies));
         let tail = Arc::clone(&stderr);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -209,6 +310,9 @@ impl AppServer {
                             keep_diagnostic(&tail, &format!("{notice}\n"));
                             continue;
                         };
+                        let Some(message) = side.take(message) else {
+                            continue;
+                        };
                         let fatal = matches!(message, Incoming::Closed(_));
                         if sender.send(message).is_err() || fatal {
                             return;
@@ -223,7 +327,8 @@ impl AppServer {
         });
         Ok(Self {
             child,
-            stdin: Input::Direct(stdin),
+            stdin: Input::Direct(Arc::new(Mutex::new(stdin))),
+            replies,
             deadline: None,
             incoming,
             queued: VecDeque::new(),
@@ -238,11 +343,12 @@ impl AppServer {
     pub(crate) fn set_deadline(&mut self, deadline: AgentDeadline) -> Result<(), ClientError> {
         deadline.remaining().map_err(ClientError::Control)?;
         let (send, receive) = mpsc::channel::<WriteRequest>();
-        if let Input::Direct(mut stdin) = std::mem::replace(&mut self.stdin, Input::Bounded(send)) {
+        if let Input::Direct(stdin) = std::mem::replace(&mut self.stdin, Input::Bounded(send)) {
             std::thread::Builder::new()
                 .name("orcharness-codex-bounded-input".into())
                 .spawn(move || {
                     while let Ok((line, answer)) = receive.recv() {
+                        let mut stdin = locked(&stdin);
                         let result = stdin.write_all(&line).and_then(|_| stdin.flush());
                         let failed = result.is_err();
                         let _ = answer.send(result);
@@ -331,14 +437,11 @@ impl AppServer {
         if let Some(reason) = &self.closed {
             return Err(self.closed_error(&reason.clone()));
         }
-        let mut line = serde_json::to_vec(message).expect("JSON values serialize");
-        line.push(b'\n');
-        match &mut self.stdin {
-            Input::Direct(stdin) => stdin
-                .write_all(&line)
-                .and_then(|_| stdin.flush())
-                .map_err(ClientError::Write),
+        match &self.stdin {
+            Input::Direct(stdin) => write_line(stdin, message),
             Input::Bounded(writer) => {
+                let mut line = serde_json::to_vec(message).expect("JSON values serialize");
+                line.push(b'\n');
                 let control = self
                     .deadline
                     .as_ref()
@@ -352,6 +455,18 @@ impl AppServer {
                     .map_err(|e| self.closed_error(&e.to_string()))?
                     .map_err(ClientError::Write)
             }
+        }
+    }
+
+    /// Requests made from another thread; `None` under a deadline, whose writes are bounded,
+    /// and once the server stopped.
+    pub(crate) fn side_requests(&self) -> Option<SideRequests> {
+        match &self.stdin {
+            Input::Direct(stdin) if self.closed.is_none() => Some(SideRequests {
+                stdin: Arc::clone(stdin),
+                replies: Arc::clone(&self.replies),
+            }),
+            _ => None,
         }
     }
 
@@ -540,6 +655,48 @@ mod tests {
         canceller.join().unwrap();
         assert!(matches!(result, Err(ClientError::Control(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Its answer goes to the thread that asked, everything else stays with the owner in its
+    /// order; a request nobody answers ends at its timeout, and one the server's end cuts at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_side_request_takes_its_answer_alone_from_the_owner() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"read line
+printf '%s\n' '{"method":"first"}' '{"id":7,"result":"stray"}' '{"id":"side-1","result":{"turnId":"U1"}}' '{"method":"second"}'
+read line; read line"#,
+        ]);
+        let mut server = AppServer::spawn(command).unwrap();
+        let side = server.side_requests().unwrap();
+        let ask = |timeout| {
+            let side = side.clone();
+            std::thread::spawn(move || side.request("turn/steer", json!({}), timeout))
+                .join()
+                .unwrap()
+        };
+        let answer = ask(Duration::from_secs(10)).unwrap();
+        assert_eq!(answer, json!({ "turnId": "U1" }));
+        for expected in ["first", "second"] {
+            let next = server.next_message(Duration::from_secs(10)).unwrap();
+            assert!(
+                matches!(&next, Some(Message::Notification { method, .. }) if method == expected),
+                "{next:?}"
+            );
+        }
+        let silent = ask(Duration::from_millis(50));
+        assert!(
+            matches!(silent, Err(ClientError::Timeout { .. })),
+            "{silent:?}"
+        );
+        // The server ends on this one.
+        let started = Instant::now();
+        assert!(ask(Duration::from_secs(20)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(server.next_message(Duration::from_secs(5)).is_err());
+        assert!(server.side_requests().is_none());
     }
 
     #[test]

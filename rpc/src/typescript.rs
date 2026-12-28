@@ -11,10 +11,18 @@ use std::path::{Path, PathBuf};
 
 use ts_rs::{Config, TS};
 
-use crate::methods::{SERVER_SHUTDOWN, SERVER_VERSION, SUBSCRIBE};
+use crate::conversation_fork as fork;
+use crate::conversation_history as history;
+use crate::methods::{
+    CONVERSATION_FORK_RECEIPT, CONVERSATION_HISTORY, FORK_CONVERSATION, KEPT_COPIES,
+    MANAGED_WORKTREE_CHECK, REDO_CONVERSATION_TURN, RESUME_MANAGED_WORKTREE, SERVER_SHUTDOWN,
+    SERVER_VERSION, SET_TURN_RETENTION, START_MANAGED_WORKTREE, SUBSCRIBE, TURN_CHANGES,
+    UNDO_CONVERSATION_TURN,
+};
 use crate::{
-    accounts, activity, changes, envelope, files, mcp, models, modules, programs, providers, reset,
-    session, systems, usage, METHODS, PROTOCOL_VERSION,
+    accounts, activity, admission, changes, envelope, files, kept_copies, mcp, models, modules,
+    native_import, programs, providers, reset, roots, session, systems, turn_history, usage,
+    variant_fork, worktree_release, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -83,10 +91,33 @@ fn contract() -> String {
          export type ConnectionMethod = {};\n\n",
         union([SUBSCRIBE, SERVER_VERSION, SERVER_SHUTDOWN])
     ));
+    out.push_str(&format!(
+        "/** Served by Orcharness Bash alone, under the protocol number that announces it. */\n\
+         export type BashMethod = {};\n\n",
+        union([
+            KEPT_COPIES,
+            START_MANAGED_WORKTREE,
+            RESUME_MANAGED_WORKTREE,
+            MANAGED_WORKTREE_CHECK,
+            TURN_CHANGES,
+            SET_TURN_RETENTION,
+            CONVERSATION_HISTORY,
+            UNDO_CONVERSATION_TURN,
+            REDO_CONVERSATION_TURN,
+            FORK_CONVERSATION,
+            CONVERSATION_FORK_RECEIPT
+        ])
+    ));
 
     section(&mut out, "session");
     declare::<session::Idempotency>(&cfg, &mut out);
     declare::<session::SendEngine>(&cfg, &mut out);
+    declare::<session::FreshContextGuard>(&cfg, &mut out);
+    declare::<session::ManagedWorktreeGuard>(&cfg, &mut out);
+    declare::<session::ManagedResumeGuard>(&cfg, &mut out);
+    declare::<session::ManagedWorktreeCheck>(&cfg, &mut out);
+    declare::<session::ManagedWorktreeStatus>(&cfg, &mut out);
+    declare::<session::ManagedWorktreeReport>(&cfg, &mut out);
     declare::<reset::FactoryReset>(&cfg, &mut out);
     declare::<reset::ResetReport>(&cfg, &mut out);
     declare::<systems::SystemImport>(&cfg, &mut out);
@@ -97,6 +128,8 @@ fn contract() -> String {
     declare::<session::TaskView>(&cfg, &mut out);
     declare::<session::TurnTask>(&cfg, &mut out);
     declare::<session::SteerTurn>(&cfg, &mut out);
+    declare::<session::StopTurn>(&cfg, &mut out);
+    declare::<session::ResumeAfterTurn>(&cfg, &mut out);
     declare::<session::SideQuestionCall>(&cfg, &mut out);
     declare::<session::SideQuestionAnswer>(&cfg, &mut out);
     declare::<session::ProposedPlanDecision>(&cfg, &mut out);
@@ -111,6 +144,7 @@ fn contract() -> String {
     declare::<session::WorkerCapabilities>(&cfg, &mut out);
     declare::<session::SessionRetentionCapabilities>(&cfg, &mut out);
     declare::<session::StartRetention>(&cfg, &mut out);
+    declare::<session::WorktreeReader>(&cfg, &mut out);
     declare::<session::StartDirectories>(&cfg, &mut out);
     declare::<session::DirectoryCapabilities>(&cfg, &mut out);
     declare::<session::WorkerSession>(&cfg, &mut out);
@@ -135,6 +169,7 @@ fn contract() -> String {
     declare::<session::CodeModeCapabilities>(&cfg, &mut out);
     declare::<session::Prepare>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
+    declare::<session::StartGoal>(&cfg, &mut out);
     declare::<session::GoalSet>(&cfg, &mut out);
     declare::<session::GoalLimits>(&cfg, &mut out);
     declare::<session::GoalControl>(&cfg, &mut out);
@@ -151,6 +186,157 @@ fn contract() -> String {
     declare::<session::TurnLimitFields>(&cfg, &mut out);
     declare::<session::TurnLimitCapabilities>(&cfg, &mut out);
 
+    section(&mut out, "folders");
+    // The core owns this answer.
+    out.push_str(concat!(
+        "/** `harness_folder_kind { folder }`: where a new session of this folder would work. */\n",
+        "export type FolderKind = {\n",
+        "/** `worktree`: a copy of the repository; `folder`: the folder itself. */\n",
+        "kind: \"worktree\" | \"folder\",\n",
+        "/** The branch checked out there, for a worktree. */\n",
+        "branch: string | null,\n",
+        "/** Why it is the folder itself. `in-place`: a session already worked there. */\n",
+        "reason?: \"no-repository\" | \"no-commit\" | \"in-place\" | \"missing\",\n",
+        "/** With `in-place`: `harness_start` with `placement: \"worktree\"` is accepted all the same, in a copy\n",
+        " * of the repository at its last commit. Absent from an older host, which refuses it. */\n",
+        "worktreeOnRequest?: true,\n",
+        "/** For worktree placement, whether a coordinator gets a Git worktree rather than a protected copy.\n",
+        " * Worker protocol, engine and mode are checked separately. Absent on older hosts. */\n",
+        "workerWorktree?: boolean,\n",
+        "/** With `in-place`: why such a start is refused. */\n",
+        "worktreeRefused?: \"no-repository\" | \"no-commit\", };\n\n",
+    ));
+
+    out.push_str(concat!(
+        "/** Bash only. A plain `harness_session_folder` reply remains a path string. */\n",
+        "export type VerifiedSessionFolderCapabilities = { verifiedSessionFolderProtocol?: 1 };\n\n",
+        "export type ManagedWorktreeCapabilities = { managedWorktreeProtocol?: 1, managedResumeProtocol?: 1 };\n\n",
+        "export type ManagedWorktreeProbe = { folder: string, managedWorktree: true };\n\n",
+        "/** Require managedWorktreeProtocol, worktreeReleaseProtocol and managedResumeProtocol all at 1. */\n",
+        "export type ManagedWorktreeResume = { taskId: string, expectedRelease: ManagedResumeGuard, idempotencyKey: string };\n\n",
+        "export type ManagedWorktreeResumeReceipt = { taskId: string, managedWorktree: true, releaseReceipt: string, conversationHistoryRevision?: number };\n\n",
+        "/** A Bash preview requires the creation check. A release always requires its token. */\n",
+        "export type ManagedWorktreeReleasePreview = ManagedWorktreeCheck;\n\n",
+        "export type ManagedWorktreeRelease = { taskId: string, previewToken: string, discardIgnored?: false };\n\n",
+        "export type ManagedWorktreeStart = { repo: string, placement: \"worktree\", managedWorktree: ManagedWorktreeGuard, idempotencyKey: string };\n\n",
+        "export type VerifiedSessionFolderCall = { taskId: string, verified: true };\n\n",
+        "/** Same task.created seq and tsMs. Identity is device:inode:birthNanoseconds. */\n",
+        "export type VerifiedSessionFolder = { taskId: string, created: number, createdMs: number, origin: string, folder: string, identity: string };\n\n",
+    ));
+
+    section(&mut out, "turn history");
+    declare::<turn_history::TurnHistoryEdit>(&cfg, &mut out);
+    declare::<turn_history::TurnFiles>(&cfg, &mut out);
+    declare::<turn_history::TurnFilesEffect>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryAction>(&cfg, &mut out);
+    declare::<turn_history::TurnConversation>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryResult>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryReceipt>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryRefused>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryRefusal>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryCall>(&cfg, &mut out);
+    declare::<turn_history::TurnAttachmentsCall>(&cfg, &mut out);
+    declare::<turn_history::TurnAttachment>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryView>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryPreview>(&cfg, &mut out);
+    declare::<turn_history::RestorePreview>(&cfg, &mut out);
+    declare::<turn_history::RestoredFile>(&cfg, &mut out);
+    declare::<turn_history::RestoredEffect>(&cfg, &mut out);
+    declare::<turn_history::TurnRef>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryLookup>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryCapabilities>(&cfg, &mut out);
+    declare::<turn_history::TurnHistoryEngine>(&cfg, &mut out);
+
+    section(&mut out, "Bash conversation history");
+    declare::<history::ConversationHistoryCapabilities>(&cfg, &mut out);
+    declare::<history::ConversationRevision>(&cfg, &mut out);
+    declare::<history::ExpectedConversationRevision>(&cfg, &mut out);
+    declare::<history::ConversationHistoryEdit>(&cfg, &mut out);
+    declare::<history::ConversationFiles>(&cfg, &mut out);
+    declare::<history::ConversationFilesEffect>(&cfg, &mut out);
+    declare::<history::ConversationHistoryView>(&cfg, &mut out);
+    declare::<history::ConversationHistoryLookup>(&cfg, &mut out);
+    declare::<history::ConversationHistoryReceipt>(&cfg, &mut out);
+    declare::<history::ConversationHistoryResult>(&cfg, &mut out);
+    declare::<history::ConversationHistoryRefused>(&cfg, &mut out);
+    declare::<history::ConversationHistoryRefusal>(&cfg, &mut out);
+
+    section(&mut out, "Bash conversation forks");
+    declare::<fork::ConversationForkCapabilities>(&cfg, &mut out);
+    declare::<fork::SharedFiles>(&cfg, &mut out);
+    declare::<fork::ConversationFork>(&cfg, &mut out);
+    declare::<fork::ConversationForkLookup>(&cfg, &mut out);
+    declare::<fork::ConversationForkReceipt>(&cfg, &mut out);
+    declare::<fork::ConversationForkResult>(&cfg, &mut out);
+
+    section(&mut out, "variants");
+    declare::<variant_fork::VariantFork>(&cfg, &mut out);
+    declare::<variant_fork::VariantFiles>(&cfg, &mut out);
+    declare::<variant_fork::VariantForkResult>(&cfg, &mut out);
+    declare::<variant_fork::VariantReceipt>(&cfg, &mut out);
+    declare::<variant_fork::VariantRefused>(&cfg, &mut out);
+    declare::<variant_fork::VariantRefusal>(&cfg, &mut out);
+    declare::<variant_fork::VariantReceiptCall>(&cfg, &mut out);
+    declare::<variant_fork::VariantLookup>(&cfg, &mut out);
+    declare::<variant_fork::DeletedSession>(&cfg, &mut out);
+    declare::<variant_fork::KeptCopy>(&cfg, &mut out);
+    declare::<variant_fork::KeptCopyCode>(&cfg, &mut out);
+    declare::<variant_fork::VariantForkCapabilities>(&cfg, &mut out);
+
+    section(&mut out, "kept copies");
+    declare::<kept_copies::KeptCopiesCapabilities>(&cfg, &mut out);
+    declare::<kept_copies::DeleteSession>(&cfg, &mut out);
+    declare::<kept_copies::SessionCopyKind>(&cfg, &mut out);
+    declare::<kept_copies::SessionCopy>(&cfg, &mut out);
+    declare::<kept_copies::DeletedSessionCopies>(&cfg, &mut out);
+    declare::<kept_copies::LeftCopy>(&cfg, &mut out);
+
+    section(&mut out, "keyed starts");
+    declare::<admission::StartAdmissionCapabilities>(&cfg, &mut out);
+    declare::<admission::StartAdmissionCall>(&cfg, &mut out);
+    declare::<admission::StartState>(&cfg, &mut out);
+    declare::<admission::StartAdmissionView>(&cfg, &mut out);
+
+    section(&mut out, "messages bound to a turn");
+    declare::<admission::SendAdmissionCapabilities>(&cfg, &mut out);
+    declare::<admission::ExpectedTurn>(&cfg, &mut out);
+    declare::<admission::SendAdmissionCall>(&cfg, &mut out);
+    declare::<admission::SendState>(&cfg, &mut out);
+    declare::<admission::SendAdmissionView>(&cfg, &mut out);
+
+    section(&mut out, "native import");
+    declare::<native_import::ImportProvider>(&cfg, &mut out);
+    declare::<native_import::NativeImport>(&cfg, &mut out);
+    declare::<native_import::StartNativeImport>(&cfg, &mut out);
+    declare::<native_import::NativeImportCheck>(&cfg, &mut out);
+    declare::<native_import::NativeImportAnswer>(&cfg, &mut out);
+    declare::<native_import::NativeImportReady>(&cfg, &mut out);
+    declare::<native_import::NativeImportStartRefused>(&cfg, &mut out);
+    declare::<native_import::NativeImportRefused>(&cfg, &mut out);
+    declare::<native_import::NativeImportRefusal>(&cfg, &mut out);
+    declare::<native_import::NativeImportProvider>(&cfg, &mut out);
+    declare::<native_import::NativeImportCapabilities>(&cfg, &mut out);
+
+    section(&mut out, "worktree release");
+    declare::<worktree_release::WorktreeReleaseCapabilities>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeReleaseCall>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeReleaseGuarantees>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeReleaseReceipt>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeRecoveryPoint>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeActivity>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeIgnoredGroup>(&cfg, &mut out);
+    declare::<worktree_release::WorktreePublication>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeCopyView>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeKeptReason>(&cfg, &mut out);
+    declare::<worktree_release::WorktreeReleaseReply>(&cfg, &mut out);
+    // The host owns the status both methods answer without a token.
+    out.push_str(concat!(
+        "export type WorktreeReleaseStatus = { status: \"ready\", checkpoint: string } | ",
+        "{ status: \"retained\", reason: string } | { status: \"released\", checkpoint: string };\n\n",
+        "/** `harness_worktree_release_preview`: without the second part when the worktree could not be read. */\n",
+        "export type WorktreeReleasePreview = WorktreeReleaseStatus & Partial<WorktreeCopyView>;\n\n",
+    ));
+
     section(&mut out, "approvals");
     declare::<session::ApprovalCapabilities>(&cfg, &mut out);
     declare::<session::CardPayloadCall>(&cfg, &mut out);
@@ -164,6 +350,7 @@ fn contract() -> String {
 
     section(&mut out, "questions and plans");
     declare::<session::AnswerQuestion>(&cfg, &mut out);
+    declare::<session::DormantDecisionCapabilities>(&cfg, &mut out);
     // The host and store own their outgoing stream and transcript types.
     out.push_str(concat!(
         "export type QuestionOption = { label: string, description: string };\n\n",
@@ -186,7 +373,28 @@ fn contract() -> String {
     declare::<changes::FileChange>(&cfg, &mut out);
     declare::<changes::ChangesState>(&cfg, &mut out);
     declare::<changes::ApplyRecovery>(&cfg, &mut out);
+    declare::<roots::RootState>(&cfg, &mut out);
+    declare::<roots::SessionRoot>(&cfg, &mut out);
+    declare::<roots::SessionRootsCall>(&cfg, &mut out);
+    declare::<roots::SessionRoots>(&cfg, &mut out);
+    declare::<roots::RootObserved>(&cfg, &mut out);
+    declare::<roots::RootChanges>(&cfg, &mut out);
+    declare::<roots::RootRestoreCall>(&cfg, &mut out);
+    declare::<roots::RootRestoreRefusal>(&cfg, &mut out);
+    declare::<roots::RootRestoreResult>(&cfg, &mut out);
     declare::<changes::Changes>(&cfg, &mut out);
+    declare::<changes::WorktreeProof>(&cfg, &mut out);
+    declare::<changes::TurnRetentionState>(&cfg, &mut out);
+    declare::<changes::TurnRetentionCall>(&cfg, &mut out);
+    declare::<changes::TurnRetentionReceipt>(&cfg, &mut out);
+    declare::<changes::TurnChangesIndex>(&cfg, &mut out);
+    declare::<changes::TurnChangesCall>(&cfg, &mut out);
+    declare::<changes::TurnChanges>(&cfg, &mut out);
+    out.push_str(concat!(
+        "export type TurnChangesCapabilities = { turnChangesProtocol?: 1, turnRetentionProtocol?: 1 };\n\n",
+        "export type TurnChangesRequest = { measureTurnChanges?: true };\n\n",
+        "export type BashChanges = Changes & { turnChanges?: TurnChangesIndex };\n\n",
+    ));
 
     section(&mut out, "accounts");
     declare::<accounts::UsageWindow>(&cfg, &mut out);

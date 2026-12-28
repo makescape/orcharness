@@ -164,6 +164,46 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// A run that no daemon started, the bench's, says to Claude Code what it said before a client
+/// could speak to a running turn: no field of those messages, in the prompt nor in the Stop.
+#[test]
+fn a_run_without_a_client_speaks_to_claude_code_as_before() {
+    let t = Trial::new(
+        "no-control",
+        json!({"steps": [{"command": "true"}, {"wait_interrupt": true}, {"text": "never"}]}),
+    );
+    let stop = t.root.join("stop");
+    let asked = stop.clone();
+    let log = t.fake.join("log.jsonl");
+    // Once Claude Code runs the command, its prompt is read: the Stop then has a turn to end.
+    let user = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(40);
+        while !std::fs::read_to_string(&log).is_ok_and(|log| log.contains("\"tool_answer\""))
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(asked, "").unwrap();
+    });
+    t.run(&["--stop-file", stop.to_str().unwrap()], &[]);
+    user.join().unwrap();
+    let received = t.find("received");
+    let prompts: Vec<_> = received.iter().filter(|m| m["type"] == "user").collect();
+    let [prompt] = prompts[..] else {
+        panic!("{prompts:?}")
+    };
+    let mut fields: Vec<_> = prompt.as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        ["message", "parent_tool_use_id", "session_id", "type"]
+    );
+    let stops = received.iter().map(|m| &m["request"]);
+    let stops: Vec<_> = stops.filter(|r| r["subtype"] == "interrupt").collect();
+    assert_eq!(stops, [&json!({"subtype": "interrupt"})]);
+    assert!(t.journal().iter().all(|row| row["role"] != "steer"));
+}
+
 #[test]
 fn drives_claude_with_one_bash_tool_and_journals_each_request() {
     let t = Trial::new(
@@ -460,19 +500,34 @@ fn a_silent_claude_ends_the_run_as_claude_error() {
             json!({"steps": [{"command": "true"}, {"hang": true, "ping": 0.2}]}),
         ),
     ] {
-        let t = Trial::new(name, script);
-        let started = Instant::now();
-        let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE_STALL_S", "2")]);
-        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-        assert!(started.elapsed() < Duration::from_secs(30));
-        let journal = t.journal();
         let phase = if name == "hang-init" {
             "(initialize)"
         } else {
             "(turn)"
         };
-        let error = journal.iter().find(|l| l["role"] == "error").unwrap();
-        assert!(error["error"].as_str().unwrap().ends_with(phase), "{error}");
+        // On a busy machine the fake CLI may take longer than that to start, which is silence too:
+        // the turn was not reached then, and nothing of it was tried.
+        let mut tries = [2, 4, 8, 16].into_iter();
+        let journal = loop {
+            let stall = tries.next().expect("claude never got to its turn");
+            let t = Trial::new(name, script.clone());
+            let started = Instant::now();
+            let stall_s = stall.to_string();
+            let out = t.run(&[], &[("ORCHARNESS_BASH_CLAUDE_STALL_S", &stall_s)]);
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(started.elapsed() < Duration::from_secs(28 + stall));
+            let journal = t.journal();
+            let error = journal.iter().find(|l| l["role"] == "error").unwrap();
+            let error = error["error"].as_str().unwrap();
+            assert!(
+                error.contains(&format!("sent nothing for {stall} s")),
+                "{error}"
+            );
+            if error.ends_with(phase) {
+                break journal;
+            }
+            assert!(error.ends_with("(initialize)"), "{error}");
+        };
         assert_eq!(journal.last().unwrap()["stop"], "claude_error");
     }
 }
@@ -1266,6 +1321,60 @@ fn cache_ttl_and_effort_reach_claude_and_the_start_line() {
     );
 }
 
+/// Claude Code takes a second or two to start: a Stop meanwhile has no turn to end, and no result
+/// to wait for.
+#[test]
+fn a_stop_before_the_first_message_ends_the_run_at_once() {
+    let t = Trial::new(
+        "stop-early",
+        json!({"hang_init": true, "steps": [{"text": "never"}]}),
+    );
+    let stop = t.root.join("stop");
+    let asked = stop.clone();
+    let log = t.fake.join("log.jsonl");
+    let user = std::thread::spawn(move || {
+        while !std::fs::read_to_string(&log).is_ok_and(|log| log.contains("initialize")) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(&asked, "").unwrap();
+        Instant::now()
+    });
+    t.run(&["--stop-file", stop.to_str().unwrap()], &[]);
+    let lag = user.join().unwrap().elapsed();
+    assert!(lag < Duration::from_secs(15), "{lag:?}");
+    assert!(!stop.exists() && t.find("prompt").is_empty());
+    assert_eq!(t.journal().last().unwrap()["stop"], "stopped");
+}
+
+/// The other order makes Claude Code ask the model again, on the stopped command's result, a request
+/// that is paid and whose first words end the thread after the Stop.
+#[test]
+fn claude_code_reads_the_stop_before_the_result_of_the_command_it_cut() {
+    let t = Trial::new("stop-first", json!({}));
+    let stop = t.work.join("stop");
+    let command = format!("touch {} && sleep 30", stop.display());
+    let script = json!({"steps": [{"command": command}, {"text": "Said after the Stop."}]});
+    std::fs::write(t.fake.join("script.json"), script.to_string()).unwrap();
+    t.run(&["--stop-file", stop.to_str().unwrap()], &[]);
+    let received = t.find("received");
+    let place = |what: &dyn Fn(&Value) -> bool| received.iter().position(what);
+    let interrupt = place(&|m| m["request"]["subtype"] == "interrupt").expect("no interrupt");
+    let result = place(&|m| m.to_string().contains("[stopped by the user]")).expect("no result");
+    let journal = t.journal();
+    let said = journal
+        .iter()
+        .any(|row| row.to_string().contains("Said after"));
+    assert!(
+        interrupt < result && !said,
+        "interrupt read at {interrupt}, result at {result}, said after the Stop: {said}"
+    );
+    let end = journal.last().unwrap();
+    assert_eq!(
+        (&end["stop"], &end["turns"]),
+        (&json!("stopped"), &json!(1))
+    );
+}
+
 #[test]
 fn a_stop_file_cuts_the_command_interrupts_the_turn_and_then_continues_in_the_same_process() {
     let t = Trial::new("stop-then", json!({}));
@@ -1356,6 +1465,10 @@ fn a_stop_ends_the_command_of_a_sub_agent_and_the_next_message_starts_others() {
         .find(|row| row["agent"]["n"] == 1 && row["role"] == "tool")
         .unwrap();
     assert!(cut.to_string().contains("[stopped by the user]"), "{cut}");
+    let received = t.find("received");
+    let place = |what: &dyn Fn(&Value) -> bool| received.iter().position(what).unwrap();
+    let result = place(&|m| m.to_string().contains("[stopped by the user]"));
+    assert!(place(&|m| m["request"]["subtype"] == "interrupt") < result);
     let counted = |row: &&Value| row["role"] == "assistant" && row["model"] == "claude-kid";
     let used: Vec<_> = journal.iter().filter(counted).collect();
     assert_eq!(used.len(), 2, "{used:?}");

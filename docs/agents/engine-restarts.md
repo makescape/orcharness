@@ -35,7 +35,8 @@ recap is never used, `engine.<id>.resume` is journaled, and the first prompt sta
 (`orcharness-kernel-core`, `engine.rs`: the conversation is restored, the Python kernel may be new). A session the engine
 refuses or no longer has leaves the engine on the recap, in a new session. Codex threads stay `ephemeral` and a Codex
 restart always reads the recap: a resumed thread sends no raw events, so its tool list cannot be checked
-([task-runtime.md](task-runtime.md#history-and-resume)). The recap a restart reads is `restart_recap`
+([task-runtime.md](task-runtime.md#history-and-resume)). A session that took in a conversation of the CLI never falls back
+on a recap: it goes on in it or the message is refused ([native-import.md](native-import.md)). The recap a restart reads is `restart_recap`
 (`orcharness-kernel-core`, `resume/recap.rs`): turns from the journal as on reopen, prefaced with "Your engine process stopped
 and orcharness started a new one… The Python kernel was not restarted with the engine". Either way a new engine has
 its program chosen again (`engine.<id>.program` journaled again). The task's kernel, cards, budget and worktree remain:
@@ -115,9 +116,10 @@ result sent back, as before, and either the model of the current request wrote n
 or `ACTIVITY_CEILING` (4) turn timeouts have passed since that prompt or result (3,600 s with 900 s). The deadline is
 `min(max(turn timeout, last activity + 300 s), prompt + 4 × turn timeout)` (`orcharness_kernel_core::engine::turn_deadline`).
 Before the engine shows that the provider accepted the prompt (`Engine::prompt_accepted`), there is no extension at
-all. The turn's stop is watched from then on by Codex and ACP agents, and by Claude Code from its start (its
-`initialize`, its permission mode, its request before any frame: [task-runtime.md](task-runtime.md#stopping-a-turn)).
-The deadline is never earlier than before: a silent turn is cut at the same instant, with the same error and the same
+all. Codex and native ACP watch the stop from acceptance. Kernel ACP checks while waiting for the first reply
+after sending `session/prompt`, and Claude Code starts at `initialize`. An early stop supplies no proof of
+acceptance or cost ([Stopping a turn](task-runtime.md#stopping-a-turn)).
+Without a stop, a silent turn is cut at the same instant, with the same error and the same
 events. At the cut Claude Code is interrupted and keeps its session once the interrupt is confirmed (since 01/12/2026);
 it is stopped as a cap only when it is not, as an ACP agent always is. Only the receive loop waits
 for the extended deadline. During Claude's recovery of a cut or stalled request, the turn timeout still bounds the
@@ -162,8 +164,8 @@ sending listed frames, or whose frames cannot be told fresh from late ones (ACP)
 without calling a tool is cut at four turn timeouts, with the turn timeout's error. Within the ceiling it is also bounded
 by the budget in tokens and dollars as far as the engine reports usage during the turn (an ACP agent reports its tokens
 only in its final answer to `session/prompt`: its turn can cross the budget before that answer), the tool-call limit (`max_tool_calls`, [task-runtime.md](task-runtime.md#turn-limits)),
-the model's output limit and a stop of the turn (`Session::stop_turn`, or the user's `harness_stop`, seen within
-`STOP_POLL`, 1 s, once the provider took the prompt; from its start for Claude Code). An interruption does not end the turn, and a close raises the stop only with plans or RLM on
+the model's output limit and a stop of the turn. While waiting for frames, the driver checks every
+`STOP_POLL` (1 s) from the point described above. An interruption does not end the turn, and a close raises the stop only with plans or RLM on
 ([task-runtime.md](task-runtime.md#stopping-a-turn)): such a close can now wait up to the ceiling instead of the turn
 timeout.
 

@@ -172,6 +172,9 @@ _state_lock = threading.Lock()
 # `operation`: a snapshot or a restore runs, whose host calls the harness refuses.
 _state = {"exec_id": None, "interrupt": None, "output_bytes": 0, "truncated": False,
           "operation": False}
+# The reader may already have the interrupt before the main thread starts the
+# queued cell. Only an exec actually received can be cancelled this way.
+_queued_cells = {}
 
 
 def _read_exact(n):
@@ -486,11 +489,11 @@ class Host:
 
     def write_file(self, path, text):
         """Write a text file in the task worktree, subject to the harness policy.
+        With its absolute path, one of an additional folder the user approves file by file.
         An existing file whose lines all end with CRLF keeps CRLF endings."""
         path = _worktree_relative(path)
         text = str(text)
-        if ("\r" not in text and not os.path.isabs(path)
-                and _ends_lines_with_crlf(os.path.join(_ROOT, path))):
+        if "\r" not in text and _ends_lines_with_crlf(os.path.join(_ROOT, path)):
             text = text.replace("\n", "\r\n")
         return self.call("fs.write", path=path, text=text)
 
@@ -2043,6 +2046,8 @@ def _run(message, namespace):
     status, value, error = "ok", None, None
     try:
         with _state_lock:
+            if _queued_cells.pop(exec_id, False):
+                raise KeyboardInterrupt
             _state.update(exec_id=exec_id, interrupt=None, output_bytes=0, truncated=False)
         try:
             # What a thread opened between two cells counts before this one runs.
@@ -2427,6 +2432,9 @@ _interrupt_wanted = threading.Condition(_state_lock)
 def _request_interrupt(exec_id):
     """Called by the reader thread when the harness interrupts `exec_id`."""
     with _state_lock:
+        if exec_id in _queued_cells:
+            _queued_cells[exec_id] = True
+            return
         if _state["exec_id"] != exec_id or _state["interrupt"] in ("requested", "closed"):
             return
         handler = signal.getsignal(signal.SIGINT)
@@ -2520,6 +2528,9 @@ def main():
                     break
                 kind = message.get("type")
                 if kind in ("exec", "snapshot", "restore"):
+                    if kind == "exec":
+                        with _state_lock:
+                            _queued_cells[message["id"]] = False
                     execs.put(message)
                 elif kind == "interrupt":
                     _request_interrupt(message.get("id"))

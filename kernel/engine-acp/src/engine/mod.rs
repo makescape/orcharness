@@ -16,7 +16,7 @@ use crate::client::{self, Terminals};
 use crate::rpc::{self, AgentProcess, Incoming};
 use crate::AcpConfig;
 use orcharness_kernel_core::engine::{
-    Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult,
+    Engine, EngineError, EngineExit, EngineStep, ModelChoice, ToolResult, STOP_POLL,
 };
 use orcharness_kernel_core::image::ToolImage;
 use orcharness_kernel_core::permissions::PermissionMode;
@@ -138,8 +138,8 @@ pub struct AcpEngine {
     failed: Option<String>,
     /// Why the agent's provider refused the failed turn, read from its error's words.
     refusal: Option<orcharness_kernel_core::refusal::Refusal>,
-    /// The running turn's stop ([`Engine::watch_stop`]), watched once the agent showed
-    /// its provider took the prompt.
+    /// The running turn's stop ([`Engine::watch_stop`]), watched while waiting for
+    /// the first provider frame as well as later ones.
     stop_probe: orcharness_kernel_core::engine::StopProbe,
     /// The images the user joined to the next prompt ([`Engine::attach_images`]), kept
     /// only when the agent takes images in a prompt (`promptCapabilities.image`).
@@ -665,9 +665,8 @@ impl Engine for AcpEngine {
         self.stop_probe = stop;
     }
 
-    /// Once the agent showed its provider took the prompt, a stop of the turn is looked at
-    /// every second of silence, and returned as an error with its reason: the turn then
-    /// ends by its usual stop path. Nothing else changes, and before that nothing at all.
+    /// The receive loop returns the stop's own reason. The harness settles the
+    /// interrupted inference and cancels this prompt through `stop_with_usage`.
     fn next(&mut self, last: Option<ToolResult>) -> Result<EngineStep, EngineError> {
         // As a stop seen between two steps: the last tool's result is not sent.
         if self.prompt_accepted && self.deadline.is_some() {
@@ -718,9 +717,9 @@ impl Engine for AcpEngine {
             let Some(deadline) = self.turn_deadline() else {
                 return Ok(EngineStep::Done);
             };
-            if self.prompt_accepted {
-                self.stop_probe.check()?;
-            }
+            // Only a sent prompt has a deadline. The provider may stay silent
+            // until well past a scheduled stop, without any proof of acceptance.
+            self.stop_probe.check()?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 let reason = format!(
@@ -731,7 +730,7 @@ impl Engine for AcpEngine {
                 self.stop(&reason, true);
                 return Err(EngineError(reason));
             }
-            let incoming = self.process()?.next(remaining.min(Duration::from_secs(1)));
+            let incoming = self.process()?.next(remaining.min(STOP_POLL));
             match incoming {
                 Ok(Some(incoming)) => self.handle_or_stop(incoming)?,
                 Ok(None) => {}

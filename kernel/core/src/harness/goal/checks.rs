@@ -38,7 +38,9 @@ impl Harness {
                 "goal.checked",
                 json!({"id": goal.id, "ok": false, "skipped": true, "tree": tree}),
             )?;
-            let goal = self.goal(&task.id)?.unwrap_or_else(|| goal.clone());
+            let Some(goal) = self.still_active(task, goal)? else {
+                return Ok(GoalStep::Idle);
+            };
             if goal.unchanged_checks >= MAX_UNCHANGED_CHECKS {
                 self.goal_status(
                     &task.id,
@@ -50,12 +52,9 @@ impl Harness {
                 )?;
                 return Ok(GoalStep::Idle);
             }
-            return self.goal_continue(
-                task,
-                &goal,
-                "checks_unchanged",
-                format!("[goal] {}", prompts::GOAL_CHECK_UNCHANGED),
-            );
+            return self.goal_continue(task, &goal, "checks_unchanged", |_, _| {
+                format!("[goal] {}", prompts::GOAL_CHECK_UNCHANGED)
+            });
         }
         if !self.jobs_enabled() {
             self.goal_status(
@@ -103,6 +102,9 @@ impl Harness {
             json!({"id": goal.id, "ok": failed.is_none(), "tree": tree, "results": results}),
         )?;
         let Some((command, status, exit, output)) = failed else {
+            if self.still_active(task, goal)?.is_none() {
+                return Ok(GoalStep::Idle);
+            }
             self.goal_status(
                 &task.id,
                 None,
@@ -113,13 +115,9 @@ impl Harness {
             )?;
             return Ok(GoalStep::Idle);
         };
-        let goal = self.goal(&task.id)?.unwrap_or_else(|| goal.clone());
-        self.goal_continue(
-            task,
-            &goal,
-            "checks_failed",
-            prompts::check_failed(&command, status, exit, &output),
-        )
+        self.goal_continue(task, goal, "checks_failed", |_, _| {
+            prompts::check_failed(&command, status, exit, &output)
+        })
     }
 }
 

@@ -71,6 +71,11 @@ pub struct AnswerCard {
     #[serde(default)]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub unattended: bool,
+    /// The folder the user was shown (`Card.root.id`), under `rootAttributionProtocol`:
+    /// required with `allow` when the card names one, and refused when it is another.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub root_id: Option<String>,
 }
 
 /// The versions of the card features this host speaks, announced in `harness_status`.
@@ -165,7 +170,7 @@ pub struct SideQuestionAnswer {
 }
 
 /// The operator's choice for a completed plan proposal.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ProposedPlanDecision {
@@ -175,8 +180,9 @@ pub enum ProposedPlanDecision {
     KeepPlanning,
 }
 
-/// `harness_plan_decide`: act on the session's current `plan.proposed` event.
-#[derive(Deserialize, Serialize)]
+/// `harness_plan_decide`: act on the session's current `plan.proposed` event. A closed session
+/// is reopened for it, as a message would (`dormantDecisionProtocol`).
+#[derive(Clone, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProposedPlanDecisionCall {
@@ -194,6 +200,22 @@ pub struct ProposedPlanDecisionCall {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub note: Option<String>,
+    /// `dormantDecisionProtocol`. Someone answers the cards of the turn that follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub attended: Option<bool>,
+}
+
+/// Decisions on a closed session, in `harness_status`.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct DormantDecisionCapabilities {
+    /// Version 1: `harness_plan_decide` reopens a closed session, `harness_question_left`
+    /// reads the question one left, `harness_answer_question` answers it with its `taskId`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub dormant_decision_protocol: Option<u32>,
 }
 
 /// What became of a steering message.
@@ -207,7 +229,9 @@ pub enum SteerStatus {
     Unsupported,
     /// No turn of that number runs any more.
     Unavailable,
-    /// Another steering message is still waiting to be sent.
+    /// The engine runs no turn of its own at that moment (it starts again after an error, or its
+    /// thread is being read back): nothing was sent. Several messages can wait during a tool, in
+    /// order, without it.
     Busy,
     /// The journal could not record it: nothing was sent.
     Rejected,
@@ -273,6 +297,185 @@ pub struct UserShellView {
 pub struct ShellCapabilities {
     /// The version of `harness_user_shell` this host speaks.
     pub user_shell_protocol: u32,
+}
+
+/// `harness_stop_turn` under `stopTurnProtocol: 1`. Only the observed task incarnation
+/// and running turn may be stopped. Never fall back to an untargeted stop.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StopTurn {
+    /// The observed task.
+    pub task_id: String,
+    /// Sequence number of its `task.created` event.
+    pub expected_created: i64,
+    /// Timestamp in milliseconds of that same event.
+    pub expected_created_ms: i64,
+    /// Physical turn number in the journal.
+    pub expected_turn: u32,
+    /// Sequence number of that turn's `turn.started` event.
+    pub expected_started_seq: i64,
+}
+
+impl StopTurn {
+    /// Check the common fields before looking up a task. Each host also validates
+    /// task identifiers according to its own rules.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.task_id.trim().is_empty() || self.task_id.contains('\0') {
+            return Err("invalid task id".into());
+        }
+        if self.expected_created <= 0
+            || self.expected_created_ms <= 0
+            || self.expected_turn == 0
+            || self.expected_started_seq <= 0
+        {
+            return Err("a targeted stop requires positive task and turn identifiers".into());
+        }
+        Ok(())
+    }
+}
+
+/// `harness_resume_after_turn` under `resumeAfterTurnProtocol: 1`. Reopen a closed
+/// in-place task in its current Auto mode, on the same default instance. The host
+/// must verify the observation at admission. No implicit switch or unguarded retry.
+#[derive(Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResumeAfterTurn {
+    /// Existing task to reopen.
+    pub task_id: String,
+    /// Sequence of the task.created event.
+    pub expected_created: i64,
+    /// Timestamp in milliseconds of the creation event.
+    pub expected_created_ms: i64,
+    /// Number of the last physical turn.
+    pub expected_turn: u32,
+    /// Sequence of the last turn.started event.
+    pub expected_started_seq: i64,
+    /// Last sequence observed for this task, including events after the turn.
+    pub expected_last_seq: i64,
+    /// Original project, never a relocation.
+    pub repo: String,
+    /// Engine already bound to the task.
+    pub engine: String,
+    /// Stable admission key for this message only.
+    pub idempotency_key: String,
+    /// New text, never an old prompt to replay.
+    pub consigne: String,
+    /// A person is present to answer. Must be true.
+    pub attended: bool,
+    /// The current mode to confirm. Must be auto.
+    pub permission_mode: String,
+    /// Bash only, when the conversation has a revision.
+    #[cfg_attr(test, ts(optional))]
+    pub expected_conversation_revision: Option<u32>,
+}
+
+impl ResumeAfterTurn {
+    /// Structural checks only. Each host checks its own task, history and rights.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.task_id.trim().is_empty()
+            || self.task_id.contains('\0')
+            || self.expected_created <= 0
+            || self.expected_created_ms <= 0
+            || self.expected_turn == 0
+            || self.expected_started_seq <= self.expected_created
+            || self.expected_last_seq <= self.expected_started_seq
+        {
+            return Err("expected a task and a completed physical turn".into());
+        }
+        if !self.attended
+            || self.permission_mode != "auto"
+            || !matches!(self.engine.as_str(), "opencode" | "codex" | "claude")
+            || self.repo.trim().is_empty()
+            || self.repo.contains('\0')
+        {
+            return Err("expected the original project, engine and attended Auto mode".into());
+        }
+        if self.idempotency_key.trim().is_empty()
+            || self.idempotency_key.len() > 256
+            || self.idempotency_key.contains('\0')
+            || self.consigne.trim().is_empty()
+            || self.consigne.len() > 65_536
+            || self.consigne.contains('\0')
+        {
+            return Err("expected an idempotency key and a text message".into());
+        }
+        // A goal can control an existing loop instead of admitting one new turn.
+        if self
+            .consigne
+            .trim()
+            .strip_prefix("/goal")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        {
+            return Err("goal commands are not supported when resuming after a turn".into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn guarded_resume_requires_the_full_observation_and_no_overrides() {
+    use serde_json::{from_value, json, Value};
+    let sent = json!({
+        "taskId":"t", "expectedCreated":1, "expectedCreatedMs":123,
+        "expectedTurn":3, "expectedStartedSeq":7, "expectedLastSeq":9,
+        "repo":"/srv/project", "engine":"opencode", "idempotencyKey":"reopen-1",
+        "consigne":"Next", "attended":true, "permissionMode":"auto"
+    });
+    let accepted =
+        |value| from_value::<ResumeAfterTurn>(value).is_ok_and(|call| call.validate().is_ok());
+    assert!(accepted(sent.clone()));
+    for text in [
+        "/goal",
+        "   /goal pause",
+        "/goal\nstart",
+        "/goal\u{2003}resume",
+    ] {
+        let mut command = sent.clone();
+        command["consigne"] = json!(text);
+        assert!(!accepted(command), "command {text:?}");
+    }
+    for text in ["/goals", "/goal.pdf", "explain /goal pause"] {
+        let mut message = sent.clone();
+        message["consigne"] = json!(text);
+        assert!(accepted(message), "text {text:?}");
+    }
+    for key in sent.as_object().unwrap().keys() {
+        let mut missing = sent.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(!accepted(missing), "{key}");
+    }
+    for (field, invalid) in [
+        ("expectedTurn", json!(0)),
+        ("expectedTurn", json!(4_294_967_296_u64)),
+        ("expectedCreated", json!(0)),
+        ("expectedCreatedMs", json!(-1)),
+        ("expectedStartedSeq", json!(1)),
+        ("expectedLastSeq", json!(7)),
+        ("permissionMode", json!("plan")),
+        ("attended", json!(false)),
+        ("repo", json!("")),
+        ("engine", json!("other")),
+        ("idempotencyKey", Value::Null),
+        ("idempotencyKey", json!("a".repeat(257))),
+        ("consigne", json!("a".repeat(65_537))),
+        ("consigne", json!("a\0b")),
+        ("expectedConversationRevision", json!(-1)),
+        ("model", json!("other")),
+        ("attachments", json!([])),
+        ("account", json!("other")),
+        ("workers", json!(true)),
+    ] {
+        let mut changed = sent.clone();
+        changed[field] = invalid;
+        assert!(!accepted(changed), "{field}");
+    }
+    let mut bounded = sent;
+    bounded["expectedConversationRevision"] = json!(2);
+    bounded["consigne"] = json!("é".repeat(32_768));
+    bounded["idempotencyKey"] = json!("a".repeat(256));
+    assert!(accepted(bounded));
 }
 
 /// `harness_interrupt_agent`: stops one sub-agent of the running turn.
@@ -616,7 +819,8 @@ pub struct OutputSchemaCapabilities {
     pub output_schema_protocol: Option<u32>,
 }
 
-/// Optional request key for `harness_send` and `harness_resume`.
+/// Optional request key for `harness_send` and `harness_resume`, and for `harness_start`
+/// where `harness_status` reports `startAdmissionProtocol`.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -625,6 +829,22 @@ pub struct Idempotency {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub idempotency_key: Option<String>,
+}
+
+/// A Plan side chat may read this verified generation of a linked worktree.
+/// The host resolves the directory. A path is never accepted as authorization.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorktreeReader {
+    /// Session being discussed.
+    pub task_id: String,
+    /// Sequence of the owner's creation in the same journal.
+    pub created: i64,
+    /// Sequence of the checkout creation.
+    pub generation: i64,
+    /// Directory identity returned by `harness_worktree_proof`.
+    pub identity: String,
 }
 
 /// Additional directories requested only on a fresh `harness_start`.
@@ -636,6 +856,17 @@ pub struct StartDirectories {
     #[serde(default)]
     #[cfg_attr(test, ts(optional = nullable))]
     pub extra_directories: Option<Vec<String>>,
+    /// A read-only chat, in its own empty session folder. Requires
+    /// `worktreeReaderProtocol: 1` and excludes workers and extra directories.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub worktree_reader: Option<WorktreeReader>,
+    /// `1`, under `rootAttributionProtocol: 1` and with `extraDirectories`: these folders
+    /// are read by the task and written on approval, file by file ([`crate::roots`]). The
+    /// answer then has `roots`, the folders kept ([`crate::roots::SessionRoot`]).
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub root_attribution: Option<u32>,
 }
 
 /// Session directory support in `harness_status`.
@@ -647,6 +878,156 @@ pub struct DirectoryCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub extra_directories_protocol: Option<u32>,
+    /// Version 1 accepts a checkout receipt at start for a Plan-only reader.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub worktree_reader_protocol: Option<u32>,
+    /// Version 1 keeps rights folder by folder ([`crate::roots`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub root_attribution_protocol: Option<u32>,
+}
+
+/// Opaque proof returned by the Bash folder probe for a managed worktree.
+/// Send both values back unchanged with the specialized start method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedWorktreeGuard {
+    /// Full commit ID at the time of the probe.
+    pub head: String,
+    /// Host witness for the project, Git administrative area and revision.
+    pub proof: String,
+}
+
+/// Identify a session by its creation. The client cannot supply a path to inspect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedWorktreeCheck {
+    /// Session whose managed checkout should be verified.
+    pub task_id: String,
+    /// Sequence number of its original task.created event.
+    pub expected_created: u64,
+    /// Timestamp of that same event in milliseconds.
+    pub expected_created_ms: u64,
+}
+
+/// Result of a read-only check, never permission to remove anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum ManagedWorktreeStatus {
+    /// The observed files match the original checkout and local objects.
+    Verified,
+    /// At least one condition could not be established.
+    Blocked,
+}
+
+/// Local Bash managed worktree check under `managedWorktreeProtocol: 1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedWorktreeReport {
+    /// Session the host inspected.
+    pub task_id: String,
+    /// Creation sequence confirmed by the host.
+    pub created: u64,
+    /// Creation timestamp confirmed by the host.
+    pub created_ms: u64,
+    /// Outcome of the current check.
+    pub status: ManagedWorktreeStatus,
+    /// Stable reason code if the check was blocked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+    /// Non-sensitive paths relative to the worktree.
+    pub paths: Vec<String>,
+    /// Count of verified regular files, excluding Git metadata.
+    pub files: u64,
+    /// Total raw size of the verified files.
+    pub bytes: u64,
+}
+
+#[test]
+fn managed_worktree_guard_and_check_cannot_select_another_path() {
+    use serde_json::{from_value, json, to_value};
+
+    assert!(from_value::<ManagedWorktreeGuard>(json!({"head": "abc"})).is_err());
+    assert!(from_value::<ManagedWorktreeGuard>(
+        json!({"head": "abc","proof":"ok","folder":"other"})
+    )
+    .is_err());
+    let request = json!({"taskId":"a","expectedCreated":1,"expectedCreatedMs":42});
+    let check = from_value::<ManagedWorktreeCheck>(request.clone()).unwrap();
+    assert_eq!(to_value(check).unwrap(), request);
+    assert!(from_value::<ManagedWorktreeCheck>(json!({"taskId":"a","expectedCreated":1})).is_err());
+    assert!(from_value::<ManagedWorktreeCheck>(
+        json!({"taskId":"a","expectedCreated":-1,"expectedCreatedMs":42})
+    )
+    .is_err());
+    let mut extra = request;
+    extra["folder"] = json!("elsewhere");
+    assert!(from_value::<ManagedWorktreeCheck>(extra).is_err());
+    let report = ManagedWorktreeReport {
+        task_id: "a".into(),
+        created: 1,
+        created_ms: 42,
+        status: ManagedWorktreeStatus::Verified,
+        reason: None,
+        paths: vec![],
+        files: 2,
+        bytes: 42,
+    };
+    let mut wire = to_value(&report).unwrap();
+    assert_eq!(wire["status"], "verified");
+    assert!(wire.get("reason").is_none());
+    assert_eq!(
+        from_value::<ManagedWorktreeReport>(wire.clone()).unwrap(),
+        report
+    );
+    wire["status"] = json!("released");
+    assert!(from_value::<ManagedWorktreeReport>(wire).is_err());
+}
+
+/// Required by the Bash-only `harness_resume_managed_worktree` in addition
+/// to the ordinary resume fields and a request key. The host chooses the path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedResumeGuard {
+    /// Opaque receipt of the release the user saw.
+    pub receipt: String,
+    /// Checkpoint kept by that release.
+    pub checkpoint: String,
+    /// Sequence number of the session's original task.created event.
+    pub expected_created: u64,
+    /// Timestamp of that same event in milliseconds.
+    pub expected_created_ms: u64,
+}
+
+#[test]
+fn managed_resume_binds_the_release_and_accepts_no_client_path() {
+    use serde_json::{from_value, json, to_value};
+    let expected = json!({"expectedCreated":1,"expectedCreatedMs":42,"receipt":"release-7","checkpoint":"abc"});
+    let claim = from_value::<ManagedResumeGuard>(expected.clone()).unwrap();
+    assert_eq!(to_value(claim).unwrap(), expected);
+    for key in [
+        "receipt",
+        "checkpoint",
+        "expectedCreated",
+        "expectedCreatedMs",
+    ] {
+        let mut missing = expected.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(from_value::<ManagedResumeGuard>(missing).is_err());
+    }
+    let mut invalid = expected;
+    invalid["path"] = json!("elsewhere");
+    assert!(from_value::<ManagedResumeGuard>(invalid).is_err());
+    assert!(!crate::METHODS
+        .iter()
+        .any(|m| m.name == crate::methods::RESUME_MANAGED_WORKTREE));
 }
 
 /// Optional retention for a fresh `harness_start`.
@@ -668,6 +1049,38 @@ pub struct SessionRetentionCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub ephemeral_session_protocol: Option<u32>,
+}
+
+/// Required alongside the normal send fields of `harness_send_fresh` under
+/// `freshContextProtocol: 1`. Bind the request to the observed thread and its history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct FreshContextGuard {
+    /// Physical number of the latest finished, visible turn.
+    pub expected_turn: u32,
+    /// Sequence number of the thread's `task.created` event.
+    pub expected_created: i64,
+    /// Timestamp in milliseconds of that same event.
+    pub expected_created_ms: i64,
+}
+
+#[test]
+fn a_fresh_context_requires_each_part_of_the_guard() {
+    use serde_json::{from_value, json};
+
+    let guard = json!({"expectedTurn": 4, "expectedCreated": 9, "expectedCreatedMs": 103});
+    let parsed = from_value::<FreshContextGuard>(guard.clone()).unwrap();
+    assert_eq!(parsed.expected_turn, 4);
+    assert_eq!(parsed.expected_created, 9);
+    assert_eq!(parsed.expected_created_ms, 103);
+    for field in ["expectedTurn", "expectedCreated", "expectedCreatedMs"] {
+        let mut partial = guard.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        assert!(from_value::<FreshContextGuard>(partial.clone()).is_err());
+        partial[field] = json!("1");
+        assert!(from_value::<FreshContextGuard>(partial).is_err());
+    }
 }
 
 /// The engine a message of `harness_send` goes on with, optional: the same session (its id,
@@ -782,7 +1195,26 @@ pub struct WakeSet {
     pub on: bool,
 }
 
-/// A goal for the session (`runtime.goal`): the harness starts turns until it is reached.
+/// `harness_start.goal` with `startGoalProtocol: 1`. Send an idempotency key, an empty
+/// `consigne` and no attachments. The first turn runs under these limits and checks.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartGoal {
+    /// What the session must reach, in the user's words.
+    pub objective: String,
+    /// Commands that must pass before the goal is complete.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub checks: Option<Vec<String>>,
+    /// Bounds of the loop, or the harness defaults when absent.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub limits: Option<GoalLimits>,
+}
+
+/// A goal for the session (`runtime.goal`): the harness starts turns until it is reached. A
+/// closed session is reopened for it, as a message would (`goalProtocol: 2`).
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -799,6 +1231,15 @@ pub struct GoalSet {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub limits: Option<GoalLimits>,
+    /// `goalProtocol: 2`. Someone answers the cards of a session reopened for the goal, as
+    /// `attended` of a message says. An open session keeps what its last message said.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub attended: Option<bool>,
+    /// `goalProtocol: 2`. The same key sent twice sets one goal and starts its turn once.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub idempotency_key: Option<String>,
 }
 
 /// Every field absent takes the harness's default (40 continuations, 4 hours, no token cap).
@@ -806,7 +1247,7 @@ pub struct GoalSet {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalLimits {
-    /// Most turns started after the first one.
+    /// Maximum work turns, including the first one. At least one.
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub continuations: Option<u32>,
@@ -820,7 +1261,8 @@ pub struct GoalLimits {
     pub tokens: Option<u64>,
 }
 
-/// `harness_goal_control`: pauses, resumes or clears the session's goal.
+/// `harness_goal_control`: pauses, resumes or clears the session's goal. A resume reopens a
+/// closed session, as `harness_goal_set` does; a pause or a clear does not need it open.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -829,6 +1271,19 @@ pub struct GoalControl {
     pub task_id: String,
     /// What to do.
     pub action: GoalAction,
+    /// With `goalIdentityProtocol: 1`, the opaque id read on this task's goal. If present,
+    /// the request cannot affect a replacement goal, even one with the same objective.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub expected_goal_id: Option<String>,
+    /// As in `harness_goal_set`, for a resume.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub attended: Option<bool>,
+    /// As in `harness_goal_set`: the same key sent twice changes the goal once.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub idempotency_key: Option<String>,
 }
 
 /// What `harness_goal_control` does.
@@ -915,6 +1370,15 @@ pub struct AnswerQuestion {
     )]
     /// The chosen options per question header; empty dismisses the question.
     pub answers: std::collections::BTreeMap<String, Vec<String>>,
+    /// `dormantDecisionProtocol`. The task that asked: closed since, it is reopened with the
+    /// answer.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub task_id: Option<String>,
+    /// `dormantDecisionProtocol`. As in `harness_plan_decide`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub attended: Option<bool>,
 }
 
 /// Task argument of `harness_undo_turn`, `harness_redo_turn` and `harness_compact`.

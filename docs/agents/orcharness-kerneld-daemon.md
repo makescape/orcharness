@@ -117,9 +117,24 @@ Codex calls `turn/steer` with its active `threadId`, `expectedTurnId` and text `
 returned `turnId`. Claude sends a user message through the SDK input stream with `priority:"next"`,
 and the harness keeps the turn open for the result that confirms that message's UUID. Delivery to this
 stream is acknowledged by the RPC, not consumption by the model. Claude's CLI transport and other engines
-return `unsupported`. A stale turn is `unavailable`. If a tool or card prevents input from being handed
-to the engine for two seconds, the request expires as `busy`, so the client can queue instead.
+return `unsupported`. A stale turn is `unavailable`, and so is one that a stop is ending.
 `rejected` means the input was refused without delivery. `uncertain` means delivery may have happened.
+
+A message goes at once as long as the provider's turn runs, a tool included (since 25/12/2026; before, one given
+during a tool longer than two seconds expired as `busy`, which is when users steer most). Two threads can hand it over
+(`kernel/core/src/harness/steering.rs`), never both at a time:
+
+- the engine's receive loop, while the model works (`Engine::next_with_steering`);
+- a thread of its own while the turn's thread runs a cell and its commands, waits for sub-agents, a card or a
+  question (`ActiveTurn::during`), by the engine's own line to its provider (`Engine::steering_line`): Claude's
+  input stream, or `turn/steer` on Codex's, whose answer the reader gives back to that thread. The tool is not
+  interrupted and no turn starts: the provider gives the message to its model with its next request, after the
+  tool's result.
+
+Several messages may wait: they keep their order. `busy` is left for the moments without a provider turn (a failed
+request being waited out, a review of the answer), after two seconds and with nothing sent. An engine is in
+`steeringEngines` only if it has such a line. Claude Code may answer a message in a second provider turn right after the
+first: it stays the same harness turn, and each result says which messages it read (`user_message_uuids`).
 
 The host journals the redacted input as `turn.steer_requested` before sending it. An accepted message
 becomes a user entry immediately through `turn.steered` with `{text,pendingConfirmation:true}`.
@@ -129,7 +144,8 @@ masked one-line preview. A failed send records `turn.steer_refused` with `status
 uncertain outcome, the same kind of preview. Clients must not automatically retry uncertain sends.
 Neither a recap nor a context rebuild promotes a provisional message to an instruction without the
 matching confirmation. Historical entries have no provisional flag. A crash before confirmation
-therefore leaves a visible entry that the harness will not submit a second time.
+therefore leaves a visible entry that the harness will not submit a second time. Reopening the session
+records it as `turn.steer_unconfirmed`, and one that was leaving as `turn.steer_refused` with `uncertain`.
 
 On 12 December 2026, a Linux run interrupted a pending tool immediately after a follow-up.
 The [sanitized frame sequence](evidence/steering-2026-12-12.jsonl) uses ordinal prompt labels
@@ -219,20 +235,31 @@ interrupted this way. Durable workers remain separate tasks with their own contr
 ```
 
 A request contains one to four questions, each with two to four options. The client adds the free-text choice.
-Claude question IDs are zero-based index strings. Codex uses its own IDs, with indices substituted if the IDs
-require masking. Codex refuses requests that contain only secret or unsupported questions. The separate Codex web search thread still refuses
-interactive requests. Claude's `AskUserQuestion` is available through the SDK bridge in every permission mode.
-Auxiliary runs, sub-agents and approvers without an interactive question handler dismiss questions.
+Claude question IDs are zero-based index strings. Synchronous Codex requests use their own IDs, with indices
+substituted when the IDs require masking. Codex refuses requests containing only secret or unsupported questions.
+The separate Codex web search thread refuses interactive requests. Claude's `AskUserQuestion` is available
+through the SDK bridge in every permission mode. Auxiliary runs, sub-agents and approvers without an
+interactive question handler dismiss questions.
 
-Call `harness_answer_question` with `{"questionId":"question-12","answers":{"0":["Unit"]}}`. Answers may be option
-labels or free text, up to 2,000 characters per string. Each provided key must name a question in the request.
+Codex can also send structured `questions` on a completed `agentMessage`. The driver checks the advertised
+`functions.request_user_input_async` tool, the thread, the active turn and the item ID. Each accepted item
+opens one prompt with zero-based question IDs. A message without compatible choices stays ordinary text.
+While the prompt is open, a concurrent steering request returns `busy`. The driver sends the answer once
+via [`turn/steer`](https://learn.chatgpt.com/docs/app-server), bound to the expected turn. An acknowledgement
+must name that turn. A lost acknowledgement is an error and does not trigger a retry.
+
+Call `harness_answer_question` with `{"taskId":"desk-example","questionId":"question-12","answers":{"0":["Unit"]}}`.
+Pass the task ID from the same request. The host checks ownership before removing the pending question.
+Older clients may omit the task ID for a live question. Answers may be option labels or free text, up to 2,000
+characters per string. Each provided key must name a question in the request.
 A single-select takes one string and a multi-select takes one to four. An absent or empty answers map dismisses
 the request. Invalid answers leave the question waiting. An unknown or closed request ID returns an error.
 
 Resolution, timeout, interruption, last subscriber disconnect or task closure produces
 `{"type":"questionClosed","taskId":"desk-example","questionId":"question-12"}`. The host uses the card timeout
 and records `question.asked` and `question.answered` or `question.unanswered` with the turn.
-The engine receives an explicit refusal when a question has no answer.
+A dismissal on a live turn tells the engine that no choice was made. Interrupting a turn cancels any pending
+asynchronous input. A journaled answer confirms the local decision. Delivery requires the engine's acknowledgement.
 Questions create no permission card, grant, scope or policy entry. See [streaming](streaming.md#plans) for how
 completed plans reach the transcript.
 
@@ -244,7 +271,7 @@ completed plans reach the transcript.
 The opaque ID identifies this session's proposal at its checkpoint revision. Codex and
 Claude use their explicit plan; other engines use their last nonempty response.
 
-When the task is idle, call `harness_plan_decide` with the `taskId` and `planId`.
+When the task is idle, or closed (below), call `harness_plan_decide` with the `taskId` and `planId`.
 Set `decision` to `approve` with `mode:"auto"` to start an execution turn carrying the
 approved plan. Set `decision` to `keep_planning` with an optional `note` (up to 4096 bytes)
 to start a new Plan-mode turn with the feedback. A successful admission returns `null`.
@@ -252,6 +279,31 @@ Approval uses the task's permission ceiling and the ordinary sandbox and tool ru
 A newer turn, mode change, engine change or checkpoint move invalidates an undecided
 proposal. Repeating the same successful decision returns `null` without starting another
 turn. Submitting a different decision for that proposal returns an error.
+
+### Decisions on a closed session
+
+`harness_status.dormantDecisionProtocol` is `1`. Every session is closed after a relaunch of the app, whatever was
+waiting in it (`kernel/host/src/decisions.rs`):
+
+- **A plan**: `harness_plan_decide` reopens the session as a message does (same folder, a released copy made again, same
+  engine, model, effort, account and mode) and runs the decision. The proposal is checked first, as above.
+- **A question** of the engine: `harness_question_left {taskId}` returns the one the last turn was asking when
+  orcharness stopped, or `null`. `harness_answer_question` with its `taskId` reopens the session with the answer, as the
+  next message; without an answer the question is dropped and nothing starts. An answer changes no mode. A stop of the
+  turn or `harness_close` ends the question with its turn.
+- **A permission card** dies with the turn that asked, and nothing grants it afterwards: `harness_answer` refuses it as
+  unknown. The engine asks again if it still needs to.
+
+The decision is journaled first (`turn.queued_by_user` with `decision`), then the mode it grants, then its turn. Sent
+again it starts nothing more. After a stop between the two, the same decision starts the turn, and another one takes its
+place. When the session does not open (its folder, its engine), the decision is taken back with the reason
+(`turn.admission_failed`), the mode is put back, and the plan or the question waits as before. `attended` says that
+someone answers the cards of the turn, as for a message.
+
+`harness_journal` cuts long payloads but returns `plan.proposed` whole (the kernel bounds a plan to 48 KiB), and a cut
+payload keeps `admissionId`, `decision` and `permissionMode`: `turn.started` names the decision it runs.
+
+Tests: `kernel/host/tests/decision_reopen.rs`, on a daemon killed with SIGKILL.
 
 ## Turn undo and redo
 

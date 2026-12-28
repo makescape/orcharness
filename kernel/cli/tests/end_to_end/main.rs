@@ -28,6 +28,8 @@ mod problem_report;
 mod publish_rebase;
 mod python_env;
 mod refusals;
+#[cfg(unix)]
+mod roots;
 mod rules;
 #[cfg(feature = "orchestration")]
 mod runtime;

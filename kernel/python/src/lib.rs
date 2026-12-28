@@ -258,6 +258,12 @@ pub trait ExecHandler {
         false
     }
 
+    /// A stop during preparation skips this cell without killing the kernel.
+    /// Checked once under the frame writer lock, before sending the cell.
+    fn skip_cell(&self) -> bool {
+        false
+    }
+
     /// How long until [`Self::on_wake`] when no frame comes first: output the
     /// handler keeps back for a moment. `None`: nothing waits.
     fn wake_in(&self) -> Option<Duration> {

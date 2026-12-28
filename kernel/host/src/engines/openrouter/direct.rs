@@ -797,6 +797,59 @@ mod tests {
         .unwrap()
     }
 
+    /// After a turn is taken back (`turnHistoryProtocol`) the session goes on in a new engine:
+    /// its recap is all a direct engine (OpenRouter, Grok) sends of the turns before.
+    #[test]
+    fn a_new_conversation_sends_the_remaining_turns_and_not_the_one_taken_back() {
+        use orcharness_kernel_store::journal::Event;
+        let event = |seq, turn, kind: &str, payload| Event {
+            seq,
+            turn,
+            ts_ms: seq,
+            task_id: "desk-history".into(),
+            kind: kind.into(),
+            payload,
+        };
+        let said = |seq, turn, prompt: &str, answer: &str| {
+            [
+                event(seq, Some(turn), "turn.started", json!({"consigne":prompt})),
+                event(
+                    seq + 1,
+                    Some(turn),
+                    "engine.message",
+                    json!({"text":answer}),
+                ),
+                event(seq + 2, Some(turn), "turn.finished", json!({})),
+            ]
+        };
+        let mut events = vec![event(1, None, "task.created", json!({"base":"b0"}))];
+        events.extend(said(2, 1, "First request", "First answer"));
+        events.extend(said(5, 2, "Second request", "Second answer"));
+        events.push(event(
+            8,
+            None,
+            "checkpoint.restored",
+            json!({"backup":"b1","turnEdit":{"turn":2,"reverted":true,"files":"kept"}}),
+        ));
+        let recap = orcharness_kernel_core::harness::renewed_recap(&events);
+        let former = engine();
+        let mut engine = Direct::new(
+            Service::openrouter(),
+            SecretValue::new("test-only".into()),
+            former.models,
+            Capabilities::from_flags(&Default::default()),
+            None,
+            Some(&recap),
+        )
+        .unwrap();
+        engine.start_turn("Third request").unwrap();
+        let body = engine.request_body().to_string();
+        for kept in ["First request", "First answer", "Third request"] {
+            assert!(body.contains(kept), "{kept}: {body}");
+        }
+        assert!(!body.contains("Second"), "{body}");
+    }
+
     #[test]
     fn overflow_after_tool_output_retries_only_the_failed_inference() {
         let mut engine = engine();

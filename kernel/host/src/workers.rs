@@ -118,6 +118,7 @@ impl WorkerSource for HostWorkers {
                 origin: Origin::Worker,
                 system: None,
                 placement: placement::Placement::Worktree,
+                copy: None,
                 permission_mode: Default::default(),
                 reopen_mode: None,
                 worker: Some(Worker {
@@ -129,6 +130,8 @@ impl WorkerSource for HostWorkers {
                 updates: Arc::clone(&self.updates),
                 mcp_disabled: Vec::new(),
                 extra_directories: Vec::new(),
+                worktree_reader: None,
+                import: None,
             },
             first,
         )?;

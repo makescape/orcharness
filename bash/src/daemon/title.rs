@@ -9,6 +9,10 @@ pub(super) struct Job {
 }
 
 impl Job {
+    pub(super) fn pending(&self) -> bool {
+        !self.worker.is_finished()
+    }
+
     pub(super) fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
     }
@@ -19,6 +23,7 @@ impl Daemon {
         state.titles.retain(|_, job| !job.worker.is_finished());
         let session = &state.sessions[id];
         let login = session.login.clone();
+        let protected = session.history.protected();
         let turn_stopping = Arc::clone(&session.stopping);
         let prompt = claude_title::prompt_prefix(text).to_owned();
         let stop = Arc::new(AtomicBool::new(false));
@@ -33,6 +38,9 @@ impl Daemon {
                     &|| cancelled.load(Ordering::Acquire) || turn_stopping.load(Ordering::Acquire),
                     |_| {
                         let mut command = claude::base_command(login.home.as_deref())?;
+                        if protected {
+                            claude::explicit_rules(&mut command);
+                        }
                         os::detach(&mut command);
                         Ok(command)
                     },
@@ -152,6 +160,7 @@ mod tests {
             data: data.clone(),
             state: Mutex::new(State::default()),
             settled: Condvar::new(),
+            ending: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         {

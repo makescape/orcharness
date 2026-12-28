@@ -221,6 +221,30 @@ pub struct AcpConfig {
     pub accepted_versions: Vec<String>,
 }
 
+/// Installation files must stay separate from the task, harness data and
+/// writable sign-in folders, including when a parent is a symbolic link.
+fn check_python_installation<'a>(
+    root: &Path,
+    protected: impl Iterator<Item = &'a PathBuf>,
+) -> std::io::Result<()> {
+    use orcharness_kernel_sandbox::resolve_existing;
+
+    let denied = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Install the ACP agent in a dedicated Python environment outside the project, harness data and login folders.",
+        )
+    };
+    let root = resolve_existing(root).map_err(|_| denied())?;
+    for path in protected {
+        let path = resolve_existing(path).map_err(|_| denied())?;
+        if path.starts_with(&root) || root.starts_with(path) {
+            return Err(denied());
+        }
+    }
+    Ok(())
+}
+
 impl AcpConfig {
     /// Resolves the agent's default launch command and validated protocol identity.
     pub fn new(agent: &'static AcpAgent, data_dir: &Path) -> Self {
@@ -299,6 +323,25 @@ impl AcpConfig {
                 let mut writable = vec![self.work_dir.clone()];
                 writable.extend(self.sign_in()?);
                 let mut profile = sandbox.profile(&binary, &writable);
+                // A virtual environment is part of this declared program only.
+                // A program override must never inherit its installation.
+                if let Some(found) = self.agent.found.filter(|found| found.program == binary) {
+                    let files = found.python_installation();
+                    if let Some(config) = files.first() {
+                        let root = config
+                            .parent()
+                            .ok_or_else(|| std::io::Error::other("missing Python installation"))?;
+                        check_python_installation(
+                            root,
+                            sandbox
+                                .denied
+                                .iter()
+                                .chain(&sandbox.writable)
+                                .chain(&writable),
+                        )?;
+                        profile.readable.extend(files);
+                    }
+                }
                 // Whether it has a local server is not known: it may, where that is confined.
                 let loopback = self.agent.found.is_some() && loopback_confinable();
                 if self.agent.loopback || loopback {
@@ -497,6 +540,37 @@ mod tests {
             include_str!("machine.rs") == bash,
             "copy one onto the other"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_python_installation_is_separate_from_projects_and_accounts() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let tools = temp.path().join("tools");
+        let project = temp.path().join("project");
+        let data = temp.path().join("data");
+        let login = temp.path().join("login");
+        for path in [&tools, &project, &data, &login] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let alias = temp.path().join("alias");
+        symlink(&project, &alias).unwrap();
+        let separate =
+            |path: &Path| check_python_installation(path, [&project, &data, &login].into_iter());
+        separate(&tools).unwrap();
+        for path in [
+            temp.path().to_path_buf(),
+            data.join("python"),
+            project.clone(),
+            alias.join(".venv"),
+            login.clone(),
+        ] {
+            assert_eq!(
+                separate(&path).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[cfg(unix)]

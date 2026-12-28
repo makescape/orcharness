@@ -351,6 +351,94 @@ mod tests {
     }
 
     #[test]
+    fn runtime_context_does_not_replace_the_transcript_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = journal(dir.path());
+        let append = |kind, payload| {
+            journal.append("runtime", Some(1), kind, payload).unwrap();
+        };
+        for (id, status, output) in [
+            ("sleep", "ok", ""),
+            ("search", "ok", "matches\n"),
+            ("cut", "interrupted", "partial"),
+            ("broken", "error", ""),
+        ] {
+            append("tool.requested", json!({"toolId":id, "name":"run_code"}));
+            append("kernel.output", json!({"toolId":id, "text":output}));
+            let error = (status == "error").then_some("failure");
+            append(
+                "kernel.result",
+                json!({"toolId":id, "outcome":{"status":status,"error":error}}),
+            );
+            append(
+                "tool.result",
+                json!({"toolId":id, "output":{"stdout":output,"status":status}}),
+            );
+        }
+        append(
+            "tool.requested",
+            json!({"toolId":"worker","name":"spawn_task"}),
+        );
+        append(
+            "tool.result",
+            json!({"toolId":"worker","status":"ok","output":"started"}),
+        );
+        append(
+            "tool.result",
+            json!({"toolId":"worker","output":{"status":"ok","stdout":"started"}}),
+        );
+        append("tool.requested", json!({"toolId":"report","name":"report"}));
+        append(
+            "mission.worker_report",
+            json!({"toolId":"report","report":{"outcome":"blocked"}}),
+        );
+        append(
+            "tool.result",
+            json!({"toolId":"report","output":{"status":"recorded"}}),
+        );
+        append("turn.finished", json!({}));
+        let events = journal.task_events("runtime").unwrap();
+        let entries = project(&events);
+        let results: Vec<_> = entries
+            .iter()
+            .flat_map(|e| &e.content)
+            .filter_map(|block| {
+                if let Block::ToolResult {
+                    tool_use_id,
+                    status,
+                    output,
+                    error,
+                    ..
+                } = block
+                {
+                    Some((
+                        tool_use_id.as_str(),
+                        status.as_str(),
+                        output.as_str(),
+                        error.as_deref(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("sleep", "ok", "", None),
+                ("search", "ok", "matches\n", None),
+                ("cut", "interrupted", "partial", None),
+                ("broken", "error", "", Some("failure")),
+                ("worker", "ok", "started", None),
+                ("report", "ok", "", None),
+            ]
+        );
+        let mut live = Projector::new();
+        let streamed: Vec<_> = events.iter().flat_map(|e| live.project(e)).collect();
+        assert_eq!(streamed, entries);
+    }
+
+    #[test]
     fn a_mission_budget_warning_is_visible_only_on_its_crossing() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal(dir.path());
@@ -770,11 +858,27 @@ mod tests {
             json!({ "forkedFrom": { "task": "t4", "checkpoint": "aaaa", "turn": 2, "recap": "r" },
                     "rules": { "truncated": true, "files": [], "limit": 10 } }),
         );
+        add(
+            "t6",
+            "task.created",
+            json!({ "forkedFrom": { "task": "t4", "checkpoint": "aaaa", "turn": 1, "before": 3 },
+                    "rules": { "truncated": false, "files": [], "limit": 10 } }),
+        );
+        add(
+            "t7",
+            "task.forked",
+            json!({ "to": "t8", "checkpoint": "aaaa", "turn": 0, "before": 1 }),
+        );
         let notices = |task: &str| -> Vec<(String, String)> {
-            project(&journal.task_events(task).unwrap())
+            let entries = project(&journal.task_events(task).unwrap());
+            // A client keeps one entry per `seq`: an event that says two things says them in one.
+            let seqs: std::collections::HashSet<i64> = entries.iter().map(|e| e.seq).collect();
+            assert_eq!(seqs.len(), entries.len(), "{entries:?}");
+            entries
                 .into_iter()
-                .map(|e| match &e.content[0] {
-                    Block::Notice { kind, text } => (kind.clone(), text.clone()),
+                .flat_map(|e| e.content)
+                .map(|block| match block {
+                    Block::Notice { kind, text } => (kind, text),
                     other => panic!("{other:?}"),
                 })
                 .collect()
@@ -801,6 +905,51 @@ mod tests {
                 pair("task.created", "project rules: none (cut at 10 bytes)"),
                 pair("task.forked_from", "forked from t4 at turn 2"),
             ]
+        );
+        // Started again from a message: the notice names it, whatever the numbers skip.
+        let chosen = "forked from t4 at turn 1, before turn 3";
+        assert_eq!(
+            notices("t6").last(),
+            Some(&pair("task.forked_from", chosen))
+        );
+        let start = "forked to t8 at the start of the task, before turn 1";
+        assert_eq!(notices("t7"), [pair("task.forked", start)]);
+    }
+
+    /// A turn the client named reads as such, with what became of its files; without a name,
+    /// as the return to a checkpoint it is.
+    #[test]
+    fn a_turn_taken_back_by_name_says_so_and_what_became_of_its_files() {
+        let edit = |reverted: bool, files: Value, count: usize| {
+            json!({ "target": "bbbb", "turn": 2, "backup": "cccc",
+                    "files": vec![json!({ "status": "M", "path": "a" }); count],
+                    "turnEdit": { "turn": 3, "reverted": reverted, "files": files } })
+        };
+        assert_notices(
+            &[
+                (4, "checkpoint.restored", edit(true, json!("kept"), 0)),
+                (4, "checkpoint.restored", edit(false, json!("kept"), 0)),
+                (4, "checkpoint.restored", edit(true, json!("restored"), 2)),
+                (4, "checkpoint.restored", edit(false, json!("restored"), 2)),
+                (4, "checkpoint.restored", edit(true, json!("restored"), 1)),
+                (4, "checkpoint.restored", edit(false, json!("restored"), 0)),
+                (4, "checkpoint.restored", edit(true, Value::Null, 0)),
+            ],
+            &[
+                ("turn.undone", "Message 3 undone · files kept as they were"),
+                (
+                    "turn.redone",
+                    "Message 3 restored · files kept as they were",
+                ),
+                ("turn.undone", "Message 3 undone · 2 files reverted"),
+                ("turn.redone", "Message 3 restored · 2 files restored"),
+                ("turn.undone", "Message 3 undone · 1 file reverted"),
+                ("turn.redone", "Message 3 restored · no file had to change"),
+                (
+                    "checkpoint.restored",
+                    "restored to turn 2 · 0 file(s) · backup cccc",
+                ),
+            ],
         );
     }
 

@@ -33,7 +33,10 @@ catalog runner, compatibility refresh, local API, Python preparation and engine
 updates are tracked and joined too. Shutdown shares a 30-second deadline. A
 timeout reports unfinished sessions/jobs, leaves data in place and reopens
 admission; retry reset or restart the app. Stopped background runners remain
-stopped on an aborted reset. A long Python installation or engine update can
+stopped on an aborted reset. A download of the model catalog ends at once when the
+runners stop, and does not count as the day's attempt (`model_catalog/online.rs`):
+before 25/12/2026 a silent server held the reset 15 s, and the catalog, written token
+by token, several more. A long Python installation or engine update can
 therefore cause a safe timeout rather than data being moved under a writer.
 
 After joins, every registered host journal closes SQLite before the rename.

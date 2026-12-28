@@ -22,6 +22,8 @@ const ENTRIES: &[&str] = &[
     "index",
     "runtime",
     "runtime-context",
+    // The conversations of a CLI that tasks go on in (`native_import`).
+    "native-imports",
     // Variables of task kernels kept for a reopening (`orcharness-kernel-python` `state.rs`).
     "kernel-state",
     "systems",

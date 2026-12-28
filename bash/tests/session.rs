@@ -414,7 +414,8 @@ fn a_docker_card_takes_no_session_wide_answer() {
 
 /// Plays the daemon on a run's approval socket: each question must hold `asked`; it is
 /// answered `answer` (a `proxy::Decision` byte) after `delay`. The socket's path.
-fn answer_cards(trial: &Trial, delay: Duration, answer: u8, asked: &'static str) -> PathBuf {
+fn answer_cards(trial: &Trial, delay: Duration, answer: u8, asked: impl Into<String>) -> PathBuf {
+    let asked = asked.into();
     let socket = trial.0.join("cards.sock");
     let cards = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || {
@@ -422,7 +423,7 @@ fn answer_cards(trial: &Trial, delay: Duration, answer: u8, asked: &'static str)
             let mut card = card.unwrap();
             let mut question = String::new();
             BufReader::new(&card).read_line(&mut question).unwrap();
-            assert!(question.contains(asked), "{question}");
+            assert!(question.contains(&asked), "{question}");
             std::thread::sleep(delay);
             let _ = card.write_all(&[answer]);
         }
@@ -505,36 +506,42 @@ const POLL: &str =
 /// answer comes from this test, which plays the daemon on the run's approval socket.
 #[test]
 fn a_long_docker_command_is_not_cut_by_the_time_limit() {
-    // Each command goes to the background after a second: these wait for it in turn.
-    let mut commands = vec!["docker slow > out.txt; echo rc=$? >> out.txt"];
-    commands.extend([POLL; 14]);
-    let trial = Trial::new(&commands, &[]);
-    let socket = answer_cards(&trial, Duration::ZERO, b'2', "\"docker\":\"docker slow\"");
-    let mut run = trial.command(&[]);
-    run.args([
-        "run",
-        "--task",
-        "t",
-        "--timeout",
-        "1",
-        // Room for `docker` to start under load, which only then marks itself (`sandbox::JOB`).
-        "--max-timeout",
-        "4",
-        "--workdir",
-    ])
-    .arg(trial.project())
-    .arg("--journal")
-    .arg(trial.0.join("journal.jsonl"))
-    .arg("--approval-socket")
-    .arg(&socket);
-    assert!(run.stdin(Stdio::null()).output().unwrap().status.success());
-    let results = trial.results();
-    assert!(results[0].contains("still running"), "{}", results[0]);
-    // `slow` takes 6 s: past `--max-timeout`, which would have killed it at 4.
-    assert!(
-        results.iter().any(|r| r.starts_with("built\nrc=0\n")),
-        "{results:?}"
-    );
+    // On a busy machine the limit may fall before the command got as far as `docker`: it is cut
+    // then, as any command, and nothing was tried. Docker's own log says that it got there.
+    let mut first_result = String::new();
+    for limit in [4, 8, 16, 32] {
+        let slow = limit + 2;
+        let docker = format!("docker slow {slow}");
+        let first = format!("{docker} > out.txt; echo rc=$? >> out.txt");
+        // Each command goes to the background after a second: these wait for it in turn.
+        let mut commands = vec![&*first];
+        commands.extend(vec![POLL; slow * 5 / 4 + 7]);
+        let trial = Trial::new(&commands, &[]);
+        let asked = format!("\"docker\":\"{docker}\"");
+        let socket = answer_cards(&trial, Duration::ZERO, b'2', asked);
+        let mut run = trial.command(&[]);
+        run.args(["run", "--task", "t", "--timeout", "1", "--max-timeout"])
+            .arg(limit.to_string())
+            .arg("--workdir")
+            .arg(trial.project())
+            .arg("--journal")
+            .arg(trial.0.join("journal.jsonl"))
+            .arg("--approval-socket")
+            .arg(&socket);
+        assert!(run.stdin(Stdio::null()).output().unwrap().status.success());
+        let results = trial.results();
+        first_result = results[0].clone();
+        if !first_result.contains("still running") || !trial.docker().contains("<slow>") {
+            continue;
+        }
+        // Past `--max-timeout`, which would have killed it.
+        assert!(
+            results.iter().any(|r| r.starts_with("built\nrc=0\n")),
+            "{results:?}"
+        );
+        return;
+    }
+    panic!("no command got as far as `docker` within 32 s: {first_result}");
 }
 
 #[test]

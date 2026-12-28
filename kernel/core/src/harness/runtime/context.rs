@@ -127,6 +127,7 @@ pub(super) fn boundary(events: &[Event]) -> i64 {
         .iter()
         .filter(|e| {
             changes_history(&e.kind)
+                || crate::harness::fresh::boundary(e)
                 || matches!(e.kind.as_str(), "turn.failed" | "turn.interrupted")
         })
         .map(|e| e.seq)
@@ -261,6 +262,7 @@ pub(super) fn checkpoint_with(events: &[Event], printed: Option<Printed>) -> Str
 
 /// Before the first turn on a different engine, use exactly the budgeted handoff.
 pub(in crate::harness) fn pending_engine_handoff(events: &[Event]) -> Option<&str> {
+    let events = crate::harness::fresh::conversation(events);
     let last = events.iter().rev().find(|e| {
         matches!(
             e.kind.as_str(),
@@ -280,6 +282,7 @@ pub(in crate::harness) fn pending_engine_handoff(events: &[Event]) -> Option<&st
 }
 
 pub(super) fn latest_compaction(events: &[Event]) -> Option<&Event> {
+    let events = crate::harness::fresh::conversation(events);
     let edits = TurnEdits::read(events);
     events
         .iter()
@@ -349,6 +352,7 @@ fn project_rows(
     printed: Option<Printed>,
     includes: impl Fn(&Event) -> bool,
 ) -> String {
+    let events = crate::harness::fresh::conversation(events);
     let replayable = crate::harness::steering::replayable(events);
     let edits = TurnEdits::read(events);
     let replacements = output_edits(events, &edits);
@@ -438,6 +442,7 @@ fn project_rows(
 }
 
 pub(super) fn context_usage(events: &[Event]) -> Option<(u64, u64)> {
+    let events = crate::harness::fresh::conversation(events);
     let edits = orcharness_kernel_store::turn_edits::TurnEdits::read(events);
     events
         .iter()
@@ -482,6 +487,28 @@ mod tests {
             payload,
         }
     }
+    #[test]
+    fn fresh_context_rejects_old_compaction_handoff_and_provider_cache() {
+        let events = [
+            e(1, "turn.started", json!({"consigne":"OLD-REQUEST"})),
+            e(2, "runtime.compacted", json!({"summary":"OLD-SUMMARY"})),
+            e(
+                3,
+                "task.engine_changed",
+                json!({"portable":true,"recap":"OLD-RELAY"}),
+            ),
+            e(4, "turn.queued_by_user", json!({"freshContext":true})),
+            e(5, "turn.started", json!({"consigne":"FRESH"})),
+        ];
+        assert_eq!(pending_engine_handoff(&events[..3]), Some("OLD-RELAY"));
+        assert_eq!(pending_engine_handoff(&events[..4]), None);
+        assert_eq!(boundary(&events), 4);
+        for text in [checkpoint(&events), project(&events, 0)] {
+            assert!(!text.contains("OLD-"), "{text}");
+            assert!(text.contains("FRESH"), "{text}");
+        }
+    }
+
     #[test]
     fn steering_replays_only_the_follow_up_confirmed_by_the_provider() {
         let events = vec![

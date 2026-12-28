@@ -68,16 +68,19 @@ pub fn named(id: &str) -> Option<Engine> {
     all().into_iter().find(|engine| engine.id == id)
 }
 
-/// The engines a run on `cfg` hands work to (`agent::delegate`): those ready on this machine,
-/// but its own when it has sub-agents of its own.
+/// The engines a run on `cfg` hands work to (`agent::delegate`): those ready on this machine. Its
+/// own, when it has sub-agents of its own, only for those that work in a copy of the repository.
 pub fn delegates(cfg: &Config) -> Vec<Engine> {
-    let mine = |engine: &Engine| match &cfg.agent {
-        Some(agent) => engine.agent.as_ref() == Some(agent),
-        None => engine.kind == cfg.backend,
-    };
     let mut engines = all();
-    engines.retain(|engine| !(cfg.subagents && mine(engine)) && engine.ready());
+    engines.retain(|engine| engine.ready() && (!engine.has_agents_in(cfg) || copies(cfg)));
     engines
+}
+
+/// Whether the run may have a copy of a repository made (`copies`): not in Plan, which writes
+/// nothing, nor where there is none.
+fn copies(cfg: &Config) -> bool {
+    let repository = |dir: &std::path::Path| crate::guards::exists(&dir.join(".git"));
+    cfg.copies.is_some() && !cfg.read_only && cfg.workdir.ancestors().any(repository)
 }
 
 impl Engine {
@@ -86,6 +89,19 @@ impl Engine {
             Some(found) => Ok(found.program.clone()),
             None => crate::native::engine_program(&self.id),
         }
+    }
+
+    /// Whether it is the engine of the run on `cfg`.
+    pub fn runs(&self, cfg: &Config) -> bool {
+        match &cfg.agent {
+            Some(agent) => self.agent.as_ref() == Some(agent),
+            None => self.kind == cfg.backend,
+        }
+    }
+
+    /// Whether it is the engine of the run on `cfg`, with sub-agents of its own there.
+    pub fn has_agents_in(&self, cfg: &Config) -> bool {
+        cfg.subagents && self.runs(cfg)
     }
 
     /// Whether it may be given work: its program is there, and its sign-in where a file tells

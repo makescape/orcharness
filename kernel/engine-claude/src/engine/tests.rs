@@ -37,7 +37,7 @@ fn scripted(dir: &std::path::Path, mode: &str) -> Option<ClaudeEngine> {
         steps: VecDeque::new(),
         session_id: None,
         prompt_id: None,
-        steer_prompt: None,
+        steer_prompts: Default::default(),
         session_cost_usd: None,
         context_read: false,
         auth_failed: false,
@@ -200,6 +200,53 @@ fn an_overloaded_result_after_steering_keeps_its_refusal_and_reports_the_undeliv
     assert!(error.0.contains("Overloaded"), "{error}");
     assert!(undelivered && reported);
     assert!(engine.exited().is_none());
+}
+
+/// Two messages in a row, each answered in a provider turn of its own: the turn ends with
+/// the last one, never before.
+#[test]
+fn two_steers_in_a_row_keep_the_turn_until_both_were_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "steer_two") else {
+        return;
+    };
+    engine.start_turn("Opening prompt").unwrap();
+    engine.config.sdk_bridge = Some(dir.path().join("fake-sdk"));
+    // From another thread, as while a tool runs.
+    let line = engine.steering_line().unwrap();
+    let sent = std::thread::spawn(move || ["In German.", "And short."].map(line));
+    assert_eq!(sent.join().unwrap(), [SteeringResult::Steered; 2]);
+    let mut results = 0;
+    loop {
+        match engine.next(None).unwrap() {
+            EngineStep::Usage(_) => results += 1,
+            EngineStep::Done => break,
+            _ => {}
+        }
+    }
+    assert_eq!(results, 3);
+    assert!(engine.steers().is_empty());
+    assert!(engine.steering_line().is_none(), "no request runs");
+}
+
+/// A result that says nothing of a message given to its turn: never taken for read.
+#[test]
+fn a_result_that_names_no_message_ends_the_turn_as_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut engine) = scripted(dir.path(), "steer_unnamed") else {
+        return;
+    };
+    engine.start_turn("Opening prompt").unwrap();
+    engine.config.sdk_bridge = Some(dir.path().join("fake-sdk"));
+    assert_eq!(engine.steer("In German."), SteeringResult::Steered);
+    let error = loop {
+        match engine.next(None) {
+            Ok(EngineStep::Done) => panic!("the turn ended as if the message was read"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert!(error.0.contains("did not confirm"), "{error}");
 }
 
 #[test]

@@ -528,6 +528,191 @@ fn a_card_left_by_a_closed_window_waits_for_the_next_one() {
 
 // ---- The user's Stop (`harness_stop`) ---------------------------------------------------
 
+fn stop_target(data: &Path, task: &str, number: u32) -> Value {
+    let rows = events(data, task);
+    let birth = rows.iter().find(|e| e.kind == "task.created").unwrap();
+    let start = rows
+        .iter()
+        .find(|e| e.kind == "turn.started" && e.turn == Some(number))
+        .unwrap();
+    json!({
+        "taskId": task, "expectedCreated": birth.seq, "expectedCreatedMs": birth.ts_ms,
+        "expectedTurn": number, "expectedStartedSeq": start.seq,
+    })
+}
+
+#[test]
+fn targeted_stop_does_not_interrupt_a_second_windows_turn_or_answer_its_card() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let ask = dir.path().join("ask-before-writing");
+    let agent = agent(
+        dir.path(),
+        &python,
+        "work",
+        &[("FAKE_PROTECTED_CASE", &ask)],
+    );
+    let folder = folder(dir.path());
+    std::fs::write(folder.join(".env"), "MODE_TEST=0").unwrap();
+    let mut daemon = spawn(&data, &agent);
+    let task = "desk-targeted-stop";
+    let (a, _first) = window(&data);
+    let (b, _second) = window(&data);
+    a.call("subscribe", Value::Null).unwrap();
+    b.call("subscribe", Value::Null).unwrap();
+    start_in(&a, task, &folder, "auto");
+    until("the first turn did not finish", || {
+        state(&a, task).as_deref() == Some("idle")
+    });
+    let old = stop_target(&data, task, 1);
+    std::fs::write(&ask, "").unwrap();
+    send(&b, task, "Ask before writing.");
+    let cards = || b.call("subscribe", Value::Null).unwrap()["cards"].clone();
+    until("second turn did not ask", || {
+        cards().as_array().unwrap().len() == 1
+    });
+    let pending = cards();
+    let status = a.call("harness_status", Value::Null).unwrap();
+    assert_eq!(status["stopTurnProtocol"], 1);
+    assert_eq!(status["scheduledTurnProtocol"], 1);
+    let methods = a.call("server_methods", Value::Null).unwrap();
+    assert!(methods
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["name"] == "harness_stop_turn" && m["startsWork"] == false));
+    let stop = |params| a.call("harness_stop_turn", params);
+    let stale = stop(old).unwrap();
+    assert_eq!((stale, cards()), (json!(false), pending.clone()));
+    let current = stop_target(&data, task, 2);
+    for field in [
+        "expectedCreated",
+        "expectedCreatedMs",
+        "expectedTurn",
+        "expectedStartedSeq",
+    ] {
+        let mut changed = current.clone();
+        changed[field] = json!(changed[field].as_i64().unwrap() + 1);
+        assert_eq!(stop(changed).unwrap(), false, "{field}");
+        for value in [json!(0), json!(-1), json!(null), json!("1")] {
+            let mut invalid = current.clone();
+            invalid[field] = value;
+            assert!(stop(invalid).is_err(), "{field}");
+        }
+        let mut missing = current.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(stop(missing).is_err(), "{field}");
+    }
+    let mut invalid = current.clone();
+    invalid["unexpected"] = json!(true);
+    assert!(stop(invalid).is_err());
+    // Serde also accepts structs by position. The wire must require named proof fields.
+    assert!(stop(json!([
+        task,
+        current["expectedCreated"],
+        current["expectedCreatedMs"],
+        current["expectedTurn"],
+        current["expectedStartedSeq"]
+    ]))
+    .is_err());
+    let mut missing = current.clone();
+    missing.as_object_mut().unwrap().remove("taskId");
+    assert!(stop(missing).is_err());
+    let mut other = current.clone();
+    other["taskId"] = json!("desk-other-task");
+    assert_eq!(stop(other.clone()).unwrap(), false);
+    other["taskId"] = json!("?");
+    assert!(stop(other).is_err());
+    assert_eq!(cards(), pending);
+    b.call(
+        "harness_answer",
+        json!({"cardId": pending[0]["id"], "decision":"allow", "scope":"once"}),
+    )
+    .unwrap();
+    until("the second turn did not finish", || {
+        state(&b, task).as_deref() == Some("idle")
+    });
+    assert_eq!(stop(current).unwrap(), false);
+    assert_eq!(
+        std::fs::read_to_string(folder.join(".env")).unwrap(),
+        "MODE_TEST=1"
+    );
+    assert_eq!(
+        turn_ends(&data, task),
+        vec![("turn.finished".into(), Value::Null); 2]
+    );
+    b.call("server_shutdown", Value::Null).unwrap();
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+#[test]
+fn targeted_stop_racing_another_client_ends_one_turn_and_only_its_card() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let ask = dir.path().join("ask-before-writing");
+    std::fs::write(&ask, "").unwrap();
+    let agent = agent(
+        dir.path(),
+        &python,
+        "work",
+        &[("FAKE_PROTECTED_CASE", &ask)],
+    );
+    let folder = folder(dir.path());
+    std::fs::write(folder.join(".env"), "MODE_TEST=0").unwrap();
+    let mut daemon = spawn(&data, &agent);
+    let task = "desk-stop-race";
+    let (a, _first) = window(&data);
+    let (b, _second) = window(&data);
+    a.call("subscribe", Value::Null).unwrap();
+    b.call("subscribe", Value::Null).unwrap();
+    start_in(&a, task, &folder, "auto");
+    let cards = || b.call("subscribe", Value::Null).unwrap()["cards"].clone();
+    until("first turn did not ask", || {
+        cards().as_array().unwrap().len() == 1
+    });
+    let target = stop_target(&data, task, 1);
+    let barrier = std::sync::Barrier::new(2);
+    let stop = |client: &Connection| {
+        barrier.wait();
+        client.call("harness_stop_turn", target.clone()).unwrap()
+    };
+    let (one, two) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| stop(&a));
+        let second = stop(&b);
+        (first.join().unwrap(), second)
+    });
+    assert!(one.is_boolean() && two.is_boolean());
+    assert_ne!(one, two);
+    until("the targeted stop did not release its card", || {
+        cards() == json!([]) && state(&a, task).as_deref() == Some("idle")
+    });
+    assert_eq!(
+        turn_ends(&data, task),
+        vec![("turn.failed".into(), json!("interrupted"))]
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join(".env")).unwrap(),
+        "MODE_TEST=0"
+    );
+    std::fs::remove_file(ask).unwrap();
+    send(&b, task, "Do the usual work.");
+    assert_eq!(a.call("harness_stop_turn", target).unwrap(), false);
+    until("second turn did not finish normally", || {
+        state(&b, task).as_deref() == Some("idle")
+    });
+    assert_eq!(
+        turn_ends(&data, task),
+        vec![
+            ("turn.failed".into(), json!("interrupted")),
+            ("turn.finished".into(), Value::Null)
+        ]
+    );
+    b.call("server_shutdown", Value::Null).unwrap();
+    assert!(daemon.0.wait().unwrap().success());
+}
+
 fn events(data: &Path, task: &str) -> Vec<orcharness_kernel_store::journal::Event> {
     orcharness_kernel_store::journal::Journal::open_query_only(data.join("journal.sqlite3"))
         .unwrap()

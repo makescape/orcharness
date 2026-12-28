@@ -8,7 +8,8 @@
 //! helpers and SSH agent, never interactively, within a deadline, and what they
 //! print reaches orcharness with any credential of a URL replaced.
 
-use crate::command::command_whole;
+use crate::command::settled_whole;
+use crate::frozen::{private_dir, Git, Settled};
 use crate::GitError;
 use std::ffi::OsString;
 use std::io::Read;
@@ -125,18 +126,33 @@ fn object_id(id: &str) -> Result<&str, GitError> {
 /// file names their identity or credential helper (Apple's git sets
 /// `credential.helper=osxkeychain` there). None of the commands here runs a
 /// filter, which `GIT_CONFIG_NOSYSTEM` keeps out elsewhere.
-fn plumbing(repo: &Path) -> Result<Command, GitError> {
-    command_whole(repo)
+fn plumbing(repo: &Path) -> Result<Git, GitError> {
+    Ok(settled_whole(repo)?.into())
 }
 
-/// Keys that name a program git would start for `ls-remote` or `push`, or that
-/// lead it to one: ssh and its proxy, a credential helper, the command run in
+/// Whether `key` names a program git would start for `ls-remote` or `push`, or that
+/// lead it to one: ssh and its proxy, a credential helper, the program that asks
+/// for a password (run even without a terminal), the command run in
 /// place of `git-receive-pack` or `git-upload-pack` on this machine, a remote
 /// helper, the transports allowed (`ext::` runs a command), and the command
 /// listing an alternate's refs. An address rewritten by `insteadOf` is not among
 /// them: it leads nowhere `remote.origin.url` itself could not, and a remote on
 /// this machine is reached hardened ([`on_this_machine`]).
-const PROGRAM_KEYS: &str = r"^(core\.(sshcommand|gitproxy|alternaterefscommand)|credential\..*helper|remote\..*\.(receivepack|uploadpack|vcs)|protocol\..*allow)$";
+fn names_a_program(key: &[u8]) -> bool {
+    let within = |section: &[u8], names: &[&[u8]]| {
+        key.starts_with(section) && names.iter().any(|name| key.ends_with(name))
+    };
+    let core: [&[u8]; 4] = [
+        b"core.sshcommand",
+        b"core.gitproxy",
+        b"core.askpass",
+        b"core.alternaterefscommand",
+    ];
+    core.contains(&key)
+        || within(b"credential.", &[b"helper"])
+        || within(b"remote.", &[b".receivepack", b".uploadpack", b".vcs"])
+        || within(b"protocol.", &[b"allow"])
+}
 
 /// Whether git reaches `url` on this machine, by running `git-receive-pack` or
 /// `git-upload-pack` itself in that repository: a path or `file://`, as git
@@ -178,26 +194,70 @@ fn hardened_remote(program: &str) -> String {
     )
 }
 
+/// [`hardened_remote`] for a push, which also refuses a repository whose own configuration
+/// declares hooks (`hook.<name>.command`, git 2.54): no option turns off one whose name is not
+/// known here, and only git knows where it finds that repository. A function of the shell, given
+/// its address; the places are those `receive-pack` tries, in its order.
+///
+/// `own`, an empty directory of orcharness's own, stands for the common directory of that
+/// repository, with a copy of its settings: what is looked at is what `receive-pack` follows
+/// ([`crate::frozen`]). Settings in another file are refused, since that one could change. Not on
+/// Windows, for want of links.
+fn hardened_receive(own: &Path) -> String {
+    let receive = hardened_remote("receive-pack");
+    let declares = "refused: the configuration of this repository declares hooks";
+    let look = if cfg!(unix) {
+        let own = own.display().to_string().replace('\'', r"'\''");
+        format!(
+            "common=$(git --git-dir=\"$at\" rev-parse --path-format=absolute --git-common-dir) \
+             && cp \"$common/config\" '{own}/config' || return 1; \
+             for name in HEAD objects refs packed-refs logs info shallow worktrees reftable; do \
+             ln -s \"$common/$name\" '{own}/'\"$name\" || return 1; done; \
+             git config --file '{own}/config' --get-regexp '^(hook|include|includeif)[.]' \
+             >/dev/null; [ $? -eq 1 ] || {{ \
+             echo '{declares}, or includes another file' >&2; return 1; }}; \
+             git config --file '{own}/config' --unset-all extensions.worktreeConfig; \
+             GIT_COMMON_DIR='{own}' {receive} \"$at\"; return;"
+        )
+    } else {
+        format!(
+            "if git --git-dir=\"$at\" config --show-scope --get-regexp '^hook[.]' \
+             | grep -E '^(local|worktree)' >/dev/null; then \
+             echo '{declares}' >&2; return 1; fi; \
+             {receive} \"$at\"; return;"
+        )
+    };
+    format!(
+        "receive() {{ \
+         for at in \"$1/.git\" \"$1\" \"$1.git/.git\" \"$1.git\"; do \
+         git --git-dir=\"$at\" rev-parse --git-dir >/dev/null 2>&1 || continue; \
+         {look} \
+         done; \
+         echo 'there is no repository there' >&2; return 1; }}; receive"
+    )
+}
+
 /// `--receive-pack` or `--upload-pack` with [`hardened_remote`] when `origin`, as
 /// the command would reach it, is on this machine; nothing otherwise.
-fn remote_program(repo: &Path, push: bool) -> Result<Vec<String>, PublishError> {
-    let args: &[&str] = match push {
+/// `own`: for [`hardened_receive`], when the command pushes.
+fn remote_program(settled: &Settled, own: Option<&Path>) -> Result<Vec<String>, PublishError> {
+    let args: &[&str] = match own.is_some() {
         true => &["remote", "get-url", "--push", "--end-of-options", "origin"],
         false => &["remote", "get-url", "--end-of-options", "origin"],
     };
-    let url = checked(args, local(repo, args)?)?;
+    let url = checked(args, asked(settled, args)?)?;
     if !on_this_machine(&url) {
         return Ok(Vec::new());
     }
-    Ok(vec![match push {
-        true => format!("--receive-pack={}", hardened_remote("receive-pack")),
-        false => format!("--upload-pack={}", hardened_remote("upload-pack")),
+    Ok(vec![match own {
+        Some(own) => format!("--receive-pack={}", hardened_receive(own)),
+        None => format!("--upload-pack={}", hardened_remote("upload-pack")),
     }])
 }
 
 /// The keys the repository's own files set (`local`, `worktree`, and what they
-/// include), from the `git config -z --show-scope` records git matched with
-/// [`PROGRAM_KEYS`], once each in order. The system and global files are the user's: a
+/// include), from the `scope NUL key LF value NUL` records of those that
+/// [`names_a_program`], once each in order. The system and global files are the user's: a
 /// task cannot write them.
 fn repository_programs_in(listed: &[u8]) -> Vec<String> {
     let mut fields = listed.split(|b| *b == 0);
@@ -217,24 +277,34 @@ fn repository_programs_in(listed: &[u8]) -> Vec<String> {
 
 /// Refused when the repository's configuration names a program git would start
 /// on the network: a task working in place on a folder around the project can
-/// write that file, and the command would run it outside the sandbox. Read again
-/// before each network command, the file may change in between.
-fn without_repository_programs(repo: &Path) -> Result<(), PublishError> {
-    let args = ["config", "-z", "--show-scope", "--get-regexp", PROGRAM_KEYS];
-    let output = local(repo, &args)?;
-    // 1: no such key.
-    if output.status.code() != Some(1) {
-        checked(&args, output.clone())?;
-    }
-    let keys = repository_programs_in(&output.stdout);
+/// write that file, and the command would run it outside the sandbox. The commands
+/// of what it gives follow the settings it looked at, whatever the file says since.
+pub(crate) fn without_repository_programs(repo: &Path) -> Result<Settled, PublishError> {
+    let settled = settled_whole(repo)?;
+    let keys = repository_programs_in(&settled.listing.of(names_a_program));
     match keys.is_empty() {
-        true => Ok(()),
+        true => Ok(settled),
         false => Err(PublishError::RepositoryPrograms(keys)),
     }
 }
 
+/// A command of `settled` that reaches the network, which [`bare`] closes to the others.
+///
+/// [`bare`]: crate::command::bare
+pub(crate) fn networked(settled: &Settled) -> Command {
+    let mut command = settled.command();
+    command
+        .env_remove("GIT_CONFIG_NOSYSTEM")
+        .env_remove("GIT_ALLOW_PROTOCOL");
+    command
+}
+
 fn local(repo: &Path, args: &[&str]) -> Result<Output, GitError> {
-    plumbing(repo)?
+    asked(&settled_whole(repo)?, args)
+}
+
+fn asked(settled: &Settled, args: &[&str]) -> Result<Output, GitError> {
+    networked(settled)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -498,7 +568,8 @@ pub fn commit_change(
         message,
         object_id(tree)?,
     ];
-    let mut command = plumbing(repo)?;
+    let settled = settled_whole(repo)?;
+    let mut command = networked(&settled);
     command.args(args);
     let output = output_within(command, "git commit-tree", timeout)?;
     Ok(checked(&args[..1], output)?)
@@ -550,15 +621,15 @@ pub fn remove_branch(repo: &Path, reference: &str, commit: &str) -> Result<(), G
 /// Refused, before anything is written, when the repository names a program the
 /// publication would run ([`without_repository_programs`]).
 pub fn origin_url(repo: &Path) -> Result<String, PublishError> {
-    without_repository_programs(repo)?;
+    let settled = without_repository_programs(repo)?;
     let args = ["config", "--get", "remote.origin.url"];
-    let output = local(repo, &args)?;
+    let output = asked(&settled, &args)?;
     if output.status.code() == Some(1) {
         return Err(PublishError::NoOrigin);
     }
     checked(&args, output)?;
     let args = ["remote", "get-url", "--end-of-options", "origin"];
-    Ok(checked(&args, local(repo, &args)?)?)
+    Ok(checked(&args, asked(&settled, &args)?)?)
 }
 
 /// Whether `origin` already has `reference`, asked over the network.
@@ -567,11 +638,11 @@ pub fn remote_branch_exists(
     reference: &str,
     timeout: Duration,
 ) -> Result<bool, PublishError> {
-    without_repository_programs(repo)?;
-    let mut command = plumbing(repo)?;
+    let settled = without_repository_programs(repo)?;
+    let mut command = networked(&settled);
     command
         .args(["ls-remote", "--refs"])
-        .args(remote_program(repo, false)?)
+        .args(remote_program(&settled, None)?)
         .args(["--end-of-options", "origin", reference]);
     let output = output_within(command, "git ls-remote origin", timeout)?;
     if !output.status.success() {
@@ -586,9 +657,10 @@ pub fn remote_branch_exists(
 /// Pushes `reference` alone to the same name on `origin`: never forced, no
 /// tag, no submodule, no hook, no signed push.
 pub fn push_branch(repo: &Path, reference: &str, timeout: Duration) -> Result<(), PublishError> {
-    without_repository_programs(repo)?;
+    let settled = without_repository_programs(repo)?;
     let refspec = format!("{reference}:{reference}");
-    let mut command = plumbing(repo)?;
+    let own = private_dir().map_err(GitError::Spawn)?;
+    let mut command = networked(&settled);
     command
         .args([
             "push",
@@ -598,7 +670,7 @@ pub fn push_branch(repo: &Path, reference: &str, timeout: Duration) -> Result<()
             "--no-signed",
             "--recurse-submodules=no",
         ])
-        .args(remote_program(repo, true)?)
+        .args(remote_program(&settled, Some(own.path()))?)
         .args(["--end-of-options", "origin", refspec.as_str()]);
     let output = output_within(command, "git push origin", timeout)?;
     // `--porcelain` marks a rejected ref with `!`.
@@ -856,7 +928,7 @@ mod tests {
         create_branch(&repo, &reference, &commit).unwrap();
         let included = dir.path().join("task.config");
         let included = included.to_string_lossy().replace('\\', "/");
-        let settings: [&[(&str, &str)]; 4] = [
+        let settings: [&[(&str, &str)]; 5] = [
             // Run in place of `git-receive-pack` for an `origin` on this machine.
             &[("remote.origin.receivepack", &spy)],
             &[("remote.origin.uploadpack", &spy)],
@@ -865,6 +937,8 @@ mod tests {
                 ("url.ssh://git@h.invalid/.insteadOf", "/"),
                 ("core.sshCommand", &spy),
             ],
+            // Asked for the password of an address that wants one.
+            &[("core.askPass", &spy)],
             // Through a file the repository includes.
             &[("include.path", &included)],
         ];
@@ -928,6 +1002,78 @@ mod tests {
             Err(PublishError::Push(_))
         ));
         assert!(!ran.exists(), "a filter of origin ran");
+    }
+
+    /// `core.hooksPath` leaves those a configuration declares (git 2.54): a repository on this
+    /// machine that has some takes no push.
+    #[test]
+    fn a_hook_the_configuration_of_origin_declares_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shell of git reads this name.
+        let place = dir.path().join("it's a \"place\"; $(false)");
+        std::fs::create_dir(&place).unwrap();
+        let (repo, commit) = published_project(match cfg!(windows) {
+            true => dir.path(),
+            false => &place,
+        });
+        let origin = repo.with_file_name("origin.git");
+        let ran = dir.path().join("ran");
+        let command = format!("touch '{}'", ran.to_string_lossy().replace('\\', "/"));
+        let git = |at: &Path, args: &[&str]| crate::command::git_direct(at, args, &[]).unwrap();
+        let events = [
+            "pre-receive",
+            "update",
+            "post-receive",
+            "reference-transaction",
+        ];
+        for event in events {
+            git(
+                &origin,
+                &["config", &format!("hook.own-{event}.event"), event],
+            );
+            git(
+                &origin,
+                &["config", &format!("hook.own-{event}.command"), &command],
+            );
+        }
+        let timeout = Duration::from_secs(60);
+        let reference = branch_ref("x");
+        create_branch(&repo, &reference, &commit).unwrap();
+        // Without its suffix too, as git finds it.
+        let bare = repo.with_file_name("origin");
+        for address in [&origin, &bare] {
+            git(
+                &repo,
+                &["remote", "set-url", "origin", address.to_str().unwrap()],
+            );
+            let error = push_branch(&repo, &reference, timeout).unwrap_err();
+            assert!(error.to_string().contains("declares hooks"), "{error}");
+            assert!(!remote_branch_exists(&repo, &reference, timeout).unwrap());
+        }
+        assert!(!ran.exists(), "a hook of origin ran");
+        for event in events {
+            git(
+                &origin,
+                &["config", "--remove-section", &format!("hook.own-{event}")],
+            );
+        }
+        push_branch(&repo, &reference, timeout).unwrap();
+        assert!(remote_branch_exists(&repo, &reference, timeout).unwrap());
+        // One with a working copy, and another folder that is no repository.
+        let checkout = repo.with_file_name("checkout");
+        git(&repo, &["init", "-q", checkout.to_str().unwrap()]);
+        git(
+            &repo,
+            &["remote", "set-url", "origin", checkout.to_str().unwrap()],
+        );
+        push_branch(&repo, &reference, timeout).unwrap();
+        assert!(remote_branch_exists(&repo, &reference, timeout).unwrap());
+        git(
+            &repo,
+            &["remote", "set-url", "origin", dir.path().to_str().unwrap()],
+        );
+        assert!(push_branch(&repo, &reference, timeout).is_err());
+        assert!(!ran.exists(), "a hook of origin ran");
     }
 
     #[test]

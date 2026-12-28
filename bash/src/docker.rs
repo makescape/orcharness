@@ -694,7 +694,8 @@ pub fn command(args: &[String]) -> u8 {
 
 fn talk(args: &[String]) -> Result<u8, String> {
     // While it runs, `--max-timeout` does not cut its command (`sandbox::BACKGROUND`): a first
-    // build or pull takes longer. The Stop and the end of the turn still end it.
+    // build or pull takes longer. The Stop and the end of the turn still end it. The script that
+    // ran this made the mark already (`sandbox::own_command`); it goes with the command.
     let _running = std::env::var_os(crate::sandbox::JOB).map(|job| {
         let mut mark = job;
         mark.push(format!(".docker.{}", std::process::id()));

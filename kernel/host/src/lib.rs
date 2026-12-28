@@ -32,9 +32,12 @@
 
 pub mod logins;
 mod reads;
+mod roots;
 mod sessions;
 mod side_question;
+mod start_admission;
 mod web;
+mod worktree_release;
 
 /// Install the machine-side web services. The core still enforces the task flag.
 pub fn configure_web(config: &mut HarnessConfig) {
@@ -65,6 +68,7 @@ pub mod changes;
 pub mod checkpoints;
 pub mod compat;
 pub mod daemon;
+mod decisions;
 pub mod engine_restart;
 pub mod engine_setup;
 pub mod engines;
@@ -82,6 +86,7 @@ pub mod mission_checks;
 mod mission_reconciliation;
 pub mod model_catalog;
 pub mod modules;
+mod native_import;
 pub mod places;
 mod prepare;
 pub mod programs;
@@ -93,6 +98,8 @@ pub mod secret_identities;
 pub mod session;
 mod systems;
 pub mod trust;
+pub mod turn_history;
+pub mod variant_fork;
 pub mod workers;
 
 #[cfg(all(test, unix))]
@@ -130,6 +137,8 @@ struct Ready {
     held: Arc<Mutex<HashMap<String, sessions::Hold>>>,
     /// The tasks prepared ahead of their first message (`harness_prepare`).
     prepared: Arc<prepare::Book>,
+    /// The worktrees previewed for a release, by the token of each preview.
+    releases: worktree_release::Permits,
     postman: Arc<mail::Postman>,
     /// What runs on an account, by provider and account (`claude:travail-1`):
     /// one sign-in, sign-out or removal at a time (`logins::AccountOp`).
@@ -350,6 +359,10 @@ impl HarnessHost {
         // What a killed harness left prepared and never used: gone before anything lists it.
         let prepared = Arc::new(prepare::Book::open(&data_dir));
         prepare::sweep(&harness, &data_dir, &prepared);
+        // A worktree release a killed harness left halfway: ended, or taken back.
+        harness.settle_releases();
+        // A copy of a user's folder a killed harness was making for a new task.
+        harness.clear_cut_starts();
         Ok(Ready {
             #[cfg(feature = "orchestration")]
             mission_wake,
@@ -363,6 +376,7 @@ impl HarnessHost {
             reset_data_dir,
             held,
             prepared,
+            releases: Default::default(),
             postman,
             logins: Mutex::default(),
             providers: Mutex::default(),

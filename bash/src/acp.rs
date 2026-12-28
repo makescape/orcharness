@@ -29,11 +29,15 @@ const SERVER: &str = "obtools";
 /// The relay's argument, and the variable of its token.
 pub const RELAY: &str = "acp-tools";
 const TOKEN: &str = "ORCHARNESS_BASH_TOOLS_TOKEN";
+const PROTOCOL_VERSION: u64 = 1;
 const STARTUP: Duration = Duration::from_secs(120);
 /// Silence that ends a turn, as for the other engines.
 const STALL: Duration = Duration::from_secs(1800);
 /// What an agent told to stop gets to end its turn.
 const GRACE: Duration = Duration::from_secs(3);
+/// How long the result of the command that the Stop cut waits after `session/cancel`: the agent
+/// reads them on two channels, and would ask its model again on a result read first.
+const CUT_LATE: Duration = Duration::from_secs(1);
 /// How often a call that runs says so: clients count the silence of a call.
 const PROGRESS: Duration = Duration::from_secs(10);
 /// The earlier conversation given to an agent that cannot load its session, at most.
@@ -44,6 +48,72 @@ const ACTS: [&str; 4] = ["execute", "edit", "delete", "move"];
 const REMINDERS: u32 = 3;
 
 pub struct Acp;
+
+// Each daemon and each runner is its own process. Even a models-only command
+// (no task folder of its own) must keep clear of the host's private data.
+static PRIVATE: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+pub(crate) fn keep_data(data: &Path) {
+    let _ = PRIVATE.set(vec![data.to_owned()]);
+}
+
+pub(crate) fn keep_run(cfg: &crate::agent::Config) {
+    let mut paths = vec![
+        cfg.workdir.clone(),
+        cfg.skills_dir.clone(),
+        cfg.journal.clone(),
+    ];
+    paths.extend(cfg.account_home.clone());
+    paths.extend(cfg.project.clone());
+    paths.extend(cfg.copies.clone());
+    if std::env::var_os(crate::daemon::WATCH_PARENT).is_some() {
+        // The daemon puts its journal and copies below the same session.
+        let Some(run) = cfg.journal.parent() else {
+            return;
+        };
+        let Some(data) = run.parent() else { return };
+        if !data.is_absolute() || cfg.copies.as_deref().and_then(Path::parent) != Some(run) {
+            return;
+        }
+        paths.push(data.to_owned());
+    }
+    let _ = PRIVATE.set(paths);
+}
+
+const INSTALL_ELSEWHERE: &str = "Install the ACP agent in a dedicated Python environment outside the project, harness data and login folders.";
+
+fn protected() -> Result<Vec<PathBuf>, String> {
+    let mut paths = PRIVATE.get().ok_or(INSTALL_ELSEWHERE)?.clone();
+    paths.extend(crate::acp_agents::config_dir());
+    for home in [
+        std::env::var_os("HOME").map(PathBuf::from),
+        crate::os::account_home(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        paths.extend(
+            [
+                ".claude",
+                ".codex",
+                ".grok",
+                ".ssh",
+                ".gnupg",
+                "Library/Keychains",
+            ]
+            .map(|name| home.join(name)),
+        );
+        paths.extend(crate::opencode::login_paths(&home));
+    }
+    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        paths.extend(
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
+        );
+    }
+    Ok(paths)
+}
 
 /// What reaches the loop: the agent's lines, the end of its output, a call of our tools.
 enum Msg {
@@ -113,11 +183,60 @@ impl Place {
         })
     }
 
-    fn command(&self, found: &Found, workdir: &Path) -> Result<Command, String> {
+    fn reads(
+        &self,
+        program: &Path,
+        path: impl Iterator<Item = PathBuf>,
+        installation: Vec<PathBuf>,
+        projects: &[&Path],
+        private: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, String> {
+        let Some(config) = installation.first() else {
+            return Ok(programs(program, path));
+        };
+        let prefix = config.parent().ok_or(INSTALL_ELSEWHERE)?;
+        let protected = self
+            .links
+            .iter()
+            .chain([&self.root])
+            .chain(private)
+            .map(PathBuf::as_path);
+        for path in protected.chain(projects.iter().copied()) {
+            let path = crate::resolved(path).map_err(|_| INSTALL_ELSEWHERE)?;
+            if prefix.starts_with(&path) || path.starts_with(prefix) {
+                return Err(INSTALL_ELSEWHERE.into());
+            }
+        }
+        // An activated environment may also be on PATH. Do not turn bin into
+        // a grant for all its libraries or libexec. PATH itself stays intact.
+        let outside =
+            path.filter(|dir| !dir.canonicalize().is_ok_and(|dir| dir.starts_with(prefix)));
+        let mut reads = programs(program, outside);
+        // A wider lookup path (or an outer node_modules) cannot stand for this installation.
+        reads.retain(|path| !prefix.starts_with(path));
+        reads.extend(installation);
+        reads.sort();
+        reads.dedup();
+        Ok(reads)
+    }
+
+    fn command(&self, found: &Found, projects: &[&Path]) -> Result<Command, String> {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut reads = programs(&found.program, std::env::split_paths(&path));
+        let installation = found.python_installation();
+        let private = if installation.is_empty() {
+            Vec::new()
+        } else {
+            protected()?
+        };
+        let mut reads = self.reads(
+            &found.program,
+            std::env::split_paths(&path),
+            installation,
+            projects,
+            &private,
+        )?;
         reads.push(relay_program()?);
-        let (program, leading) = confine(self, &reads, workdir, &found.program)?;
+        let (program, leading) = confine(self, &reads, projects, &found.program)?;
         let mut command = crate::native::command(&program);
         command.args(leading).args(&found.agent.args);
         for name in &found.agent.inherit {
@@ -177,12 +296,12 @@ fn programs(program: &Path, path: impl Iterator<Item = PathBuf>) -> Vec<PathBuf>
 fn confine(
     place: &Place,
     reads: &[PathBuf],
-    workdir: &Path,
+    projects: &[&Path],
     program: &Path,
 ) -> Result<(String, Vec<std::ffi::OsString>), String> {
     let (root, links) = (&place.root, &place.links);
     let socket = place.socket.as_deref();
-    let profile = crate::seatbelt::agent_profile(root, links, reads, workdir, socket)?;
+    let profile = crate::seatbelt::agent_profile(root, links, reads, projects, socket)?;
     let leading = vec!["-p".into(), profile.into(), program.into()];
     Ok(("/usr/bin/sandbox-exec".into(), leading))
 }
@@ -191,12 +310,12 @@ fn confine(
 fn confine(
     place: &Place,
     reads: &[PathBuf],
-    workdir: &Path,
+    projects: &[&Path],
     program: &Path,
 ) -> Result<(String, Vec<std::ffi::OsString>), String> {
     let program = program.as_os_str().to_owned();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut leading = mounts(place, reads, workdir, home.as_deref());
+    let mut leading = mounts(place, reads, projects, home.as_deref());
     leading.push(program);
     Ok(("bwrap".into(), leading))
 }
@@ -208,7 +327,7 @@ fn confine(
 fn mounts(
     place: &Place,
     reads: &[PathBuf],
-    workdir: &Path,
+    projects: &[&Path],
     home: Option<&Path>,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = ["--die-with-parent", "--ro-bind", "/", "/"]
@@ -221,7 +340,7 @@ fn mounts(
         .map(Path::new)
         .into();
     empty.extend(home);
-    empty.push(workdir);
+    empty.extend(projects);
     empty.retain(|dir| dir.is_dir());
     for dir in &empty {
         args.extend(["--tmpfs".into(), (*dir).into()]);
@@ -361,13 +480,13 @@ impl Agent {
     fn start(
         found: &Found,
         place: &Place,
-        workdir: &Path,
+        projects: &[&Path],
         (sender, messages): (Sender<Msg>, Receiver<Msg>),
     ) -> Result<Self, String> {
         let name = found.agent.name.clone();
         let fail = |error: std::io::Error| format!("{name} could not start: {error}");
         let stderr = place.root.join("stderr");
-        let mut command = place.command(found, workdir)?;
+        let mut command = place.command(found, projects)?;
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -452,7 +571,7 @@ impl Agent {
         // No file nor terminal of ours: its model has our `bash`.
         self.request(
             "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {
+            json!({"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {
                 "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
                 "clientInfo": {"name": "orcharness-bash", "title": "Orcharness Bash",
                     "version": env!("CARGO_PKG_VERSION")}}),
@@ -492,6 +611,25 @@ fn option<'v>(session: &'v Value, category: &str) -> Option<&'v Value> {
     options.iter().find(|option| option["category"] == category)
 }
 
+/// Kernel names an agent's own choice "default". Only interpret that alias
+/// in the absence of both ACP selectors, since it is also a valid model id.
+fn agent_chooses_model(session: &Value, wanted: &str) -> bool {
+    wanted.is_empty()
+        || (wanted == "default"
+            && session["models"].is_null()
+            && option(session, "model").is_none())
+}
+
+/// Both discovery and a turn require the same protocol before opening or loading a session.
+fn session_params(initialize: &Value, cwd: &Path) -> Result<Value, String> {
+    if initialize["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
+        return Err(format!(
+            "This agent must support ACP protocol version {PROTOCOL_VERSION}."
+        ));
+    }
+    Ok(json!({"cwd": cwd, "mcpServers": []}))
+}
+
 /// The models of `found`, from a session it opens for that alone.
 pub fn models(found: &Found) -> Result<Vec<Value>, String> {
     let root = crate::agent::RunDir(std::env::temp_dir().join(format!(
@@ -501,7 +639,7 @@ pub fn models(found: &Found) -> Result<Vec<Value>, String> {
     )));
     let place = Place::prepare(root.0.clone(), found, None)?;
     let nowhere = place.root.join("workspace");
-    let mut agent = Agent::start(found, &place, &nowhere, channel())?;
+    let mut agent = Agent::start(found, &place, &[&nowhere], channel())?;
     let wait = |agent: &mut Agent, id: u64| {
         let until = Instant::now() + STARTUP;
         loop {
@@ -527,8 +665,8 @@ pub fn models(found: &Found) -> Result<Vec<Value>, String> {
         }
     };
     let id = agent.initialize();
-    wait(&mut agent, id)?;
-    let id = agent.request("session/new", json!({"cwd": nowhere, "mcpServers": []}));
+    let params = session_params(&wait(&mut agent, id)?, &nowhere)?;
+    let id = agent.request("session/new", params);
     Ok(offered(&wait(&mut agent, id)?))
 }
 
@@ -591,6 +729,7 @@ impl Turn<'_, '_> {
     fn wait(&mut self, id: u64, silence: Duration) -> Result<Value, End> {
         let mut heard = Instant::now();
         let mut stopped: Option<Instant> = None;
+        let mut unsent: Option<(Sender<Value>, Value)> = None;
         loop {
             if stopped.is_none()
                 && let Some(file) = self.h.cfg.stop_file.as_ref().filter(|file| file.exists())
@@ -610,6 +749,12 @@ impl Turn<'_, '_> {
             if stopped.is_some_and(|at| at.elapsed() > GRACE) {
                 return Err(End::Stop("stopped"));
             }
+            // For an agent that waits for its call before it ends.
+            if stopped.is_some_and(|at| at.elapsed() > CUT_LATE)
+                && let Some((reply, answer)) = unsent.take()
+            {
+                let _ = reply.send(answer);
+            }
             if heard.elapsed() > silence {
                 let seconds = silence.as_secs();
                 let error = format!("{} sent nothing for {seconds} s", self.agent.name);
@@ -626,7 +771,10 @@ impl Turn<'_, '_> {
                 Msg::Closed => return Err(End::Broken(self.agent.ended())),
                 Msg::Call(request, reply) => {
                     let (answer, stop) = self.call(&request)?;
-                    let _ = reply.send(answer);
+                    match self.h.cfg.stopping() {
+                        true => unsent = Some((reply, answer)),
+                        false => drop(reply.send(answer)),
+                    }
                     // The command's time is not the agent's silence.
                     heard = Instant::now();
                     if let Some(stop) = stop {
@@ -794,7 +942,7 @@ impl Turn<'_, '_> {
         let offered = offered(session);
         let wanted = self.h.cfg.model.clone();
         let current = offered.iter().find(|model| model["isDefault"] == true);
-        if wanted.is_empty() {
+        if agent_chooses_model(session, &wanted) {
             return Ok(current.map_or(Value::Null, |model| model["id"].clone()));
         }
         if !offered.iter().any(|model| model["id"] == wanted.as_str()) {
@@ -833,13 +981,8 @@ impl Turn<'_, '_> {
     ) -> Result<(Value, bool), End> {
         let id = self.agent.initialize();
         let agent = self.wait(id, STARTUP)?;
-        if agent["protocolVersion"] != 1 {
-            return Err(End::Broken(format!(
-                "{} speaks version {} of the protocol, not 1",
-                self.agent.name, agent["protocolVersion"]
-            )));
-        }
-        let mut params = json!({"cwd": cwd, "mcpServers": [tools.server()?]});
+        let mut params = session_params(&agent, cwd)?;
+        params["mcpServers"] = json!([tools.server()?]);
         if let Some(saved) = saved.filter(|_| agent["agentCapabilities"]["loadSession"] == true) {
             params["sessionId"] = json!(saved);
             let id = self.agent.request("session/load", params.clone());
@@ -957,8 +1100,10 @@ impl Backend for Acp {
             let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
             entries.map(|e| (text(&e[0]), text(&e[1]))).collect()
         });
-        let workdir = h.cfg.workdir.clone();
-        let agent = Agent::start(&found, &place, &workdir, (sender, messages))?;
+        // The folder it works in through our `bash`, and the one that is a copy of.
+        let mut projects = vec![&*h.cfg.workdir];
+        projects.extend(h.cfg.project.as_deref());
+        let agent = Agent::start(&found, &place, &projects, (sender, messages))?;
         let mut turn = Turn {
             h,
             agent,
@@ -1019,7 +1164,7 @@ impl Turn<'_, '_> {
         if let Some(effort) = self.h.cfg.effort.clone() {
             self.set(&session, "thought_level", &effort)?;
         }
-        let first = self.h.first_message(!knows);
+        let first = self.h.first_message(!knows)?;
         let task = self.h.cfg.task.clone();
         let mut text = first;
         if !knows {
@@ -1120,6 +1265,92 @@ impl Turn<'_, '_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn python_installation_is_read_only_without_granting_its_prefix() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let prefix = root.join("venv");
+        let packages = prefix.join("lib/python3.13/site-packages");
+        let cfg = prefix.join("pyvenv.cfg");
+        let bin = prefix.join("bin");
+        std::fs::create_dir_all(&packages).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(&cfg, []).unwrap();
+        let program = bin.join("agent-acp");
+        std::fs::write(&program, []).unwrap();
+        let place = Place {
+            root: root.join("run"),
+            links: vec![root.join("login")],
+            socket: None,
+        };
+        let reads = place
+            .reads(
+                &program,
+                [bin.clone()].into_iter(),
+                vec![cfg.clone(), packages.clone(), bin.clone()],
+                &[&root.join("project")],
+                &[root.join("data")],
+            )
+            .unwrap();
+        let args = mounts(&place, &reads, &[], Some(&root));
+        for path in [&cfg, &packages, &bin] {
+            assert!(
+                args.windows(3)
+                    .any(|s| s[0] == "--ro-bind-try" && s[1] == path.as_os_str() && s[2] == s[1])
+            );
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|s| s[0] == "--bind" && s[1] == path.as_os_str())
+            );
+        }
+        assert!(!reads.contains(&prefix));
+        assert!(!reads.contains(&prefix.join("lib")));
+    }
+
+    #[test]
+    fn python_installation_stays_outside_tasks_host_and_login() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let place = Place {
+            root: root.join("run"),
+            links: vec![root.join("login")],
+            socket: None,
+        };
+        let project = root.join("project");
+        let data = root.join("data");
+        let separate = root.join("venv");
+        let alias = root.join("alias");
+        std::fs::create_dir(&separate).unwrap();
+        std::os::unix::fs::symlink(&separate, &alias).unwrap();
+        let check = |prefix: &Path, project: &Path| {
+            place.reads(
+                &prefix.join("bin/agent-acp"),
+                std::iter::empty(),
+                vec![
+                    prefix.join("pyvenv.cfg"),
+                    prefix.join("lib/python3.13/site-packages"),
+                ],
+                &[project],
+                std::slice::from_ref(&data),
+            )
+        };
+        check(&separate, &project).unwrap();
+        for path in [&project, &data, &place.root, &place.links[0]] {
+            for prefix in [root.clone(), path.clone(), path.join("venv")] {
+                assert_eq!(check(&prefix, &project).unwrap_err(), INSTALL_ELSEWHERE);
+            }
+        }
+        assert_eq!(
+            check(&separate, &alias.join("project")).unwrap_err(),
+            INSTALL_ELSEWHERE
+        );
+        assert_eq!(check(&separate, &alias).unwrap_err(), INSTALL_ELSEWHERE);
+        let missing = root.join("missing");
+        std::os::unix::fs::symlink(root.join("absent"), &missing).unwrap();
+        assert_eq!(check(&separate, &missing).unwrap_err(), INSTALL_ELSEWHERE);
+    }
+
     /// What a permission request names is let through when it is ours or changes nothing.
     #[test]
     fn our_tools_are_let_through_and_the_agent_s_own_refused() {
@@ -1164,6 +1395,54 @@ mod tests {
     }
 
     #[test]
+    fn catalog_requires_acp_v1_before_opening_a_session() {
+        let cwd = Path::new("workspace");
+        let valid = json!({"protocolVersion": 1, "agentInfo": {"version": "2.0"}});
+        assert_eq!(
+            session_params(&valid, cwd).unwrap(),
+            json!({"cwd": "workspace", "mcpServers": []})
+        );
+        for reply in [
+            json!({"protocolVersion": 2}),
+            json!({"protocolVersion": 0}),
+            json!({"protocolVersion": u64::MAX}),
+            json!({"protocolVersion": -1}),
+            json!({"protocolVersion": 1.0}),
+            json!({"protocolVersion": "1"}),
+            json!({"protocolVersion": true}),
+            json!({"protocolVersion": null}),
+            json!({"protocolVersion": [1]}),
+            json!({"protocolVersion": {"detail": "private text"}}),
+            json!({"protocolVersion": 2, "agentCapabilities": {"loadSession": true}}),
+            json!({"agentCapabilities": {"loadSession": true}}),
+            Value::Null,
+        ] {
+            let error = session_params(&reply, cwd).unwrap_err();
+            assert_eq!(error, "This agent must support ACP protocol version 1.");
+        }
+    }
+
+    #[test]
+    fn only_a_session_without_model_selection_uses_the_default_alias() {
+        let own = json!({"sessionId": "s", "modes": {}, "configOptions": [{"category": "mode"}]});
+        assert!(agent_chooses_model(&own, ""));
+        assert!(agent_chooses_model(&own, "default"));
+        for other in ["other", "Default", " default"] {
+            assert!(!agent_chooses_model(&own, other));
+        }
+        for menu in [
+            json!({"models": {"availableModels": [{"modelId": "default"}]}}),
+            json!({"models": {"availableModels": [{"modelId": "other"}]}}),
+            json!({"configOptions": [{"category": "model", "options": [{"value": "default"}]}]}),
+            json!({"models": {"availableModels": []}}),
+            json!({"configOptions": [{"category": "model"}]}),
+        ] {
+            assert!(!agent_chooses_model(&menu, "default"));
+            assert!(agent_chooses_model(&menu, ""));
+        }
+    }
+
+    #[test]
     fn models_are_read_from_either_form_of_a_session() {
         let listed = json!({"models": {"currentModelId": "b", "availableModels": [
             {"modelId": "a", "name": "A"}, {"modelId": "b", "name": "B"}]}});
@@ -1196,8 +1475,13 @@ mod tests {
             links: vec![folder("home/.agent")],
             socket: None,
         };
-        let (work, home) = (folder("work"), folder("home"));
-        let args = mounts(&place, &[folder("home/bin")], &work, Some(&home));
+        let (work, copied, home) = (folder("work"), folder("copied"), folder("home"));
+        let args = mounts(
+            &place,
+            &[folder("home/bin")],
+            &[&work, &copied],
+            Some(&home),
+        );
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1209,7 +1493,7 @@ mod tests {
                 .position(|two| two[0] == how && two[1] == path);
             pair.unwrap_or_else(|| panic!("{how} {path}: {args:?}"))
         };
-        for hidden in [&work, &home] {
+        for hidden in [&work, &copied, &home] {
             assert!(at("--tmpfs", hidden) < at("--bind", &place.root));
             assert!(at("--bind", &home.join(".agent")) < at("--remount-ro", hidden));
         }

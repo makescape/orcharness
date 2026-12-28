@@ -1,4 +1,6 @@
-import { Database } from 'bun:sqlite'
+import { constants, Database, SQLiteError } from 'bun:sqlite'
+import { lstatSync, realpathSync, statSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 
 type Row = { seq: number; task_id: string; turn: number | null; kind: string; payload: string }
 type Fields = Record<string, unknown>
@@ -142,9 +144,7 @@ function collect(rows: Iterable<Row>) {
   })
 }
 
-/** Only reads the SQLite journal, and returns counts and durations instead of command or prompt text. */
-export function measureJobs(path: string) {
-  const db = new Database(path, { readonly: true })
+function readJobs(db: Database) {
   try {
     const rows = db.query<Row, []>(`
       SELECT seq, task_id, turn, kind, payload FROM events
@@ -155,6 +155,33 @@ export function measureJobs(path: string) {
     return collect(rows)
   } finally {
     db.close()
+  }
+}
+
+// A live journal must go through SQLite's locking and WAL, including when opened through a symlink.
+function standaloneVersion(path: string) {
+  const file = statSync(path, { bigint: true })
+  // Another hard link can have a live WAL next to its own name.
+  if (!file.isFile() || file.nlink !== 1n) return
+  if (['-wal', '-shm', '-journal'].some(s => lstatSync(path + s, { throwIfNoEntry: false }))) return
+  return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(':')
+}
+
+/** Only reads the SQLite journal, and returns counts and durations instead of command or prompt text. */
+export function measureJobs(path: string) {
+  const file = realpathSync(path)
+  try {
+    return readJobs(new Database(file, { readonly: true }))
+  } catch (error) {
+    // macOS SQLite can refuse a closed WAL database when its empty sidecars are gone.
+    if (!(error instanceof SQLiteError) || error.code !== 'SQLITE_CANTOPEN') throw error
+    const before = standaloneVersion(file)
+    if (!before) throw error
+    const url = pathToFileURL(file)
+    url.searchParams.set('immutable', '1')
+    const report = readJobs(new Database(url.href, constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI))
+    if (standaloneVersion(file) !== before) throw new Error('Journal changed while reading it. Retry the report.')
+    return report
   }
 }
 

@@ -107,7 +107,7 @@ The bench (`cache_trace`) and live sessions (`CacheWatch`) share the request cou
 in `harness/usage_summary/cache.rs`. Claude requests are scoped to a session and parent,
 Codex requests to a thread, and direct requests to a driver. The live comparison is per task.
 It starts over after a compaction, context reconstruction or resume, engine exit, restart,
-switch, task reopening or harness restart. It skips unmeasured cache reads, empty usage and
+switch, task reopening, return to a checkpoint (a turn taken back) or harness restart. It skips unmeasured cache reads, empty usage and
 additional streaming increments for one direct request. The bench keeps its own trace.
 
 The comparison uses the smaller of the previous cached prefix (reads plus writes) and
@@ -123,4 +123,5 @@ Before applying an explicitly changed model in an ongoing Claude session, the ho
 `cache.model_change` with `engine`, `fromModel`, `toModel` and `estimatedUncachedTokens`, and sends the
 corresponding transcript notice. The estimate is the cached prefix last observed for the main Claude
 conversation (cache reads plus writes). It is available when that conversation reported a model and a
-nonzero cached prefix. A later `cache.miss` reports the measured result of the new request.
+nonzero cached prefix. The models are compared, not their names: `opus` is no change for a session that ran
+`claude-opus-5-6`. What the engine cannot resolve (`Engine::resolved_model`) is not announced. A later `cache.miss` reports the measured result of the new request.

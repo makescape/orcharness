@@ -1098,6 +1098,232 @@ fn any_engine_hands_work_to_any_other_and_a_call_mixes_them() {
     assert_eq!(result.unwrap()["text"], "All are in.");
 }
 
+/// Whatever its engine, a sub-agent asked for a copy of the repository writes there alone, and
+/// knows that folder for its own.
+#[test]
+fn a_sub_agent_of_any_engine_works_in_its_copy() {
+    let trial = Trial::new("delegate-copies");
+    let work = trial.work();
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        let out = git.current_dir(&work).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    };
+    fs::write(work.join("app.py"), "print(1)\n").unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "Initial"]);
+    let engines = ["claude", "grok", "opencode", "mine"];
+    let on =
+        |engine| json!({"engine": engine, "title": engine, "prompt": "Write", "worktree": true});
+    let claude = json!({"steps": [{"command": "echo x > by-claude"}, {"text": "Done."}]});
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    trial.acp(
+        json!([[{"read": work.join("app.py")}, {"bash": "echo x > by-mine"}, {"text": "Done."}]]),
+        json!({}),
+    );
+    trial.codex_scenario(json!([{"delegate": {"agents": engines.map(on)}}, {"answer": "All in."}]));
+    let copies = trial.0.join("session/copies");
+    fs::create_dir_all(&copies).unwrap();
+    let extra = ["--delegate", "--copies", copies.to_str().unwrap()];
+    let (out, _) = trial.run("codex", &extra, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = &trial.results("codex")[0];
+    let root = |n: usize| trial.0.join(format!("work.worktrees/bash-session-{n}"));
+    for (n, file) in (1..).zip(["by-claude", "grok.txt", "witness.txt", "by-mine"]) {
+        assert!(
+            report.contains(&format!("Changed there: A {file}\n")),
+            "{file}: {report}"
+        );
+        assert!(
+            root(n).join(file).exists() && !work.join(file).exists(),
+            "{file}"
+        );
+        assert!(copies.join(format!("{n}.patch")).exists());
+    }
+    let first = trial.first_message("claude");
+    assert!(
+        first.contains(&format!("cwd: {}\n", root(1).display())),
+        "{first}"
+    );
+    let system = trial.log("log.jsonl");
+    let system = system
+        .iter()
+        .find_map(|line| line["system"].as_str())
+        .unwrap();
+    assert!(system.contains("Your working directory is your own copy of its repository"));
+}
+
+/// What a start under a key rests on: every engine's journal says that the message goes before it
+/// does, and says it once.
+#[test]
+fn every_engine_journals_that_the_message_goes_before_it_does() {
+    for engine in ["claude", "codex", "grok", "opencode", "acp"] {
+        let trial = Trial::new(&format!("sent-{engine}"));
+        trial.codex_scenario(codex_one_call());
+        trial.acp(json!([[{"text": "Done."}]]), json!({}));
+        let control = trial.0.join("c.ctl");
+        let mut extra = vec!["--control-socket", control.to_str().unwrap(), "--admitted"];
+        extra.extend(
+            (engine == "acp")
+                .then_some(["--agent", "mine"])
+                .into_iter()
+                .flatten(),
+        );
+        let (out, journal) = trial.run(engine, &extra, &[]);
+        assert!(out.status.success(), "{engine}: {}", stderr(&out));
+        let roles: Vec<_> = journal
+            .iter()
+            .map(|row| row["role"].as_str().unwrap())
+            .collect();
+        let sent = roles.iter().position(|role| *role == "sent").unwrap();
+        let first = roles.iter().position(|role| *role == "assistant").unwrap();
+        assert!(sent < first, "{engine}: {roles:?}");
+        assert_eq!(
+            roles.iter().filter(|role| **role == "sent").count(),
+            1,
+            "{engine}"
+        );
+    }
+}
+
+/// Writes the Stop once `started` is there, from the user's side.
+fn stop_once(started: PathBuf, stop: PathBuf) -> std::thread::JoinHandle<Instant> {
+    std::thread::spawn(move || {
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        while !started.exists() && Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        fs::write(stop, "").unwrap();
+        Instant::now()
+    })
+}
+
+/// A command cut by the Stop has no result for the engine, which would ask its model again on it:
+/// a request that is paid, for a turn that is over. The main agent's command, and that of an
+/// agent of Codex's own.
+fn no_result_of_a_cut_command(engine: &str, agent: bool) {
+    const CUT: &str = "[stopped by the user]";
+    const SLOW: &str = "touch started; sleep 40";
+    let trial = Trial::new(&format!("stop-order-{engine}-{agent}"));
+    let (stop, bin) = (trial.0.join("stop"), trial.bin());
+    match engine {
+        "codex" => {
+            fs::rename(bin.join("codex"), bin.join("codex.real")).unwrap();
+            let recorder = include_str!("recorder.py");
+            fs::write(bin.join("codex"), recorder).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            fs::set_permissions(bin.join("codex"), mode).unwrap();
+            let mut call = child(
+                1,
+                "item/tool/call",
+                json!({"tool": "bash", "callId": "c",
+                        "arguments": {"command": SLOW, "description": "Wait"}}),
+            );
+            call["id"] = json!("call-1");
+            trial.codex_scenario(match agent {
+                true => {
+                    json!([{"frames": [starts(1, "alpha"), call]}, {"await": 1}, {"sleep": 30}])
+                }
+                false => json!([{"bash": SLOW}, {"answer": "never"}]),
+            });
+        }
+        "grok" => fs::write(bin.join("grok-command"), SLOW).unwrap(),
+        _ => fs::write(bin.join("command.txt"), SLOW).unwrap(),
+    }
+    let user = stop_once(trial.work().join("started"), stop.clone());
+    let mut extra = vec!["--stop-file", stop.to_str().unwrap()];
+    extra.extend(agent.then_some("--subagents"));
+    let (_, journal) = trial.run(engine, &extra, &[]);
+    let took = user.join().unwrap().elapsed().as_secs();
+    assert!(took < 15, "{engine}: {took} s after the Stop");
+    let summary = journal.last().unwrap();
+    assert_eq!(summary["stop"], "stopped", "{engine}");
+    assert!(
+        journal.iter().any(|row| row.to_string().contains(CUT)),
+        "{engine}: the command was not cut"
+    );
+    match engine {
+        "codex" => {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !bin.join("wire.done").exists() {
+                assert!(Instant::now() < until, "Codex's input stays open");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let written = fs::read_to_string(bin.join("wire.log")).unwrap();
+            assert!(
+                written.contains("turn/start") && !written.contains(CUT),
+                "{written}"
+            );
+        }
+        // One process a request: the next one would be given the result.
+        "grok" => assert_eq!(summary["turns"], 1, "{summary}"),
+        _ => {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let read = trial.log("bash-replies.jsonl");
+            assert!(read.is_empty(), "{read:?}");
+        }
+    }
+}
+
+#[test]
+fn codex_reads_no_result_of_a_command_that_the_stop_cut() {
+    no_result_of_a_cut_command("codex", false);
+}
+
+#[test]
+fn an_agent_of_codex_reads_no_result_of_a_command_that_the_stop_cut() {
+    no_result_of_a_cut_command("codex", true);
+}
+
+#[test]
+fn grok_is_not_asked_again_after_a_command_that_the_stop_cut() {
+    no_result_of_a_cut_command("grok", false);
+}
+
+#[test]
+fn opencode_reads_no_result_of_a_command_that_the_stop_cut() {
+    no_result_of_a_cut_command("opencode", false);
+}
+
+/// An agent of the protocol is asked to cancel, then ends its turn by itself: the result of its
+/// call comes after, for one that waits for it.
+#[test]
+fn an_acp_agent_reads_the_stop_well_before_the_result_it_cut() {
+    let trial = Trial::new("stop-order-acp");
+    let stop = trial.0.join("stop");
+    trial.acp(
+        json!([[{"bash": "touch started; sleep 40"}, {"text": "never"}]]),
+        json!({}),
+    );
+    let user = stop_once(trial.work().join("started"), stop.clone());
+    let session = "00000000-0000-4000-8000-000000000001";
+    let extra = [
+        "--agent",
+        "mine",
+        "--session-id",
+        session,
+        "--stop-file",
+        stop.to_str().unwrap(),
+    ];
+    let (_, journal) = trial.run("acp", &extra, &[]);
+    assert!(user.join().unwrap().elapsed().as_secs() < 15);
+    assert_eq!(journal.last().unwrap()["stop"], "stopped");
+    let log = trial.acp_log(&trial.0.join("acp-mine/home"));
+    let at = |key: &str| {
+        let line = log.iter().find(|line| !line[key].is_null());
+        line.map(|line| line["at"].as_f64().unwrap())
+    };
+    let cancelled = at("cancelled").expect("not cancelled");
+    let apart = at("result").map(|result| result - cancelled);
+    assert!(
+        apart.is_none_or(|apart| apart > 0.5),
+        "{apart:?} s after: {log:?}"
+    );
+}
+
 /// The user's Stop ends the sub-agents with their commands, then the turn.
 #[test]
 fn a_stop_ends_the_sub_agents_of_the_other_engine_and_the_turn() {

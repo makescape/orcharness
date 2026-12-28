@@ -3,6 +3,7 @@
 //! restoring that backup. The kernel restarts, and the engine learns it with
 //! its next message.
 
+use super::history::{Asked, TurnFilesEffect};
 use super::{resolve, short};
 use crate::harness::rebase::Bases;
 use crate::harness::resume::unfinished_turn;
@@ -70,7 +71,7 @@ impl Harness {
         self.restore_selected(task, |events| Ok((resolve(events, checkpoint)?, None)))
     }
 
-    fn restore_selected(
+    pub(super) fn restore_selected(
         &self,
         task: &mut Task,
         select: impl FnOnce(&[Event]) -> Result<(super::Known, Option<TurnEditState>), HarnessError>,
@@ -120,6 +121,16 @@ impl Harness {
         });
         if let Some(edit) = edit {
             intent["turnEdit"] = json!({"turn":edit.turn, "reverted":edit.reverted});
+            if let Some(asked) = edit.asked {
+                let before = task.worktree.tree_of(&backup.commit)?;
+                let after = task.worktree.tree_of(&known.commit)?;
+                asked.journal(
+                    &mut intent["turnEdit"],
+                    TurnFilesEffect::Restored,
+                    &before,
+                    &after,
+                );
+            }
         }
         self.record(&task.id, None, "checkpoint.restore_started", intent.clone())?;
         task.worktree.base.clone_from(&base);
@@ -203,6 +214,10 @@ impl Harness {
         scratch: &Path,
         intent: &Value,
     ) -> Result<(), HarnessError> {
+        // Some files of the user's folder, not the whole of it.
+        if intent["plan"].is_array() {
+            return self.settle_in_place(task_id, worktree, scratch, intent);
+        }
         let field = |key: &str| {
             intent[key].as_str().ok_or_else(|| {
                 HarnessError::Restore(format!("checkpoint.restore_started without {key}"))
@@ -274,6 +289,7 @@ impl Harness {
                 Some(TurnEditState {
                     turn,
                     reverted: !redo,
+                    asked: None,
                 }),
             ))
         })?;
@@ -319,14 +335,15 @@ impl Harness {
     }
 }
 
-struct TurnEditState {
-    turn: u32,
-    reverted: bool,
+pub(super) struct TurnEditState {
+    pub turn: u32,
+    pub reverted: bool,
+    /// The client named the turn (`history`): its receipt is journaled with the edit.
+    pub asked: Option<Asked>,
 }
 
 fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit), HarnessError> {
     let edits = TurnEdits::read(events);
-    let no_checkpoint = || HarnessError::UnknownCheckpoint("the turn's checkpoint is gone".into());
     let (turn, known) = if redo {
         let (turn, backup) = edits
             .redo()
@@ -340,39 +357,11 @@ fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit),
             .filter_map(|event| event.turn)
             .find(|&turn| !edits.is_reverted(turn))
             .ok_or_else(|| HarnessError::Restore("no finished turn to undo".into()))?;
-        let started = events
-            .iter()
-            .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
-            .ok_or_else(no_checkpoint)?;
-        // Older tasks only have the base and checkpoints after turns.
-        let prior = events
-            .iter()
-            .rev()
-            .filter(|event| event.seq < started.seq)
-            .find_map(|event| match event.kind.as_str() {
-                "checkpoint.before_turn" if event.turn == Some(turn) => {
-                    event.payload["commit"].as_str()
-                }
-                "checkpoint.created" | "checkpoint.restored" | "task.rebased" => {
-                    event.payload["commit"].as_str()
-                }
-                "task.created" => event.payload["base"].as_str(),
-                _ => None,
-            })
-            .ok_or_else(no_checkpoint)?;
-        (turn, resolve(events, prior).map_err(|_| no_checkpoint())?)
+        (turn, before_turn(events, turn)?)
     };
-    let prompt = events
-        .iter()
-        .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
-        .and_then(|event| {
-            event.payload["editorPrompt"]
-                .as_str()
-                .or_else(|| event.payload["consigne"].as_str())
-        })
-        .ok_or_else(|| {
-            HarnessError::Restore("the turn's message is missing from the journal".into())
-        })?;
+    let prompt = prompt_of(events, turn).ok_or_else(|| {
+        HarnessError::Restore("the turn's message is missing from the journal".into())
+    })?;
     Ok((
         known,
         TurnEdit {
@@ -380,6 +369,47 @@ fn select_turn(events: &[Event], redo: bool) -> Result<(super::Known, TurnEdit),
             prompt: prompt.to_owned(),
         },
     ))
+}
+
+fn no_checkpoint() -> HarnessError {
+    HarnessError::UnknownCheckpoint("the turn's checkpoint is gone".into())
+}
+
+/// The folder as `turn` found it.
+pub(super) fn before_turn(events: &[Event], turn: u32) -> Result<super::Known, HarnessError> {
+    let started = events
+        .iter()
+        .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
+        .ok_or_else(no_checkpoint)?;
+    // Older tasks only have the base and checkpoints after turns.
+    let prior = events
+        .iter()
+        .rev()
+        .filter(|event| event.seq < started.seq)
+        .find_map(|event| match event.kind.as_str() {
+            "checkpoint.before_turn" if event.turn == Some(turn) => {
+                event.payload["commit"].as_str()
+            }
+            "checkpoint.created" | "checkpoint.restored" | "task.rebased" => {
+                event.payload["commit"].as_str()
+            }
+            "task.created" => event.payload["base"].as_str(),
+            _ => None,
+        })
+        .ok_or_else(no_checkpoint)?;
+    resolve(events, prior).map_err(|_| no_checkpoint())
+}
+
+/// The message that started `turn`, as the user typed it.
+pub(super) fn prompt_of(events: &[Event], turn: u32) -> Option<&str> {
+    events
+        .iter()
+        .find(|event| event.kind == "turn.started" && event.turn == Some(turn))
+        .and_then(|event| {
+            event.payload["editorPrompt"]
+                .as_str()
+                .or_else(|| event.payload["consigne"].as_str())
+        })
 }
 
 #[cfg(test)]

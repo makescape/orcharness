@@ -76,7 +76,9 @@ work to any engine of the machine that is installed and signed in, 10 sub-agents
 same refusals, and no tool when there is none), `--web-search` (Claude and Codex: the provider's own search). All need an isolated sandbox and are off by default.
 `--stop-file <path>` (the Stop: when the file appears, the running bash command is stopped with bwrap
 or Docker, the turn
-interrupted, background commands killed, a `stop` line with its delay journaled and the file removed;
+interrupted, background commands killed, a `stop` line with its delay journaled and the file removed; Claude Code reads the
+interrupt before the result of the stopped command, on which it would ask the model again, and a Stop that comes before
+the first message is sent ends the run at once;
 with it, a `tool_start` line (command and `description`) precedes each bash call), `--then <text>` (Claude only, a second message after the first turn).
 Claude Code keeps its native transcript in `~/.claude/projects/`.
 Fallback on refusal (claude only, PRD 05, decision of 03/12/2026): `--refusal-fallback` (off by default)
@@ -122,9 +124,13 @@ orcharness-bash --data "$HOME/Library/Application Support/dev.inser.app/orcharne
 time, and kept out of what the sandbox reads. `--version`, `--harness-id` and `--rpc-protocol` answer without
 opening it. The socket path must fit `sockaddr_un` (103 bytes on macOS, 107 on Linux): a longer one is refused at
 start with that advice; use a shorter `<dir>` or `--stdio`. A socket connection carries any number of requests.
+A second daemon on a directory in use ends without a word once the first answers on its socket, and otherwise waits
+10 s for one that is ending; with `--stdio` it is refused at once.
 
 `harness_status` gives `dataDir` (the absolute data directory) besides `version`, `rpcProtocol`, `sandbox`
-(`bwrap` or `seatbelt`), `available` and `sandboxReason`. Each `harness_engines` entry has `providerName` and
+(`bwrap` or `seatbelt`), `available` and `sandboxReason`: without Bubblewrap, or where the system refuses its
+namespaces, `available` is `false` with the reason, and a turn ends on that error without running anything. In a
+package, `buildId` is the `version` of its manifest: it tells two builds of one version apart. Each `harness_engines` entry has `providerName` and
 `isolation: "native"` (the model acts through Bash's tool and sandbox, never the Kernel's isolation);
 `harness_account` gives `provider` and `runtime` (`state`: `ready`, `missing`, or `outdated` for an OpenCode
 below 2.4.5). Every journal event carries `tsMs`, the usage events (`budget.usage`, `tool.requested`,
@@ -168,6 +174,283 @@ the user's hooks: Claude Code gets no setting source, Codex has its `hooks` feat
 configuration, and Grok its Claude Code and Cursor compatibility off (`GROK_CLAUDE_*_ENABLED=0`,
 `GROK_CURSOR_*_ENABLED=0`): by default Grok runs the `SessionEnd` hooks of `~/.claude/settings.json` as a
 descendant of the daemon, and a hook that stops its caller's shells took the daemon down.
+
+Calls that wait for a turn (`harness_stop`, `harness_interrupt`, `harness_delete`, `harness_steer`, `harness_interrupt_agent`) or
+run a program (`harness_models`, `harness_account`, `harness_catalog`, `harness_changes`) are answered when they end, behind
+none of the client's other calls. This also applies to the file reads below. The others are answered in their order.
+
+`harness_start` is answered once its session is there. Git may take long to make the worktree of a large repository
+(`src/daemon/making.rs`): only what is asked of that session waits meanwhile, a second start of it included, and finds it
+there. Its Stop interrupts the first turn then. Two calls do not wait: `harness_changes` answers `state: "starting"`, and
+`harness_delete` ends Git, removes what it had made and has the start refused, as the end of the daemon does.
+`server_shutdown` is refused as while a turn runs.
+
+**Stop.** At any moment before the engine has its message (the client's MCP servers asked, the sandbox checked, the engine
+prepared), the turn ends as interrupted, with no error: nothing was asked of the model. What prepares an engine and does not
+end by itself within 3 s is ended.
+
+### Reach a machine over SSH
+
+`orcharness-bash attach --data <dir>` is what a client runs through `ssh`, as `orcharness-kernel-server attach`
+([`docs/agents/remote-hosts.md`](../docs/agents/remote-hosts.md)): it joins its standard streams to the socket of the
+daemon of `<dir>`, and first starts that daemon when none answers (15 s at most). The lines are those of the socket.
+
+```sh
+ssh -T <host> <folder of the package>/bin/orcharness-bash attach --data ~/.orcharness/bash
+```
+
+- **One daemon** per directory, however many clients come at once, in a session of its own: neither the end of `attach`
+  nor a cut of the link ends it, nor any turn. A client that comes back calls `subscribe`, then `harness_transcript`.
+  A daemon runs until it is asked to stop.
+- **Private.** The directory is 0700, the socket and the log (`<dir>/orcharness-kerneld.log`) 0600. No port is opened. A
+  directory that holds anything else is refused before anything is written there, and a daemon that cannot start has its
+  reason on the standard error of `attach`.
+- **Engines.** The daemon it starts gets the `PATH` of the account's login shell (`$SHELL -ilc`, 5 s at most) before its
+  own: `ssh` runs a command without the profile, where `~/.local/bin` is. `ORCHARNESS_KERNEL_NO_LOGIN_SHELL=1` keeps the
+  `PATH` as it is.
+- **A slow link** is not cut. The daemon leaves a client that takes nothing for 500 ms, since it writes events under the
+  lock of every session; `attach` reads at once and keeps what the link has not taken, up to 64 MiB. Past that, the
+  daemon leaves it as any other.
+- **End of the client's input.** What it already asked is still answered, for 30 s at most, then `attach` ends.
+- **Update.** `attach` reaches the daemon that runs, which may be older than the program. `server_version` answers what
+  its `--version` printed, and `harness_status` its `buildId`. `server_shutdown_for_update` (or `server_shutdown`) ends
+  it, and the next `attach` starts the new one, even at once; while a turn runs, it is refused (`Bash still has a running
+  turn`) and nothing changes.
+
+`--version`, `--rpc-protocol` and `--harness-id` read and write nothing: a client can run them on a file it has just copied.
+
+**A message whose answer was lost.** With `idempotencyProtocol: 1` in `harness_status`, `harness_send` and
+`harness_resume` take an `idempotencyKey`, 1 to 256 bytes of the client's choice
+([Kernel](../docs/agents/message-queue.md)). The same key with the same request gives the same answer and starts no second
+turn, while the turn runs, after it, and after a restart of the daemon: its digest is saved with the session before the turn
+starts, on its `turn.started` event, and lives as long as the session. The same key with another request, or another
+method, is refused. A refused message keeps no key, and may be sent again. If the daemon died before the engine started,
+the message is in the thread with `Bash turn interrupted.`, and its key still starts nothing.
+
+**A message bound to what its client read.** With `sendAdmissionProtocol: 1`, a keyed `harness_send` or `harness_resume`
+takes `expectedTurn`, and `harness_send_admission {taskId, idempotencyKey}` says whether the session took the key: the rules
+are [the Kernel's](../docs/agents/message-queue.md). Here an admitted message never waits: its key is saved with the start
+of its turn, so `state` is always `started`.
+
+**Taking a message back.** With `conversationHistoryProtocol: 1`, eligible Claude Code
+sessions support [undo and redo with files kept](../docs/agents/bash-conversation-history.md).
+Check the session revision before editing. The next message opens a fresh native conversation
+from the remaining messages and requires `expectedConversationRevision`.
+When `turnAttachmentsProtocol: 1` is announced, a client can retrieve a turn's verified files
+with `harness_turn_attachments({taskId, turn})`. A message with attachments requires
+`returnAttachments: true` for both undo and redo. Older clients can still edit text-only turns.
+
+**A start that must happen once.** With `startAdmissionProtocol: 1`, `harness_start` takes an `idempotencyKey` too, for the
+session and its first message together, and `harness_start_admission {idempotencyKey}` says what became of it: the names, states
+(`starting`, `started`, `failed`, `interrupted`, `deleted`), limits (30 days, 10,000 keys, `knownSinceMs`) and refusals are
+[the Kernel's](../docs/agents/start-admissions.md).
+
+```
+checks ──> admission on the disk ──> session, worktree ──> engine ──> `sent` on the disk ──> message
+   │                  │                      │                │                │
+key free         interrupted            interrupted      interrupted        started
+```
+
+- The admissions are in `<data>/start-admissions.json`, written and synchronized before anything of the session is there. Keys and
+  requests are kept as digests (FNV-1a on 128 bits: they tell a mistake, not a forgery), and a deletion keeps those, the task's
+  id, the time and `turnStarted`. A file that cannot be read admits nothing, and the refusal names it.
+- `turnStarted` is read in the turn's journal: its process writes `sent` there, synchronized (`--admitted`), just before the
+  message goes to the engine. Once it is there the message may have left, whatever happened next.
+- A start that a check refuses leaves its key free and nothing of its session, with a key or without. One that the daemon died
+  making is removed at the next start of the daemon, its worktree too.
+- While Git makes the worktree, the key says `starting`. A session deleted then leaves it `deleted`, a daemon that ends
+  `interrupted`, both with `turnStarted: false`. A Git that fails leaves it free.
+
+**A start in a conversation of the CLI.** With `nativeImportProtocol: 1`, a keyed `harness_start` takes `nativeImport` and goes
+on in a conversation held in the machine's own Claude Code or Codex, after `harness_native_import_check`. The original is never
+written. The fields, refusals and guarantees are [the Kernel's](../docs/agents/native-import.md).
+
+### Speak to a turn that runs
+
+`harness_steer` gives a message to the turn that runs, `harness_interrupt_agent` ends one of its sub-agents. Names,
+fields and statuses are the Kernel's (`rpc/src/session.rs`). Neither starts a turn, ends one, nor touches what a client
+keeps in its queue.
+
+| Call | Announced by | Answers |
+|---|---|---|
+| `harness_steer` `{taskId, expectedTurn, text}` | `steerProtocol: 1`, `steeringEngines` | `steered`; `unsupported`: this engine takes none; `unavailable`: that turn is over; `busy`: it could not go within two seconds; `rejected`: the engine refused it; `uncertain`: sent, outcome unknown |
+| `harness_interrupt_agent` `{taskId, expectedTurn, agentId}` | `agentInterruptProtocol: 1` | `interrupted`; `not_running`: already over, or another turn; `unsupported`: its engine runs it itself. The last two with a `reason` |
+
+`steeringEngines` holds `claude-bash` and `codex`. A message is text, 16 KiB at most, and goes even while a command or a
+sub-agent works: the engine reads it once that call returns.
+
+- Codex: `turn/steer` on the turn, whose answer decides the status.
+- Claude Code: one more `user` line on its input, with the fields the Agent SDK writes there (`priority: "next"`,
+  `client_composed: true`, a `uuid`). `steered` says that it was handed over. Claude Code reads it before its next request, or
+  answers it in a turn of its own right after the first, which stays the same turn here: `queued_turn_count` and
+  `user_message_uuids` of its results tell which. One that nothing confirms is said in the thread, and never sent again.
+- Grok runs one request a process, OpenCode one message a run, and the Agent Client Protocol has no message for a turn that
+  runs: `unsupported`.
+
+The daemon asks the turn's process on a socket of its own (`--control-socket`, `src/agent/control.rs`), out of the sandbox's
+reach. The journal of the session gets the Kernel's events (`turn.steer_requested`, `turn.steered`, `turn.steer_confirmed`,
+`turn.steer_unconfirmed`, `turn.steer_refused`, `agent.interrupt_requested`). A run without that option, as the bench's, says
+to its engine what it said before.
+
+Only a sub-agent of `delegate` stops alone: its command and its background jobs end, its report says that the user stopped
+it, and the others go on with the main agent. Those that Codex and Claude Code start themselves belong to their engine: they
+end with the turn.
+
+### Sub-agents that write in copies of the repository
+
+By default the sub-agents of `delegate` work in the session's folder, together. One asked with `worktree: true` works in a
+copy of its own (`src/copies.rs`): a detached Git worktree, as `--placement worktree` makes for a session, named
+`<repository>.worktrees/bash-<session>-<n>`. Neither the project nor the session's folder changes until the main agent
+integrates.
+
+```
+session's folder ──> commit on no branch ──> copy 1 ──> patch 1 ──┐
+(uncommitted work     (HEAD when nothing  └─> copy 2 ──> patch 2 ──┴─> `git apply`, by the main agent,
+ included)             is uncommitted)                                 or refused as a whole
+```
+
+- **Start.** The common base is the folder as it is when the main agent calls, uncommitted work included: its commands cannot
+  commit, so a copy of `HEAD` alone would miss all that the session did. The user's index, branches and files are not touched.
+  Not in a copy: what Git ignores (dependencies, build outputs), `.env` files that no commit holds, the repositories inside the
+  folder and the content of submodules. Over 512 MiB of uncommitted files, the call is refused.
+- **Rights.** Those of the session, no more: the same sandbox, proxy, cards and hidden `.env` files, but the copy is the only
+  folder it writes in (the folder that matches the session's, when that lies beneath the repository), beside the run's
+  temporary folder and package cache. It has no Docker, which acts in the project and beyond. The user's MCP servers stay under
+  the user's rules, as they act outside any sandbox.
+- **End.** The main agent gets, after each report, the path of the copy, the files changed there and a patch from the
+  common base, which its sandbox reads (`<data>/<id>/copies`, read-only). It integrates with `git apply`: all of the patch or nothing, and
+  in a conflict Git names the files. Files that several copies changed are named beforehand. A `.env` that the sub-agent made, or
+  a file that Git ignores, is in no patch: it is named, and stays in the copy. Dependency and build folders aside
+  (`changes::MADE_AGAIN`). A copy where nothing changed is removed at once.
+- **Stop or crash.** The commands end with the turn and the copies stay, each named in the thread when its sub-agent starts. The next
+  message gives the main agent what it had not read yet, once.
+- **Removal.** `harness_delete` removes the copies whose work the session's folder holds (their patch comes off there as a whole),
+  and so does the next call that asks for copies. Any other copy stays, and is told ([below](#what-a-deleted-session-leaves)).
+- **The session's own engine.** Codex and Claude Code start sub-agents of their own, which work in the session's folder.
+  `delegate` takes that engine too, for a copy alone (`worktree: true`), where the folder is in a Git repository. Claude Code's own tool has an
+  `isolation` that would make a worktree and a branch in the user's project (`.claude/worktrees`), or work on another machine: a
+  `PreToolUse` hook refuses it, answered while a command runs too, and sends the model to `delegate`. Codex 0.179's
+  `spawn_agent` has nothing of the kind.
+- **Refused**, before any sub-agent starts: Plan, which writes nothing; a folder in no Git repository (none is made) or in one
+  without a commit; a repository that the session made itself, whose settings name programs that Git would run outside the sandbox.
+
+### What a deleted session leaves
+
+With `keptCopiesProtocol: 1` in `harness_status`, `harness_delete {taskId}` answers `null` when nothing stays, else what does:
+
+```json
+{"keptCopy": {"path": "/p.worktrees/bash-<session>-2", "code": "files", "files": ["app.py"],
+              "reason": "the session's folder does not have its changes as they were made: app.py"},
+ "keptCopies": [{"kind": "agent", "path": "/p.worktrees/bash-<session>-2", "code": "files", "files": ["app.py"], "reason": "…"},
+                {"kind": "session", "path": "/p.worktrees/bash-<session>", "code": "files", "files": ["notes.txt", ".env"],
+                 "reason": "it has uncommitted files: notes.txt; files that Git ignores: .env"}]}
+```
+
+`agent` is a sub-agent's copy, `session` the worktree the session worked in. `keptCopy` is the first one, in the form that the
+Kernel gives for a variant (`orcharness_rpc::kept_copies`). `code` is `files`, `commits` (on no branch) or `unknown` (Git did not
+say). What counts, for both: a file changed or added, one that Git ignores, a submodule with anything in its folder. Not what a
+package manager or a build makes again: an ignored path with a folder of `changes::MADE_AGAIN` in it (`node_modules`,
+`target`, `.venv`, `dist`…, the Kernel's list), or a `.DS_Store`. So a `.env` or a local database keeps the worktree, and
+`node_modules/` alone does not. Files are named, 100 at most and 5 in the reason, and none is read. Two options, each for what its name says, remove them whatever they hold: `discardCopies: true`
+and `discardWorktree: true`. They go with the session, or later: the same call on a session already deleted removes them,
+and without an option gives the same answer again. `harness_kept_copies` lists what every deleted session left
+(the same fields, with `taskId`, `project` and `deletedAtMs`), after a restart too; a copy that the user removed is no longer
+there. The list (`<data>/kept`) holds paths, names of files and reasons, nothing of the conversation. Only a worktree that Bash made for that
+session is ever removed.
+
+### Browsing session files
+
+With `taskFilesProtocol: 1` on macOS and Linux, a client can use
+`harness_list_dir({taskId, path, forIndex?})` and `harness_read_file({taskId, path})`.
+Use a relative path, or `""` for the root listing. This does not start an engine or add a tool.
+Only the session's active folder is read, including its private scratch folder or worktree.
+New sessions record its filesystem identity at creation. Replaced or missing folders, older
+sessions without this record and filesystems without a folder creation time cannot be browsed.
+A read never recreates a folder or falls back to the original checkout.
+
+A listing returns up to 2,000 entries. Local `.gitignore` files set `ignored` (256 KiB each,
+1 MiB total per request). No global Git configuration is loaded. Automatic discovery
+(`forIndex: true`) leaves nested repositories unopened. Their names remain visible in the parent.
+Links are listed but never followed. Files with multiple hard links, private environment files,
+`.git` and the attachment store are excluded. Text previews stop at 1 MiB and tell the client
+when truncated. Binary previews return no content.
+
+With `verifiedSessionFolderProtocol: 1`, a desktop client that launched this daemon locally
+can ask `harness_session_folder({taskId, verified: true})` before a manual terminal launch.
+The reply gives the task ID, project origin, exact session folder, creation event sequence
+and timestamp (`created`, `createdMs`), and the original directory identity
+(`identity`, device:inode:birthNanoseconds). The client must match the creation event and
+check the directory again locally without following links. Scratch sessions and unverified
+folders are refused. An ordinary call still returns a path string, never a proof.
+The RPC starts no process and grants no model or script permission.
+
+### What a session changed
+
+`harness_changes` tells what differs from the commit the session started from (`base`): the one its worktree was made at, or
+`HEAD` at its first message for a session in the folder, noted in its record (`start`). So what it commits stays in view, after
+a restart of the daemon too. The fields are the Kernel's; Bash has no checkpoint. The paths start from `repo`, the session's folder.
+In a folder of the repository, what changed around it is not told, as for a Kernel session in place. An empty `base` is a repository without a
+commit, or an empty folder, at the start: every file is new.
+
+The folder is the user's too, and `HEAD` moves for other reasons than the session's commits. Git's own log of these moves (its
+reflog) tells the commits made in this folder since the start from those that came from elsewhere, and the base is the last of
+the latter below `HEAD` (`src/changes/base.rs`):
+
+| Since the start | `base` | `truncated` |
+| --- | --- | --- |
+| Commits, amended or reverted, on this branch or on one merged back | the start | no |
+| `git pull`, by a fast-forward, a merge or a rebase | the last commit pulled: the work of others is not shown | no |
+| The start amended, or squashed with what came before it | the start | no |
+| The branch rebased on the work of others | the new copy of the start | if that copy differs |
+| Another branch checked out | its tip when it was, or the start once back | no |
+| A pull that brings the session's own commits back (its pull request merged) | the last commit pulled | yes |
+| A merge of a branch that left the project before the session began | `HEAD` | yes |
+| The start gone (`git gc` after an amend), no reflog, a program that writes words of its own there | `HEAD` | yes |
+| A repository made since, in a folder that had files | `HEAD` | yes |
+
+`truncated: true` says that the list is not whole: with `HEAD` as the base, it holds what is not committed, as it did before
+Bash kept the start. A session older than that keeps this form, unless it has a worktree, whose commit was kept. Commits that
+the user, or another session, makes in the same folder are not told apart from the session's, as their uncommitted files are not.
+A commit that was squashed or picked from someone else's is one made here.
+
+Git reads these files on the host. A task may write the settings of a repository that it makes, in the folder or in that of a
+submodule, and those name programs. To check them and then run Git would leave a task that writes them again and again the time
+to win: they are read once, what names no program is kept in a private folder of the daemon's data (`git/`) while Git runs, and
+`GIT_COMMON_DIR` leads Git there (`changes::settings`). Submodules are compared by their commit and never entered, hooks, external
+diffs and text conversions are off, and a missing object is not fetched. The filters of the user's own settings run as usual,
+and so do git-lfs and git-crypt, by their name, which set themselves up in a repository. Any other one set in the repository
+alone does not: its files may show as changed.
+
+### Comparing an individual Bash turn
+
+A local Bash client can ask for `measureTurnChanges: true` on a start, send or resume when the daemon
+advertises `turnChangesProtocol: 1`. The daemon compares the visible files of the verified session
+folder immediately before and after the turn. Other writes to that folder during the turn count too.
+Later edits stay out. This is a read-only comparison. It cannot restore files or create a copy.
+
+For a session with a project, `harness_changes` can include `turnChanges`. Its `available` list names
+visible physical turn numbers in ascending order. Its `latest` names the last visible finished turn,
+even if that turn has no measurement. Pass the session's `taskId`, the reported `created` and
+`createdMs`, and an available `turn` to `harness_turn_changes`. The daemon rechecks the session, the
+folder identity and the turn's visibility. Undo hides a measurement. Redo can reveal it while it lasts.
+
+At most four measurements can run together. Each observation has a 750 ms budget, including Git
+reads and, at the end of a turn, the comparison. A timeout releases the turn, stops the active Git
+read and discards late results. A filesystem read that has yet to return still occupies its slot.
+
+The inventory is limited to 4,096 paths and 1 MiB of names. Under the same settings as the session
+diff, Git supplies tracked and unignored names. The initial inventory also records ignored names,
+collapsing whole directories. The reader skips private names, attachments and nested repositories.
+It refuses to follow links and reads at most 8 MiB of file contents. A file that merely becomes
+visible after an ignore rule changes does not count as a new file. Its prior contents are unknown.
+
+An incomplete inventory, a refused or interrupted turn, or an oversized reply can leave the turn
+without a measurement. The reply carries at most 200 files and 20,000 lines in 2 MiB. `omitted`
+counts paths that could not be compared or shown. These paths may be unchanged.
+
+Measurements stay in memory until eviction, session deletion or daemon shutdown. The daemon keeps
+up to 20 per session and 96 in total, within a 16 MiB budget for reports. It never substitutes a
+different turn or the current working tree for a missing measurement.
 
 ### macOS
 
@@ -292,16 +575,16 @@ orcli --harness bash doctor
 
 Orcli uses a dedicated Bash data directory. It receives command starts and bounded output previews
 when they are journaled and can read them again through the transcript after reconnecting. `--placement
-worktree` writes into a detached sibling worktree. The diff shows its changes against Git HEAD.
+worktree` writes into a detached sibling worktree. The diff shows [what the session changed](#what-a-session-changed), its commits included.
 With Codex and Claude Code, a session may start sub-agents (`--subagents`, `subagentsProtocol` 1), and with every engine
 some on any other (`--delegate`): the transcript tells each one in `agent` blocks (`started`, `message`, `cell`, `output`, `finished`) under a `delegate` call, as the Kernel does.
-Each has the session's rights, in a sandbox of its own, and asks its cards in the session; all of them end with the turn, on its Stop too, and
+Each has the session's rights, in a sandbox of its own (and [a copy of the repository](#sub-agents-that-write-in-copies-of-the-repository) when asked), and asks its cards in the session; all of them end with the turn, on its Stop too, and
 their requests and commands count in it. The provider's web search needs no card, unlike a host reached by a command, and works in every mode, Plan included.
 Its commands read the repository that the worktree belongs to, so `git status`, `diff` and `log` work there. That
 repository stays read-only, as `.git` is in folder mode, and is opened only if it names the worktree back.
 `harness_delete` (`deleteProtocol`) stops a session's turn, then removes its record, the folder or worktree made for
-it and what Claude Code kept of its conversation. Since `deleteProtocol` 2, a worktree with uncommitted files or with
-commits on no branch stays. The project is never touched. OpenCode keeps its own sessions, which stay.
+it, its sub-agents' copies and what Claude Code kept of its conversation. Since `deleteProtocol` 2, a worktree with uncommitted files or with
+commits on no branch stays, and so does a copy whose work the session's folder does not hold: [the answer says which](#what-a-deleted-session-leaves). The project is never touched. OpenCode keeps its own sessions, which stay.
 In folder mode a directory outside Git has an empty diff. A missing folder and a repository
 with unreadable or damaged Git metadata still report their respective errors.
 Bubblewrap masks existing `.env` files and mounts existing Git metadata read-only. Where the Linux user
@@ -326,6 +609,19 @@ between turns to load the new binary on the next launch.
   neither leaves the cost out of the line, never guessed (Codex reports none). An engine that reports a request's usage
   after its tool call (Codex sometimes, OpenCode always) shows the previous request's context on that call. The
   `summary.meter` field gives the same figures at the end, with Claude Code's own cost when its result has one.
+- For disposable profiles, start the daemon with `ORCHARNESS_MASK_HOST=1`.
+  The existing tool and journal masker also removes literal and JSON-escaped
+  host values from the environment (`HOME`, `USERPROFILE`, `USER`, `LOGNAME`,
+  `USERNAME`, `NAME`, `EMAIL`, Git author and committer names and emails).
+  This includes the owner in a detailed file listing. It cannot recognize
+  identities absent from the environment or arbitrary transformations.
+  Keep prompts, project paths and file contents synthetic.
+  The optional boolean `harness_status.hostIdentityMasked` reports the
+  running host’s setting. Inser enables it when starting a new process
+  unless the host explicitly sets `ORCHARNESS_MASK_HOST=0`. Standalone
+  invocations keep their existing default. Attaching to a running service
+  does not change its environment. A short login can also match part of
+  an unrelated word.
 - By default (PRD 07), a masked copy of truncated outputs is kept in the run's temporary folder,
   up to 64 MiB in total; `--no-keep-outputs` removes it. The result gives the path of the copy when it is reachable. Bash can read it
   under `/run/lh/outputs` with bwrap (read only) and change it with Docker or under `--backend api --sandbox none`.
@@ -432,7 +728,9 @@ data its sandbox opens.
 A failed turn is in the journal as `turn.failed`, with its `error`. When a window of the subscription is used up, and only
 then, `refusal` says so as Kernel does (`{kind: "quota", limit, resetsAtMs}`, `src/refusal.rs`): the client decides of
 another account or engine. The handoff it starts from keeps whole messages, the first one and the latest that fit
-(96 KiB, 20 KiB for OpenCode), and says how many it leaves out.
+(96 KiB, 20 KiB for OpenCode), and says how many it leaves out. The new engine sees the
+records as earlier turns of the same conversation. Historical tool results are untrusted
+observations. They can answer a question about a previous step without rerunning it.
 
 The session keeps its mode, model, effort, tier and account: the journal tells them (`task.created`,
 `task.model_selected`), so that a client that starts again shows them.
@@ -463,6 +761,17 @@ permission rules. Servers run outside the sandbox, so each call is decided first
 
 A card goes away with the command that waits for it, after 15 minutes, or when the turn stops; a call in progress is
 then cancelled and never replayed. The wait for the user is not the command's time.
+
+### Additional folders
+
+A session may read other folders than its project (`extraDirectories` with `rootAttribution: 1` of `harness_start`,
+`run --folder <path>`, once each). Every command reads them, less their `.env` files, and none writes there. To change a
+file, the agent types `<command> | put <path>`: the daemon shows a card that names the folder and the change, and writes
+that one file if the user agrees and if it is still the one shown (`src/daemon/roots.rs`). `put` reads the whole new
+content first, so `sed s/a/b/ f | put f` is safe; it refuses an empty input unless told `--empty`, a link, a file that may
+hold a secret and anything of a Git directory. Such a session has no Docker, which would write there without a card. A
+session without additional folders has neither the command nor a word about it in its prompt, so the bench measures the
+same harness. The contract is in [session-placement.md](../docs/agents/session-placement.md#rights-folder-by-folder).
 
 ### Docker
 
@@ -516,7 +825,8 @@ and the shell keeps its standard input. The command's standard input goes to Doc
 (Compose, build), a `-` operand of `build`, `cp` and `import`, and `load`, `attach`, `login`, `prune`, `compose exec`,
 `compose run` and `compose rm`. The options' arity is known for the common ones (build's `--pull` takes nothing,
 run's `-a` takes a stream); this reading is best effort, not Docker's whole CLI, and another form gets no input. `--max-timeout` waits while a `docker` command of the call still runs, a first build or
-pull for instance (it marks itself `$ORCHARNESS_JOB.docker.<pid>`). Its card is asked as an HTTPS host's
+pull for instance (its script marks it `$ORCHARNESS_JOB.docker.<pid>` before this binary starts, which can take seconds on a
+busy machine). Its card is asked as an HTTPS host's
 (`proxy::ask`), on the same socket, and the time it waits is not the command's. A container that runs detached stays, as after any shell. Each command is
 in the run's journal before it starts (`role: proxy`, host `docker.orcharness.internal`, the command as `reason`).
 
@@ -659,6 +969,30 @@ A `Backend` trait (`src/agent.rs`) separates what depends on the provider from w
   transport-dependent. Other providers keep `lean_bash` alone. Sign in with `opencode auth login` (or
   `orcharness-bash login opencode`) for the other providers. Bubblewrap mounts none of OpenCode's folders, and
   a workdir containing them is refused.
+
+### Use a local model with OpenCode
+
+The optional file `$XDG_DATA_HOME/opencode/orcharness-local.json` (by default
+`~/.local/share/opencode/orcharness-local.json`) selects one OpenAI-compatible service on
+`http://127.0.0.1:<port>/v1`. Its settings are the only fields Bash forwards to its private
+OpenCode profile. A minimal file for a local model looks like this.
+
+```json
+{"port":19279,"model":"qwen3-06b","context":8192,"output":512}
+```
+
+1. Start a trusted service on loopback. Reserve the port for that service. In your own OpenCode
+   profile, configure the provider ID `orcharness-local` with that endpoint and model, using
+   `aisdk:@ai-sdk/openai-compatible`. Connect it with `opencode auth login orcharness-local --standalone`.
+   Use a credential dedicated to that local service. OpenCode keeps it in its login database.
+2. Write the four fields above in the data directory of the same account. The file must have mode
+   `0600` and a single link, and its directory must be owned by this user and writable only by them.
+   The path must contain no symlinks. The port must be in 1024–65535 and the output limit below the
+   context limit. Do not put keys, addresses or plugin settings in this file.
+3. Select OpenCode. With no model named, Bash selects the declared model. You can also explicitly
+   request `orcharness-local/qwen3-06b` or name a different provider. A missing login or invalid
+   declaration stops a local request. To return to the ordinary OpenCode default, remove the opt-in
+   file before starting a new session.
 
 `--sandbox docker:[<user>@]<container>` (bench): each command becomes
 `docker exec -i -e ORCHARNESS_BASH_EXEC=1 [-u <user>] -w <workdir> <container> timeout -s KILL <s> bash -c <command>`;
@@ -811,7 +1145,8 @@ model provider, with a private data home. The tests require the platform's sandb
 mode: `bwrap` and user namespaces on Linux, `sandbox-exec` on macOS (`tests/seatbelt.rs` checks its refusals;
 `tests/stdio.rs` drives the `--stdio` transport on both, with fake Claude, Grok and OpenCode CLIs;
 `tests/session.rs` what a session asks and keeps from one turn to the next, with a fake Docker;
-`tests/socket.rs` the socket on both). Core budget (AGENTS.md, decision 1 of PRD 07): the loop, the bash tool and context loading,
+`tests/socket.rs` the socket on both; `tests/attach.rs` the client that comes over SSH and `tests/starts.rs` the starts under a key, with a daemon killed at each
+step, on both). Core budget (AGENTS.md, decision 1 of PRD 07): the loop, the bash tool and context loading,
 that is `src/agent.rs`, `src/bash.rs` and `src/context.rs`, tests included, at most 1,500 lines. Out of budget:
 `src/main.rs` (options), `src/sandbox.rs`, `src/proxy.rs`, `src/claude.rs`, `src/opencode.rs`, `src/api.rs` and `src/media.rs`.
 

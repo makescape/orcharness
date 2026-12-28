@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, bump, checkWorkspace, devTag, nextDevVersion, plan, workspaceVersion } from './scripts/dev-version'
-import { assetNames, compare, cutUtf8, mergeSums, notesOf, remoteTagCommit } from './scripts-release'
+import { assetNames, compare, cutUtf8, mergeSums, notesOf, remoteTagCommit, serverAssetNames } from './scripts-release'
 
 const scratch = mkdtempSync(join(tmpdir(), 'orcharness-release-test-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
@@ -116,6 +116,10 @@ describe('release rules', () => {
       archive: 'orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz',
       manifest: 'orcharness-kernel-x86_64-unknown-linux-gnu.json',
     })
+    expect(serverAssetNames('x86_64-unknown-linux-gnu')).toEqual({
+      archive: 'orcharness-server-x86_64-unknown-linux-gnu.tar.gz',
+      manifest: 'orcharness-server-x86_64-unknown-linux-gnu.json',
+    })
   })
 
   test('SHA256SUMS keeps the other targets and replaces this run’s files', () => {
@@ -207,13 +211,13 @@ type Defect = 'rpc' | 'launch' | 'missing' | 'digest' | 'unpinned' | 'mode'
  * A native archive for `target`. `bash` ships `bin/orcharness-bash` (macOS and Linux by default, as
  * `scripts-package.ts` builds them; `false` is an older tag's layout). A file defect (`missing` from the
  * archive, a `digest` that does not match, `unpinned` in the manifest, the wrong executable `mode`)
- * applies to `subject`, the bridge unless named.
+ * applies to `subject`, the bridge unless named. `server` is the package of a machine reached over SSH.
  */
-function fixture(target: string, defect?: Defect, { bash = target !== windows, subject }: { bash?: boolean; subject?: string } = {}) {
+function fixture(target: string, defect?: Defect, { bash = target !== windows, subject, server = false }: { bash?: boolean; subject?: string; server?: boolean } = {}) {
   const dir = mkdtempSync(join(scratch, 'native-'))
   mkdirSync(join(dir, 'bin'))
   const suffix = target === windows ? '.exe' : ''
-  const program = `bin/orcharness-kerneld${suffix}`
+  const program = `bin/${server ? 'orcharness-kernel-server' : 'orcharness-kerneld'}${suffix}`
   const bridge = `bin/orcharness-kernel-claude-sdk${suffix}`
   const broken = subject ?? bridge
   const programs = [program, bridge, ...(bash ? [`bin/orcharness-bash${suffix}`] : [])]
@@ -226,9 +230,10 @@ function fixture(target: string, defect?: Defect, { bash = target !== windows, s
   }))
   if (defect === 'digest') writeFileSync(join(dir, broken), 'unexpected contents')
   if (defect === 'unpinned') delete files[broken]
+  const args = target === windows ? ['--stdio'] : server ? ['attach'] : undefined
   const manifest = JSON.stringify({
-    format: 1, id: 'orcharness', version: build, target, rpcProtocol: defect === 'rpc' ? 3 : 4,
-    launch: { protocol: 1, program, ...(target === windows && defect !== 'launch' ? { args: ['--stdio'] } : {}) },
+    format: 1, id: server ? 'orcharness-server' : 'orcharness', version: build, target, rpcProtocol: defect === 'rpc' ? 3 : 4,
+    launch: { protocol: 1, program, ...(args && defect !== 'launch' ? { args } : {}) },
     files,
   }, null, 2) + '\n'
   writeFileSync(join(dir, 'harness.json'), manifest)
@@ -299,6 +304,44 @@ describe('prepare release assets', () => {
     const run = prepare(out, fixture(linux, 'digest', { subject: 'bin/orcharness-bash' }).archive)
     expect(run.exitCode).toBe(1)
     expect(run.stderr.toString()).toContain('SHA-256 mismatch for bin/orcharness-bash')
+    expect(existsSync(out)).toBe(false)
+  })
+
+  test('stages the server package beside the desktop package of the same target', () => {
+    const [desktop, server] = [fixture(linux), fixture(linux, undefined, { server: true })]
+    const out = join(scratch, 'with-server')
+    const run = prepare(out, desktop.archive, server.archive)
+    expect(run.stderr.toString()).toContain('release assets prepared')
+    expect(run.exitCode).toBe(0)
+    expect(readdirSync(out).sort()).toEqual([
+      'SHA256SUMS',
+      `orcharness-kernel-${linux}.json`, `orcharness-kernel-${linux}.tar.gz`,
+      `orcharness-server-${linux}.json`, `orcharness-server-${linux}.tar.gz`,
+    ])
+    expect(readFileSync(join(out, `orcharness-server-${linux}.json`), 'utf8')).toBe(server.manifest)
+    const sums = readFileSync(join(out, 'SHA256SUMS'), 'utf8')
+    expect(sums).toContain(`${digest(readFileSync(server.archive))}  orcharness-server-${linux}.tar.gz\n`)
+    expect(sums).toContain(`${digest(server.manifest)}  orcharness-server-${linux}.json\n`)
+    expect(prepare(join(scratch, 'twice'), server.archive, server.archive).stderr.toString()).toContain('two archives for one target')
+  })
+
+  test.each([
+    ['launch', undefined, 'invalid launch configuration'],
+    ['digest', 'bin/orcharness-kernel-server', 'SHA-256 mismatch for bin/orcharness-kernel-server'],
+    ['mode', 'bin/orcharness-kernel-server', 'invalid manifest entry for bin/orcharness-kernel-server'],
+    ['missing', 'bin/orcharness-bash', 'files do not match'],
+  ] as const)('refuses a server package with a %s defect', (defect, subject, message) => {
+    const out = join(scratch, `server-${defect}`)
+    const run = prepare(out, fixture(linux, defect, { server: true, subject }).archive)
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr.toString()).toContain(message)
+    expect(existsSync(out)).toBe(false)
+  })
+
+  test('refuses a server package without Bash or for another system than Linux', () => {
+    const out = join(scratch, 'server-layout')
+    expect(prepare(out, fixture(linux, undefined, { server: true, bash: false }).archive).stderr.toString()).toContain('files do not match')
+    expect(prepare(out, fixture(mac, undefined, { server: true }).archive).stderr.toString()).toContain('runs on Linux')
     expect(existsSync(out)).toBe(false)
   })
 
