@@ -1,8 +1,8 @@
 //! Additional working folders selected by the operator at session creation.
 //! They never change the primary checkout, history or rules of the task.
 use super::{
-    folder_history, kernel_confined, legacy_data_dirs, mark_worked, narrow_trust, worked_mark,
-    Harness, HarnessError, Held, Identity, Start, Task, FOLDER_HISTORY,
+    app_data_dirs, folder_history, kernel_confined, legacy_data_dirs, mark_worked, narrow_trust,
+    worked_mark, Harness, HarnessError, Held, Identity, Start, Task, FOLDER_HISTORY,
 };
 use crate::harness::placement::Placement;
 use crate::permissions::PermissionMode;
@@ -61,6 +61,7 @@ impl Harness {
         let home = orcharness_kernel_platform::home_dir();
         let mut protected =
             legacy_data_dirs(home.as_deref(), |k| std::env::var_os(k), cfg!(windows));
+        protected.extend(app_data_dirs(home.as_deref(), |k| std::env::var_os(k)));
         protected.push(self.config.data_dir.clone());
         protected.extend(self.config.user_hooks.iter().cloned());
         if let Some(home) = home {

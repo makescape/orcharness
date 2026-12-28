@@ -638,6 +638,8 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
 /// `mcp.call` and `mcp.read` act on a server outside the kernel: decided by
 /// [`PermissionMode::apply_mcp`].
 /// `net.connect` is a connection of the kernel through the host's proxy, never a call.
+/// `mcp.start` is the start of an MCP server that can run the project's code, outside the
+/// sandbox: asked by the host before a call that needs it, never a call.
 /// `secret.call` (the secret broker) sends a credential out: a card of its own, always.
 pub const HOST_METHODS: &[&str] = &[
     "env.info",
@@ -647,6 +649,7 @@ pub const HOST_METHODS: &[&str] = &[
     "mcp.resources",
     "mcp.call",
     "mcp.read",
+    "mcp.start",
     "web.fetch",
     "web.search",
     "net.connect",

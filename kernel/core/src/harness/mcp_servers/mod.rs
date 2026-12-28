@@ -27,6 +27,7 @@ mod format;
 mod gateway;
 mod opencode;
 mod prompts;
+mod starts;
 mod user;
 mod view;
 
@@ -38,7 +39,7 @@ use crate::permissions::Rule;
 pub(crate) use connect::McpRuntime;
 pub use connect::{McpLoginView, McpServerStatus};
 use format::Entry;
-pub use gateway::{McpGateway, McpGatewayDecision, McpGatewayServer};
+pub use gateway::{McpGateway, McpGatewayDecision, McpGatewayServer, McpGatewayStart};
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
 pub(crate) use opencode::project_servers as opencode_project_servers;
@@ -46,6 +47,7 @@ use opencode::Timeout;
 use orcharness_kernel_mcp::{Hub, ServerSpec, Status, Timeouts, TransportKind};
 pub use prompts::{McpPromptArgument, McpPromptView};
 use serde_json::{json, Value};
+pub(super) use starts::START as MCP_START;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -805,7 +807,11 @@ impl Harness {
     ) -> Hub {
         let mut hub = Hub::new(servers, Timeouts::default())
             .with_tls(self.config.mcp_tls.clone())
-            .with_launcher(crate::mcp::stdio_launcher(folder));
+            .with_launcher(crate::mcp::stdio_launcher(folder.clone()));
+        // Checked from the window, a server works in the home: no session wrote there.
+        if let Some(folder) = folder.filter(|_| task.is_some()) {
+            hub = hub.with_hold(starts::hold(folder));
+        }
         if let Some(store) = &self.config.mcp_credentials {
             hub = hub.with_credentials(store.clone());
         }

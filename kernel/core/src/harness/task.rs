@@ -1995,10 +1995,12 @@ impl Harness {
             |key| std::env::var_os(key),
             cfg!(windows),
         );
+        let app_data = app_data_dirs(user_home.as_deref(), |key| std::env::var_os(key));
         let home = kernel_home(
             user_home.filter(|_| cfg!(target_os = "linux")),
             &self.config.data_dir,
             &legacy_data,
+            &app_data,
         );
         if let Some(home) = &home {
             denied_roots
@@ -2006,6 +2008,7 @@ impl Harness {
             denied_roots.extend(home.hidden.iter().cloned());
         }
         denied_roots.extend(legacy_data);
+        denied_roots.extend(app_data);
         let common_dir = worktree.common_dir()?;
         self.check_grants(task_id, &worktree.path, &common_dir, mode.sandboxed())?;
         let mut readable_roots = vec![common_dir.clone()];
@@ -2410,12 +2413,31 @@ fn legacy_data_dirs(
     dirs
 }
 
+/// The data of Inser, the desktop app that starts orcharness (released and local preview),
+/// where each system keeps it: the key of its linked machines, its database, its drafts.
+/// orcharness's own data lies in there when Inser starts it; a task's worktree stays granted.
+fn app_data_dirs(
+    home: Option<&Path>,
+    setting: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let named = ["XDG_DATA_HOME", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(|key| setting(key).filter(|dir| !dir.is_empty()))
+        .map(PathBuf::from);
+    home.into_iter()
+        .flat_map(|home| [".local/share", "Library/Application Support"].map(|dir| home.join(dir)))
+        .chain(named)
+        .flat_map(|base| ["dev.inser.app", "dev.inser.app.preview"].map(|app| base.join(app)))
+        .collect()
+}
+
 /// The home a sandboxed kernel reads, around the secret stores and the data directory's
 /// secrets. Retain the protected paths even when a launch must hide the home.
 fn kernel_home(
     home: Option<PathBuf>,
     data_dir: &Path,
     legacy_data: &[PathBuf],
+    app_data: &[PathBuf],
 ) -> Option<kernel::HomeAccess> {
     home.and_then(|home| sandbox::resolve_existing(&home).ok())
         .filter(|home| home.is_dir())
@@ -2428,6 +2450,8 @@ fn kernel_home(
                         .chain(legacy_data.iter().map(PathBuf::as_path))
                         .flat_map(|data| DATA_SECRETS.iter().map(move |name| data.join(name))),
                 )
+                // Its keys alone: worktrees beside them hold hard links that hide nothing.
+                .chain(app_data.iter().map(|data| data.join("nearby")))
                 .collect(),
             path: home,
         })
@@ -2581,11 +2605,11 @@ else:
         std::fs::create_dir_all(home.join("lab")).unwrap();
         let elsewhere = dir.path().join("data");
         std::fs::create_dir(&elsewhere).unwrap();
-        assert!(kernel_home(Some(home.clone()), &elsewhere, &[]).is_some());
-        assert!(kernel_home(Some(home.clone()), &home, &[]).is_none());
-        assert!(kernel_home(Some(home.clone()), dir.path(), &[]).is_none());
+        assert!(kernel_home(Some(home.clone()), &elsewhere, &[], &[]).is_some());
+        assert!(kernel_home(Some(home.clone()), &home, &[], &[]).is_none());
+        assert!(kernel_home(Some(home.clone()), dir.path(), &[], &[]).is_none());
         // Inside the home, the data directory stays denied on its own.
-        assert!(kernel_home(Some(home.clone()), &home.join("lab"), &[]).is_some());
+        assert!(kernel_home(Some(home.clone()), &home.join("lab"), &[], &[]).is_some());
     }
 
     #[test]
@@ -2637,7 +2661,7 @@ else:
         let linked = dir.path().join("linked-home");
         std::os::unix::fs::symlink(&home, &linked).unwrap();
         for given in [&home, &linked] {
-            let access = kernel_home(Some(given.clone()), &data, &[]).unwrap();
+            let access = kernel_home(Some(given.clone()), &data, &[], &[]).unwrap();
             assert_eq!(access.path, home);
             assert!(access.hidden.contains(&borrowed), "{given:?}");
             assert!(access.hidden.contains(&data.join("grok-home")), "{given:?}");
@@ -2665,8 +2689,32 @@ else:
         std::fs::write(&alias, "test token").unwrap();
         std::os::unix::fs::symlink(&alias, old_accounts.join("auth.json")).unwrap();
 
-        let access = kernel_home(Some(home.clone()), data.path(), &legacy_data).unwrap();
+        let access = kernel_home(Some(home.clone()), data.path(), &legacy_data, &[]).unwrap();
         assert!(access.hidden.contains(&old_accounts));
+        assert!(access.check().unwrap().contains(&alias));
+    }
+
+    /// Another name of a key of Inser's in the home keeps the home hidden, as a secret
+    /// store's does.
+    #[cfg(unix)]
+    #[test]
+    fn the_keys_of_the_app_s_linked_machines_are_hidden_under_any_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let share = home.join("elsewhere");
+        let app_data = app_data_dirs(Some(&home), |key| {
+            (key == "XDG_DATA_HOME").then(|| share.clone().into_os_string())
+        });
+        assert!(app_data.contains(&home.join(".local/share/dev.inser.app")));
+        assert!(app_data.contains(&share.join("dev.inser.app.preview")));
+        let keys = share.join("dev.inser.app/nearby");
+        std::fs::create_dir_all(&keys).unwrap();
+        let alias = home.join("copy.key");
+        std::fs::write(&alias, "test key").unwrap();
+        std::os::unix::fs::symlink(&alias, keys.join("host.key")).unwrap();
+        let access = kernel_home(Some(home), data.path(), &[], &app_data).unwrap();
+        assert!(access.hidden.contains(&keys));
         assert!(access.check().unwrap().contains(&alias));
     }
 

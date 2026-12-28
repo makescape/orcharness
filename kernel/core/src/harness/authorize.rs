@@ -108,6 +108,38 @@ impl Harness {
         )
     }
 
+    /// [`Self::authorize`] for the start of an MCP server that can run the project's code
+    /// ([`super::mcp_servers::MCP_START`]): each start has its card, no grant covers another.
+    pub(super) fn authorize_mcp_start(
+        &self,
+        task_id: &str,
+        turn: u32,
+        mode: PermissionMode,
+        input: Value,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<Decision, HarnessError> {
+        let request = PermissionRequest {
+            kind: RequestKind::HostCall,
+            name: super::mcp_servers::MCP_START.into(),
+            input,
+        };
+        self.decide(
+            task_id,
+            turn,
+            mode,
+            &[],
+            request,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(gone),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn authorize_write(
         &self,
@@ -459,6 +491,9 @@ impl Harness {
             (RequestKind::HostCall, DOCKER_COMMAND) => Some(key.clone()),
             (RequestKind::HostCall, super::network::CONNECTION) => {
                 Some(format!("{key}:{}", request.input["host"]))
+            }
+            (RequestKind::HostCall, super::mcp_servers::MCP_START) => {
+                Some(format!("{key}:{}", request.input["server"]))
             }
             _ => None,
         };
@@ -875,6 +910,16 @@ fn summarize(kind: RequestKind, name: &str, input: &Value) -> String {
                 input.get("server").and_then(Value::as_str).unwrap_or("?")
             )
         ),
+        (RequestKind::HostCall, super::mcp_servers::MCP_START) => {
+            let words = input["command"].as_array().into_iter().flatten();
+            let command: Vec<&str> = words.filter_map(Value::as_str).collect();
+            format!(
+                "Start MCP server {}: {}. It can run this project's code, which the agent may have \
+                 changed, outside the sandbox with your account's rights.",
+                orcharness_kernel_mcp::redact::printable(input["server"].as_str().unwrap_or("?")),
+                orcharness_kernel_mcp::redact::printable(&command.join(" "))
+            )
+        }
         (RequestKind::HostCall, "mcp.read") => format!(
             "Read MCP resource {} of server {}",
             orcharness_kernel_mcp::redact::printable(

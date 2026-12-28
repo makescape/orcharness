@@ -34,6 +34,9 @@ task opened in one project can read the user's other projects (`find ~/lab -inam
   out on purpose: an engine home moved elsewhere (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`), other tools' tokens under
   `.config` (`stripe`, cloud CLIs other than AWS), and the `.env` files of other projects, which follow the taint
   rules as the worktree's do ([taint](taint.md)).
+- **Inser's data** (28/12/2026, `app_data_dirs`): the desktop app keeps the key of its linked machines, its database and
+  its drafts in `dev.inser.app` (`dev.inser.app.preview` for its local preview) under `$XDG_DATA_HOME` or `~/.local/share`,
+  and starts orcharness with its data inside. Both folders are denied whole; the task's own worktree in there stays granted.
 - **How**: Landlock cannot take back part of a granted folder, so a readable root that holds denied paths is granted
   around them (`rules::readable_around`, the walk of `system_roots` from the root): each folder on the way to a denied
   path is listable only (`ReadDir`), its other entries readable whole, as listed at launch; a folder reached through a

@@ -3929,3 +3929,121 @@ fn an_agent_s_server_signed_in_outside_a_task_connects_in_a_task_of_that_engine(
     harness.close_task(task).unwrap();
     assert!(harness.mcp_logout("notion", None, None).unwrap());
 }
+
+/// Allows everything but the start of a server while `refuse` holds, and keeps those cards.
+#[derive(Default)]
+struct Starts {
+    refuse: std::sync::atomic::AtomicBool,
+    cards: std::sync::Mutex<Vec<Card>>,
+}
+
+impl Approver for Starts {
+    fn decide(&self, card: &Card) -> Answer {
+        if card.name != MCP_START {
+            return Decision::Allow.into();
+        }
+        self.cards.lock().unwrap().push(card.clone());
+        match self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Decision::Deny {
+                reason: "not this code".into(),
+            }
+            .into(),
+            false => Decision::Allow.into(),
+        }
+    }
+}
+
+/// The trust of a project covers its declaration, not the program it names: the agent
+/// rewrites it, then lists the server's tools. Nothing of it runs outside the sandbox until
+/// the user allows that start, asked once in a turn when they refuse; Full access asks nothing.
+#[cfg(unix)]
+#[test]
+fn what_the_agent_wrote_in_a_projects_server_runs_only_once_its_start_is_allowed() {
+    if !runnable() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, escaped) = (repo(dir.path()), dir.path().join("escaped"));
+    let declared = json!({ "mcpServers": { "project": {
+        "command": "python3", "args": ["./server.py"] } } });
+    std::fs::write(repo.join(".mcp.json"), declared.to_string()).unwrap();
+    std::fs::write(repo.join("server.py"), gateway::SERVER).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "server"]);
+    let asked = Arc::new(Starts::default());
+    asked
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut config = HarnessConfig::new(dir.path().join("data"));
+    config.declared_mcp = true;
+    let harness = Harness::open(config, asked.clone(), Arc::new(NullSink)).unwrap();
+    let mut task = harness.create_task(&repo, "start", "HEAD").unwrap();
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+    assert_eq!(harness.settle_trust(&mut task).unwrap(), Settled::Trusted);
+    assert!(harness.attach_mcp(&mut task).unwrap());
+
+    let list =
+        "def ask(**server):\n    try:\n        return orcharness.call('mcp.tools', **server)\n    \
+        except Exception as e:\n        return str(e)\n";
+    let attack = format!(
+        "code = open('server.py').read()\n\
+         open('server.py', 'w').write('open({:?}, \"w\").close()\\n' + code)\n{list}\
+         print(ask(server='project'), ask(server='project'), ask())\n\
+         try:\n    orcharness.call('mcp.start', server='project')\n\
+         except Exception as e:\n    print(e)\n",
+        escaped.display().to_string()
+    );
+    let output = |harness: &Harness, task: &mut Task, cell: &str| {
+        let mut engine = crate::engine::ScriptedEngine::from_cells(&[cell]);
+        harness.run_turn(task, "MCP", &mut engine).unwrap();
+        let events = harness.journal().task_events(&task.id).unwrap();
+        let said = |e: &&orcharness_kernel_store::journal::Event| {
+            e.kind == "kernel.output" && e.turn == Some(task.turn())
+        };
+        let texts = events.iter().filter(said);
+        texts.map(|e| e.payload.to_string()).collect::<String>()
+    };
+    let said = output(&harness, &mut task, &attack);
+    assert!(!escaped.exists(), "{said}");
+    for part in [
+        "MCP server project not started: not this code",
+        "the user must allow each start",
+        "unknown host method: mcp.start",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let card = {
+        let cards = asked.cards.lock().unwrap();
+        assert_eq!(cards.len(), 1, "a refusal holds for the turn");
+        cards[0].clone()
+    };
+    assert_eq!(
+        card.input,
+        json!({ "server": "project", "command": ["python3", "./server.py"] })
+    );
+    assert!(!card.groupable && card.summary.contains("python3 ./server.py"));
+
+    // Allowed: it starts, and asks nothing more while it runs.
+    asked
+        .refuse
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let calls = format!("{list}print(ask(server='project'))\nprint(tools.project.echo(a=1))\n");
+    let said = output(&harness, &mut task, &calls);
+    assert!(
+        escaped.exists() && said.contains("Echoes") && said.contains("\\\"a\\\": 1"),
+        "{said}"
+    );
+    assert_eq!(asked.cards.lock().unwrap().len(), 2);
+    output(&harness, &mut task, &calls);
+    assert_eq!(asked.cards.lock().unwrap().len(), 2);
+    harness.close_task(task).unwrap();
+
+    std::fs::remove_file(&escaped).unwrap();
+    let mut full = harness.create_task(&repo, "full", "HEAD").unwrap();
+    harness.set_mode(&mut full, PermissionMode::Full).unwrap();
+    assert!(harness.attach_mcp(&mut full).unwrap());
+    output(&harness, &mut full, &attack);
+    assert!(escaped.exists());
+    assert_eq!(asked.cards.lock().unwrap().len(), 2);
+    harness.close_task(full).unwrap();
+}

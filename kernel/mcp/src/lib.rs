@@ -49,6 +49,9 @@ pub use stdio::Launcher;
 use stdio::StdioServer;
 pub use tls::Tls;
 
+/// Whether each start of a stdio server waits for the user's word ([`Hub::with_hold`]).
+pub type Hold = Arc<dyn Fn(&ServerSpec) -> bool + Send + Sync>;
+
 /// The key of `tools/call`'s `_meta` that names the task calling (its id), as OpenCode
 /// sends `ai.opencode/sessionID`: a remote server receives it.
 pub const SESSION_META_KEY: &str = "orcharness/taskId";
@@ -1035,6 +1038,10 @@ pub struct Hub {
     tls: Tls,
     /// `None`: stdio servers are refused, nothing could start them.
     launcher: Option<Launcher>,
+    /// `None`: no start waits for anybody.
+    hold: Option<Hold>,
+    /// Servers whose next start the user allowed ([`Hub::approve`]).
+    approved: BTreeSet<String>,
     controls: Controls,
     backoff: Backoff,
     /// Where OAuth credentials live; `None`: a 401 is `needs_auth` at once.
@@ -1060,6 +1067,8 @@ impl Hub {
             timeouts,
             tls: Tls::default(),
             launcher: None,
+            hold: None,
+            approved: BTreeSet::new(),
             controls,
             backoff: Backoff::default(),
             credentials: None,
@@ -1078,6 +1087,35 @@ impl Hub {
     pub fn with_launcher(mut self, launcher: Launcher) -> Self {
         self.launcher = Some(launcher);
         self
+    }
+
+    /// Which stdio servers never start without [`Hub::approve`]: those whose program the
+    /// session could have written, since it runs outside its sandbox.
+    pub fn with_hold(mut self, hold: Hold) -> Self {
+        self.hold = Some(hold);
+        self
+    }
+
+    fn held(&self, spec: &ServerSpec) -> bool {
+        spec.transport == TransportKind::Stdio && self.hold.as_ref().is_some_and(|hold| hold(spec))
+    }
+
+    /// The servers a request to `server` (every one without it) would start now and that
+    /// wait for the user's word: not one that runs, is off or may not be tried yet.
+    pub fn waiting(&mut self, server: Option<&str>) -> Vec<ServerSpec> {
+        self.sweep();
+        self.servers
+            .iter()
+            .filter(|spec| server.is_none_or(|name| spec.name == name))
+            .filter(|spec| !self.clients.contains_key(&spec.name) && self.held(spec))
+            .filter(|spec| self.controls.admit(&spec.name, None).is_ok())
+            .cloned()
+            .collect()
+    }
+
+    /// The user allowed `server` to start: for the next request to it, once.
+    pub fn approve(&mut self, server: &str) {
+        self.approved.insert(server.to_owned());
     }
 
     /// Where remote servers' OAuth credentials are read and refreshed.
@@ -1363,8 +1401,15 @@ impl Hub {
             .clone();
         let remote = spec.transport != TransportKind::Stdio;
         self.sweep();
+        let approved = self.approved.remove(name);
         if !self.clients.contains_key(name) {
             self.controls.admit(name, self.credential(&spec))?;
+            // Judged again here, past any card: no failure, and its status stays.
+            if !approved && self.held(&spec) {
+                return Err(format!(
+                    "MCP server {name}: not started. It can run this project's code outside the sandbox: the user must allow each start"
+                ));
+            }
             match self.connect(&spec, stop) {
                 // Turned off while it connected: the disconnect wins.
                 Ok(client) if !self.controls.connected(name) => {

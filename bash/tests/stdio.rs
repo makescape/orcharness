@@ -1000,12 +1000,25 @@ fn play_slow_mcp_turn(
     delay: Duration,
 ) -> (Vec<Value>, String) {
     let (mut calls, mut output, mut started) = (Vec::new(), String::new(), false);
+    let mut runs = false;
     loop {
         let event = daemon.event();
         match (event["type"].as_str(), event["state"].as_str()) {
             (Some("mcpRequest"), _) => {
                 let request = &event["request"];
                 assert_eq!(request["session"], task);
+                // `project` runs the project's code: not started before the user allows it.
+                if request["server"] == "project" && !runs {
+                    runs = request["start"] == true;
+                    if !runs {
+                        let needed = json!({"server": "project", "command": ["node", "./s.js"]});
+                        daemon.call(
+                            "harness_mcp_reply",
+                            json!({"id": event["id"], "result": {"needsStart": needed}}),
+                        );
+                        continue;
+                    }
+                }
                 let result = match request["op"].as_str().unwrap() {
                     "servers" => json!({"servers": [{"name": "tools"}], "untrusted": false}),
                     "tools" => json!([{"name": "echo", "description": "Echoes", "readOnly": true,
@@ -1025,8 +1038,10 @@ fn play_slow_mcp_turn(
             }
             (Some("card"), _) => {
                 let card = &event["card"];
-                assert_eq!(card["name"], "bash.mcp", "{card}");
-                calls.push(json!({"card": card["input"]}));
+                let start = card["name"] == "bash.mcp.start";
+                assert!(start || card["name"] == "bash.mcp", "{card}");
+                assert_eq!(card["groupable"], !start);
+                calls.push(json!({if start { "start" } else { "card" }: card["input"]}));
                 std::thread::sleep(delay);
                 let (decision, scope) = scope.map_or(("deny", "once"), |scope| ("allow", scope));
                 daemon.call(
@@ -1108,6 +1123,37 @@ fn the_mcp_command_reaches_the_client_s_servers_once_the_user_agrees() {
     let (calls, output) = play_mcp_turn(&mut daemon, "full", None);
     assert_eq!((called(&calls).len(), cards(&calls)), (3, 0));
     assert!(output.contains("permission rules"), "{output}");
+}
+
+/// A server that can run the project's code: its start is asked, whatever the answer's scope
+/// it is asked again by the next one, a refusal starts nothing, and Full access asks nothing.
+#[test]
+fn a_server_that_runs_the_projects_code_starts_once_the_user_allows_it() {
+    let script = "mcp list project; mcp call project echo '{\"a\": 1}'; echo end";
+    let trial = Trial::new(json!({"steps": [{"command": script}, {"text": "Done."}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    daemon.call("harness_mcp_serve", Value::Null);
+    let mut run = |task: &str, mode: &str, scope: Option<&str>| {
+        daemon.call(
+            "harness_start",
+            json!({"taskId": task, "repo": trial.project(), "engine": "claude-bash",
+                "placement": "folder", "permissionMode": mode, "consigne": "Use bash"}),
+        );
+        let (calls, output) = play_mcp_turn(&mut daemon, task, scope);
+        let of = |key: &str| calls.iter().filter(|c| c.get(key).is_some()).count();
+        (of("start"), of("card"), of("tool"), calls, output)
+    };
+    let (starts, cards, called, calls, output) = run("asked", "auto", Some("task"));
+    assert_eq!((starts, cards, called), (1, 1, 1), "{calls:?}");
+    let shown = json!({"server": "project", "command": ["node", "./s.js"]});
+    assert_eq!(calls[0]["start"], shown);
+    assert!(output.contains("echo (read-only)") && output.contains("got {\"a\":1}"));
+    let (starts, cards, called, _, output) = run("refused", "auto", None);
+    assert_eq!((starts, cards, called), (2, 0, 0));
+    assert!(output.contains("did not allow this server to start") && output.contains("end"));
+    let (starts, cards, called, _, _) = run("full", "full", None);
+    assert_eq!((starts, cards, called), (0, 0, 1));
 }
 
 #[test]

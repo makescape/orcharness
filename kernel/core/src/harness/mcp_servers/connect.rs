@@ -177,6 +177,8 @@ impl Harness {
             .as_mut()
             .ok_or_else(|| HarnessError::Mcp(format!("task {} has no MCP server", task.id)))?;
         let name = server_name(&hub.controls(), server)?;
+        // Asked by the user from the window, by its name: this start needs no other yes.
+        hub.approve(&name);
         // Its error is its status: told below, journaled with the events.
         let _ = hub.tools(Some(&name), &stopped);
         for (kind, payload) in self.shown_mcp_events(&task.id, hub) {

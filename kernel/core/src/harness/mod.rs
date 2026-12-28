@@ -158,9 +158,9 @@ pub use goal::{
 pub use hooks::user_hooks_path;
 pub use mcp_servers::{
     native_mcp_files, opencode_mcp_files, McpFileView, McpGateway, McpGatewayDecision,
-    McpGatewayServer, McpLoginView, McpProbe, McpPromptArgument, McpPromptView, McpServerStatus,
-    McpServerView, McpSettings, McpTool, McpVariables, NativeMcp, ProjectMcpServer,
-    ProjectMcpServers,
+    McpGatewayServer, McpGatewayStart, McpLoginView, McpProbe, McpPromptArgument, McpPromptView,
+    McpServerStatus, McpServerView, McpSettings, McpTool, McpVariables, NativeMcp,
+    ProjectMcpServer, ProjectMcpServers,
 };
 pub use places::{EnginePlaces, QueuedTurn};
 #[cfg(feature = "orchestration")]

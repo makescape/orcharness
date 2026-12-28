@@ -815,6 +815,62 @@ fn the_task_kernel_cannot_read_other_temp_files_or_homes_but_git_still_works() {
     );
 }
 
+/// Inser starts orcharness with its data inside its own folder: an Auto kernel works in its
+/// worktree there, and reads nothing else of Inser's, the key of its linked machines first.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_auto_kernel_started_by_inser_reads_none_of_inser_s_data() {
+    let Some(home) = orcharness_kernel::sandbox::testing::child_home() else {
+        if python().is_none() {
+            return;
+        }
+        let dir = tempdir();
+        orcharness_kernel::sandbox::testing::run_with_home(
+            "kernel::an_auto_kernel_started_by_inser_reads_none_of_inser_s_data",
+            &dir.path().join("home"),
+        );
+        return;
+    };
+    let project = repo(&home.join("lab/project"));
+    let share = home.join(".local/share");
+    let hidden = [
+        "dev.inser.app/nearby/host.key",
+        "dev.inser.app/inser.db",
+        "dev.inser.app.preview/nearby/host.key",
+    ];
+    for file in hidden {
+        let path = share.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "secret").unwrap();
+    }
+    std::fs::write(share.join("shown"), "plain").unwrap();
+    let harness = Harness::open(
+        HarnessConfig::new(share.join("dev.inser.app/orcharness")),
+        Arc::new(StaticApprover(Decision::Allow)),
+        Arc::new(Collect::default()),
+    )
+    .unwrap();
+    let mut task = harness
+        .create_task_with(&project, "inser", "HEAD", PermissionMode::Auto, None)
+        .unwrap();
+    let code = format!(
+        r#"def read(name):
+    try:
+        return open({share:?} + '/' + name).read()
+    except OSError:
+        return 'refused'
+open('made.txt', 'w').write('ok')
+[read(name) for name in {hidden:?}] + [read('shown'), open('made.txt').read()]"#,
+        share = share.display().to_string(),
+    );
+    let outcome = cell(&harness, &mut task, &code);
+    assert_eq!(
+        outcome["value"], "['refused', 'refused', 'refused', 'plain', 'ok']",
+        "{outcome}"
+    );
+    harness.close_task(task).unwrap();
+}
+
 /// Issue #179, Linux: an Auto kernel lists and reads a project beside its own under the
 /// user's home (`~` is that home) and reads its git log, writes none of it, and reads
 /// nothing of each kind of hidden path: the harness data, a secret store, an engine's

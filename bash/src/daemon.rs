@@ -742,6 +742,8 @@ enum Reply {
     Mcp(Sender<Decided>),
 }
 
+/// The card for the start of an MCP server that can run the project's code.
+const MCP_START: &str = "bash.mcp.start";
 /// What an MCP call that the Stop overtook reads.
 const STOPPED: &str = "the turn was stopped: the call was not made";
 
@@ -2452,13 +2454,15 @@ impl Daemon {
             }
             "tools" => {
                 let request = json!({"op": "tools", "session": task, "server": server});
-                return self.ask_mcp(request, &mut gone);
+                return self
+                    .ask_started(task, turn, mode, request, stream, &asking, over, &mut gone);
             }
             "call" if asked["arguments"].is_object() => {}
             _ => return Err("unknown mcp request".into()),
         }
         let decide = json!({"op": "decide", "session": task, "server": server, "tool": tool});
-        let decided = self.ask_mcp(decide, &mut gone)?;
+        let decided =
+            self.ask_started(task, turn, mode, decide, stream, &asking, over, &mut gone)?;
         let rule = decided["rule"].as_str();
         if rule == Some("deny") {
             return Err("refused by the user's MCP permission rules".into());
@@ -2486,9 +2490,67 @@ impl Daemon {
         }
         let call = json!({"op": "call", "session": task, "server": server, "tool": tool,
             "arguments": asked["arguments"]});
-        self.watched(task, turn, (&server, &tool), || {
+        let answer = self.watched(task, turn, (&server, &tool), || {
             self.send_call(task, grant, call, over, &mut gone)
-        })
+        })?;
+        // Gone since its tool was looked up: nothing ran, and it starts by its listing only.
+        if answer["needsStart"].is_object() {
+            return Err(format!(
+                "{server} stopped: run `mcp list {server}` to start it again"
+            ));
+        }
+        Ok(answer)
+    }
+
+    /// `request` to the client that holds the servers. One that can run the project's code
+    /// starts outside the sandbox: the client answers what the user must allow, and gets the
+    /// request again once they did. Full access asks nothing, as for a call.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_started(
+        &self,
+        task: &str,
+        turn: usize,
+        mode: &str,
+        mut request: Value,
+        stream: &UnixStream,
+        asking: &std::cell::Cell<bool>,
+        over: &dyn Fn() -> bool,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Answer {
+        let answer = self.ask_mcp(request.clone(), gone)?;
+        let needed = &answer["needsStart"];
+        if !needed.is_object() {
+            return Ok(answer);
+        }
+        if mode != "full" {
+            let words = needed["command"].as_array().into_iter().flatten();
+            let command: Vec<&str> = words.filter_map(Value::as_str).collect();
+            let summary = format!(
+                "Start the MCP server {}: {}? It can run this project's code, which the agent may \
+                 have changed, outside the sandbox with your account's rights.",
+                needed["server"].as_str().unwrap_or_default(),
+                command.join(" ")
+            );
+            let card = |id: &str| {
+                json!({
+                    "id": id, "taskId": task, "turn": turn, "kind": "host_call",
+                    "name": MCP_START, "summary": summary, "input": needed, "groupable": false,
+                })
+            };
+            asking.set(true);
+            let (decision, note, _) = self.raise(task, turn, &card, None, gone);
+            asking.set(false);
+            match (kept(decision, || confirmed(stream), over), note) {
+                (Decision::Allow | Decision::AllowTurn, _) => {}
+                (Decision::Deny, Some(note)) => return Err(format!("refused: {note}")),
+                (Decision::Deny, None) => {
+                    return Err("the user did not allow this server to start".into());
+                }
+                (Decision::Unanswered, _) => return Err(proxy::UNANSWERED.into()),
+            }
+        }
+        request["start"] = json!(true);
+        self.ask_mcp(request, gone)
     }
 
     /// The call, and the grant the user gave with it, unless the turn stopped: looked at under
@@ -2817,8 +2879,10 @@ impl Daemon {
                 return Err("A Bash card accepts deny, or allow once or for the turn".into());
             }
         };
-        // Kept by the call once its command is seen still there (`mcp_request`).
-        let grant = (mcp && answer.scope != "once").then(|| {
+        // Kept by the call once its command is seen still there (`mcp_request`). A server's
+        // start is allowed once, whatever the client asks.
+        let once = pending.card["name"] == MCP_START;
+        let grant = (mcp && !once && answer.scope != "once").then(|| {
             let input = &pending.card["input"];
             McpGrant {
                 server: input["server"].as_str().unwrap_or_default().to_owned(),

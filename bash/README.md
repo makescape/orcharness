@@ -759,6 +759,9 @@ permission rules. Servers run outside the sandbox, so each call is decided first
 | Plan | refused | called if the server marks the tool read-only | the same card, read-only tools only |
 | YOLO | refused | called | called |
 
+A server that can run the project's code starts only once the user allowed that start (`bash.mcp.start`, once, YOLO asks
+nothing): see [mcp-servers.md](../docs/agents/mcp-servers.md#the-start-of-a-server-that-can-run-the-projects-code).
+
 A card goes away with the command that waits for it, after 15 minutes, or when the turn stops; a call in progress is
 then cancelled and never replayed. The wait for the user is not the command's time.
 

@@ -24,16 +24,23 @@ enum Op {
         folder: PathBuf,
         engine: String,
     },
+    ///
+    /// These three answer `{"needsStart": …}` instead when the server would start and can run
+    /// the project's code: the other harness asks the user, then asks again with `start`.
     Tools {
         session: String,
         call: String,
         server: String,
+        #[serde(default)]
+        start: bool,
     },
     Decide {
         session: String,
         call: String,
         server: String,
         tool: String,
+        #[serde(default)]
+        start: bool,
     },
     Call {
         session: String,
@@ -41,6 +48,8 @@ enum Op {
         server: String,
         tool: String,
         arguments: Value,
+        #[serde(default)]
+        start: bool,
     },
     /// Ends the call `call` as a stop does: it is never replayed.
     Cancel {
@@ -132,6 +141,21 @@ impl Session {
     }
 }
 
+/// `work` on `server`, or what the user must allow before it starts; `start`: they did.
+fn started(
+    gateway: &mut McpGateway,
+    server: &str,
+    start: bool,
+    work: impl FnOnce(&mut McpGateway) -> Result<Value, String>,
+) -> Result<Value, String> {
+    match gateway.start_needed(server) {
+        Some(needed) if !start => return Ok(json!({ "needsStart": needed })),
+        Some(_) => gateway.approve_start(server),
+        None => {}
+    }
+    work(gateway)
+}
+
 pub(crate) fn rpc(
     host: &HarnessHost,
     params: &Value,
@@ -162,30 +186,35 @@ pub(crate) fn rpc(
             session,
             call,
             server,
+            start,
         } => sessions
             .get(&session)?
             .run(call, disconnected, |gateway, stop| {
-                gateway.tools(&server, stop)
+                started(gateway, &server, start, |gateway| {
+                    gateway.tools(&server, stop)
+                })
             }),
         Op::Decide {
             session,
             call,
             server,
             tool,
-        } => {
-            let decided = sessions
-                .get(&session)?
-                .run(call, disconnected, |gateway, stop| {
-                    gateway.decide(&server, &tool, stop)
-                })?;
-            serde_json::to_value(decided).map_err(|e| e.to_string())
-        }
+            start,
+        } => sessions
+            .get(&session)?
+            .run(call, disconnected, |gateway, stop| {
+                started(gateway, &server, start, |gateway| {
+                    let decided = gateway.decide(&server, &tool, stop)?;
+                    serde_json::to_value(decided).map_err(|e| e.to_string())
+                })
+            }),
         Op::Call {
             session,
             call,
             server,
             tool,
             arguments,
+            start,
         } => {
             if !arguments.is_object() {
                 return Err("the arguments of an MCP tool are a JSON object".into());
@@ -193,7 +222,9 @@ pub(crate) fn rpc(
             sessions
                 .get(&session)?
                 .run(call, disconnected, |gateway, stop| {
-                    gateway.call(&server, &tool, arguments, stop)
+                    started(gateway, &server, start, |gateway| {
+                        gateway.call(&server, &tool, arguments, stop)
+                    })
                 })
         }
         Op::Cancel { session, call } => {

@@ -954,14 +954,61 @@ impl TurnHandler<'_> {
         }
     }
 
+    /// The user's word for each server this call would start and that can run the project's
+    /// code ([`super::mcp_servers`], `starts`). Refused, the one server asked for ends the
+    /// call; among all those listed, its entry says it did not start.
+    fn allow_mcp_starts(
+        &mut self,
+        method: &str,
+        params: &Value,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        if !method.starts_with("mcp.") {
+            return Ok(());
+        }
+        let server = params["server"].as_str();
+        let waiting = match self.mcp.as_deref_mut() {
+            Some(hub) => hub.waiting(server),
+            None => return Ok(()),
+        };
+        for spec in waiting {
+            let shown = spec.journal();
+            let input = json!({ "server": spec.name, "command": shown["command"] });
+            let decided = self.harness.authorize_mcp_start(
+                &self.task_id,
+                self.turn,
+                self.mode,
+                input,
+                stopped,
+            );
+            match decided {
+                Ok(Decision::Allow) => {
+                    if let Some(hub) = self.mcp.as_deref_mut() {
+                        hub.approve(&spec.name);
+                    }
+                }
+                Ok(Decision::Deny { reason }) if server.is_some() => {
+                    return Err(format!("MCP server {} not started: {reason}", spec.name));
+                }
+                Ok(Decision::Deny { .. }) => {}
+                Err(error) => {
+                    self.failure = Some(error);
+                    return Err("journal unavailable: call refused".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn process_host_call(
         &mut self,
         method: &str,
         params: &Value,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Value, String> {
-        // Asked by the proxy for a connection of the kernel, never by its code.
-        if method == super::CONNECTION {
+        // Asked by the host for a connection of the kernel or the start of an MCP server,
+        // never by its code.
+        if [super::CONNECTION, super::mcp_servers::MCP_START].contains(&method) {
             return Err(format!("unknown host method: {method}"));
         }
         // Whatever stops the cell stops its wait on an MCP server too, as for the web.
@@ -1378,7 +1425,10 @@ impl TurnHandler<'_> {
             Decision::Allow if super::is_web_method(method) => {
                 self.execute_web(method, params, interrupted, &mut answer_excerpt)
             }
-            Decision::Allow => self.execute(method, params, &stopped),
+            Decision::Allow => match self.allow_mcp_starts(method, params, &stopped) {
+                Ok(()) => self.execute(method, params, &stopped),
+                Err(refusal) => Err(refusal),
+            },
         };
         if let Ok(reply) = &mut result {
             let baseline = self.harness.config.baseline;

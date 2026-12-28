@@ -2,7 +2,7 @@
 //! same declarations, trust, credentials and permission rules as a task's, reached by name.
 //! That harness asks the user before a call; the rules that refuse hold here whatever it
 //! decides, and no configuration value or credential leaves.
-use super::{Place, RulesFor};
+use super::{starts, Place, RulesFor};
 use crate::harness::trust::{store, DeclarationKind, Declarations};
 use crate::harness::{shown, Harness, HarnessError};
 use crate::mcp_permissions::{self, McpRule};
@@ -38,6 +38,15 @@ pub struct McpGatewayDecision {
     pub read_only: bool,
 }
 
+/// A server that starts only once the user said yes (`mcp.start`), as the card shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpGatewayStart {
+    /// The configured name.
+    pub server: String,
+    /// Its command, the values it takes from variables masked.
+    pub command: Value,
+}
+
 impl Harness {
     /// The servers of a session in `folder` on `engine`: the user's, the engine's own, and
     /// those of the project once the user trusted them as they are.
@@ -68,7 +77,10 @@ impl Harness {
         let servers = declaration.servers.into_iter().map(|f| f.spec).collect();
         let folder = orcharness_kernel_platform::canonicalize(folder)?;
         Ok(McpGateway {
-            hub: self.hub(servers, Some(folder), None).with_session(session),
+            hub: self
+                .hub(servers, Some(folder.clone()), None)
+                .with_session(session)
+                .with_hold(starts::hold(folder)),
             rules: declaration.rules,
             declared: declaration.names,
             untrusted,
@@ -99,6 +111,20 @@ impl McpGateway {
     /// Whether the project declares servers the user has not trusted: none of them is here.
     pub fn untrusted(&self) -> bool {
         self.untrusted
+    }
+
+    /// What the user must allow before the next request to `server` starts it, if anything.
+    pub fn start_needed(&mut self, server: &str) -> Option<McpGatewayStart> {
+        let spec = self.hub.waiting(Some(server)).into_iter().next()?;
+        Some(McpGatewayStart {
+            command: spec.journal()["command"].take(),
+            server: spec.name,
+        })
+    }
+
+    /// The user allowed that start: for the next request to `server`, once.
+    pub fn approve_start(&mut self, server: &str) {
+        self.hub.approve(server);
     }
 
     /// The tools of `server`: name, description, `inputSchema` and `readOnly`.
@@ -177,15 +203,9 @@ fn plain(error: String) -> String {
     shown::text(&error)
 }
 
+/// A stdio server in Python: `echo` returns its arguments, `wipe` is not read-only.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::harness::{HarnessConfig, NullSink};
-    use crate::permissions::{Decision, StaticApprover};
-    use std::sync::Arc;
-
-    /// A stdio server in Python: `echo` returns its arguments, `wipe` is not read-only.
-    const SERVER: &str = r#"
+pub(super) const SERVER: &str = r#"
 import json, sys
 for line in sys.stdin:
     m = json.loads(line)
@@ -200,6 +220,13 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{HarnessConfig, NullSink};
+    use crate::permissions::{Decision, StaticApprover};
+    use std::sync::Arc;
 
     #[test]
     fn a_session_of_another_harness_reaches_the_user_s_servers_under_the_same_rules() {
@@ -262,5 +289,56 @@ for line in sys.stdin:
         std::fs::write(data.join("mcp.json"), "{}").unwrap();
         gateway.refresh(open().unwrap());
         assert!(gateway.servers().is_empty());
+    }
+
+    /// A personal server whose program lies in the session's folder: it starts once the user
+    /// allowed it, each time.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_whose_code_is_the_folder_s_starts_once_allowed() {
+        let Some(python) = orcharness_kernel_sandbox::find_program("python3".as_ref()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (data, folder) = (dir.path().join("data"), dir.path().join("project"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("server.py"), SERVER).unwrap();
+        let command = json!([python, "server.py"]);
+        let file = json!({ "mcp": { "servers": {
+            "tools": { "type": "local", "command": command } } } });
+        std::fs::write(data.join("mcp.json"), file.to_string()).unwrap();
+        let mut config = HarnessConfig::new(&data);
+        config.declared_mcp = true;
+        let approver = StaticApprover(Decision::Allow);
+        let harness = Harness::open(config, Arc::new(approver), Arc::new(NullSink)).unwrap();
+        let mut gateway = harness
+            .mcp_gateway(&folder, RulesFor::of("claude"), "bash-2")
+            .unwrap();
+        let go = || false;
+        let needed = gateway.start_needed("tools").unwrap();
+        assert_eq!(
+            (needed.server.as_str(), &needed.command),
+            ("tools", &command)
+        );
+        let refused = gateway.tools("tools", &go).unwrap_err();
+        assert!(
+            refused.contains("the user must allow each start"),
+            "{refused}"
+        );
+        // Refused at the start, it has not failed: allowed, it starts at once.
+        gateway.approve_start("tools");
+        assert_eq!(gateway.tools("tools", &go).unwrap()[0]["name"], "echo");
+        assert!(gateway.start_needed("tools").is_none());
+        // Its connection dropped, the next start is asked again.
+        let controls = gateway.hub.controls();
+        controls.disconnect("tools").unwrap();
+        assert!(
+            gateway.start_needed("tools").is_none(),
+            "off: nothing starts it"
+        );
+        controls.connect("tools").unwrap();
+        assert!(gateway.start_needed("tools").is_some());
+        assert!(gateway.call("tools", "echo", json!({}), &go).is_err());
     }
 }
