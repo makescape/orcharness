@@ -6,7 +6,7 @@ use orcharness_kernel_store::journal::Event;
 use std::time::Duration;
 
 const QUESTION_BYTES: usize = 4096;
-const ANSWER_BYTES: usize = 16 * 1024;
+const ANSWER_BYTES: usize = 32 * 1024;
 const DEADLINE: Duration = Duration::from_secs(60);
 
 /// Resolves all three identity fields from the same journal snapshot.
@@ -96,47 +96,81 @@ impl Harness {
         );
         let deadline = AgentDeadline::with_timeout(DEADLINE, TurnControl::default());
         let mut engine = connect(&deadline)?;
-        let stop = deadline.clone();
-        engine.watch_stop(StopProbe::new(move || stop.remaining().err()));
-        engine.set_request_trace(false);
-        engine
-            .start_turn(&prompt)
-            .map_err(|_| "the side question request could not start")?;
-        let mut committed = Vec::new();
-        let mut streamed = String::new();
-        let mut bytes = 0;
-        loop {
-            deadline.remaining()?;
-            match engine
-                .next(None)
-                .map_err(|_| "the side question request failed")?
-            {
-                EngineStep::Say { text } => {
-                    bytes += text.len();
-                    committed.push(text);
-                }
-                EngineStep::Delta {
-                    kind: DeltaKind::Text,
-                    text,
-                } => streamed.push_str(&text),
-                EngineStep::Event { .. } | EngineStep::Delta { .. } | EngineStep::Usage(_) => {}
-                EngineStep::Done => {
-                    deadline.remaining()?;
-                    let text = if committed.is_empty() {
-                        streamed
-                    } else {
-                        committed.join("\n\n")
-                    };
-                    if text.trim().is_empty() {
-                        return Err("the side question returned no answer".into());
-                    }
-                    return Ok(redact(&text));
-                }
-                _ => return Err("a tool or interaction was refused in the side question".into()),
+        // Its context is the session's: an engine's error could quote it.
+        let failed = |_: &str| "the side question request failed".to_owned();
+        only_answer(&mut *engine, &prompt, &deadline, "side question", &failed)
+            .map(|text| redact(&text))
+    }
+
+    /// The caller connects a fresh, tool-free engine for one text of the operator, away from
+    /// any task: nothing is journaled, and a harness with a budget, which could not count the
+    /// request, refuses it.
+    pub fn rewrite_text(
+        &self,
+        prompt: &str,
+        limit: Duration,
+        connect: impl FnOnce(&AgentDeadline) -> Result<Box<dyn Engine>, String>,
+    ) -> Result<String, String> {
+        if !self.config.budget.is_empty() {
+            return Err("text rewriting is unavailable under a budget".into());
+        }
+        let deadline = AgentDeadline::with_timeout(limit, TurnControl::default());
+        let mut engine = connect(&deadline)?;
+        only_answer(&mut *engine, prompt, &deadline, "text request", &|error| {
+            format!("the text request failed: {error}")
+        })
+    }
+}
+
+/// The one answer of a tool-free engine, within `deadline`. `what` names the request, and
+/// `failed` words what its engine reports.
+fn only_answer(
+    engine: &mut dyn Engine,
+    prompt: &str,
+    deadline: &AgentDeadline,
+    what: &str,
+    failed: &dyn Fn(&str) -> String,
+) -> Result<String, String> {
+    let stop = deadline.clone();
+    engine.watch_stop(StopProbe::new(move || stop.remaining().err()));
+    engine.set_request_trace(false);
+    engine
+        .start_turn(prompt)
+        .map_err(|error| failed(&error.to_string()))?;
+    let mut committed = Vec::new();
+    let mut streamed = String::new();
+    let mut bytes = 0;
+    loop {
+        deadline.remaining()?;
+        match engine
+            .next(None)
+            .map_err(|error| failed(&error.to_string()))?
+        {
+            EngineStep::Say { text } => {
+                bytes += text.len();
+                committed.push(text);
             }
-            if bytes > ANSWER_BYTES || streamed.len() > ANSWER_BYTES {
-                return Err("the side question answer exceeded its output limit".into());
+            EngineStep::Delta {
+                kind: DeltaKind::Text,
+                text,
+            } => streamed.push_str(&text),
+            EngineStep::Event { .. } | EngineStep::Delta { .. } | EngineStep::Usage(_) => {}
+            EngineStep::Done => {
+                deadline.remaining()?;
+                let text = if committed.is_empty() {
+                    streamed
+                } else {
+                    committed.join("\n\n")
+                };
+                if text.trim().is_empty() {
+                    return Err(format!("the {what} returned no answer"));
+                }
+                return Ok(text);
             }
+            _ => return Err(format!("a tool or interaction was refused in the {what}")),
+        }
+        if bytes > ANSWER_BYTES || streamed.len() > ANSWER_BYTES {
+            return Err(format!("the {what} answer exceeded its output limit"));
         }
     }
 }

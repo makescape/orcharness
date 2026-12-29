@@ -149,3 +149,9 @@ capability is separate from a tool-free side question on a running turn.
 `harness_side_question` accepts `taskId` and `question`, then returns `answer`. `harness_status.sideQuestionProtocol` announces support. The host reads a journal snapshot even during a turn. Codex and Claude answer on the same recorded account and model in a new, non-persistent conversation with an empty isolated working directory, no project access or tools, and a 60-second model request deadline. The question and answer stay out of the task journal, transcript and engine request trace.
 
 The call takes one available engine place and never waits ahead of queued turns. The host refuses engines without a tool-free request path, tasks with a budget or turn limit, and sessions with secret taint or an orchestration system. The snapshot includes the latest recorded context. Output emitted after the snapshot becomes available to the next question.
+
+## Rewritten texts
+
+`harness_rewrite_text` rewrites one short text of the user, such as a dictation to clean up, away from any session. It takes `engine` (`claude` or `codex`), `instructions` (16 KiB at most) and `text` (32 KiB at most), and returns `text`. `model` and `effort` are optional: Claude Haiku 5.5 or Codex's own default, at `low` effort. The account is named as `harness_start` names it: `account` and `instance` for the Kernel, `account` and `accountHome` for Bash. `harness_status.rewriteTextProtocol` announces support in both.
+
+The model gets no tool, project, session or project instruction, and works in an empty temporary folder. The text is given to it as data. Neither the text nor the answer is journaled. One request runs at a time on a host, for 30 seconds at most, without taking an engine place. The Kernel refuses it when the host has a budget, which could not count it.

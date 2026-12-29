@@ -28,11 +28,12 @@ impl HarnessHost {
                     .transpose()?;
                 let bound = self.bind_instance_read_only(choice, instance.as_ref(), &account)?;
                 let (identity, _) = bound.identity(&ready.data_dir)?;
-                engines::connect_side_question(
+                engines::connect_without_tools(
                     choice,
                     &identity,
                     &ready.data_dir,
                     worktree,
+                    orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS,
                     model,
                     deadline,
                 )

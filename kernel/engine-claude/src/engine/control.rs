@@ -61,13 +61,16 @@ impl ClaudeEngine {
         if self.config.mode != Mode::Orcharness {
             return Ok(());
         }
-        if self.web_search.is_some() {
-            return if init["tools"] == json!(["WebSearch"]) {
+        if let Some(scope) = &self.web_search {
+            let (expected, rule) = if scope.allow_web_search {
+                (json!(["WebSearch"]), "WebSearch as its only tool")
+            } else {
+                (json!([]), "no tool")
+            };
+            return if init["tools"] == expected {
                 Ok(())
             } else {
-                Err(EngineError(
-                    "Claude Code must expose WebSearch as its only tool".into(),
-                ))
+                Err(EngineError(format!("Claude Code must expose {rule}")))
             };
         }
         check_tools(init, |name| {

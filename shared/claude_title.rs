@@ -41,59 +41,98 @@ pub(crate) struct Usage {
     pub usd: Option<f64>,
 }
 
-// An anonymous file on each stream avoids blocking on a pipe when the CLI or
-// one of its descendants never reads stdin or never closes stdout.
+/// One tool-free request: what to do, and to which text.
+pub(crate) struct Ask<'a> {
+    /// Names the request in its errors: "title request".
+    pub what: &'static str,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub instructions: &'a str,
+    pub prompt: &'a str,
+    pub max_tokens: u32,
+    pub timeout: Duration,
+}
+
+pub(crate) struct Answer {
+    /// The text as the model gave it, or why there is none.
+    pub text: Result<String, String>,
+    pub usage: Option<Usage>,
+}
+
 pub(crate) fn request(
     prompt: &str,
     cancelled: &dyn Fn() -> bool,
     command: impl FnOnce(&Path) -> io::Result<Command>,
     terminate: impl Fn(&mut Child),
 ) -> Reply {
-    match run(
-        prompt,
-        cancelled,
-        command,
-        terminate,
-        Duration::from_secs(30),
-    ) {
-        Ok(reply) => reply,
-        Err(reason) => Reply {
-            title: Err(reason),
+    let answer = ask(&title(prompt), cancelled, command, terminate);
+    Reply {
+        title: answer.text.and_then(|text| {
+            parse_title(&text).ok_or_else(|| "Claude Code returned an empty title".to_owned())
+        }),
+        usage: answer.usage,
+    }
+}
+
+fn title(prompt: &str) -> Ask<'_> {
+    Ask {
+        what: "title request",
+        model: MODEL,
+        // At its default effort it thinks for 700 tokens and 6 s before two words.
+        effort: "low",
+        instructions: INSTRUCTIONS,
+        prompt: prompt_prefix(prompt),
+        max_tokens: 1024,
+        timeout: Duration::from_secs(30),
+    }
+}
+
+// An anonymous file on each stream avoids blocking on a pipe when the CLI or
+// one of its descendants never reads stdin or never closes stdout.
+pub(crate) fn ask(
+    ask: &Ask,
+    cancelled: &dyn Fn() -> bool,
+    command: impl FnOnce(&Path) -> io::Result<Command>,
+    terminate: impl Fn(&mut Child),
+) -> Answer {
+    match run(ask, cancelled, command, terminate) {
+        Ok(answer) => answer,
+        Err(reason) => Answer {
+            text: Err(reason),
             usage: None,
         },
     }
 }
 
 fn run(
-    prompt: &str,
+    ask: &Ask,
     cancelled: &dyn Fn() -> bool,
     command: impl FnOnce(&Path) -> io::Result<Command>,
     terminate: impl Fn(&mut Child),
-    timeout: Duration,
-) -> Result<Reply, String> {
-    let deadline = Instant::now() + timeout;
+) -> Result<Answer, String> {
+    let what = ask.what;
+    let stopped = || format!("The {what} was stopped");
+    let timed_out = || format!("The {what} timed out");
+    let deadline = Instant::now() + ask.timeout;
     if cancelled() {
-        return Err("Title request stopped".into());
+        return Err(stopped());
     }
-    let prepare = |error: io::Error| format!("Cannot prepare title request: {error}");
+    let prepare = |error: io::Error| format!("Cannot prepare the {what}: {error}");
     let dir = tempfile::tempdir().map_err(prepare)?;
     let mut input = tempfile::tempfile().map_err(prepare)?;
     let mut output = tempfile::tempfile().map_err(prepare)?;
-    input
-        .write_all(prompt_prefix(prompt).as_bytes())
-        .map_err(prepare)?;
+    input.write_all(ask.prompt.as_bytes()).map_err(prepare)?;
     input.rewind().map_err(prepare)?;
     let mut command = command(dir.path())
-        .map_err(|error| format!("Cannot prepare Claude Code for title request: {error}"))?;
+        .map_err(|error| format!("Cannot prepare Claude Code for the {what}: {error}"))?;
     command
         .current_dir(dir.path())
         .args([
             "-p",
             "--model",
-            MODEL,
-            // At its default effort it thinks for 700 tokens and 6 s before two words.
+            ask.model,
             "--effort",
-            "low",
+            ask.effort,
             "--tools",
             "",
             "--strict-mcp-config",
@@ -105,33 +144,33 @@ fn run(
             "--output-format",
             "json",
             "--system-prompt",
-            INSTRUCTIONS,
+            ask.instructions,
         ])
         .env("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1")
-        .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "1024")
+        .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ask.max_tokens.to_string())
         .stdin(input)
         .stdout(output.try_clone().map_err(prepare)?)
         .stderr(Stdio::null());
     if cancelled() {
-        return Err("Title request stopped".into());
+        return Err(stopped());
     }
     if Instant::now() >= deadline {
-        return Err("Title request timed out".into());
+        return Err(timed_out());
     }
     let mut child = command
         .spawn()
-        .map_err(|error| format!("Cannot start Claude Code for title request: {error}"))?;
+        .map_err(|error| format!("Cannot start Claude Code for the {what}: {error}"))?;
     let status = loop {
         if cancelled() {
-            break Err("Title request stopped");
+            break Err(stopped());
         }
         if Instant::now() >= deadline {
-            break Err("Title request timed out");
+            break Err(timed_out());
         }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => break Err("Cannot wait for Claude Code title request"),
+            Err(_) => break Err(format!("Cannot wait for Claude Code: {what}")),
         }
     };
     if status.is_err() {
@@ -139,28 +178,29 @@ fn run(
         let _ = child.wait();
     }
 
-    let read = || -> Result<Value, &'static str> {
-        output
-            .rewind()
-            .map_err(|_| "Cannot read Claude Code title result")?;
+    let read = || -> Result<Value, String> {
         const MAX_RESULT_BYTES: usize = 64 * 1024;
+        let unreadable = |_| format!("Cannot read the result of the {what}");
+        output.rewind().map_err(unreadable)?;
         let mut bytes = Vec::new();
         output
             .take(MAX_RESULT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "Cannot read Claude Code title result")?;
+            .map_err(unreadable)?;
         if bytes.len() > MAX_RESULT_BYTES {
-            return Err("Claude Code title result exceeds the size limit");
+            return Err(format!("The result of the {what} exceeds the size limit"));
         }
-        let reply: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "Invalid Claude Code title result")?;
-        if reply["type"] != "result" {
-            return Err("Invalid Claude Code title result");
-        }
-        Ok(reply)
+        serde_json::from_slice(&bytes)
+            .ok()
+            .filter(|reply: &Value| reply["type"] == "result")
+            .ok_or_else(|| format!("Invalid result of the {what}"))
     };
-    let reply = read().map_err(|error| status.err().unwrap_or(error))?;
-    let title = status.and_then(|status| {
+    let reply = match (read(), &status) {
+        (Ok(reply), _) => reply,
+        (Err(_), Err(reason)) => return Err(reason.clone()),
+        (Err(error), Ok(_)) => return Err(error),
+    };
+    let text = status.and_then(|status| {
         if !status.success()
             || reply["subtype"] != "success"
             || reply["is_error"] != false
@@ -169,22 +209,19 @@ fn run(
                 Some("refusal" | "max_tokens")
             )
         {
-            return Err("Claude Code did not complete the title request");
+            return Err(format!("Claude Code did not complete the {what}"));
         }
-        reply["result"]
-            .as_str()
-            .and_then(parse_title)
-            .ok_or("Claude Code returned an empty title")
+        Ok(reply["result"].as_str().unwrap_or_default().to_owned())
     });
-    Ok(Reply {
-        title: title.map_err(str::to_owned),
-        usage: usage(&reply),
+    Ok(Answer {
+        text,
+        usage: usage(&reply, ask.model),
     })
 }
 
-fn usage(result: &Value) -> Option<Usage> {
+fn usage(result: &Value, model: &str) -> Option<Usage> {
     let usage = &result["usage"];
-    let model = &result["modelUsage"][MODEL];
+    let model = &result["modelUsage"][model];
     let tokens = |snake: &str, camel: &str| {
         usage[snake]
             .as_u64()
@@ -247,7 +284,10 @@ mod tests {
     fn bounds_the_child_and_reaps_it_on_timeout() {
         let begin = Instant::now();
         let result = run(
-            "First message",
+            &Ask {
+                timeout: Duration::from_millis(200),
+                ..title("First message")
+            },
             &|| false,
             |_| {
                 let mut command = Command::new("/bin/sh");
@@ -257,9 +297,8 @@ mod tests {
             |child| {
                 child.kill().unwrap();
             },
-            Duration::from_millis(200),
         );
-        assert_eq!(result.err().as_deref(), Some("Title request timed out"));
+        assert_eq!(result.err().as_deref(), Some("The title request timed out"));
         assert!(begin.elapsed() < Duration::from_secs(5));
     }
     #[cfg(unix)]

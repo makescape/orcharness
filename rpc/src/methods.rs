@@ -148,6 +148,8 @@ pub const METHODS: &[Method] = &[
     works("harness_send_fresh"),
     works("harness_steer"),
     works("harness_side_question"),
+    // One short text, away from any session (dictation cleaned up before it is sent).
+    works("harness_rewrite_text"),
     works("harness_plan_decide"),
     works("harness_user_shell"),
     works("harness_wake_set"),
@@ -348,6 +350,7 @@ mod tests {
             SEND_FRESH,
             "harness_steer",
             "harness_side_question",
+            "harness_rewrite_text",
             "harness_plan_decide",
             "harness_interrupt_agent",
             "harness_user_shell",

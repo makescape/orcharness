@@ -665,9 +665,10 @@ fn a_claude_side_question_disables_native_tools_mcp_and_session_persistence() {
     let Some(engine) = scripted(dir.path(), "web_search") else {
         return;
     };
-    let scope = orcharness_kernel_core::engine::WebSearchSandbox::for_side_question(
+    let scope = orcharness_kernel_core::engine::WebSearchSandbox::without_tools(
         dir.path(),
         &dir.path().join("data"),
+        "Only answer",
     )
     .unwrap();
     let command = engine.config.one_shot_command(&scope.cwd, &scope).unwrap();
@@ -680,10 +681,22 @@ fn a_claude_side_question_disables_native_tools_mcp_and_session_persistence() {
     assert!(args
         .windows(2)
         .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#]));
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--system-prompt", "Only answer"]));
     assert!(args.contains(&"--no-session-persistence"));
     assert!(args.contains(&"--restricted"));
     assert!(!args.contains(&"--resume"));
     assert_eq!(command.get_current_dir(), Some(scope.cwd.as_path()));
+    // Its session has no tool at all; a search keeps its own and nothing else.
+    let mut engine = engine;
+    engine.web_search = Some(scope);
+    let check = |engine: &ClaudeEngine, tools: Value| engine.check_init(&json!({"tools": tools}));
+    check(&engine, json!([])).unwrap();
+    assert!(check(&engine, json!(["WebSearch"])).is_err());
+    engine.web_search.as_mut().unwrap().allow_web_search = true;
+    check(&engine, json!(["WebSearch"])).unwrap();
+    assert!(check(&engine, json!([])).is_err());
 }
 
 #[test]

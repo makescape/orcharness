@@ -18,8 +18,9 @@ const MASKED: &str = "***";
 /// every text of theirs is masked, the names below aside. An MCP server added holds its
 /// headers, environment and command arguments, any of which may be a key; a return address
 /// pasted after an OAuth sign-in holds its `code` and `state`.
-const SECRET_METHODS: [&str; 5] = [
+const SECRET_METHODS: [&str; 6] = [
     "harness_side_question",
+    "harness_rewrite_text",
     "harness_provider_instance_add",
     "harness_provider_endpoint_add",
     "harness_mcp_add",

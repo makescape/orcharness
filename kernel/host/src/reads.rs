@@ -99,6 +99,7 @@ impl HarnessHost {
                     question_protocol: 1,
                     client_servers_protocol: 1,
                     side_question_protocol: Some(1),
+                    rewrite_text_protocol: Some(1),
                     plan_decision_protocol: Some(1),
                     approvals: orcharness_rpc::session::ApprovalCapabilities {
                         card_payload_protocol: 1,
@@ -208,6 +209,7 @@ impl HarnessHost {
                 question_protocol: 1,
                 client_servers_protocol: 1,
                 side_question_protocol: None,
+                rewrite_text_protocol: None,
                 plan_decision_protocol: None,
                 approvals: orcharness_rpc::session::ApprovalCapabilities {
                     card_payload_protocol: 1,

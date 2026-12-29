@@ -32,6 +32,7 @@
 
 pub mod logins;
 mod reads;
+mod rewrite;
 mod roots;
 mod sessions;
 mod side_question;

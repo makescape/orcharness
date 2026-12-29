@@ -1049,11 +1049,12 @@ fn connect_codex(at: Connection<'_>) -> Result<Box<dyn Engine>, String> {
     Ok(Box::new(engine))
 }
 
-pub(crate) fn connect_side_question(
+pub(crate) fn connect_without_tools(
     choice: EngineChoice,
     identity: &EngineIdentity,
     data_dir: &Path,
     worktree: &Path,
+    instructions: &str,
     model: &orcharness_kernel_core::engine::ModelChoice,
     deadline: &orcharness_kernel_core::harness::AgentDeadline,
 ) -> Result<Box<dyn Engine>, String> {
@@ -1062,8 +1063,14 @@ pub(crate) fn connect_side_question(
         "codex" => {
             let config = codex_identity_config(data_dir, identity, program.as_ref())?;
             Box::new(
-                CodexEngine::connect_side_question(config, worktree, data_dir, deadline)
-                    .map_err(|error| error.to_string())?,
+                CodexEngine::connect_without_tools(
+                    config,
+                    worktree,
+                    data_dir,
+                    instructions,
+                    deadline,
+                )
+                .map_err(|error| error.to_string())?,
             )
         }
         "claude" => {
@@ -1072,13 +1079,19 @@ pub(crate) fn connect_side_question(
                 config.program = vec![chosen.path.into_os_string()];
             }
             Box::new(
-                ClaudeEngine::connect_side_question(config, worktree, data_dir, deadline)
-                    .map_err(|error| error.to_string())?,
+                ClaudeEngine::connect_without_tools(
+                    config,
+                    worktree,
+                    data_dir,
+                    instructions,
+                    deadline,
+                )
+                .map_err(|error| error.to_string())?,
             )
         }
         _ => {
             return Err(format!(
-                "{} does not support isolated side questions",
+                "{} does not support requests without tools",
                 choice.name()
             ))
         }

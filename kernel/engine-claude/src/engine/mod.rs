@@ -785,15 +785,18 @@ impl ClaudeEngine {
         Ok(config)
     }
 
-    /// Connect a fresh read-only session with no tools or persisted history for one side question.
-    pub fn connect_side_question(
+    /// Connect a fresh read-only session with no tools or persisted history for one request.
+    pub fn connect_without_tools(
         config: ClaudeConfig,
         worktree: &Path,
         data_dir: &Path,
+        instructions: &str,
         deadline: &orcharness_kernel_core::harness::AgentDeadline,
     ) -> Result<Self, EngineError> {
-        let scope = orcharness_kernel_core::engine::WebSearchSandbox::for_side_question(
-            worktree, data_dir,
+        let scope = orcharness_kernel_core::engine::WebSearchSandbox::without_tools(
+            worktree,
+            data_dir,
+            instructions,
         )?;
         let mut config = Self::web_search_config(config, &scope)?;
         config.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);

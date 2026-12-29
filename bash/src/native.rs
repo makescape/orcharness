@@ -423,6 +423,84 @@ pub fn codex_owner(account: Option<&Path>) -> Option<crate::conversation::Owner>
     })
 }
 
+/// One answer of Codex to `prompt` under `instructions`, in a thread it never saves and which
+/// offers no tool.
+pub fn codex_text(
+    account: Option<&Path>,
+    model: Option<&str>,
+    effort: &str,
+    instructions: &str,
+    prompt: &str,
+    limit: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let until = Instant::now() + limit;
+    let nowhere = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let own = nowhere.path().join("codex");
+    let cwd = nowhere.path().join("workspace");
+    for dir in [&own, &cwd] {
+        std::fs::create_dir(dir).map_err(|error| error.to_string())?;
+    }
+    let home = match account {
+        Some(home) => CodexHome::account(home, Some(own)),
+        None => cli_home(own)?,
+    };
+    let mut wire = codex(Some(&home), None, Native::default())?;
+    if !active_mcp(&mut wire)?.is_empty() {
+        return Err("Codex could not disable the native MCP servers".into());
+    }
+    let mut args = json!({"cwd": cwd, "ephemeral": true, "approvalPolicy": "never",
+        "sandbox": "read-only", "environments": [], "dynamicTools": [],
+        "developerInstructions": instructions});
+    if let Some(model) = model {
+        args["model"] = json!(model);
+    }
+    let thread = wire.call("thread/start", args)?;
+    let id = &thread["thread"]["id"];
+    wire.call(
+        "turn/start",
+        json!({"threadId": id, "effort": effort, "input": [{"type": "text", "text": prompt}]}),
+    )?;
+    let mut answer = None;
+    loop {
+        if cancelled() {
+            return Err("The text request was stopped".into());
+        }
+        if Instant::now() >= until {
+            return Err("The text request timed out".into());
+        }
+        let frame = match wire.output.recv_timeout(Duration::from_millis(100)) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err("Codex exited before it answered".into()),
+        };
+        let item = &frame["params"]["item"];
+        match frame["method"].as_str().unwrap_or_default() {
+            "item/started" if codex_native(item["type"].as_str().unwrap_or_default()) => {
+                return Err("Codex started a tool of its own".into());
+            }
+            "item/completed" if item["type"] == "agentMessage" => {
+                answer = item["text"].as_str().map(str::to_owned);
+            }
+            "turn/completed" => {
+                let turn = &frame["params"]["turn"];
+                if turn["status"] != "completed" {
+                    let why = turn["error"]["message"]
+                        .as_str()
+                        .unwrap_or("no reason given");
+                    return Err(format!("Codex did not complete the text request: {why}"));
+                }
+                return answer.ok_or_else(|| "Codex returned no text".into());
+            }
+            // Whatever it asks for is refused: this thread has nothing to offer.
+            _ if frame.get("id").is_some() && frame.get("method").is_some() => {
+                wire.send(json!({"id": frame["id"], "error": {"code": -32601, "message": "No tool is available"}}))?;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn codex_models() -> Result<Vec<Value>, String> {
     let result = codex(None, None, Native::default())?.call("model/list", json!({"limit": 100}))?;
     Ok(result["data"]
@@ -486,6 +564,12 @@ fn codex_home(h: &Harness) -> Result<CodexHome, String> {
         note_account_home(&own, account).map_err(|error| error.to_string())?;
         return Ok(CodexHome::account(account, Some(own)));
     }
+    cli_home(own)
+}
+
+/// A home of its own on the login of the user's Codex: none of its settings, MCP servers or
+/// conversations.
+fn cli_home(own: PathBuf) -> Result<CodexHome, String> {
     let login = credentials("codex").ok_or("Codex OAuth needs HOME")?;
     if !login.is_file() {
         return Err("Codex OAuth unavailable. Sign in using codex login.".into());

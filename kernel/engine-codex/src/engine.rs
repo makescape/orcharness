@@ -442,13 +442,14 @@ impl CodexEngine {
     }
 
     /// Connect a tool-free ephemeral thread in its own sandbox, with tracing off.
-    pub fn connect_side_question(
+    pub fn connect_without_tools(
         config: CodexConfig,
         worktree: &Path,
         data_dir: &Path,
+        instructions: &str,
         deadline: &AgentDeadline,
     ) -> Result<Self, EngineError> {
-        let scope = WebSearchSandbox::for_side_question(worktree, data_dir)?;
+        let scope = WebSearchSandbox::without_tools(worktree, data_dir, instructions)?;
         let mut config = web_search_config(config, &scope)?;
         config.request_timeout = Duration::from_secs(5).min(deadline.remaining().map_err(err)?);
         config.trace = false;
@@ -499,7 +500,7 @@ impl CodexEngine {
             params["developerInstructions"] = if search._sandbox.allow_web_search {
                 json!("You perform a single public web search and return structured results.")
             } else {
-                json!(orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS)
+                json!(search._sandbox.instructions)
             };
         }
         let context = self.config.context_config(&self.turn_model, self.runtime)?;

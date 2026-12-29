@@ -1044,6 +1044,10 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 exit_code: result.exit_code,
             })
         }
+        "harness_rewrite_text" => {
+            let call: orcharness_rpc::session::RewriteTextCall = args(params)?;
+            json(host.rewrite_text(&call)?)
+        }
         "harness_side_question" => {
             use orcharness_rpc::session::{SideQuestionAnswer, SideQuestionCall};
             let call: SideQuestionCall = args(params)?;
@@ -2186,6 +2190,7 @@ fn route(
         | "harness_send_fresh"
         | "harness_steer"
         | "harness_side_question"
+        | "harness_rewrite_text"
         | "harness_plan_decide"
         | "harness_user_shell"
         | "harness_wake_set"

@@ -41,6 +41,7 @@ mod opencode;
 mod os;
 mod proxy;
 mod refusal;
+mod rewrite;
 #[path = "../../shared/root_ledger.rs"]
 mod root_ledger;
 mod rules;

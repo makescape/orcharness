@@ -703,7 +703,7 @@ impl ClaudeConfig {
         let instructions = if search {
             "You perform a single public web search and return structured results."
         } else {
-            orcharness_kernel_core::engine::SIDE_QUESTION_INSTRUCTIONS
+            &scope.instructions
         };
         let mut command = self.base_command_excluding(Some(&scope.worktree))?;
         command.current_dir(cwd).args([

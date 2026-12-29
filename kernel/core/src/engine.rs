@@ -75,6 +75,8 @@ pub struct WebSearchSandbox {
     pub worktree: std::path::PathBuf,
     /// Whether the auxiliary engine may search the web. Side questions run without tools.
     pub allow_web_search: bool,
+    /// What a request without tools is told to do.
+    pub instructions: String,
     data_dir: std::path::PathBuf,
 }
 
@@ -99,18 +101,21 @@ impl WebSearchSandbox {
             cwd: canonical(dir.path())?,
             worktree: canonical(worktree)?,
             allow_web_search: true,
+            instructions: String::new(),
             data_dir: data_dir.to_path_buf(),
             _dir: dir,
         })
     }
 
-    /// Isolate the side conversation in an empty directory and disallow web calls.
-    pub fn for_side_question(
+    /// Isolate a request without tools in an empty directory and disallow web calls.
+    pub fn without_tools(
         worktree: &std::path::Path,
         data_dir: &std::path::Path,
+        instructions: &str,
     ) -> Result<Self, EngineError> {
         let mut scope = Self::new(worktree, data_dir)?;
         scope.allow_web_search = false;
+        scope.instructions = instructions.to_owned();
         Ok(scope)
     }
 

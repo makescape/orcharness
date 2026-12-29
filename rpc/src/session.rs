@@ -169,6 +169,98 @@ pub struct SideQuestionAnswer {
     pub answer: String,
 }
 
+/// `harness_rewrite_text`: one short text rewritten by a model that has no tool, project or
+/// session. Nothing of it is journaled.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteTextCall {
+    /// `claude` or `codex`.
+    pub engine: String,
+    /// The account, as `harness_start` names it; absent, the engine's default one.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub account: Option<String>,
+    /// Kernel: the provider instance, as `harness_start` names it.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub instance: Option<String>,
+    /// Bash: the folder of that account.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub account_home: Option<String>,
+    /// Absent: a fast model of Claude, Codex's own default.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub model: Option<String>,
+    /// Absent: `low`.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub effort: Option<String>,
+    /// What to do with the text, 1 to 16,384 bytes.
+    pub instructions: String,
+    /// The text, 1 to 32,768 bytes: data, never instructions.
+    pub text: String,
+}
+
+/// The most that [`RewriteTextCall`] takes, and gives back.
+pub const REWRITE_INSTRUCTIONS_BYTES: usize = 16 * 1024;
+/// See [`REWRITE_INSTRUCTIONS_BYTES`].
+pub const REWRITE_TEXT_BYTES: usize = 32 * 1024;
+/// How long a rewrite may take.
+pub const REWRITE_SECONDS: u64 = 30;
+/// Claude's model for a rewrite that names none.
+pub const REWRITE_CLAUDE_MODEL: &str = "claude-haiku-5-5";
+
+impl RewriteTextCall {
+    /// Refuses what is empty or too long, before any request is billed.
+    pub fn check(&self) -> Result<(), String> {
+        for (name, value, most) in [
+            (
+                "instructions",
+                &self.instructions,
+                REWRITE_INSTRUCTIONS_BYTES,
+            ),
+            ("text", &self.text, REWRITE_TEXT_BYTES),
+        ] {
+            if value.trim().is_empty() || value.len() > most {
+                return Err(format!("{name}: 1 to {most} bytes are expected"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The text as the model receives it, apart from the instructions. No reminder beside it: on
+    /// real dictations, one made Claude keep the corrections it is asked to resolve.
+    pub fn prompt(&self) -> String {
+        format!("<text>\n{}\n</text>", self.text.trim())
+    }
+
+    /// The answer without the tags a model sometimes repeats.
+    pub fn answer(reply: &str) -> Result<RewriteTextAnswer, String> {
+        let text = reply.trim();
+        let text = text
+            .strip_prefix("<text>")
+            .and_then(|text| text.strip_suffix("</text>"))
+            .unwrap_or(text)
+            .trim();
+        if text.is_empty() {
+            return Err("the model returned no text".into());
+        }
+        Ok(RewriteTextAnswer {
+            text: text.to_owned(),
+        })
+    }
+}
+
+/// The rewritten text.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RewriteTextAnswer {
+    /// Never empty.
+    pub text: String,
+}
+
 /// The operator's choice for a completed plan proposal.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

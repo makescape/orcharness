@@ -82,7 +82,8 @@ const LAST_ANSWERS: Duration = Duration::from_secs(2);
 /// Calls that wait for a turn, run a program or read project files: each on a thread so the
 /// client's next ones, `harness_status` first, do not wait for them. The others are answered in
 /// the order they came.
-const WAITING: [&str; 22] = [
+const WAITING: [&str; 23] = [
+    "harness_rewrite_text",
     "harness_session_roots",
     "harness_root_restore",
     "harness_native_import_check",
@@ -1339,6 +1340,8 @@ impl Daemon {
                 status["accountEngines"] = json!([ENGINE, "codex", "grok"]);
                 // A client opts in for each full turn. Older clients stay offline.
                 status["npmRegistryProtocol"] = json!(1);
+                // One short text rewritten by Claude or Codex, away from any session.
+                status["rewriteTextProtocol"] = json!(1);
                 // A card's whole input on demand, and a refusal's note for the model.
                 status["cardPayloadProtocol"] = json!(1);
                 status["cardWriteDiffProtocol"] = json!(1);
@@ -1416,6 +1419,16 @@ impl Daemon {
             "harness_models" => {
                 let engine = engine(&engine_name(params["engine"].as_str())?)?;
                 Ok(json!(engine.models()?))
+            }
+            "harness_rewrite_text" => {
+                let mut call: orcharness_rpc::session::RewriteTextCall =
+                    serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+                call.engine = engine_name(Some(&call.engine))?;
+                let login = Login::asked(params, &call.engine)?.unwrap_or_default();
+                login.check_home()?;
+                call.engine = provider(&call.engine).to_owned();
+                let answer = crate::rewrite::text(&call, login.home.as_deref(), &self.ending)?;
+                Ok(json!(answer))
             }
             "harness_account" => account(&engine_name(params["provider"].as_str())?),
             "harness_provider_instances" | "harness_mcp_servers" => Ok(json!([])),
@@ -3258,6 +3271,11 @@ fn engine_name(name: Option<&str>) -> Result<String, String> {
         Some(name) => name,
     };
     engine(name).map(|engine| engine.id)
+}
+
+/// The engine as the contract names it: Claude has an id of its own here.
+fn provider(engine: &str) -> &str {
+    if engine == ENGINE { "claude" } else { engine }
 }
 
 fn engine(name: &str) -> Result<crate::engines::Engine, String> {
