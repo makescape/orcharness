@@ -27,12 +27,15 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(crate) struct McpRuntime {
     tasks: Mutex<HashMap<String, WeakControls>>,
+    /// Every hub there is, a task's or not: what stops a server wherever it runs.
+    hubs: Mutex<Vec<WeakControls>>,
     logins: Mutex<BTreeMap<u64, Started>>,
     next_login: AtomicU64,
 }
 
 struct Started {
     server: String,
+    scope: String,
     registration: Registration,
     /// Shared: a paste waits for its exchange outside the lock.
     login: Arc<Login>,
@@ -40,6 +43,47 @@ struct Started {
 }
 
 impl McpRuntime {
+    /// Keeps a hold on a hub just built.
+    pub(crate) fn watch(&self, controls: &Controls) {
+        let mut hubs = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+        hubs.retain(|hub| hub.upgrade().is_some());
+        hubs.push(controls.downgrade());
+    }
+
+    /// Ends every server and every sign-in under way of `scope`, wherever they are, and waits
+    /// until they are stopped, `limit` at most.
+    pub(in crate::harness) fn cut(&self, scope: &str, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        for started in self
+            .logins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if started.scope == scope {
+                started.login.cancel();
+            }
+        }
+        let hubs: Vec<Controls> = {
+            let hubs = self.hubs.lock().unwrap_or_else(|e| e.into_inner());
+            hubs.iter().filter_map(WeakControls::upgrade).collect()
+        };
+        let mut cut: Vec<(Controls, String)> = Vec::new();
+        for hub in hubs {
+            for server in hub.of_scope(scope) {
+                hub.cut(&server);
+                cut.push((hub.clone(), server));
+            }
+        }
+        while !cut.is_empty() && Instant::now() < deadline {
+            cut.retain(|(hub, server)| !hub.gone(server));
+            if !cut.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        orcharness_kernel_mcp::finish_cleanups(deadline.saturating_duration_since(Instant::now()));
+    }
+
     /// `controls` are now `task`'s (its hub was built again).
     pub(crate) fn register(&self, task: &str, controls: &Controls) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,6 +300,10 @@ impl Harness {
                         HarnessError::Mcp(format!("no server {name} in this task"))
                     })?
                 }
+                (None, None) if self.extension_server(name).is_some() => self
+                    .extension_server(name)
+                    .unwrap_or_else(|| Err("no such server".into()))
+                    .map_err(HarnessError::Mcp)?,
                 (None, source) => self.user_server(name, source, logout)?,
             };
         match spec.url {
@@ -310,6 +358,7 @@ impl Harness {
         let id = self.mcp.next_login.fetch_add(1, Ordering::SeqCst) + 1;
         let started = Started {
             server: spec.name.clone(),
+            scope: spec.credential_scope.clone(),
             registration,
             login: Arc::new(login),
             at: Instant::now(),

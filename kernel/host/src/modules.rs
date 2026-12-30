@@ -27,6 +27,7 @@ const SETTABLE: &[Flag] = &[
     Flag::ClaudeShortPrompt,
     Flag::WebAccess,
     Flag::MemoryNotes,
+    Flag::Extensions,
 ];
 
 /// Refused unless `flag` was on when this harness opened: said with what to do.

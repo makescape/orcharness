@@ -53,7 +53,7 @@ event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `orcharness-kerneld` and `orcharness-kernel-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_extensions" | "harness_extension_review" | "harness_extension_install" | "harness_extension_set" | "harness_extension_remove" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -4745,6 +4745,505 @@ sessions: Array<MemoryRecipient>,
  * Files that cannot be read, where one of these notes may still be.
  */
 unreadable: number, };
+
+// ---------- extensions ----------
+
+/**
+ * The extensions in `harness_status`.
+ */
+export type ExtensionCapabilities = {
+/**
+ * Version 1 serves the `harness_extension*` methods. Absent from an older Kernel, and from
+ * one whose flag `extensions` is off. For Bash: its sessions load those of the Kernel beside
+ * it, which alone says whether there are any.
+ */
+extensionsProtocol?: number, };
+
+/**
+ * Where an extension is read from.
+ */
+export type ExtensionSource = { "kind": "git",
+/**
+ * `https://…`, `ssh://…` or `git@host:path`, with no password nor token in it.
+ */
+url: string,
+/**
+ * A branch, a tag or a commit; the default branch without one.
+ */
+ref?: string,
+/**
+ * The folder of the repository that holds the extension; its root without one.
+ */
+subdir?: string, } | { "kind": "folder",
+/**
+ * Absolute.
+ */
+path: string, };
+
+/**
+ * `harness_extension_review`: one of the two.
+ */
+export type ExtensionReviewCall = {
+/**
+ * A source to read.
+ */
+source?: ExtensionSource,
+/**
+ * An installed extension, whose own source is read again for a newer version.
+ */
+id?: string, };
+
+/**
+ * The projects an extension is loaded in.
+ */
+export type ExtensionScope = { "kind": "all" } | { "kind": "projects",
+/**
+ * Any folder of each; answered as its repository.
+ */
+projects: Array<string>, };
+
+/**
+ * `harness_extension_install`, answered as an [`ExtensionEntry`]. Sent again, the entry it made.
+ */
+export type ExtensionInstall = {
+/**
+ * `reviewId` of the review the user read.
+ */
+reviewId: string,
+/**
+ * `digest` of that review.
+ */
+digest: string,
+/**
+ * Where it is loaded. Only a version that replaces another may leave it out, and keeps its
+ * own.
+ */
+scope?: ExtensionScope, };
+
+/**
+ * `harness_extension_set`, answered as an [`ExtensionEntry`]: holds from the next message on.
+ */
+export type ExtensionSet = {
+/**
+ * The extension.
+ */
+id: string,
+/**
+ * The revision that was read.
+ */
+revision: number,
+/**
+ * Loaded or not.
+ */
+enabled?: boolean,
+/**
+ * Where it is loaded.
+ */
+scope?: ExtensionScope, };
+
+/**
+ * `harness_extension_remove`: stops its servers, then erases its copies, its data and its
+ * sign-ins.
+ */
+export type ExtensionRemove = {
+/**
+ * The extension.
+ */
+id: string,
+/**
+ * The revision that was read.
+ */
+revision: number, };
+
+/**
+ * The answer of `harness_extension_remove`.
+ */
+export type ExtensionRemoved = {
+/**
+ * `false`: it was not installed.
+ */
+removed: boolean, };
+
+/**
+ * The answer of `harness_extensions`.
+ */
+export type ExtensionList = {
+/**
+ * By name.
+ */
+extensions: Array<ExtensionEntry>, };
+
+/**
+ * Where an extension stands.
+ */
+export type ExtensionState = "active" | "off" | "suspended" | "removing";
+
+/**
+ * What was changed, for a suspended one.
+ */
+export type ExtensionSuspended = "copy" | "index";
+
+/**
+ * One installed extension.
+ */
+export type ExtensionEntry = {
+/**
+ * What names it in every call.
+ */
+id: string,
+/**
+ * The name it calls itself.
+ */
+name: string,
+/**
+ * The version its author wrote: `digest` alone says what is installed.
+ */
+version?: string,
+/**
+ * The fingerprint the user accepted.
+ */
+digest: string,
+/**
+ * Where it was read.
+ */
+source: ExtensionSource,
+/**
+ * The commit it was read at, for a repository.
+ */
+commit?: string,
+/**
+ * Where it is loaded.
+ */
+scope: ExtensionScope,
+/**
+ * Where it stands.
+ */
+state: ExtensionState,
+/**
+ * For a suspended one.
+ */
+why?: ExtensionSuspended,
+/**
+ * Changes with the entry: a call names the one that was read.
+ */
+revision: number,
+/**
+ * Unix milliseconds.
+ */
+installedMs: number,
+/**
+ * Its last change.
+ */
+updatedMs: number,
+/**
+ * What its copy holds; absent once it is suspended or being removed.
+ */
+contents?: ExtensionContents, };
+
+/**
+ * What a source holds, as `harness_extension_review` answers it.
+ */
+export type ExtensionReview = {
+/**
+ * Names what was read, to install it.
+ */
+reviewId: string,
+/**
+ * What will name the extension.
+ */
+id: string,
+/**
+ * The fingerprint of every path, content and right to run.
+ */
+digest: string,
+/**
+ * Where it was read.
+ */
+source: ExtensionSource,
+/**
+ * The commit read, for a repository.
+ */
+commit?: string,
+/**
+ * Number of its files.
+ */
+files: number,
+/**
+ * Bytes of all of them.
+ */
+bytes: number,
+/**
+ * What it holds.
+ */
+contents: ExtensionContents,
+/**
+ * Why installing it would be refused: a name another extension has.
+ */
+taken?: string,
+/**
+ * The installed version it would replace.
+ */
+installed?: ExtensionInstalled,
+/**
+ * When it can no longer be installed, in Unix milliseconds: an hour after it was read.
+ */
+untilMs: number, };
+
+/**
+ * The installed version a review is compared with.
+ */
+export type ExtensionInstalled = {
+/**
+ * Its revision.
+ */
+revision: number,
+/**
+ * Its fingerprint: that of the review, and nothing changed.
+ */
+digest: string,
+/**
+ * Its version.
+ */
+version?: string,
+/**
+ * Its commit.
+ */
+commit?: string,
+/**
+ * What changes; absent when the installed copy was altered and cannot be compared.
+ */
+changes?: ExtensionChanges, };
+
+/**
+ * What a version changes. In each list, servers come first.
+ */
+export type ExtensionChanges = {
+/**
+ * Components that were not there.
+ */
+added: Array<ExtensionComponent>,
+/**
+ * Components that are no longer there, as they were.
+ */
+removed: Array<ExtensionComponent>,
+/**
+ * Components as they become.
+ */
+changed: Array<ExtensionComponent>,
+/**
+ * Every file that is not the same.
+ */
+files: Array<ExtensionFile>, };
+
+/**
+ * What became of a file.
+ */
+export type ExtensionFileChange = "added" | "removed" | "changed";
+
+/**
+ * A file a version changes.
+ */
+export type ExtensionFile = {
+/**
+ * Relative to the extension.
+ */
+path: string,
+/**
+ * What became of it.
+ */
+change: ExtensionFileChange, };
+
+/**
+ * The layout of a package.
+ */
+export type ExtensionFormat = "agentPlugins" | "claudeCode" | "folders";
+
+/**
+ * What a package holds.
+ */
+export type ExtensionContents = {
+/**
+ * Its layout.
+ */
+format: ExtensionFormat,
+/**
+ * The name it calls itself.
+ */
+name: string,
+/**
+ * Its name for people.
+ */
+title?: string,
+/**
+ * The version its author wrote.
+ */
+version?: string,
+/**
+ * What its author says of it.
+ */
+description?: string,
+/**
+ * Who its manifest names: nobody checked it.
+ */
+author?: string,
+/**
+ * What is loaded: servers, then skills, then commands.
+ */
+components: Array<ExtensionComponent>,
+/**
+ * What is not, and why.
+ */
+ignored: Array<ExtensionIgnored>,
+/**
+ * Remarks on what is loaded.
+ */
+warnings: Array<ExtensionWarning>, };
+
+/**
+ * What a component is.
+ */
+export type ExtensionKind = "server" | "skill" | "command";
+
+/**
+ * Something an extension adds.
+ */
+export type ExtensionComponent = {
+/**
+ * What it is.
+ */
+kind: ExtensionKind,
+/**
+ * The name it is called by: `/skill:name` for a skill or a command.
+ */
+name: string,
+/**
+ * What its author says of it; empty for a server.
+ */
+description: string,
+/**
+ * Its folder or its file in the extension; empty for a server.
+ */
+path: string,
+/**
+ * Only the user calls it: the model is not told of it.
+ */
+userOnly?: boolean,
+/**
+ * Why no session of Bash gets it, in English; absent when both harnesses load it.
+ */
+notWithBash?: string,
+/**
+ * For a server.
+ */
+server?: ExtensionServer, };
+
+/**
+ * Why the fingerprint does not cover all a server runs or reaches.
+ */
+export type ExtensionUnpinned = "fetched" | "container" | "remote" | "data";
+
+/**
+ * What a server runs or reaches, as its author wrote it. It runs with the user's rights, outside
+ * the sandbox.
+ */
+export type ExtensionServer = {
+/**
+ * `stdio`, `http` or `sse`.
+ */
+transport: string,
+/**
+ * The program and each of its arguments, whole; empty for a service.
+ */
+command: Array<string>,
+/**
+ * The folder it works in, when it says one; its own copy otherwise.
+ */
+folder?: string,
+/**
+ * The address of a service.
+ */
+url?: string,
+/**
+ * Its host.
+ */
+host?: string,
+/**
+ * The variables of this machine it receives, by name: never a value.
+ */
+variables: Array<string>,
+/**
+ * What it is given beside them, as written.
+ */
+environment: Array<ExtensionVariable>,
+/**
+ * Names of the headers sent to a service.
+ */
+headers: Array<string>,
+/**
+ * Empty when the fingerprint covers all of it.
+ */
+unpinned: Array<ExtensionUnpinned>, };
+
+/**
+ * A variable a server is given.
+ */
+export type ExtensionVariable = {
+/**
+ * Its name.
+ */
+name: string,
+/**
+ * As its author wrote it: `${TOKEN}`, never the value of that variable.
+ */
+value: string, };
+
+/**
+ * Why something is not loaded, as a word a client translates.
+ */
+export type ExtensionWhy = "agents" | "hooks" | "programs" | "unsupported" | "moved" | "name" | "taken" | "header" | "arguments" | "subfolder" | "userConfig" | "clientValue" | "outside" | "declaration" | "layout";
+
+/**
+ * Something a package holds that is not loaded.
+ */
+export type ExtensionIgnored = {
+/**
+ * In the words of its layout: `agents`, `hooks`, `bin`, `skill`, `command`, `server`…
+ */
+kind: string,
+/**
+ * Where it is in the package.
+ */
+path: string,
+/**
+ * Why.
+ */
+why: ExtensionWhy,
+/**
+ * Why, in English, with what is particular to it.
+ */
+reason: string, };
+
+/**
+ * What a remark is about, as a word a client translates.
+ */
+export type ExtensionNotice = "unknownField" | "otherManifest" | "dependencies" | "packages" | "skillName" | "clientValue" | "dataFolder" | "unrun";
+
+/**
+ * A remark on something that is loaded.
+ */
+export type ExtensionWarning = {
+/**
+ * What it is about.
+ */
+notice: ExtensionNotice,
+/**
+ * The file or the component it is about.
+ */
+path: string,
+/**
+ * The remark, in English.
+ */
+text: string, };
 
 // ---------- providers ----------
 

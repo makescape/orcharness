@@ -34,6 +34,7 @@
 //! - [`fs`]: reads, writes and listings beneath the worktree that never follow a link
 //! - [`rules`]: the project rules (`AGENTS.md`), read by orcharness for every engine
 //! - [`memory`]: notes the user approved, given to the next sessions (flag `memory.notes`)
+//! - [`extensions`]: packages of skills, commands and MCP servers the user installs (flag `extensions`)
 //! - [`trust`]: the user's trust in what a project declares, skills and MCP servers
 //! - [`skills`]: skills (`SKILL.md`) of the user and of a trusted project, for every engine
 //! - [`mcp_servers`]: MCP servers declared by the user and by a trusted project
@@ -53,6 +54,7 @@ mod decision;
 mod declared_agents;
 mod delete;
 mod engine_restart;
+pub mod extensions;
 mod fresh;
 mod fs;
 mod goal;
@@ -271,6 +273,7 @@ pub struct HarnessState {
     /// The MCP connections of open tasks and the logins under way ([`mcp_servers`]).
     mcp: mcp_servers::McpRuntime,
     memory: memory::Runtime,
+    extensions: extensions::Runtime,
 }
 
 impl Harness {
@@ -318,6 +321,7 @@ impl Harness {
             cache_watch: Mutex::default(),
             mcp: mcp_servers::McpRuntime::default(),
             memory: memory::Runtime::open(),
+            extensions: extensions::Runtime::default(),
         })))
     }
 

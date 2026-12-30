@@ -143,7 +143,7 @@ impl Daemon {
     }
 
     /// An event of the journal, and its line in the thread.
-    fn tell(&self, id: &str, turn: usize, kind: &str, said: Value, text: &str) {
+    pub(super) fn tell(&self, id: &str, turn: usize, kind: &str, said: Value, text: &str) {
         let mut state = self.state.lock().unwrap();
         state.sequence += 1;
         let (seq, at) = (state.sequence, now_millis());

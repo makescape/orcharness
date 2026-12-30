@@ -62,6 +62,8 @@ pub(crate) mod folder_watch;
 pub(crate) mod root_ledger;
 #[path = "../../../shared/secret_names.rs"]
 pub(crate) mod secret_names;
+#[path = "../../../shared/skill_arguments.rs"]
+pub(crate) mod skill_arguments;
 #[path = "../../../shared/write_preview.rs"]
 pub(crate) mod write_preview;
 

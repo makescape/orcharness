@@ -53,6 +53,8 @@ pub enum Syntax {
         base: PathBuf,
         files: Option<BTreeMap<String, String>>,
     },
+    /// The text as it is: Agent Plugins gives a server no variable of the machine.
+    Literal,
 }
 
 /// A server as declared, its variables not resolved yet.
@@ -107,6 +109,21 @@ fn pairs(name: &str, key: &str, value: Option<&Value>) -> Result<Vec<(String, St
 }
 
 impl Entry {
+    /// A server read and checked elsewhere ([`crate::harness::extensions`]).
+    pub fn of(name: &str, kind: Kind, syntax: Syntax) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind,
+            disabled: false,
+            line: None,
+            syntax,
+            timeout: Timeout::default(),
+            codemode: None,
+            protocol: None,
+            oauth: None,
+        }
+    }
+
     /// `server`, one value of `mcpServers`, checked; nothing resolved, nothing run.
     pub fn parse(name: &str, server: &Value) -> Result<Self, String> {
         if !orcharness_kernel_mcp::valid_name(name) {
@@ -299,6 +316,7 @@ impl Entry {
                         }
                     }
                 }
+                Syntax::Literal => {}
             }
         }
         names.into_iter().collect()
@@ -308,7 +326,7 @@ impl Entry {
     /// OpenCode's `{env:NAME}`, which reads as the empty string when missing.
     pub fn missing(&self, found: &HashMap<String, String>) -> Vec<String> {
         let mut names = BTreeSet::new();
-        if let Syntax::OpenCode { .. } = self.syntax {
+        if let Syntax::OpenCode { .. } | Syntax::Literal = self.syntax {
             return Vec::new();
         }
         for text in self.texts() {
@@ -340,6 +358,7 @@ impl Entry {
                 files.as_ref(),
                 &mut secrets,
             )),
+            Syntax::Literal => Ok(text.to_owned()),
         };
         let mut client_secret = None;
         let mut oauth = None;
@@ -731,6 +750,14 @@ struct Reference<'a> {
     /// Byte range of `${…}` in the text.
     start: usize,
     end: usize,
+}
+
+/// The names of the variables `text` reads ([`Syntax::Variables`]).
+pub fn variable_names(text: &str) -> Vec<String> {
+    references(text)
+        .iter()
+        .map(|reference| reference.name.to_owned())
+        .collect()
 }
 
 /// Every `${NAME}` and `${NAME:-default}` of `text`; anything else is plain text.

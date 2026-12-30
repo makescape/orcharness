@@ -122,6 +122,9 @@ pub enum HarnessError {
     /// A note was not kept, given or read.
     #[error(transparent)]
     Memory(#[from] super::memory::MemoryError),
+    /// An extension was not read, installed or removed.
+    #[error(transparent)]
+    Extension(#[from] super::extensions::ExtensionError),
     /// MCP configuration, connection or another server operation failed.
     #[error("MCP servers: {0}")]
     Mcp(String),

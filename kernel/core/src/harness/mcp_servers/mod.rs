@@ -31,6 +31,7 @@ mod starts;
 mod user;
 mod view;
 
+use super::extensions::{self, Loaded};
 use super::fs::read_beneath;
 use super::trust::{mcp_server_digest, sha256, DeclarationKind};
 use super::{Harness, HarnessError, RulesFor, Task};
@@ -38,7 +39,7 @@ use crate::harness::shown;
 use crate::permissions::Rule;
 pub(crate) use connect::McpRuntime;
 pub use connect::{McpLoginView, McpServerStatus};
-use format::Entry;
+pub(in crate::harness) use format::{variable_names, Entry, Kind, Syntax};
 pub use gateway::{McpGateway, McpGatewayDecision, McpGatewayServer, McpGatewayStart};
 pub use opencode::global_files as opencode_mcp_files;
 pub(crate) use opencode::project_permissions as opencode_project_permissions;
@@ -112,6 +113,8 @@ struct Place<'a> {
     system: Option<&'a str>,
     /// Mission workers start no stdio server.
     no_stdio: bool,
+    /// The extensions of the project, their copies just checked ([`super::extensions`]).
+    extensions: Loaded,
 }
 
 /// A server as one source declares it, or why it does not read: a higher source's
@@ -807,7 +810,7 @@ impl Harness {
     ) -> Hub {
         let mut hub = Hub::new(servers, Timeouts::default())
             .with_tls(self.config.mcp_tls.clone())
-            .with_launcher(crate::mcp::stdio_launcher(folder.clone()));
+            .with_launcher(self.stdio_launcher(folder.clone()));
         // Checked from the window, a server works in the home: no session wrote there.
         if let Some(folder) = folder.filter(|_| task.is_some()) {
             hub = hub.with_hold(starts::hold(folder));
@@ -819,6 +822,7 @@ impl Harness {
             hub = hub.with_client_servers(clients.clone());
         }
         hub.controls().keep_off(off);
+        self.mcp.watch(&hub.controls());
         if let Some(task) = task {
             hub = hub.with_session(task);
             self.mcp.register(task, &hub.controls());
@@ -890,12 +894,14 @@ impl Harness {
     }
 
     /// The servers `task` may reach now, each source replacing a lower one's server of
-    /// the same name whole: the session's agent's own, OpenCode's global files,
+    /// the same name whole: the extensions of its project, whose names are their own
+    /// (`ext_…`, which a project may not take), the session's agent's own, OpenCode's global files,
     /// orcharness's `mcp.json`, the trusted project's files in [`PROJECT_FILES`] order;
     /// then an orchestration package's (names not taken only) and those given to the
     /// harness (`--mcp`), which replace any. A server that cannot be built is left out,
     /// with its reason. The user's global `mcp.timeout` goes under every file's server.
-    fn declared_servers(&self, task: &Task) -> Result<Declaration, HarnessError> {
+    fn declared_servers(&self, task: &mut Task) -> Result<Declaration, HarnessError> {
+        let extensions = self.extensions_of_task(task)?;
         let system = task.system.as_ref().filter(|_| task.system_ready);
         let system = system.filter(|system| system.snapshot.contains("mcp.json"));
         self.servers_of(Place {
@@ -910,6 +916,7 @@ impl Harness {
                 .transpose()
                 .map_err(HarnessError::System)?,
             no_stdio: self.task_bars_stdio(&task.id)?,
+            extensions,
         })
     }
 
@@ -923,6 +930,7 @@ impl Harness {
             approved,
             system,
             no_stdio,
+            extensions,
         } = place_of;
         let mut slots: Vec<Declared> = Vec::new();
         let mut skipped = Vec::new();
@@ -934,7 +942,17 @@ impl Harness {
             };
             skipped.push(json!({ "name": name, "source": source, "reason": reason }));
         };
-        // The servers the session's agent has itself: the lowest source.
+        for one in &extensions.each {
+            for (name, entry) in one.servers() {
+                slots.push(Declared {
+                    source: extensions::scope_of(&one.id),
+                    file: None,
+                    name,
+                    entry,
+                });
+            }
+        }
+        // The servers the session's agent has itself: the lowest source of the user's own.
         for native in &self.config.native_mcp {
             if native.engine != engine {
                 continue;
@@ -983,6 +1001,11 @@ impl Harness {
         });
         for declared in declared {
             let (name, source) = (declared.name.as_str(), declared.source.as_str());
+            if self.extensions_enabled() && extensions::reserved(name) {
+                let reason = "a project cannot declare a server named ext_…: only an extension can";
+                skip(name, source, reason.into());
+                continue;
+            }
             let entry = match PROJECT_FILES.contains(&source) {
                 false => Err("Codex format: orcharness does not load it".to_owned()),
                 true => {
@@ -1068,7 +1091,12 @@ impl Harness {
         for (source, file, entry) in entries {
             match entry.resolve(&values) {
                 Ok(mut spec) => {
-                    spec.credential_scope = credential_scope(&source, &project);
+                    let from =
+                        |one: &&extensions::LoadedOne| extensions::scope_of(&one.id) == source;
+                    match extensions.each.iter().find(from) {
+                        Some(one) => one.bind(&mut spec),
+                        None => spec.credential_scope = credential_scope(&source, &project),
+                    }
                     servers.push(Found { source, file, spec })
                 }
                 Err(reason) => skip(&entry.name, &source, reason),

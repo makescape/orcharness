@@ -13,6 +13,7 @@
 //! - [`worktree_release`]: a worktree released against a preview of it
 //! - [`kept_copies`]: the worktrees a deleted session leaves (Bash)
 //! - [`memory`]: the notes the user approved, given to the next sessions
+//! - [`extensions`]: packages of skills, commands and MCP servers the user installs
 //! - [`roots`]: a session in several folders, with rights folder by folder
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
 //!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`], [`turn_history`],
@@ -27,6 +28,7 @@ pub mod changes;
 pub mod conversation_fork;
 pub mod conversation_history;
 pub mod envelope;
+pub mod extensions;
 pub mod files;
 pub mod kept_copies;
 pub mod mcp;

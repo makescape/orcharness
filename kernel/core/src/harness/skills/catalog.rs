@@ -2,9 +2,11 @@
 //! against the digest it was found (or trusted) with, the block the model gets, what
 //! the journal keeps, and `orcharness.skill(name)`.
 use super::frontmatter;
+use crate::harness::extensions::Loaded;
 use crate::harness::fs::read_beneath;
 use crate::harness::trust::declare::{listing_digest, sha256, skill_listing, SKILL_DIRS};
 use crate::harness::{Declaration, DeclarationKind, Declarations};
+use crate::skill_arguments;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cmp::Reverse;
@@ -43,6 +45,8 @@ pub enum SkillOrigin {
     Project,
     /// Skill shipped in the task's bound orchestration system.
     System,
+    /// A skill or a command of an extension the user installed ([`crate::harness::extensions`]).
+    Extension,
 }
 
 /// One skill as the model and the journal know it.
@@ -70,6 +74,9 @@ pub struct Skill {
     folder: String,
     #[serde(skip)]
     captured: Option<(String, Vec<(String, String)>)>,
+    /// A command of an extension: one file, and no folder of its own.
+    #[serde(skip)]
+    command: bool,
 }
 
 /// A skill's files with their digests, relative to its folder.
@@ -172,6 +179,46 @@ impl Skills {
         Self::assemble(skills, warnings)
     }
 
+    /// With the skills and the commands of `extensions` after all the others: the user's and
+    /// those of a project they trust keep their names, and the list is cut in these first.
+    pub(super) fn with_extensions(self, extensions: &Loaded) -> Self {
+        if extensions.each.is_empty() {
+            return self;
+        }
+        let Self {
+            mut skills,
+            mut warnings,
+            ..
+        } = self;
+        for one in &extensions.each {
+            for text in one.texts() {
+                let (body, path) = one.read(text);
+                let path = path.display().to_string();
+                if let Some(kept) = skills.iter().find(|skill| skill.name == text.name) {
+                    warnings.push(SkillWarning {
+                        reason: format!("same name as {}, which wins", kept.path),
+                        path,
+                    });
+                    continue;
+                }
+                skills.push(Skill {
+                    name: text.name.clone(),
+                    description: text.description.clone(),
+                    origin: SkillOrigin::Extension,
+                    disable_model_invocation: text.user_only,
+                    sha256: text.sha256.clone(),
+                    files: text.files.len(),
+                    root: PathBuf::from(&path),
+                    path,
+                    folder: String::new(),
+                    captured: Some((body, text.files.clone())),
+                    command: text.command,
+                });
+            }
+        }
+        Self::assemble(skills, warnings)
+    }
+
     pub(super) fn with_system(
         self,
         system: &crate::harness::systems::BoundSystem,
@@ -201,6 +248,7 @@ impl Skills {
                 root: PathBuf::new(),
                 folder,
                 captured: Some((text.to_owned(), files)),
+                command: false,
             });
         }
         skills.extend(
@@ -335,6 +383,10 @@ impl Skills {
             sha256: skill.sha256.clone(),
         };
         let (text, files) = match &skill.captured {
+            // Removed since the message left: its scripts are gone, so is what tells to run them.
+            Some(_) if skill.origin == SkillOrigin::Extension && !skill.root.exists() => {
+                return Err(format!("the extension of the skill `{name}` was removed"));
+            }
             Some((text, files)) => (text.clone(), files.clone()),
             None => {
                 let Read { text, files, .. } = read(&candidate).map_err(|_| {
@@ -354,12 +406,29 @@ and only if it is still allowed"
     /// task has that name or it changed since it was resolved: the message goes as written.
     pub fn expand(&self, name: &str, args: &str) -> Option<String> {
         let (skill, text, _) = self.whole(name, true).ok()?;
+        let extension = skill.origin == SkillOrigin::Extension;
+        // An extension's is read without its header.
         let body = match frontmatter::split(&text) {
-            Ok((_, body)) => body,
-            Err(_) => text,
+            Ok((_, body)) if !extension => body,
+            _ => text,
         };
+        let (body, filled) = match extension {
+            true => skill_arguments::fill(&body, args.trim()),
+            false => (body, false),
+        };
+        let args = if filled { "" } else { args };
         let body = body.trim();
         let cut = &body[..floor_char_boundary(body, CONTENT_LIMIT)];
+        if skill.command {
+            let block = format!(
+                "<command name=\"{}\">\nThe user runs this command.\n\n{cut}\n</command>",
+                skill.name
+            );
+            return Some(match args.trim() {
+                "" => block,
+                args => format!("{block}\n\n{args}"),
+            });
+        }
         let block = format!(
             "<skill name=\"{}\" path=\"{}\">\nThe user asked for this skill. Paths in it are relative to its folder, `{}`.\n\n{cut}\n</skill>",
             skill.name, skill.path, skill.path
@@ -523,6 +592,7 @@ fn read(candidate: &Candidate) -> Result<Read, String> {
         root: root.clone(),
         folder: folder.clone(),
         captured: None,
+        command: false,
     };
     Ok(Read {
         skill,

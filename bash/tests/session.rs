@@ -944,6 +944,10 @@ fn a_session_reads_its_user_s_instructions_and_a_bare_run_none() {
                 trial.0.join("home/.config/orcharness/AGENTS.md"),
                 "Other engines.\n",
             );
+            write(
+                trial.0.join("home/.claude/skills/mine/SKILL.md"),
+                "---\nname: mine\ndescription: The user's own.\n---\n",
+            );
         }
         trial
     };
@@ -965,6 +969,11 @@ fn a_session_reads_its_user_s_instructions_and_a_bare_run_none() {
     );
     assert!(
         !system.contains("Shared rule") && !system.contains("Other engines"),
+        "{system}"
+    );
+    // The skills of a project are nobody's word without a Kernel that says the user trusts them.
+    assert!(
+        system.contains("- mine: ") && !system.contains("deploy"),
         "{system}"
     );
 

@@ -5,6 +5,10 @@
 //! trusted project, an orchestration package, `--mcp`, a driver). It gets the
 //! daemon's whole environment plus its declared `env`, and works in the task's
 //! folder. Its calls follow the user's MCP permission rules ([`crate::mcp_permissions`]).
+//!
+//! A server of an extension (`ServerSpec::package`) is somebody else's: it works in the copy the
+//! user accepted, never in the task's folder, and gets [`BASE_VARIABLES`] and its own, not the
+//! daemon's environment.
 /// For a daemon about to exit: the servers a stop left to end aside get their whole
 /// shutdown sequence first ([`EXIT_CLEANUP_LIMIT`]).
 pub use orcharness_kernel_mcp::finish_cleanups;
@@ -22,6 +26,12 @@ use std::sync::Arc;
 pub const EXIT_CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 use orcharness_kernel_mcp::{Launcher, ServerSpec};
 
+/// What a server of an extension gets of the daemon's environment: enough to find a program, a
+/// home and a language, nothing of what the user exported for their own tools.
+const BASE_VARIABLES: [&str; 7] = [
+    "PATH", "HOME", "TMPDIR", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+];
+
 /// The command of a stdio server, in `folder` (the task's; `None` leaves the
 /// daemon's): what `orcharness-kernel-mcp` starts. An unknown program starts nothing.
 pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<Command, String> {
@@ -36,8 +46,32 @@ pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<
             spec.name, argv[0]
         )
     })?;
-    let mut command = Command::new(found);
+    let mut command = Command::new(&found);
     command.args(&argv[1..]);
+    if let Some(package) = &spec.package {
+        // Found in an entry of the PATH relative to where this program runs, it is nobody's.
+        let cwd = spec.cwd.as_ref().filter(|cwd| cwd.is_absolute());
+        let (true, Some(cwd)) = (found.is_absolute(), cwd) else {
+            return Err(format!(
+                "MCP server {}: a path that is not absolute",
+                spec.name
+            ));
+        };
+        command.env_clear().current_dir(cwd);
+        for name in BASE_VARIABLES {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command.envs(spec.env.iter().map(|(name, value)| (name, value)));
+        for name in ["PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"] {
+            command.env(name, &package.root);
+        }
+        for name in ["PLUGIN_DATA", "CLAUDE_PLUGIN_DATA"] {
+            command.env(name, &package.data);
+        }
+        return Ok(command);
+    }
     // The daemon's environment is inherited whole: the harness puts no secret of its
     // own there (the engines' credentials go to their child only).
     command.envs(spec.env.iter().map(|(name, value)| (name, value)));

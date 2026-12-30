@@ -72,6 +72,8 @@ pub enum Flag {
     SecretsBroker,
     /// Notes the user approved, given to the next sessions (`harness::memory`).
     MemoryNotes,
+    /// Packages of skills, commands and MCP servers the user installs (`harness::extensions`).
+    Extensions,
     /// Public web access through host calls from the isolated kernel.
     WebAccess,
     /// Provider instances of `providers.json` on an OpenAI-compatible HTTPS endpoint.
@@ -399,6 +401,17 @@ pub const FLAGS: &[FlagSpec] = &[
                   still be read and forgotten.",
     },
     FlagSpec {
+        flag: Flag::Extensions,
+        name: "extensions",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Project and changes",
+        summary: "Packages of skills, commands and MCP servers from a Git repository or a folder, \
+                  installed for some projects or for all once the user has read what each one \
+                  holds. Only the accepted copy is loaded, checked before every message. Off: \
+                  none is read, installed or loaded; those installed stay on the disk.",
+    },
+    FlagSpec {
         flag: Flag::ChangesPublish,
         name: "changes.publish",
         default: false,
@@ -658,6 +671,7 @@ impl Flags {
                     Flag::OrchestrationSystems
                         | Flag::Missions
                         | Flag::MemoryNotes
+                        | Flag::Extensions
                         | Flag::RuntimeMeter
                         | Flag::RuntimeTrace
                         | Flag::RuntimeEditableContext

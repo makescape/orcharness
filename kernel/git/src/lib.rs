@@ -12,6 +12,7 @@
 //! - `submodules`: the repositories beneath a work tree, which git never enters
 //! - `inventory`, `ignored`: what removing a worktree would lose, and its removal in two steps
 //! - [`publish`]: a task's change as one commit on a new branch pushed to `origin`
+//! - [`fetch_tree`]: the files of a repository of anybody's, read as data and never checked out
 #![deny(missing_docs)]
 
 mod apply;
@@ -19,6 +20,7 @@ mod checkpoint;
 mod command;
 mod copies;
 mod entries;
+pub mod fetch_tree;
 mod fork;
 mod frozen;
 mod ignored;

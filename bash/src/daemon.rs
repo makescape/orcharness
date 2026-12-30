@@ -24,6 +24,7 @@ mod offline;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod resume_after_turn_tests;
 mod roots;
+mod skills;
 mod starts;
 mod steer;
 mod terminal;
@@ -1015,6 +1016,8 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
         let _ = fs::remove_file(runs.join(format!("{turns}.memory")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
+        // Made again for the next turn: a killed daemon left those of an extension there.
+        let _ = fs::remove_dir_all(runs.join("skills"));
         // Downloads, which the next turn makes again if it needs them.
         let _ = fs::remove_dir_all(runs.join(CACHE));
         let _ = fs::remove_file(approval_socket(&runs, turns));
@@ -1356,6 +1359,8 @@ impl Daemon {
                 status["mcpProtocol"] = json!(1);
                 // The Kernel beside this harness serves the notes, and says whether they are on.
                 status["memoryProtocol"] = json!(1);
+                // Its sessions load the extensions of the Kernel beside this harness.
+                status["extensionsProtocol"] = json!(1);
                 // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
                 // journal tells the mode and the model of a session.
                 status["composerProtocol"] = json!(1);
@@ -1477,14 +1482,30 @@ impl Daemon {
             "harness_catalog" => {
                 let folder = params["folder"].as_str().filter(|dir| !dir.is_empty());
                 let engine = engine_name(params["engine"].as_str())?;
-                let skills: Vec<_> = crate::skills::find(folder.map(Path::new), &engine)
+                let mut skills: Vec<Value> = crate::skills::find(&engine)
                     .iter()
-                    .map(|(name, skill)| {
-                        let (title, description) = crate::context::describe(&skill.dir);
-                        json!({"name": title.as_ref().unwrap_or(name),
-                            "description": description.unwrap_or_default(), "source": skill.source})
+                    .map(|(name, dir)| {
+                        let (title, description) = crate::context::describe(dir);
+                        let text = fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+                        let mut skill = json!({"name": title.as_ref().unwrap_or(name),
+                            "description": description.unwrap_or_default(), "source": "user"});
+                        if crate::context::user_only(&text) {
+                            skill["userOnly"] = json!(true);
+                        }
+                        skill
                     })
                     .collect();
+                let named = |skill: &Value| skill["name"].as_str().map(str::to_owned);
+                let taken: HashSet<String> = skills.iter().filter_map(named).collect();
+                let foreign = self.listed_skills(folder.map(Path::new), &taken);
+                // One of a project the user trusts takes the name of theirs, as in a session.
+                skills.retain(|own| {
+                    !foreign
+                        .iter()
+                        .any(|one| one["name"] == own["name"] && one["source"] == "project")
+                });
+                skills.extend(foreign);
+                skills.sort_by_key(|skill| skill["name"].as_str().map(str::to_owned));
                 Ok(json!({"skills": skills, "agents": []}))
             }
             "subscribe" => {
@@ -1979,6 +2000,7 @@ impl Daemon {
             let listener = run.approvals.take();
             let notes = daemon.offer_memory(&id, turn, &mut run, &stopping);
             let mcp = daemon.offer_mcp(&id, &mut run, notes, &stopping);
+            daemon.offer_skills(&id, turn, &mut run, &stopping);
             let mode = run.mode;
             let result = thread::scope(|scope| {
                 if let Some(listener) = &mcp {
@@ -3655,6 +3677,10 @@ struct Turn {
     prompt_file: PathBuf,
     handoff_file: Option<PathBuf>,
     memory_file: Option<PathBuf>,
+    /// The skills of the turn, the user's own first.
+    skills: PathBuf,
+    /// Those of them somebody else wrote (`skills`): they go with the turn.
+    foreign: Vec<PathBuf>,
     journal: PathBuf,
     approvals: Option<UnixListener>,
     approval_path: Option<PathBuf>,
@@ -4266,6 +4292,9 @@ impl Drop for Turn {
         {
             let _ = fs::remove_file(path);
         }
+        for skill in &self.foreign {
+            let _ = fs::remove_dir_all(skill);
+        }
         if let Some(path) = &self.approval_path {
             let _ = fs::remove_file(path);
         }
@@ -4287,10 +4316,9 @@ impl Turn {
         let stop_file = turn_stop_file(&session.runs, turn);
         let control = steer::socket(&session.runs, turn);
         let skills = session.runs.join("skills");
-        // Offline, the project's own skills are not the user's word: nobody was asked about them.
-        let project = (!session.origin.as_os_str().is_empty() && !session.offline)
-            .then_some(session.folder.as_path());
-        crate::skills::stage(project, engine.name, &skills)
+        // The user's own. Those of the project and of the extensions come once the Kernel says the
+        // user agreed to them (`Daemon::offer_skills`).
+        crate::skills::stage(engine.name, &skills)
             .map_err(|error| format!("Bash could not read the skills: {error}"))?;
         let copies = session.runs.join(COPIES);
         match os::private_dir(&mut DirBuilder::new()).create(&copies) {
@@ -4428,6 +4456,8 @@ impl Turn {
             prompt_file,
             handoff_file: None,
             memory_file: None,
+            skills,
+            foreign: Vec::new(),
             journal,
             approvals,
             approval_path,

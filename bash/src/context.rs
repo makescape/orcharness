@@ -249,6 +249,10 @@ pub fn load_skills(files: &mut dyn Files, skills_dir: &Path) -> Vec<Skill> {
         .filter_map(|dir_name| {
             let path = skills_dir.join(&dir_name).join("SKILL.md");
             let text = files.read_confined(&path, skills_dir)?;
+            // Kept to its user, who calls it with `/skill:name`.
+            if user_only(&text) {
+                return None;
+            }
             let (name, description) = parse_front_matter(&text);
             Some(Skill {
                 name: name.unwrap_or(dir_name),
@@ -259,6 +263,17 @@ pub fn load_skills(files: &mut dyn Files, skills_dir: &Path) -> Vec<Skill> {
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
+}
+
+/// Whether the header of a skill keeps it from the model (`disable-model-invocation: true`,
+/// Claude Code's key), as the Kernel reads it.
+pub fn user_only(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next().map(str::trim) == Some("---")
+        && lines
+            .take_while(|line| line.trim() != "---")
+            .filter_map(|line| line.split_once(':'))
+            .any(|(key, value)| key == "disable-model-invocation" && value.trim() == "true")
 }
 
 /// The name and description a skill folder gives itself.
@@ -317,13 +332,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(skills.join("alpha/SKILL.md"), "no front matter").unwrap();
+        std::fs::create_dir_all(skills.join("hand")).unwrap();
+        let hand = "---\nname: hand\ndescription: Mine.\ndisable-model-invocation: true\n---\n";
+        std::fs::write(skills.join("hand/SKILL.md"), hand).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "Be terse.\n").unwrap();
 
         let prompt = system_prompt(&mut Host, &dir, &skills, "", true, None);
         assert!(prompt.contains("# AGENTS.md\n\nBe terse."));
         assert!(prompt.contains("- zeta: Last one. ("));
         assert!(prompt.find("- alpha:").unwrap() < prompt.find("- zeta:").unwrap());
-        assert!(!prompt.contains("SECRET BODY"));
+        assert!(!prompt.contains("SECRET BODY") && !prompt.contains("hand"));
         assert_eq!(
             prompt,
             system_prompt(&mut Host, &dir, &skills, "", true, None),

@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Skill,
+    /// A skill or a command the model is not told of: called with `/skill:name`.
+    Called,
     Agent,
 }
 
@@ -51,7 +53,10 @@ fn entries(list: &Value, kind: Kind) -> Vec<Entry> {
             // A name alone, or an object with its name and description.
             let name = item.as_str().or_else(|| item["name"].as_str())?;
             Some(Entry {
-                kind,
+                kind: match item["userOnly"] == true {
+                    true => Kind::Called,
+                    false => kind,
+                },
                 name: name.to_owned(),
                 description: item["description"].as_str().unwrap_or_default().to_owned(),
             })
@@ -97,6 +102,7 @@ mod tests {
             "skills": [
                 { "name": "review", "description": "Relit", "source": "user" },
                 { "name": "deploy", "description": "Déploie", "source": "project" },
+                { "name": "tools-go", "description": "Part", "source": "extension", "userOnly": true },
             ],
             "agents": [{ "name": "codex-review", "description": "Revue", "engine": "codex", "access": "read" }],
         }));
@@ -106,6 +112,7 @@ mod tests {
             [
                 ("deploy", Kind::Skill),
                 ("review", Kind::Skill),
+                ("tools-go", Kind::Called),
                 ("codex-review", Kind::Agent)
             ]
         );

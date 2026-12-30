@@ -187,3 +187,7 @@ the manifest and merged during final inventory refresh. Git cleanup deletes only
 `refs/orcharness/checkpoints/<recorded-task-id>`; another profile's refs survive even
 when it uses the same common repository. Older manifests without that inventory
 are read conservatively with no checkpoint refs authorized for deletion.
+
+[Extensions](extensions.md) are data of the profile: `extensions/` and `extension-data/` leave with the quarantine. The OAuth
+sign-ins of remote MCP servers, theirs and the user's own, are not in the inventory of vault references: on macOS their
+`mcp-oauth-…` entries stay in the keychain after a reset. Removing an extension erases its own.

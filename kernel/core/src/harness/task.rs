@@ -229,7 +229,7 @@ const KERNEL_STATE_DIR: &str = orcharness_kernel_python::STATE_DIR;
 /// rest of the data (worktrees, histories, Python environments) is not walked: git and
 /// uv make hard links there of what is not secret, which would keep the home hidden for
 /// nothing; its own aliases stay readable, as any copy of them would.
-const DATA_SECRETS: [&str; 12] = [
+const DATA_SECRETS: [&str; 13] = [
     "claude-home",
     "claude-accounts",
     "claude-cli",
@@ -243,6 +243,8 @@ const DATA_SECRETS: [&str; 12] = [
     KERNEL_STATE_DIR,
     // The user's notes, those of their other projects among them.
     super::memory::DIR,
+    // What the servers of the extensions keep, a token maybe.
+    super::extensions::DATA,
 ];
 
 /// Who a task runs as, journaled in `task.created`: the engine account, for an engine
@@ -656,6 +658,8 @@ pub struct Task {
     pub(super) python_note: Option<String>,
     /// The user's notes of its next message ([`super::memory`]).
     pub(super) memory: super::memory::TaskMemory,
+    /// The extensions it was told are suspended ([`super::extensions`]).
+    pub(super) extensions: super::extensions::TaskExtensions,
     /// Set by [`Harness::goal_next`]: the next turn is the goal's, and `turn.started` says so.
     pub(super) goal_turn: Option<Value>,
 }
@@ -2255,6 +2259,7 @@ impl Harness {
             secrets: Default::default(),
             python_note,
             memory: Default::default(),
+            extensions: Default::default(),
             goal_turn: None,
         };
         self.refresh_secrets(&mut task, super::secrets::Look::Walk)?;

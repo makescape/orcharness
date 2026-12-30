@@ -14,6 +14,7 @@ mod completions;
 mod config;
 mod daemon;
 mod doctor;
+mod extensions;
 mod install;
 mod interrupt;
 mod mcp;
@@ -54,11 +55,13 @@ orcli <command> [options]
                          Use --force to overwrite an existing file
   sessions wait <id>     Observe an existing session (alias: task wait)
                          --timeout <seconds> (default: 120), --json for the observed status
-  plugin add <directory> Install a local plugin without running it
-  plugin list            List installed plugins
-  plugin update <name>   Refresh an installed plugin from its local source
-  plugin remove <name>   Remove an installed plugin
-  plugin mcp <name> <id> Show a plugin’s MCP declaration for review
+  plugin add <source>    Show what an extension holds (a folder or a Git address), then ask to install
+                         it: skills, commands, MCP servers. For the project of this folder, or
+                         --project <folder>..., or --all; [--ref <ref>] [--subdir <folder>] [--yes]
+  plugin list            List the installed extensions, and the old plugins to reinstall (--json: raw)
+  plugin update <name>   Read its source again, show what changes, then ask to install it (--yes)
+  plugin remove <name>   Remove an extension with its data and its sign-ins
+  plugin mcp <name> <id> Show the MCP declaration of an old plugin for review
   plugin enable-mcp      Register that server with the local harness
                          <name> <id> --confirm
   mcp list               The MCP servers of your file and of this folder, with their status (--json: raw)
@@ -139,11 +142,13 @@ orcli <commande> [options]
                          Utilise --force pour remplacer un fichier existant
   sessions wait <id>     Observe une session existante (alias : task wait)
                          --timeout <secondes> (120 par défaut), --json pour l’état observé
-  plugin add <dossier>   Installe un plugin local sans l’exécuter
-  plugin list            Liste les plugins installés
-  plugin update <nom>    Actualise un plugin depuis sa source locale
-  plugin remove <nom>    Retire un plugin installé
-  plugin mcp <nom> <id>  Affiche la déclaration MCP d’un plugin pour examen
+  plugin add <source>    Montre une extension (dossier ou adresse Git), puis demande de l’installer :
+                         skills, commandes, serveurs MCP. Pour le projet de ce dossier, ou
+                         --project <dossier>..., ou --all ; [--ref <ref>] [--subdir <dossier>] [--yes]
+  plugin list            Liste les extensions installées et les anciens plugins à réinstaller (--json : brut)
+  plugin update <nom>    Relit sa source, montre ce qui change, puis demande de l’installer (--yes)
+  plugin remove <nom>    Retire une extension avec ses données et ses connexions
+  plugin mcp <nom> <id>  Affiche la déclaration MCP d’un ancien plugin pour examen
   plugin enable-mcp      Enregistre ce serveur auprès du harness local
                          <nom> <id> --confirm
   mcp list               Les serveurs MCP de ton fichier et de ce dossier, avec leur état (--json : brut)
@@ -281,6 +286,8 @@ struct Options {
     env: Vec<(String, String)>,
     /// `mcp auth`, `mcp logout`: the source of the declaration (`harness_mcp_login`).
     source: Option<String>,
+    /// `plugin add`: the part of the source, and the projects.
+    extension: extensions::Asked,
     positional: Vec<String>,
 }
 
@@ -497,6 +504,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--header" => options.headers.push(mcp::pair(&arg, &value()?)?),
             "--env" => options.env.push(mcp::pair(&arg, &value()?)?),
             "--source" => options.source = one_of(&arg, value()?, &mcp::SOURCES)?,
+            "--ref" => options.extension.reference = Some(value()?),
+            "--subdir" => options.extension.subdir = Some(value()?),
+            "--project" => options.extension.projects.push(value()?.into()),
             // What follows is words, never options: a prompt or the command of `mcp add`.
             "--" => {
                 literal_prompt = options.positional.is_empty();
@@ -621,10 +631,31 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         )
         .to_owned());
     }
-    if options.yes && session_action != Some("delete") {
+    let plugin_action = match options.positional.as_slice() {
+        [command, action, ..] if command == "plugin" && !options.print => Some(action.as_str()),
+        _ => None,
+    };
+    if options.yes
+        && session_action != Some("delete")
+        && !matches!(plugin_action, Some("add" | "update"))
+    {
         return Err(tr!(
-            "--yes needs sessions delete",
-            "--yes demande sessions delete"
+            "--yes needs sessions delete, plugin add or plugin update",
+            "--yes demande sessions delete, plugin add ou plugin update"
+        )
+        .to_owned());
+    }
+    if options.extension.any() && plugin_action != Some("add") {
+        return Err(tr!(
+            "--ref, --subdir and --project go with plugin add",
+            "--ref, --subdir et --project vont avec plugin add"
+        )
+        .to_owned());
+    }
+    if options.all && !options.extension.projects.is_empty() {
+        return Err(tr!(
+            "--all is every project: it does not go with --project",
+            "--all, c’est tous les projets : il ne va pas avec --project"
         )
         .to_owned());
     }
@@ -1684,18 +1715,10 @@ fn main() -> ExitCode {
         ["sessions" | "task", "wait", id] => {
             return command_exit(sessions::wait::run(&options, id))
         }
-        ["plugin", "add", source] => install::user()
-            .and_then(|user| plugin::add(&user, Path::new(source)))
-            .map(say),
-        ["plugin", "list"] => install::user()
-            .and_then(|user| plugin::installed(&user))
-            .map(|packages| {
-                for package in packages {
-                    say(package.name);
-                }
-            }),
-        ["plugin", "update", name] => install::user().and_then(|user| plugin::update(&user, name)),
-        ["plugin", "remove", name] => install::user().and_then(|user| plugin::remove(&user, name)),
+        ["plugin", "add", source] => extensions::add(&options, source),
+        ["plugin", "list"] => extensions::list(&options),
+        ["plugin", "update", name] => extensions::update(&options, name),
+        ["plugin", "remove", name] => extensions::remove(&options, name),
         ["plugin", "mcp", name, server] => install::user()
             .and_then(|user| plugin::mcp(&user, name, server))
             .map(say),

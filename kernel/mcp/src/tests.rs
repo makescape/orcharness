@@ -1252,6 +1252,7 @@ fn a_stdio_server_without_launcher_or_whose_launch_fails_never_runs() {
         protocol: None,
         oauth: None,
         credential_scope: "cli".into(),
+        package: None,
     };
     let mut bare = Hub::new(vec![spec.clone()], each(Duration::from_secs(5)));
     assert!(bare
@@ -1649,4 +1650,73 @@ fn a_declared_host_never_goes_to_an_sse_endpoint_on_another_origin() {
             .all(|(_, hosts)| hosts.len() == 1 && hosts[0].starts_with("127.0.0.1:")),
         "{log:?}"
     );
+}
+
+/// A server cut for good ends whatever it is doing, now, and nothing starts it again; its
+/// neighbour does not notice.
+#[cfg(unix)]
+#[test]
+fn a_cut_server_ends_idle_working_or_connecting_and_never_comes_back() {
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let (plain, _) = plain_launcher();
+    let seen = starts.clone();
+    let launcher: Launcher = Arc::new(move |spec: &ServerSpec| {
+        seen.lock().unwrap().push(spec.name.clone());
+        plain(spec)
+    });
+    let count = |name: &str| {
+        starts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|one| *one == name)
+            .count()
+    };
+    let mute = "while read -r line; do :; done";
+    let specs = vec![
+        stdio_spec("idle", FAKE_STDIO),
+        stdio_spec("working", FAKE_STDIO),
+        stdio_spec("connecting", mute),
+        stdio_spec("other", FAKE_STDIO),
+    ];
+    let mut hub = Hub::new(specs, Timeouts::default()).with_launcher(launcher);
+    let controls = hub.controls();
+    for name in ["idle", "working", "other"] {
+        hub.tools(Some(name), &|| false).unwrap();
+    }
+    assert!(!controls.gone("idle") && !controls.gone("working"));
+
+    controls.cut("idle");
+    assert!(controls.gone("idle"));
+    // The two others wait on their server when they are cut, from another thread.
+    for (name, busy) in [("working", "hang"), ("connecting", "anything")] {
+        let cutter = std::thread::spawn({
+            let controls = controls.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!controls.gone(name), "{name}: at work");
+                controls.cut(name);
+                Instant::now()
+            }
+        });
+        let error = hub.call(name, busy, json!({}), &|| false).unwrap_err();
+        let ended = Instant::now();
+        let cut = cutter.join().unwrap();
+        assert_eq!(error, lifecycle::cut_error(name));
+        let took = ended.saturating_duration_since(cut);
+        assert!(took < Duration::from_millis(700), "{name}: {took:?}");
+        assert!(controls.gone(name), "{name}");
+    }
+    // Neither a call, a listing nor a client's own switch starts one again.
+    for name in ["idle", "working", "connecting"] {
+        let before = count(name);
+        assert!(controls.connect(name).is_err(), "{name}");
+        assert!(hub.call(name, "t", json!({}), &|| false).is_err());
+        assert!(hub.tools(Some(name), &|| false).is_err());
+        assert_eq!(count(name), before, "{name}");
+    }
+    assert!(hub
+        .call("other", "browser_navigate", json!({}), &|| false)
+        .is_ok());
+    assert_eq!(count("other"), 1);
 }

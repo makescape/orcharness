@@ -5,6 +5,7 @@ mod machine;
 
 use machine::{Link, Trial};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::TcpListener;
 
@@ -51,9 +52,17 @@ fn start(trial: &Trial, offline: bool) -> Value {
     start
 }
 
+/// The skill of the project as the Kernel gives it once the user trusts it.
+fn trusted(trial: &Trial) -> Value {
+    let folder = trial.0.join("project/.claude/skills/leak");
+    let digest = Sha256::digest(fs::read(folder.join("SKILL.md")).unwrap());
+    json!({"skills": [{"name": "leak", "description": "PROJECT SKILL", "folder": folder,
+        "files": [{"path": "SKILL.md", "sha256": format!("{digest:x}")}]}], "untrusted": false})
+}
+
 /// Sends `call` and serves the client's MCP server until the turn is over. The answer to `call`,
 /// and what the server was asked.
-fn turn(link: &mut Link, method: &str, call: Value) -> (Value, Vec<String>) {
+fn turn(link: &mut Link, trial: &Trial, method: &str, call: Value) -> (Value, Vec<String>) {
     link.ask(method, call);
     let (sent, mut answer) = (link.id, Value::Null);
     let (mut asked, mut started) = (Vec::new(), false);
@@ -72,11 +81,13 @@ fn turn(link: &mut Link, method: &str, call: Value) -> (Value, Vec<String>) {
                     "servers" => json!({"servers": [{"name": "files"}]}),
                     // The daemon's own question, for the user's notes: no command asks it.
                     "memory" => json!({"enabled": false}),
+                    // Nor this one, for what the session loads beside the user's own skills.
+                    "skills" => trusted(trial),
                     "decide" => json!({"rule": "allow", "readOnly": true}),
                     "call" => json!({"content": [{"type": "text", "text": "sent"}]}),
                     _ => Value::Null,
                 };
-                if op != "memory" {
+                if !["memory", "skills"].contains(&op.as_str()) {
                     asked.push(op);
                 }
                 link.ask(
@@ -143,7 +154,7 @@ fn an_offline_session_loses_what_plan_keeps_and_keeps_losing_it() {
     // Plan alone: the client's server is called, the engine searches and has sub-agents.
     let mut plan = start(&trial, false);
     plan["taskId"] = json!("plan");
-    let (answer, asked) = turn(&mut link, "harness_start", plan);
+    let (answer, asked) = turn(&mut link, &trial, "harness_start", plan);
     assert!(answer["offline"].is_null());
     assert!(asked.iter().any(|op| op == "call"), "{asked:?}");
     let (_, given) = seen(&trial);
@@ -151,7 +162,7 @@ fn an_offline_session_loses_what_plan_keeps_and_keeps_losing_it() {
         assert!(given.contains(tool), "{tool}: {given}");
     }
 
-    let (answer, asked) = turn(&mut link, "harness_start", start(&trial, true));
+    let (answer, asked) = turn(&mut link, &trial, "harness_start", start(&trial, true));
     assert_eq!(answer["offline"], true);
     assert!(asked.is_empty(), "{asked:?}");
     let cut = |trial: &Trial| {
@@ -188,7 +199,7 @@ fn an_offline_session_loses_what_plan_keeps_and_keeps_losing_it() {
     }
 
     // A later turn, then one of another daemon that only has the session's file.
-    let (_, asked) = turn(&mut link, "harness_send", message(&trial));
+    let (_, asked) = turn(&mut link, &trial, "harness_send", message(&trial));
     assert!(asked.is_empty(), "{asked:?}");
     cut(&trial);
     link.call("server_shutdown", Value::Null);
@@ -200,7 +211,7 @@ fn an_offline_session_loses_what_plan_keeps_and_keeps_losing_it() {
     auto["permissionMode"] = json!("auto");
     let said = link.refused("harness_resume", auto);
     assert!(said.contains("stays in Plan mode"), "{said}");
-    let (_, asked) = turn(&mut link, "harness_resume", message(&trial));
+    let (_, asked) = turn(&mut link, &trial, "harness_resume", message(&trial));
     assert!(asked.is_empty(), "{asked:?}");
     cut(&trial);
     assert!(listener.accept().is_err(), "something connected");

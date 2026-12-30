@@ -64,6 +64,22 @@ pub struct ServerSpec {
     /// user's own files, `project:<path>` for a trusted project's, `system` for a
     /// package's; `cli` until the harness says (`--mcp`, a driver).
     pub credential_scope: String,
+    /// The installed package it comes from, for a server that is nobody's of this machine: it
+    /// starts from that copy, with the few variables it is given and no other.
+    pub package: Option<Package>,
+}
+
+/// An installed package of a server: where it is started from and what it may keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Package {
+    /// What names it among the installed ones.
+    pub id: String,
+    /// The fingerprint of the copy the user accepted.
+    pub digest: String,
+    /// That copy.
+    pub root: PathBuf,
+    /// Its own folder, kept from one version to the next.
+    pub data: PathBuf,
 }
 
 /// Bounds a server sets for itself, each phase on its own (OpenCode's `timeout`).
@@ -251,6 +267,7 @@ impl ServerSpec {
             protocol: None,
             oauth: None,
             credential_scope: "cli".into(),
+            package: None,
         })
     }
 
@@ -277,6 +294,7 @@ impl ServerSpec {
             protocol: Some(Protocol::Legacy),
             oauth: Some(OAuth::Off),
             credential_scope: "client".into(),
+            package: None,
         })
     }
 
@@ -316,6 +334,7 @@ impl ServerSpec {
             protocol: None,
             oauth: None,
             credential_scope: "cli".into(),
+            package: None,
         })
     }
 

@@ -31,6 +31,9 @@ const ENTRIES: &[&str] = &[
     "trust",
     // The notes the user approved (core `memory::store`).
     "memory",
+    // The extensions the user installed, and what their servers keep (core `extensions::index`).
+    "extensions",
+    "extension-data",
     "worked-folders",
     "programs",
     "model-catalog",

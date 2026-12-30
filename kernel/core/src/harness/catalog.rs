@@ -16,8 +16,11 @@ pub struct CatalogSkill {
     pub name: String,
     /// Short explanation taken from the skill front matter.
     pub description: String,
-    /// `user`, `project` or `system`.
+    /// `user`, `project`, `system` or `extension`.
     pub source: SkillOrigin,
+    /// Only the user calls it, with `/skill:name`: the model is not told of it.
+    #[serde(rename = "userOnly", skip_serializing_if = "std::ops::Not::not")]
+    pub user_only: bool,
 }
 
 /// One declared agent as the catalog lists it.
@@ -60,7 +63,9 @@ impl Harness {
         let (root, dir) = self.task_root(folder)?;
         let found = Declarations::read_down(&root, &dir);
         let trusted = self.trusted_of(found, || self.project_of_folder(folder))?;
-        let skills = self.skills_in(&root, &trusted, None, engine)?;
+        let project = self.memory_project(folder).ok().flatten();
+        let extensions = self.extensions_of(project.as_deref()).unwrap_or_default();
+        let skills = self.skills_in(&root, &trusted, None, engine, &extensions)?;
         let agents = agents
             .map(|source| self.agents_in(&root, &trusted, &skills, &[], source, None))
             .unwrap_or_default();
@@ -72,6 +77,7 @@ impl Harness {
                     name: skill.name,
                     description: skill.description,
                     source: skill.origin,
+                    user_only: skill.disable_model_invocation,
                 })
                 .collect(),
             agents: agents

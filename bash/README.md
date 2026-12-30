@@ -670,11 +670,18 @@ container's kernel), `git repository` the nearest folder at or above the workdir
 workdirs with the same content therefore share the cache from the first turn. Api backend: `cache_control` carries `"ttl": "1h"` only
 with `--cache-ttl 1h`, and a `start` line (`backend`, `model`, `cache_ttl`) opens the journal.
 
-A daemon session finds its skills as Kernel does: the project's (`.agents/skills`, `.claude/skills`, then `skills`,
-from its folder up to the root of its repository), then the user's (`~/.claude/skills` for Claude,
-`~/.agents/skills` and `~/.codex/skills` for the other engines, then `~/.config/orcharness/skills`). The first that
-takes a name wins. They are copied, without hidden files nor links, into the session's private data before each turn
-(`src/skills.rs`): the sandbox reads that copy and never the folders that hold the logins. `harness_catalog` lists them.
+A daemon session has the user's own skills (`~/.claude/skills` for Claude, `~/.agents/skills` and `~/.codex/skills` for
+the other engines, then `~/.config/orcharness/skills`; the first that takes a name wins). They are copied, without hidden
+files nor links, into the session's private data before each turn (`src/skills.rs`): the sandbox reads that copy and never
+the folders that hold the logins.
+
+Those somebody else wrote come through the Kernel beside this harness, which says what the user agreed to: the skills of a
+project they trust (`.agents/skills`, `.claude/skills`), which take a name before theirs, and those of the
+[extensions](../docs/agents/extensions.md), which never do. The daemon asks for them ahead of each turn (`mcpRequest`, op
+`skills`), copies each file whose digest is right, and erases them when the turn ends. Without that answer, a project's skills
+are not loaded, and the thread says so. `/skill:name text` gives the model a skill or a command with the message; one marked
+`disable-model-invocation: true` is in no index. `harness_catalog` lists them all. See
+[PRD 10](docs/prd/10-skills-of-others.md).
 
 A daemon session also gives the model the instructions its user wrote, with Kernel's precedence
 ([project rules](../docs/agents/project-rules.md), `src/rules.rs`), as `--user-rules` does for a single run:

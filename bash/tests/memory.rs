@@ -74,6 +74,7 @@ fn turn(
                 let request = &event["request"];
                 let answer = match request["op"].as_str().unwrap() {
                     "servers" => Some(Ok(json!({"servers": []}))),
+                    "skills" => Some(Ok(json!({"skills": []}))),
                     "memory" | "memoryPropose" => {
                         asked.push(request.clone());
                         kernel(request)
@@ -193,7 +194,7 @@ fn leave(link: &mut Link, call: Value, ready: &dyn Fn() -> bool) {
         let notes = event["request"]["op"] == "memory";
         let result = match notes {
             true => holding(),
-            false => json!({"servers": []}),
+            false => json!({"servers": [], "skills": []}),
         };
         link.ask(
             "harness_mcp_reply",

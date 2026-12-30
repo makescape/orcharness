@@ -29,8 +29,8 @@ mod tls;
 
 pub use held::ClientServers;
 use http::{next_event, request, Hangup, Response, Url};
-use lifecycle::Outcome;
 pub use lifecycle::{Backoff, Controls, HubEvent, Status, WeakControls};
+use lifecycle::{Clients, Outcome};
 pub use oauth::{
     check_redirect, credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState,
     Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
@@ -41,9 +41,11 @@ pub use protocol::{LEGACY_VERSION, LEGACY_VERSIONS, MODERN_VERSION, PROBE_TIMEOU
 pub use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 pub use spec::{
-    oauth_view, valid_name, OAuth, OAuthClient, PhaseTimeouts, Protocol, ServerSpec, TransportKind,
+    oauth_view, valid_name, OAuth, OAuthClient, Package, PhaseTimeouts, Protocol, ServerSpec,
+    TransportKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -679,11 +681,19 @@ pub struct Client {
     capabilities: Value,
     /// Its `instructions`, trimmed, as it sent them; `None` when empty or absent.
     instructions: Option<String>,
+    /// Set when its package is removed: every request on it ends.
+    cut: Arc<AtomicBool>,
 }
 
 impl Client {
-    fn new(transport: Box<dyn Transport>, auth: Option<Auth>, changed: Changed) -> Self {
+    fn new(
+        transport: Box<dyn Transport>,
+        auth: Option<Auth>,
+        changed: Changed,
+        cut: Arc<AtomicBool>,
+    ) -> Self {
         Self {
+            cut,
             transport,
             next_id: 0,
             era: Era::Legacy(String::new()),
@@ -799,6 +809,12 @@ impl Client {
     }
 
     fn notify(&mut self, method: &str, wait: Wait) -> Result<(), Failure> {
+        let cut = self.cut.clone();
+        let stop = || cut.load(Ordering::SeqCst) || (wait.stop)();
+        let wait = Wait {
+            stop: &stop,
+            ..wait
+        };
         let mut headers = self.era.headers(method, &Value::Null);
         if let Some(token) = self.bearer(wait)? {
             headers.push(token);
@@ -856,6 +872,12 @@ impl Client {
         wait: Wait,
         headers: Vec<(String, String)>,
     ) -> Result<Value, Failure> {
+        let cut = self.cut.clone();
+        let stop = || cut.load(Ordering::SeqCst) || (wait.stop)();
+        let wait = Wait {
+            stop: &stop,
+            ..wait
+        };
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
@@ -1035,7 +1057,8 @@ pub struct Hub {
     servers: Vec<ServerSpec>,
     /// Each server's secrets, sorted once ([`ServerMasks`]).
     masks: BTreeMap<String, ServerMasks>,
-    clients: BTreeMap<String, Client>,
+    /// Shared with its [`Controls`], which end a server nobody calls.
+    clients: Clients,
     timeouts: Timeouts,
     tls: Tls,
     /// `None`: stdio servers are refused, nothing could start them.
@@ -1063,11 +1086,12 @@ impl Hub {
             .iter()
             .map(|spec| (spec.name.clone(), ServerMasks::new(spec.secrets.clone())))
             .collect();
-        let controls = Controls::new(&servers);
+        let clients = Clients::default();
+        let controls = Controls::new(&servers, &clients);
         Self {
             servers,
             masks,
-            clients: BTreeMap::new(),
+            clients,
             timeouts,
             tls: Tls::default(),
             launcher: None,
@@ -1112,7 +1136,7 @@ impl Hub {
         self.servers
             .iter()
             .filter(|spec| server.is_none_or(|name| spec.name == name))
-            .filter(|spec| !self.clients.contains_key(&spec.name) && self.held(spec))
+            .filter(|spec| !self.open_clients().contains_key(&spec.name) && self.held(spec))
             .filter(|spec| self.controls.admit(&spec.name, None).is_ok())
             .cloned()
             .collect()
@@ -1197,16 +1221,34 @@ impl Hub {
         events
     }
 
+    fn open_clients(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Client>> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts the connection of `name` back once its request is over, unless it was cut meanwhile.
+    fn keep(&self, name: &str, client: Client) {
+        let mut clients = self.open_clients();
+        match client.cut.load(Ordering::SeqCst) {
+            false => {
+                clients.insert(name.into(), client);
+            }
+            true => {
+                drop(clients);
+                stop_aside(client);
+            }
+        }
+    }
+
     /// Drops the connections of the servers a client turned off, or off then on again.
     fn sweep(&mut self) {
-        let off: Vec<String> = self
-            .clients
+        let mut clients = self.open_clients();
+        let off: Vec<String> = clients
             .keys()
             .filter(|name| !self.controls.live(name))
             .cloned()
             .collect();
         for name in off {
-            if let Some(client) = self.clients.remove(&name) {
+            if let Some(client) = clients.remove(&name) {
                 stop_aside(client);
             }
         }
@@ -1342,7 +1384,8 @@ impl Hub {
                 .unwrap_or_default();
             let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, state);
             let transport = hub.open(spec, wait, &mut auth, &changed)?;
-            Ok(Client::new(transport, auth, changed))
+            let cut = hub.controls.cut_mark(&spec.name);
+            Ok(Client::new(transport, auth, changed, cut))
         };
         let mut client = start(self)?;
         match Self::negotiate(&mut client, spec, wait, self.probe) {
@@ -1368,7 +1411,9 @@ impl Hub {
     /// Opens a connection within one startup deadline; a remote one is tried again
     /// after 250 ms then 1 s on a transient failure, while the deadline holds.
     fn connect(&self, spec: &ServerSpec, stop: Stop) -> Result<Client, Failure> {
-        let wait = Wait::new(spec.timeouts.over(self.timeouts).startup, stop);
+        let cut = self.controls.cut_mark(&spec.name);
+        let stop = || cut.load(Ordering::SeqCst) || stop();
+        let wait = Wait::new(spec.timeouts.over(self.timeouts).startup, &stop);
         let mut retries = CONNECT_RETRIES.iter();
         loop {
             match self.attempt(spec, wait) {
@@ -1432,7 +1477,11 @@ impl Hub {
         let remote = spec.transport != TransportKind::Stdio;
         self.sweep();
         let approved = self.approved.remove(name);
-        if !self.clients.contains_key(name) {
+        let _busy = self.controls.busy(name);
+        let open = self.open_clients().remove(name);
+        let mut client = if let Some(client) = open {
+            client
+        } else {
             self.controls.admit(name, self.credential(&spec))?;
             // Judged again here, past any card: no failure, and its status stays.
             if !approved && self.held(&spec) {
@@ -1443,16 +1492,16 @@ impl Hub {
             match self.connect(&spec, stop) {
                 // Turned off while it connected: the disconnect wins.
                 Ok(client) if !self.controls.connected(name) => {
+                    let cut = client.cut.load(Ordering::SeqCst);
                     stop_aside(client);
-                    return Err(lifecycle::off_error(name));
+                    return Err(match cut {
+                        true => lifecycle::cut_error(name),
+                        false => lifecycle::off_error(name),
+                    });
                 }
-                Ok(client) => {
-                    self.clients.insert(name.into(), client);
-                }
+                Ok(client) => client,
                 // No failure: its status stays, and the next call connects at once.
-                Err(Failure::Interrupted) => {
-                    return Err(format!("MCP server {name}: {INTERRUPTED}"))
-                }
+                Err(Failure::Interrupted) => return Err(self.interrupted(name)),
                 Err(failure) => {
                     let outcome = failure.outcome();
                     let error = format!("MCP server {name}: {}", failure.message());
@@ -1468,11 +1517,13 @@ impl Hub {
                     ));
                 }
             }
-        }
-        let client = self.clients.get_mut(name).expect("connected above");
-        let result = action(client);
+        };
+        let result = action(&mut client);
         match result {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                self.keep(name, client);
+                Ok(value)
+            }
             // The server's answer to this request: the connection stays, as OpenCode
             // keeps its client after an HTTP error that is no lost session (404, 410).
             Err(failure @ (Failure::Rpc { .. } | Failure::Http { .. }))
@@ -1484,6 +1535,7 @@ impl Hub {
                     }
                 ) =>
             {
+                self.keep(name, client);
                 let error = format!("MCP server {name}: {}", failure.message());
                 Err(self.mask(name, &error))
             }
@@ -1491,19 +1543,15 @@ impl Hub {
                 // The request may still run on the server: its connection is never
                 // read again, stopped aside so the caller is not held. No failure: its
                 // status goes back to `pending`, and the next call connects at once.
-                if let Some(client) = self.clients.remove(name) {
-                    stop_aside(client);
-                }
+                stop_aside(client);
                 self.controls.interrupted(name);
-                Err(format!("MCP server {name}: {INTERRUPTED}"))
+                Err(self.interrupted(name))
             }
             Err(failure) => {
                 // Dropping the client stops a stdio process, aside so that the error
                 // comes at its deadline; never retried here, since a tool call may not
                 // be safe to repeat.
-                if let Some(client) = self.clients.remove(name) {
-                    stop_aside(client);
-                }
+                stop_aside(client);
                 let outcome = match failure {
                     Failure::NeedsAuth(_) => Outcome::NeedsAuth,
                     _ => Outcome::Failed,
@@ -1515,6 +1563,14 @@ impl Hub {
                     .controls
                     .failed(name, outcome, remote, &error, credential, &self.backoff))
             }
+        }
+    }
+
+    /// Why a request ended before its answer: the caller stopped it, or its package was removed.
+    fn interrupted(&self, name: &str) -> String {
+        match self.controls.cut_mark(name).load(Ordering::SeqCst) {
+            true => lifecycle::cut_error(name),
+            false => format!("MCP server {name}: {INTERRUPTED}"),
         }
     }
 
@@ -1598,14 +1654,16 @@ impl Hub {
     /// has none to give.
     pub fn instructions(&mut self) -> Vec<(String, String)> {
         self.sweep();
+        let clients = self.open_clients();
         let found: Vec<(String, String)> = self
             .servers
             .iter()
             .filter_map(|spec| {
-                let text = self.clients.get(&spec.name)?.instructions.clone()?;
+                let text = clients.get(&spec.name)?.instructions.clone()?;
                 Some((spec.name.clone(), text))
             })
             .collect();
+        drop(clients);
         found
             .into_iter()
             .map(|(name, text)| {
@@ -1618,7 +1676,7 @@ impl Hub {
     /// Whether `server` is connected now and announced `capability` (`resources`,
     /// `prompts`) when it connected; nothing is asked of it.
     pub fn offers(&self, server: &str, capability: &str) -> bool {
-        self.clients
+        self.open_clients()
             .get(server)
             .is_some_and(|client| client.offers(capability))
     }

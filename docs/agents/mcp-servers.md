@@ -53,6 +53,7 @@ Precedence, lowest first. A server of a higher source replaces one of the same n
 
 | Rank | Source | `source` in the listing and `mcp.servers` | Trust |
 | --- | --- | --- | --- |
+| 0 | An [extension](extensions.md) installed for the project, named `ext_{extension}_{name}` | `extension:{id}` | the copy's digest, accepted at its installation |
 | 1 | The session's agent's own file: Claude Code's `~/.claude.json`, Codex's `config.toml` | `claude`, `codex` (and `file`) | none |
 | 2 | OpenCode's global `opencode.json` | `opencode` (and `file`) | none |
 | 3 | OpenCode's global `opencode.jsonc` | `opencode` (and `file`) | none |

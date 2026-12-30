@@ -17,10 +17,14 @@
 //! `harness_mcp_connect` clears all of it for one server of one task, and
 //! `harness_mcp_disconnect` turns it off ([`Controls`]); every change of status is an
 //! `mcp.status` event for the journal ([`HubEvent`]).
-use crate::ServerSpec;
+//!
+//! A server whose package the user removes is cut ([`Controls::cut`]): a call it runs ends at
+//! once, its process stops even if nobody calls it again, and nothing turns it back on.
+use crate::{Client, ServerSpec};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -124,7 +128,14 @@ struct Health {
     /// The stored credential a `needs_auth` saw (its digest): a new one, after a login,
     /// lets the next call connect.
     seen_credential: Option<[u8; 32]>,
+    /// Its package is being removed: read by every wait on it.
+    cut: Arc<AtomicBool>,
+    /// Requests on it now, a connection being opened included.
+    busy: usize,
 }
+
+/// The open connections of a hub, by server. One that serves a request is not there.
+pub(crate) type Clients = Arc<Mutex<BTreeMap<String, Client>>>;
 
 impl Default for Health {
     fn default() -> Self {
@@ -135,6 +146,8 @@ impl Default for Health {
             connected_once: false,
             off: false,
             seen_credential: None,
+            cut: Arc::default(),
+            busy: 0,
         }
     }
 }
@@ -146,6 +159,8 @@ struct Board {
     order: Vec<String>,
     health: BTreeMap<String, Health>,
     events: Vec<HubEvent>,
+    /// The hub's own: a cut reaches a server nobody calls.
+    clients: Weak<Mutex<BTreeMap<String, Client>>>,
 }
 
 impl Board {
@@ -177,6 +192,26 @@ pub(crate) fn off_error(server: &str) -> String {
     format!("MCP server {server}: turned off for this task (harness_mcp_connect turns it back on)")
 }
 
+/// Why no call reaches `server` any more: its package was removed.
+pub(crate) fn cut_error(server: &str) -> String {
+    format!("MCP server {server}: removed, so its calls end here and it does not start again")
+}
+
+/// A request on a server, until it is dropped.
+pub(crate) struct Busy {
+    board: Arc<Mutex<Board>>,
+    server: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(health) = board.health.get_mut(&self.server) {
+            health.busy = health.busy.saturating_sub(1);
+        }
+    }
+}
+
 /// [`Controls`] that end with their hub.
 #[derive(Clone, Default)]
 pub struct WeakControls(Weak<Mutex<Board>>);
@@ -195,9 +230,10 @@ impl WeakControls {
 pub struct Controls(Arc<Mutex<Board>>);
 
 impl Controls {
-    pub(crate) fn new(servers: &[ServerSpec]) -> Self {
+    pub(crate) fn new(servers: &[ServerSpec], clients: &Clients) -> Self {
         let mut board = Board {
             servers: servers.to_vec(),
+            clients: Arc::downgrade(clients),
             ..Board::default()
         };
         for server in servers {
@@ -255,6 +291,71 @@ impl Controls {
         Ok(Status::Disabled)
     }
 
+    /// The servers declared under `scope` ([`ServerSpec::credential_scope`]).
+    pub fn of_scope(&self, scope: &str) -> Vec<String> {
+        let board = self.board();
+        let own = board.servers.iter().filter(|s| s.credential_scope == scope);
+        own.map(|server| server.name.clone()).collect()
+    }
+
+    /// Ends `server` for good: the request it serves fails now, its connection closes now, idle
+    /// or not, and nothing connects it again. [`Controls::gone`] says when that is done.
+    pub fn cut(&self, server: &str) {
+        let clients = {
+            let mut board = self.board();
+            let Some(health) = board.health.get_mut(server) else {
+                return;
+            };
+            health.cut.store(true, Ordering::SeqCst);
+            health.off = true;
+            board.set(server, Status::Disabled, None);
+            board.clients.upgrade()
+        };
+        // Taken after the mark: a request that ends meanwhile sees it and puts nothing back.
+        let idle = clients.and_then(|clients| {
+            let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients.remove(server)
+        });
+        if let Some(client) = idle {
+            crate::stop_aside(client);
+        }
+    }
+
+    /// Whether nothing of `server` is left in this hub: its last connection is stopping aside
+    /// ([`crate::finish_cleanups`]) or stopped.
+    pub fn gone(&self, server: &str) -> bool {
+        let (busy, clients) = {
+            let board = self.board();
+            let busy = board.health.get(server).is_some_and(|h| h.busy > 0);
+            (busy, board.clients.upgrade())
+        };
+        let open = clients.is_some_and(|clients| {
+            let clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients.contains_key(server)
+        });
+        !busy && !open
+    }
+
+    /// The mark every wait on `server` reads.
+    pub(crate) fn cut_mark(&self, server: &str) -> Arc<AtomicBool> {
+        let board = self.board();
+        board
+            .health
+            .get(server)
+            .map(|h| h.cut.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn busy(&self, server: &str) -> Busy {
+        if let Some(health) = self.board().health.get_mut(server) {
+            health.busy += 1;
+        }
+        Busy {
+            board: self.0.clone(),
+            server: server.to_owned(),
+        }
+    }
+
     /// The servers a client turned off, in the hub's order.
     pub fn turned_off(&self) -> Vec<String> {
         let board = self.board();
@@ -286,6 +387,9 @@ impl Controls {
             .health
             .get_mut(server)
             .ok_or_else(|| format!("no server {server} in this task"))?;
+        if health.cut.load(Ordering::SeqCst) {
+            return Err(cut_error(server));
+        }
         health.off = false;
         health.failures = 0;
         health.retry_at = None;
@@ -324,6 +428,9 @@ impl Controls {
         let Some(health) = board.health.get(server) else {
             return Ok(());
         };
+        if health.cut.load(Ordering::SeqCst) {
+            return Err(cut_error(server));
+        }
         if health.off {
             return Err(off_error(server));
         }

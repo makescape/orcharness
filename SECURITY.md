@@ -253,6 +253,11 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
   card, so they can send them the project's data. On macOS, outside Plan, they share the Mac's loopback: closed are the
   ports in use when the session opened, not a service started later, and a server they start is reachable by
   the Mac's programs and, on every address, by the local network. Host Unix sockets, Docker's included, stay closed.
+- **MCP servers of an extension** (flag `extensions`, off by default) run with the account's rights, outside the sandbox. The
+  user accepts them once, with their whole command, when they install the extension: no card is shown when one starts. The
+  digest covers the files of the copy, not what a command downloads, a container image nor a remote service. Skills and
+  commands are somebody else's instructions to the model, bounded by the session's mode like any other
+  ([extensions](docs/agents/extensions.md)).
 - **What the sandbox does not cover**: the model provider receives every cell output (protected only by redaction and
   masking); images are sent as is; a kernel's own reads of secret files are observed by its Python audit hook, not
   those of native code opening files itself nor of a child process whose arguments do not name the file

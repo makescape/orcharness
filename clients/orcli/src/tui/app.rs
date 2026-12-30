@@ -9638,13 +9638,18 @@ impl App {
                 .map(|entry| {
                     let kind = match entry.kind {
                         catalog::Kind::Skill => tr!("skill", "compétence"),
+                        catalog::Kind::Called => tr!("command", "commande"),
                         catalog::Kind::Agent => tr!("agent", "agent"),
                     };
                     let hint = match entry.description.is_empty() {
                         true => kind.to_owned(),
                         false => format!("{kind} · {}", entry.description),
                     };
-                    Choice::new(&entry.name, &entry.name, &hint)
+                    let id = match entry.kind {
+                        catalog::Kind::Called => format!("/skill:{}", entry.name),
+                        _ => entry.name.clone(),
+                    };
+                    Choice::new(&id, &entry.name, &hint)
                 })
                 .collect(),
             _ => Vec::new(),
@@ -13891,6 +13896,13 @@ impl App {
                             .join_file(&format!("${plugin}:{skill}"), context.into());
                         self.editor.insert(' ');
                     }
+                } else if choice.id.starts_with("/skill:") {
+                    // Read at the head of the message only: what is typed becomes its words.
+                    let at = self.editor.cursor();
+                    self.editor.place(0);
+                    let call = format!("{} ", choice.id);
+                    self.editor.insert_str(&call);
+                    self.editor.place(at + call.len());
                 } else {
                     self.editor.insert_str(&format!("${} ", choice.id));
                 }
@@ -21580,12 +21592,23 @@ mod tests {
                 name: "docx".into(),
                 description: "Lire un document".into(),
             },
+            catalog::Entry {
+                kind: catalog::Kind::Called,
+                name: "tools-go".into(),
+                description: "Part".into(),
+            },
         ]);
         type_text(&mut app, "lis $do");
         assert_eq!(app.editor.text(), "lis $do");
         assert_eq!(shown(&app), ["docx"]);
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(app.editor.text(), "lis $docx ");
+        // One the model is not told of is called, at the head of the message.
+        app.editor.take();
+        type_text(&mut app, "v2 $tools");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.editor.text(), "/skill:tools-go v2 ");
+        assert_eq!(app.editor.cursor(), app.editor.text().len());
     }
 
     #[test]

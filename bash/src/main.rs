@@ -51,6 +51,8 @@ mod sandbox;
 mod seatbelt;
 #[path = "../../shared/secret_names.rs"]
 mod secret_names;
+#[path = "../../shared/skill_arguments.rs"]
+mod skill_arguments;
 mod skills;
 mod tools;
 #[path = "../../shared/write_preview.rs"]

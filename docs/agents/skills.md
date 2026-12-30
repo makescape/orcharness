@@ -7,3 +7,13 @@ Skills follow Agent Skills (DEV-ESC-63, 07/11/2026, https://agentskills.io/speci
 ### `/skill:name` and `disable-model-invocation` (01/12/2026)
 
 A user message `/skill:name args` reaches the engine as the skill's instructions (its `SKILL.md` after the front matter, in a `<skill name="…" path="…">` block, cut at 256 KiB), then `args` (`Skills::expand`, `harness/messages.rs`, as Pi does). The skill is read again and checked against its fingerprint first; an unknown or changed skill leaves the message as written. `turn.started` journals the message as the user wrote it. A skill whose header says `disable-model-invocation: true` (Claude Code's key) is left out of the model's list and refused to `orcharness.skill`, but `/skill:name` still brings it; `skills.loaded` marks it `disable_model_invocation`.
+
+### Skills and commands of an extension (30/12/2026)
+
+A third source, last in precedence: the [extensions](extensions.md) installed for the project, from their accepted copies
+(`Skills::with_extensions`). Their names are `{extension}-{name}`. A command (`commands/*.md`) is a skill that only
+`/skill:name` brings, in a `<command name="…">` block, with the user's words in place of `$ARGUMENTS`, or after it when the text
+has none. `harness_catalog` gives them `source: "extension"`, and `userOnly: true` to what the model is not told of.
+
+In Bash, the skills of a project follow the same trust: the Kernel answers for them (gateway op `skills`), and without it they
+are not loaded.

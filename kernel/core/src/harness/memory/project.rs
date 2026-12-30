@@ -28,7 +28,7 @@ impl Harness {
     }
 
     /// The project of a session: that of the folder the user opened, never of its copy.
-    pub(super) fn memory_project_of_task(&self, task: &Task) -> Option<PathBuf> {
+    pub(in crate::harness) fn memory_project_of_task(&self, task: &Task) -> Option<PathBuf> {
         let folder = task.copied_from.as_deref().unwrap_or(&task.worktree.repo);
         self.memory_project(folder).ok().flatten()
     }

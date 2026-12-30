@@ -1945,7 +1945,10 @@ pub(crate) fn dispatch_on_connection(
     route(host, method, &params, disconnected).map_err(|error| {
         let mut allowed = session_folder(method, &params);
         allowed.extend(named_task(&params));
-        public_error(&params, error, &allowed)
+        allowed.extend(named_server(method, &params));
+        allowed.extend(crate::extensions::echoed(method, &params));
+        let told = public_error(&params, error.clone(), &allowed);
+        crate::extensions::with_code(&error, told)
     })
 }
 
@@ -1954,6 +1957,16 @@ pub(crate) fn dispatch_on_connection(
 /// stays hidden, as does the id anywhere it is not `taskId`.
 fn named_task(params: &Value) -> Option<String> {
     task_id(params["taskId"].as_str()?).ok()
+}
+
+/// The MCP server the harness beside this one asks for, by its name: a refusal says which server
+/// it is about, and the names of an extension's are long. Only a text with the form of such a
+/// name, in that field: a tool's arguments stay hidden, as does anything else sent as a server.
+fn named_server(method: &str, params: &Value) -> Option<String> {
+    let name = params["server"].as_str()?;
+    let named =
+        method == "harness_mcp_gateway" && orcharness_kernel_core::mcp::valid_server_name(name);
+    named.then(|| name.to_owned())
 }
 
 /// The folder a request names as its session's, as the client sent it and as resolved:
@@ -1979,7 +1992,8 @@ fn session_folder(method: &str, params: &Value) -> Vec<String> {
 /// pay for this comparison. A 31-byte overlap contains at least one aligned
 /// 16-byte block of the input, even when a validator truncated it on both ends.
 ///
-/// `allowed`: what the error may repeat of the request ([`session_folder`], [`named_task`]).
+/// `allowed`: what the error may repeat of the request ([`session_folder`], [`named_task`],
+/// [`named_server`]).
 fn public_error(params: &Value, error: String, allowed: &[String]) -> String {
     use std::collections::HashSet;
     const BLOCK: usize = 16;
@@ -2261,6 +2275,11 @@ fn route(
         | "harness_memory_decide"
         | "harness_memory_forget"
         | "harness_memory_resume" => crate::memory::rpc(host, method, params),
+        "harness_extensions"
+        | "harness_extension_review"
+        | "harness_extension_install"
+        | "harness_extension_set"
+        | "harness_extension_remove" => crate::extensions::rpc(host, method, params),
         "harness_mcp_servers"
         | "harness_mcp_add"
         | "harness_mcp_remove"
@@ -5288,6 +5307,64 @@ Body.
         assert!(!error.contains("client data"), "{error}");
     }
 
+    /// The harness beside this one asks for a server with a long name: it reads why that server
+    /// gave nothing, and never what it sent to a tool.
+    #[test]
+    fn a_refusal_names_the_server_the_other_harness_asked_for() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let _ = socket.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\n\
+                      Content-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (data, folder) = (dir.path().join("data"), dir.path().join("work"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let name = "company-documentation-server";
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let declared = json!({ "mcp": { "servers": { name: { "type": "remote", "url": url } } } });
+        std::fs::write(data.join("mcp.json"), declared.to_string()).unwrap();
+        let host = HarnessHost::open(data);
+        let ask = |params: Value| dispatch(&host, "harness_mcp_gateway", params);
+        ask(json!({ "op": "servers", "session": "s", "folder": folder, "engine": "claude" }))
+            .unwrap();
+        let tools = json!({ "op": "tools", "session": "s", "call": "1", "server": name });
+        let error = ask(tools).unwrap_err();
+        assert!(
+            error.contains(name) && error.contains("HTTP 401"),
+            "{error}"
+        );
+
+        let sent = "what-the-agent-sent-to-the-tool";
+        let call = json!({ "op": "call", "session": "s", "call": "2", "server": name,
+            "tool": "search", "arguments": { "text": sent } });
+        let told = |method: &str, params: &Value, error: String| {
+            let allowed: Vec<String> = named_server(method, params).into_iter().collect();
+            public_error(params, error, &allowed)
+        };
+        let gateway = "harness_mcp_gateway";
+        let gone = format!("MCP server {name}: gone");
+        assert_eq!(told(gateway, &call, gone.clone()), gone);
+        for echoed in [
+            format!("MCP server {name}: {sent}"),
+            format!("{name}{sent}"),
+        ] {
+            assert!(told(gateway, &call, echoed).contains("client data"));
+        }
+        // Not the form of a name, or not this method's field: hidden as before.
+        let wrong = json!({ "op": "tools", "server": "not the name of a server" });
+        let error = "no server not the name of a server".to_owned();
+        assert!(told(gateway, &wrong, error).contains("client data"));
+        assert!(told("harness_mcp_probe", &call, gone).contains("client data"));
+    }
+
     /// The live case of 21/12/2026: a folder over the limit, asked about by the app. The
     /// user reads why, the folder named, and what to do.
     #[test]
@@ -5358,6 +5435,7 @@ Body.
             include_str!("places/mod.rs"),
             include_str!("modules.rs"),
             include_str!("memory.rs"),
+            include_str!("extensions.rs"),
         ];
         for name in &routed {
             let arm = format!("\"{name}\" =>");

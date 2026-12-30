@@ -25,7 +25,7 @@ impl std::fmt::Debug for McpVariables {
 impl McpVariables {
     /// Values of `names`: the environment of orcharness, then for the others the
     /// user's login shell (an app opened from the Finder inherits none of it).
-    pub(super) fn lookup(&self, names: &[String]) -> HashMap<String, String> {
+    pub(in crate::harness) fn lookup(&self, names: &[String]) -> HashMap<String, String> {
         if let Some(fixed) = &self.0 {
             return names
                 .iter()

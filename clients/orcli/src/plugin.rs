@@ -1,4 +1,5 @@
-//! Local plugin packages are validated and registered as data.
+//! orcli's own former plugins: local packages, validated and registered as data. `extensions`
+//! lists them as to reinstall once the harness serves extensions.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -121,6 +122,17 @@ fn files(root: &Path, skills: bool) -> Result<BTreeMap<String, String>, String> 
 }
 
 impl Package {
+    /// The folder it was read from.
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// The names `enable-mcp` gives its servers in the user's `mcp.json`.
+    pub fn servers(&self) -> Vec<String> {
+        let names = self.mcp.keys();
+        names.map(|name| format!("{}-{name}", self.name)).collect()
+    }
+
     fn read(source: &Path) -> Result<Self, String> {
         if !directory(source)? {
             return Err(error(
@@ -149,6 +161,11 @@ impl Package {
             source,
         })
     }
+}
+
+/// Whether the folder `source` holds a package of this format, which no harness reads.
+pub fn is_one(source: &Path) -> bool {
+    Package::read(source).is_ok()
 }
 
 fn registry(user: &Path) -> Result<PathBuf, String> {

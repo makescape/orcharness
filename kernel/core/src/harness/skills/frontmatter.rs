@@ -28,6 +28,11 @@ pub(in crate::harness) fn parse(text: &str, folder: &str) -> Result<Frontmatter,
     }
 }
 
+/// [`parse_with_warnings`], for a reader that shows no warning.
+pub(in crate::harness) fn parse_lenient(text: &str, folder: &str) -> Result<Frontmatter, String> {
+    parse_with_warnings(text, folder).map(|(front, _)| front)
+}
+
 /// Read a user or project skill. A valid name stays usable when it differs from
 /// the folder, and a long description is cut for display.
 pub(super) fn parse_with_warnings(

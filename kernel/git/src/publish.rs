@@ -683,7 +683,7 @@ pub fn push_branch(repo: &Path, reference: &str, timeout: Duration) -> Result<()
     Ok(())
 }
 
-fn git_message(output: &Output) -> String {
+pub(crate) fn git_message(output: &Output) -> String {
     let mut text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if text.is_empty() {
         text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -734,13 +734,57 @@ pub fn non_interactive(command: &mut Command) {
 /// most; past it, the command and on Unix its whole session (ssh, helpers) is
 /// killed. Output still held by a surviving grandchild is not waited for.
 pub fn output_within(
-    mut command: Command,
+    command: Command,
     what: &str,
     timeout: Duration,
 ) -> Result<Output, PublishError> {
+    let bounds = Bounds {
+        timeout,
+        output: u64::MAX,
+        input: None,
+        keep: &mut || true,
+    };
+    bounded(command, bounds).map_err(|cut| match cut {
+        Cut::Spawn(error) => GitError::Spawn(error).into(),
+        Cut::Timeout | Cut::Stopped | Cut::Output => {
+            PublishError::Timeout(what.to_owned(), timeout.as_secs())
+        }
+    })
+}
+
+/// What a command may take before it is killed.
+pub(crate) struct Bounds<'a> {
+    pub timeout: Duration,
+    /// Bytes of its standard output.
+    pub output: u64,
+    /// Given on its standard input, which is closed without any.
+    pub input: Option<Vec<u8>>,
+    /// Asked again and again while it runs: `false` ends it.
+    pub keep: &'a mut dyn FnMut() -> bool,
+}
+
+/// Why a command did not end by itself.
+#[derive(Debug)]
+pub(crate) enum Cut {
+    Spawn(std::io::Error),
+    Timeout,
+    Stopped,
+    Output,
+}
+
+/// `command`, non-interactive, within `bounds`.
+pub(crate) fn bounded(mut command: Command, bounds: Bounds<'_>) -> Result<Output, Cut> {
     non_interactive(&mut command);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(GitError::Spawn)?;
+    if bounds.input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(Cut::Spawn)?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), bounds.input) {
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut stdin, &input);
+        });
+    }
     let (sender, received) = mpsc::channel();
     for (index, pipe) in [
         child
@@ -756,43 +800,64 @@ pub fn output_within(
     .enumerate()
     {
         let sender = sender.clone();
+        let limit = match index {
+            0 => bounds.output,
+            _ => u64::MAX,
+        };
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
+            let mut over = false;
+            if let Some(pipe) = pipe {
+                let mut pipe = pipe.take(limit);
                 let _ = pipe.read_to_end(&mut bytes);
+                // One byte more is one too many; read on, it would block a command that has none.
+                over = bytes.len() as u64 == limit
+                    && matches!(pipe.into_inner().read(&mut [0]), Ok(1..));
             }
-            let _ = sender.send((index, bytes));
+            let _ = sender.send((index, bytes, over));
         });
     }
     drop(sender);
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + bounds.timeout;
+    let mut outputs = [None, None];
     let status = loop {
+        if let Ok((index, bytes, over)) = received.try_recv() {
+            if over {
+                stop(&mut child);
+                return Err(Cut::Output);
+            }
+            outputs[index] = Some(bytes);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if !(bounds.keep)() => {
+                stop(&mut child);
+                return Err(Cut::Stopped);
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
                 stop(&mut child);
-                return Err(PublishError::Timeout(what.to_owned(), timeout.as_secs()));
+                return Err(Cut::Timeout);
             }
             Err(error) => {
                 stop(&mut child);
-                return Err(GitError::Spawn(error).into());
+                return Err(Cut::Spawn(error));
             }
         }
     };
-    let mut outputs = [Vec::new(), Vec::new()];
     // A little past the deadline for pipes a finished command left to a grandchild.
     let grace = deadline.max(Instant::now()) + Duration::from_millis(200);
-    for _ in 0..2 {
+    while outputs.iter().any(Option::is_none) {
         let left = grace.saturating_duration_since(Instant::now());
         match received.recv_timeout(left) {
-            Ok((index, bytes)) => outputs[index] = bytes,
+            Ok((_, _, true)) => return Err(Cut::Output),
+            Ok((index, bytes, false)) => outputs[index] = Some(bytes),
             Err(_) => break,
         }
     }
-    let [stdout, stderr] = outputs;
+    let [stdout, stderr] = outputs.map(Option::unwrap_or_default);
     Ok(Output {
         status,
         stdout,

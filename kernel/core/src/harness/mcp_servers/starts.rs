@@ -35,11 +35,13 @@ const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "fish", "env"];
 
 /// The rule of a hub whose servers work in `folder`: a project's server always waits, one of
 /// the user's or of a package when it may run what the folder holds, one given for this run
-/// (`--mcp`, a driver) never.
+/// (`--mcp`, a driver) never, nor one of an extension, which works in the copy the user accepted
+/// and runs nothing of the folder.
 pub(super) fn hold(folder: PathBuf) -> Hold {
     Arc::new(
         move |spec: &ServerSpec| match spec.credential_scope.as_str() {
             "cli" => false,
+            _ if spec.package.is_some() => false,
             scope if scope.starts_with("project:") => true,
             _ => runs_from(spec, &folder),
         },

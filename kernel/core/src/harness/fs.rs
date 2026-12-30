@@ -45,7 +45,37 @@ pub(super) fn read_package_file(
     relative: &str,
     limit: u64,
 ) -> std::io::Result<(Vec<u8>, bool)> {
-    read_file_beneath(root, relative, limit, true)
+    read_package_entry(root, relative, limit).map(|file| (file.bytes, file.cut))
+}
+
+/// [`read_package_file`], with the right to run it.
+pub(super) fn read_package_entry(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> std::io::Result<PackageFile> {
+    permissions::validate_relative_path(relative).map_err(std::io::Error::other)?;
+    let file = open_checked(root, relative, true)?;
+    #[cfg(unix)]
+    let executable =
+        std::os::unix::fs::PermissionsExt::mode(&file.metadata()?.permissions()) & 0o100 != 0;
+    #[cfg(not(unix))]
+    let executable = false;
+    let (bytes, cut) = read_open(file, limit)?;
+    Ok(PackageFile {
+        bytes,
+        cut,
+        executable,
+    })
+}
+
+/// A file of a package, as [`read_package_entry`] finds it.
+pub(super) struct PackageFile {
+    pub bytes: Vec<u8>,
+    /// More follow.
+    pub cut: bool,
+    /// Its owner may run it.
+    pub executable: bool,
 }
 
 fn read_file_beneath(
@@ -55,10 +85,12 @@ fn read_file_beneath(
     reject_hard_links: bool,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     permissions::validate_relative_path(relative).map_err(std::io::Error::other)?;
+    read_open(open_checked(root, relative, reject_hard_links)?, limit)
+}
+
+fn read_open(file: std::fs::File, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
     let mut data = Vec::new();
-    open_checked(root, relative, reject_hard_links)?
-        .take(limit + 1)
-        .read_to_end(&mut data)?;
+    file.take(limit + 1).read_to_end(&mut data)?;
     let cut = data.len() as u64 > limit;
     data.truncate(limit as usize);
     Ok((data, cut))

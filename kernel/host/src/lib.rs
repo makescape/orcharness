@@ -75,6 +75,7 @@ pub mod engine_restart;
 pub mod engine_setup;
 pub mod engines;
 pub mod explorer;
+mod extensions;
 pub mod files;
 pub mod hub;
 pub mod install;
@@ -370,6 +371,10 @@ impl HarnessHost {
         harness.settle_releases();
         // A copy of a user's folder a killed harness was making for a new task.
         harness.clear_cut_starts();
+        // An extension a killed harness was installing or removing: whole, or gone.
+        if let Err(error) = harness.recover_extensions() {
+            eprintln!("[orcharness] extensions not settled: {error}");
+        }
         Ok(Ready {
             #[cfg(feature = "orchestration")]
             mission_wake,

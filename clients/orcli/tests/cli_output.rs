@@ -201,7 +201,9 @@ while IFS= read -r line; do
             limits=2
             if [ -f no-extra-directories ]; then grants=null; fi
             if [ -f no-turn-limits ]; then limits=null; fi
-            result="{\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol,\"sessionMetadataProtocol\":1,\"extraDirectoriesProtocol\":$grants,\"turnLimitsProtocol\":$limits}"
+            extensions=null
+            if [ -f extensions.json ]; then extensions=1; fi
+            result="{\"extensionsProtocol\":$extensions,\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol,\"sessionMetadataProtocol\":1,\"extraDirectoriesProtocol\":$grants,\"turnLimitsProtocol\":$limits}"
             ;;
         *'"method":"harness_answer"'*)
             printf '%s\n' "$line" >> answer.log
@@ -310,6 +312,19 @@ while IFS= read -r line; do
                     ;;
             esac
             ;;
+        *'"method":"harness_extensions"'*) result="$(cat extensions.json)" ;;
+        *'"method":"harness_extension_'*)
+            printf '%s\n' "$line" >> extension_calls.log
+            case "$line" in
+                *harness_extension_review*)
+                    if [ -f refused ]; then printf '{"id":%s,"error":"extension_refused: no"}\n' "$id"; continue; fi
+                    result="$(cat review.json)"
+                    ;;
+                *harness_extension_remove*) result='{"removed":true}' ;;
+                *) result='{"id":"team","name":"team","version":"2.0.0"}' ;;
+            esac
+            ;;
+        *'"method":"harness_project_trust"'*) if [ -f project ]; then result="{\"project\":\"$(cat project)\"}"; fi ;;
         *'"method":"harness_mcp_add"'*) printf '%s\n' "$line" > mcp_add.json; result=null ;;
         *'"method":"harness_mcp_servers"'*)
             if [ -f mcp_fixture.json ]; then
@@ -1052,6 +1067,167 @@ fn plugin_mcp_registration_requires_confirmation_for_the_named_server() {
             "name":"team-fixture", "config":{"type":"local","command":["never-executed"]}
         })
     );
+}
+
+/// A plugin of orcli's former format, whose server was registered, on a harness that serves
+/// extensions and has `extensions` installed.
+fn with_an_old_plugin(root: &Path, extensions: &str) -> std::path::PathBuf {
+    let source = root.join("checkout");
+    std::fs::create_dir(&source).unwrap();
+    let manifest = r#"{"name":"team","mcp":{"fixture":{"type":"local","command":["never"]}}}"#;
+    std::fs::write(source.join("plugin.json"), manifest).unwrap();
+    let mut add = cli_with_daemon(root);
+    let added = add.args(["plugin", "add"]).arg(&source).output().unwrap();
+    assert!(added.status.success(), "{:?}", added.stderr);
+    std::fs::write(root.join("extensions.json"), extensions).unwrap();
+    source.canonicalize().unwrap()
+}
+
+fn said(command: &mut Command) -> (bool, String, String) {
+    let output = command.output().unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (
+        output.status.success(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+#[test]
+fn an_old_plugin_is_listed_to_reinstall() {
+    let root = fixture_dir();
+    let installed = r#"{"extensions":[{"id":"tools","name":"tools","version":"1.0","digest":"aa",
+        "state":"active","revision":3,"scope":{"kind":"projects","projects":["/work/app"]},
+        "source":{"kind":"git","url":"https://host.invalid/tools"},"commit":"0123456789abcdef"}]}"#
+        .replace('\n', "");
+    let source = with_an_old_plugin(root.path(), &installed);
+    let cli = |args: &[&str]| {
+        let mut command = cli_with_daemon(root.path());
+        said(command.args(["--lang", "en", "plugin"]).args(args))
+    };
+    let (fine, out, _) = cli(&["list"]);
+    assert!(fine);
+    assert_eq!(
+        out,
+        format!(
+            "tools 1.0  active  /work/app  https://host.invalid/tools · 0123456789ab\n\
+             team  old format, to reinstall: orcli plugin add {} says how\n\
+             Its servers registered with enable-mcp stay in mcp.json: team-fixture\n",
+            source.display()
+        )
+    );
+    let (_, raw, _) = cli(&["list", "--json"]);
+    let raw: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(raw["toReinstall"][0]["servers"][0], "team-fixture");
+    assert_eq!(raw["extensions"][0]["id"], "tools");
+    // Its own source is not read as an update, and it is still removable.
+    let (fine, _, why) = cli(&["update", "team"]);
+    assert!(
+        !fine && why.contains("reinstall it with orcli plugin add"),
+        "{why}"
+    );
+    let (fine, out, _) = cli(&["remove", "team"]);
+    assert!(fine && out.contains("team-fixture"), "{out}");
+    assert!(!cli(&["list"]).1.contains("team"));
+    assert!(!root.path().join("extension_calls.log").exists());
+    // One of the harness is removed at the revision that was read.
+    assert!(cli(&["remove", "tools"]).0);
+    let calls = std::fs::read_to_string(root.path().join("extension_calls.log")).unwrap();
+    let call: serde_json::Value = serde_json::from_str(calls.trim()).unwrap();
+    assert_eq!(
+        call["params"],
+        serde_json::json!({"id": "tools", "revision": 3})
+    );
+    let (fine, _, why) = cli(&["remove", "nobody"]);
+    assert!(!fine && why.contains("no such extension"), "{why}");
+}
+
+#[test]
+fn add_shows_the_sheet_before_asking() {
+    let root = fixture_dir();
+    let source = with_an_old_plugin(root.path(), r#"{"extensions":[]}"#);
+    let review = r#"{"reviewId":"r1","digest":"ab12","files":2,"bytes":10,
+        "source":{"kind":"folder","path":"/x"},"contents":{"name":"team","version":"2.0.0",
+        "components":[{"kind":"server","name":"ext_team_run","description":"","server":{
+        "command":["node","./run.js"],"variables":["TOKEN"],"environment":[],"headers":[],
+        "unpinned":[]}}],"ignored":[{"kind":"hooks","path":"hooks/","why":"hooks",
+        "reason":"hooks are not loaded"}],"warnings":[]}}"#
+        .replace('\n', "");
+    std::fs::write(root.path().join("review.json"), review).unwrap();
+    let add = |args: &[&str]| {
+        let mut command = cli_with_daemon(root.path());
+        command.stdin(std::process::Stdio::null());
+        said(
+            command
+                .args(["--lang", "en", "plugin", "add"])
+                .arg(&source)
+                .args(args),
+        )
+    };
+    let calls = || -> Vec<serde_json::Value> {
+        let log = std::fs::read_to_string(root.path().join("extension_calls.log"));
+        let log = log.unwrap_or_default();
+        log.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    // Outside any project, nothing is read before it is said where it goes.
+    let (fine, _, why) = add(&[]);
+    assert!(!fine && why.contains("--all"), "{why}");
+    assert!(calls().is_empty());
+    // The sheet, then the question: nobody to answer it, nothing installed.
+    let (fine, sheet, why) = add(&["--all"]);
+    assert!(!fine && why.contains("Nothing was installed"), "{why}");
+    for part in [
+        "\"node\" \"./run.js\"",
+        "receives from this machine: TOKEN",
+        "hooks are not loaded",
+    ] {
+        assert!(sheet.contains(part), "{part}: {sheet}");
+    }
+    assert_eq!(calls().len(), 1);
+    assert_eq!(calls()[0]["method"], "harness_extension_review");
+    // A folder of the old format is no package: how to make it one follows the refusal.
+    std::fs::rename(root.path().join("review.json"), root.path().join("kept")).unwrap();
+    std::fs::write(root.path().join("refused"), "").unwrap();
+    let (fine, _, why) = add(&["--all"]);
+    assert!(!fine && why.contains("extension_refused: "), "{why}");
+    assert!(
+        why.contains("Move its plugin.json to .claude-plugin/plugin.json"),
+        "{why}"
+    );
+    std::fs::remove_file(root.path().join("refused")).unwrap();
+    std::fs::rename(root.path().join("kept"), root.path().join("review.json")).unwrap();
+    // Agreed: what was shown, and no other, in the project of the folder.
+    std::fs::write(root.path().join("project"), "/work/app").unwrap();
+    let (fine, out, why) = add(&["--yes"]);
+    assert!(fine, "{why}");
+    assert!(
+        out.contains("team 2.0.0 installed.") && out.contains("place of the old plugin team"),
+        "{out}"
+    );
+    assert!(out.contains("stay in mcp.json: team-fixture"), "{out}");
+    assert_eq!(
+        calls()[3]["params"],
+        serde_json::json!({"reviewId": "r1", "digest": "ab12",
+            "scope": {"kind": "projects", "projects": ["/work/app"]}})
+    );
+    // An address is refused while the harness serves none.
+    std::fs::remove_file(root.path().join("extensions.json")).unwrap();
+    let mut command = cli_with_daemon(root.path());
+    let (fine, _, why) =
+        said(command.args(["--lang", "en", "plugin", "add", "https://host.invalid/x"]));
+    assert!(!fine && why.contains("harness_flag_set"), "{why}");
+    for wrong in [
+        &["plugin", "list", "--project", "x"][..],
+        &["plugin", "remove", "x", "--yes"],
+        &["plugin", "add", "x", "--all", "--project", "y"],
+    ] {
+        assert!(
+            !said(cli_with_daemon(root.path()).args(wrong)).0,
+            "{wrong:?}"
+        );
+    }
 }
 
 #[test]

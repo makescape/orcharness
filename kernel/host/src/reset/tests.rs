@@ -821,6 +821,31 @@ fn a_reset_accepts_memory() {
     assert!(!data.exists());
 }
 
+/// A profile with an extension, whose copy is read-only, and what its servers kept.
+#[test]
+fn a_reset_accepts_the_two_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let base = orcharness_kernel_platform::canonicalize(root.path()).unwrap();
+    let (data, package) = (base.join("data"), base.join("tools"));
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("flags.json"), r#"{"extensions":true}"#).unwrap();
+    std::fs::create_dir_all(package.join("skills/a/scripts")).unwrap();
+    std::fs::write(package.join("skills/a/SKILL.md"), "Do a.\n").unwrap();
+    std::fs::write(package.join("skills/a/scripts/run"), "x").unwrap();
+    let host = HarnessHost::open(data.clone());
+    let call = |method: &str, params| crate::rpc::dispatch(&host, method, params).unwrap();
+    let source = json!({ "source": { "kind": "folder", "path": package } });
+    let review = call("harness_extension_review", source);
+    let install = json!({ "reviewId": review["reviewId"], "digest": review["digest"],
+        "scope": { "kind": "all" } });
+    call("harness_extension_install", install);
+    std::fs::create_dir_all(data.join("extension-data/tools")).unwrap();
+    std::fs::write(data.join("extension-data/tools/kept"), "x").unwrap();
+    host.reset_with(request(&data), &Fake::default()).unwrap();
+    assert!(!data.exists());
+    assert!(package.join("skills/a/SKILL.md").is_file());
+}
+
 /// A profile where the user decided once whether a project may load what it declares.
 #[test]
 fn a_reset_accepts_a_project_trust_decision() {

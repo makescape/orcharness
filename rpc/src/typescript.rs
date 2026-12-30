@@ -20,9 +20,9 @@ use crate::methods::{
     UNDO_CONVERSATION_TURN,
 };
 use crate::{
-    accounts, activity, admission, changes, envelope, files, kept_copies, mcp, memory, models,
-    modules, native_import, programs, providers, reset, roots, session, systems, turn_history,
-    usage, variant_fork, worktree_release, METHODS, PROTOCOL_VERSION,
+    accounts, activity, admission, changes, envelope, extensions, files, kept_copies, mcp, memory,
+    models, modules, native_import, programs, providers, reset, roots, session, systems,
+    turn_history, usage, variant_fork, worktree_release, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -471,6 +471,36 @@ fn contract() -> String {
     declare::<memory::MemoryRecipient>(&cfg, &mut out);
     declare::<memory::MemoryDecided>(&cfg, &mut out);
     declare::<memory::MemoryForgotten>(&cfg, &mut out);
+
+    section(&mut out, "extensions");
+    declare::<extensions::ExtensionCapabilities>(&cfg, &mut out);
+    declare::<extensions::ExtensionSource>(&cfg, &mut out);
+    declare::<extensions::ExtensionReviewCall>(&cfg, &mut out);
+    declare::<extensions::ExtensionScope>(&cfg, &mut out);
+    declare::<extensions::ExtensionInstall>(&cfg, &mut out);
+    declare::<extensions::ExtensionSet>(&cfg, &mut out);
+    declare::<extensions::ExtensionRemove>(&cfg, &mut out);
+    declare::<extensions::ExtensionRemoved>(&cfg, &mut out);
+    declare::<extensions::ExtensionList>(&cfg, &mut out);
+    declare::<extensions::ExtensionState>(&cfg, &mut out);
+    declare::<extensions::ExtensionSuspended>(&cfg, &mut out);
+    declare::<extensions::ExtensionEntry>(&cfg, &mut out);
+    declare::<extensions::ExtensionReview>(&cfg, &mut out);
+    declare::<extensions::ExtensionInstalled>(&cfg, &mut out);
+    declare::<extensions::ExtensionChanges>(&cfg, &mut out);
+    declare::<extensions::ExtensionFileChange>(&cfg, &mut out);
+    declare::<extensions::ExtensionFile>(&cfg, &mut out);
+    declare::<extensions::ExtensionFormat>(&cfg, &mut out);
+    declare::<extensions::ExtensionContents>(&cfg, &mut out);
+    declare::<extensions::ExtensionKind>(&cfg, &mut out);
+    declare::<extensions::ExtensionComponent>(&cfg, &mut out);
+    declare::<extensions::ExtensionUnpinned>(&cfg, &mut out);
+    declare::<extensions::ExtensionServer>(&cfg, &mut out);
+    declare::<extensions::ExtensionVariable>(&cfg, &mut out);
+    declare::<extensions::ExtensionWhy>(&cfg, &mut out);
+    declare::<extensions::ExtensionIgnored>(&cfg, &mut out);
+    declare::<extensions::ExtensionNotice>(&cfg, &mut out);
+    declare::<extensions::ExtensionWarning>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);

@@ -27,6 +27,7 @@ marked read-only, and sub-agents that search with their provider's own tool.
 | MCP servers, declared or held by the client | none connected, every `mcp.*` refused | no socket, so no request by hand either |
 | Commands of the host, Docker, credentials | refused | refused, as in Plan |
 | Skills, MCP servers and agents of the project | not loaded, no trust card | skills not loaded |
+| [Extensions](extensions.md) | their servers are not loaded, their skills are | the same |
 
 The Kernel decides from a closed list (`ALLOWED` in `kernel/core/src/harness/task/offline.rs`): a host method added later is
 refused until someone names it there.

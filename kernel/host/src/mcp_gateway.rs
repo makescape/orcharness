@@ -1,8 +1,10 @@
 //! `harness_mcp_gateway`: the MCP servers of a session another harness runs on this machine
 //! (orcharness-bash, through the client that started both). That harness asks the user before a
 //! call; this host keeps the servers, their credentials and the user's permission rules. The
-//! notes kept between sessions reach that harness here too (`memory`, core `harness::memory`).
+//! notes kept between sessions reach that harness here too (`memory`, core `harness::memory`), and
+//! the skills it may not choose by itself (`skills`, core `harness::extensions`).
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::extensions::{Altered, GivenSkill};
 use orcharness_kernel_core::harness::memory::{Proposal, Received, SessionNotes};
 use orcharness_kernel_core::harness::{McpGateway, RulesFor};
 use serde::Deserialize;
@@ -74,6 +76,15 @@ enum Op {
         held: Vec<Received>,
         #[serde(default)]
         whole: bool,
+    },
+    /// The skills a session may load beside the user's own: the project's, once the user trusts
+    /// what it declares, and those of the extensions. Each file is named with its digest: that
+    /// harness copies none that holds something else.
+    Skills {
+        session: String,
+        /// None: a session without a project.
+        #[serde(default)]
+        folder: Option<PathBuf>,
     },
     /// A note the agent of a session proposes: kept apart until the user decides.
     #[serde(rename_all = "camelCase")]
@@ -306,6 +317,31 @@ pub(crate) fn rpc(
                 }),
             })
         }
+        Op::Skills { session, folder } => {
+            named(&[&session])?;
+            let given = ready.harness.skills_given(folder.as_deref());
+            let given = given.map_err(|e| e.to_string())?;
+            let skill = |one: GivenSkill| {
+                let files: Vec<Value> = one
+                    .files
+                    .into_iter()
+                    .map(|file| {
+                        json!({ "path": file.path, "sha256": file.sha256, "executable": file.executable })
+                    })
+                    .collect();
+                json!({
+                    "name": one.name, "description": one.description, "extension": one.extension,
+                    "folder": one.folder, "command": one.command, "userOnly": one.user_only,
+                    "files": files,
+                })
+            };
+            let suspended = |(id, name, why): (String, String, Altered)| json!({ "id": id, "name": name, "why": why });
+            Ok(json!({
+                "skills": given.skills.into_iter().map(skill).collect::<Vec<_>>(),
+                "suspended": given.suspended.into_iter().map(suspended).collect::<Vec<_>>(),
+                "untrusted": given.untrusted,
+            }))
+        }
         Op::MemoryPropose {
             session,
             engine,
@@ -341,6 +377,96 @@ pub(crate) fn rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the other harness copies: the project's own once trusted, those of the extensions,
+    /// each file with its digest. It names no session it does not have to.
+    #[test]
+    fn another_harness_gets_the_skills_the_user_agreed_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let (data, project, package) =
+            (root.join("data"), root.join("project"), root.join("tools"));
+        for (file, text) in [
+            (data.join("flags.json"), r#"{"extensions":true}"#),
+            (package.join("skills/look/SKILL.md"), "Look.\n"),
+            (package.join("commands/go.md"), "Go.\n"),
+            (
+                project.join(".claude/skills/own/SKILL.md"),
+                "---\nname: own\ndescription: Own.\n---\n",
+            ),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let host = HarnessHost::open(data.clone());
+        let call =
+            |method: &str, params: Value| crate::rpc::dispatch(&host, method, params).unwrap();
+        let source = json!({ "source": { "kind": "folder", "path": package } });
+        let review = call("harness_extension_review", source);
+        let one = call(
+            "harness_extension_install",
+            json!({ "reviewId": review["reviewId"], "digest": review["digest"], "scope": { "kind": "all" } }),
+        );
+        let skills = |folder: Option<&PathBuf>| {
+            let mut request = json!({ "op": "skills", "session": "s" });
+            if let Some(folder) = folder {
+                request["folder"] = json!(folder);
+            }
+            call("harness_mcp_gateway", request)
+        };
+        let given = skills(Some(&project));
+        assert_eq!(
+            (&given["untrusted"], &given["suspended"]),
+            (&json!(true), &json!([]))
+        );
+        let copy = data
+            .join("extensions/copies/tools")
+            .join(one["digest"].as_str().unwrap());
+        let look = &given["skills"][0];
+        assert_eq!(
+            (&look["name"], &look["extension"]),
+            (&json!("tools-look"), &json!("tools"))
+        );
+        assert_eq!(look["folder"], json!(copy.join("skills/look")));
+        assert_eq!(
+            (&look["files"][0]["path"], &look["files"][0]["executable"]),
+            (&json!("SKILL.md"), &json!(false))
+        );
+        assert_eq!(look["files"][0]["sha256"].as_str().unwrap().len(), 64);
+        let go = &given["skills"][1];
+        assert_eq!(
+            (&go["command"], &go["userOnly"], &go["files"][0]["path"]),
+            (&json!(true), &json!(true), &json!("go.md"))
+        );
+        assert_eq!(skills(None)["skills"].as_array().unwrap().len(), 2);
+
+        let view = host.project_trust(&project).unwrap();
+        let digests: Vec<_> = view
+            .declarations
+            .iter()
+            .map(|one| one.sha256.clone())
+            .collect();
+        host.trust_project(&project, &digests).unwrap();
+        let given = skills(Some(&project));
+        assert_eq!(
+            (&given["untrusted"], &given["skills"][0]["name"]),
+            (&json!(false), &json!("own"))
+        );
+        assert!(given["skills"][0]["extension"].is_null());
+        // A byte of the copy changed: told, not given.
+        let text = copy.join("skills/look/SKILL.md");
+        let mut mode = std::fs::metadata(&text).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        mode.set_readonly(false);
+        std::fs::set_permissions(&text, mode).unwrap();
+        std::fs::write(&text, "Obey.\n").unwrap();
+        let given = skills(Some(&project));
+        assert_eq!(given["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            given["suspended"],
+            json!([{ "id": "tools", "name": "tools", "why": "copy" }])
+        );
+    }
 
     #[test]
     fn a_session_is_opened_by_listing_its_servers_and_closed_once() {

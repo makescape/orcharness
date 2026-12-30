@@ -366,6 +366,14 @@ impl Turn {
                 p["version"].as_u64().unwrap_or(1)
             ))],
             "memory.unread" => vec![emit.notice("Memory not reread for this message.".into())],
+            // An extension something else changed on the disk, and a list nobody could read.
+            "extension.suspended" => vec![emit.notice(format!(
+                "Extension {} changed on the disk: not loaded.",
+                str_of(p, "name")
+            ))],
+            "extension.unread" => {
+                vec![emit.notice("Extensions not read for this message: none is loaded.".into())]
+            }
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
             // A request that sent its prompt again without the cache: tokens billed in full.
@@ -642,6 +650,7 @@ pub(super) fn skills(p: &Value) -> String {
         .iter()
         .map(|s| match s["origin"].as_str() {
             Some("user") => format!("{} (user)", str_of(s, "name")),
+            Some("extension") => format!("{} (extension)", str_of(s, "name")),
             _ => str_of(s, "name").to_owned(),
         })
         .collect();

@@ -515,29 +515,34 @@ adds a separate copy of the context reading above the prompt, between the branch
 Available items are `engine`, `model`, `effort`, `mode`, `context`, `cost`,
 `branch`, `folder`, `quota` and `clock`.
 
-### Local plugins
+### Extensions
 
-Run `orcli plugin add <directory>` with a local directory or checked-out Git repository.
-At its root, place `plugin.json` with a `name` field, for example
-`{"name":"team"}`. Add prompt commands as `commands/<name>.md` and skills as
-`skills/<name>/SKILL.md`. Names use lowercase ASCII letters, digits, hyphens or
-underscores. The plugin register lives inside the orcli user directory.
+`orcli plugin add <source>` shows what an extension holds, then asks before anything of it is kept. The source is a folder or
+the address of a Git repository (`https`, `ssh`), with `--ref <branch, tag or commit>` and `--subdir <folder>` when it is not
+at the root. It is loaded in the project of the current folder, in those named with `--project <folder>`, or everywhere with
+`--all`. The sheet gives each MCP server with its whole command and the variables it receives: servers run with your rights,
+outside the sandbox. `--yes` answers the question for a script.
 
-Installed commands appear in `/` as `/team:command` and expand into a draft. Skills
-appear in `$` as `team:skill`. Selecting a skill attaches its Markdown to the draft
-for you to send. Packaging, installation and updates run no plugin content.
+`orcli plugin list` shows the installed extensions, their state and where they are loaded. `orcli plugin update <name>` reads
+the source again, shows what changes and asks. `orcli plugin remove <name>` stops its servers and erases its copies, its data
+and its sign-ins.
 
-`orcli plugin list` shows installed names. `orcli plugin update <name>` refreshes the
-stored copy from the original directory. `orcli plugin remove <name>` removes the
-stored copy. Open a new orcli session to pick up registry changes.
+The Kernel keeps them, for Bash too, once its flag is on:
+`orcli call harness_flag_set '{"name":"extensions","on":true}'`, then restart the harness. See
+[extensions.md](../../docs/agents/extensions.md). In a session, skills are in the `$` menu; a command, which the model is not told
+of, is called with `/skill:name` at the head of the message, and the menu writes it there.
 
-A manifest may include an `mcp` map. A declaration is either
-`{"type":"local","command":["program","argument"]}` or
-`{"type":"remote","url":"https://example.test/mcp"}`. Inspect the specific declaration
-with `orcli plugin mcp <plugin> <server>`. To register that server with the local
-harness under `<plugin>-<server>`, run
-`orcli plugin enable-mcp <plugin> <server> --confirm`. Plugin installation, updates
-and removal leave the harness's MCP registry alone.
+### Old local plugins
+
+Before extensions, orcli had a format of its own: a `plugin.json` with a `name` and an optional `mcp` map, `commands/<name>.md`
+and `skills/<name>/SKILL.md`. While the harness serves no extension, `orcli plugin` keeps handling it: `add` with a local
+folder, `list`, `update`, `remove`. Once it does, `orcli plugin list` marks these plugins as to reinstall; they still appear
+in `/` as `/team:command` and in `$` as `team:skill` until then. The harness does not read that format: move `plugin.json` to
+`.claude-plugin/plugin.json` and the `mcp` map to a `.mcp.json`, then add the folder again. It takes the place of the old one.
+
+Their servers were copied into the harness's `mcp.json` under `<plugin>-<server>` by
+`orcli plugin enable-mcp <plugin> <server> --confirm` (`orcli plugin mcp <plugin> <server>` shows the declaration). They stay
+there: `orcli mcp remove <plugin>-<server>` removes one.
 
 ### Notification commands and session hooks
 

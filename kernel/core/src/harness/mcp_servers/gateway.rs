@@ -73,6 +73,7 @@ impl Harness {
             approved,
             system: None,
             no_stdio: false,
+            extensions: self.extensions_for_gateway(folder),
         })?;
         let servers = declaration.servers.into_iter().map(|f| f.spec).collect();
         let folder = orcharness_kernel_platform::canonicalize(folder)?;
@@ -85,6 +86,15 @@ impl Harness {
             declared: declaration.names,
             untrusted,
         })
+    }
+}
+
+impl Harness {
+    /// The extensions of the project of `folder`. A list that cannot be read now gives none: the
+    /// skills asked for the same message say so ([`Harness::skills_given`]).
+    fn extensions_for_gateway(&self, folder: &Path) -> crate::harness::extensions::Loaded {
+        let project = self.memory_project(folder).ok().flatten();
+        self.extensions_of(project.as_deref()).unwrap_or_default()
     }
 }
 

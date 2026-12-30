@@ -129,6 +129,9 @@ pub struct StatusView {
     /// Notes the user approved, given to the next sessions.
     #[serde(flatten)]
     pub memory: orcharness_rpc::memory::MemoryCapabilities,
+    /// Packages of skills, commands and MCP servers the user installs.
+    #[serde(flatten)]
+    pub extensions: orcharness_rpc::extensions::ExtensionCapabilities,
     /// `harness_send` with `engine`: the open session switches engine between two turns
     /// (`orcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
     /// `engine` and sends on the session's engine.

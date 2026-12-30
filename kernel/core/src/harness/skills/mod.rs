@@ -15,6 +15,10 @@
 //!   one whose folder is not there, orcharness's, `$XDG_CONFIG_HOME/orcharness/skills`
 //!   or `~/.config/orcharness/skills` (`user_skills`).
 //!
+//! - From the extensions the user installed for the project ([`crate::harness::extensions`]), last
+//!   and under names of their own, their commands (`commands/*.md`) being skills only the user
+//!   calls.
+//!
 //! The kernel reads a skill's folder and never writes it: the skill folders of the task's
 //! folder are denied to its writes, as the protected paths are, and `orcharness.write_file`
 //! asks a card there; the user's folder is readable only.
@@ -23,6 +27,7 @@ pub(in crate::harness) mod frontmatter;
 
 pub use catalog::{Skill, SkillOrigin, SkillWarning, Skills, SKILLS_LIMIT};
 
+use super::extensions::{self, Loaded};
 use super::rules::{agent_home, folders, user_config_dir, RulesFor};
 use super::systems::BoundSystem;
 use super::trust::declare::SKILL_DIRS;
@@ -204,26 +209,50 @@ impl Harness {
             config.write_denied.push(user.clone());
             task.user_skill_roots.push(user);
         }
+        // The accepted copies of every extension, one installed later included: a kernel is given
+        // its folders once. Not the list, nor what waits for the user's word.
+        if self.extensions_enabled() {
+            let copies = self
+                .config
+                .data_dir
+                .join(extensions::DIR)
+                .join(extensions::COPIES);
+            let made = orcharness_kernel_platform::private_dir(&copies)
+                .and_then(|()| orcharness_kernel_platform::canonicalize(&copies));
+            if let Ok(copies) = made {
+                config.readable_roots.push(copies.clone());
+                config.write_denied.push(copies);
+            }
+        }
     }
 
-    fn resolve_skills(&self, task: &Task) -> Result<Skills, HarnessError> {
+    fn resolve_skills(&self, task: &mut Task) -> Result<Skills, HarnessError> {
         let trusted = self.trusted_declarations(task)?;
+        let extensions = self.extensions_of_task(task)?;
         let system = task.system.as_ref().filter(|_| task.system_ready);
-        self.skills_in(&task.worktree.path, &trusted, system, task.engine)
+        self.skills_in(
+            &task.worktree.path,
+            &trusted,
+            system,
+            task.engine,
+            &extensions,
+        )
     }
 
     /// The skills of a task in `root` on `engine`: `trusted`, what the project's trust
-    /// allows of it, the user's of that engine, and those of its orchestration `system`,
-    /// if bound and trusted.
+    /// allows of it, the user's of that engine, those of its `extensions`, and those of its
+    /// orchestration `system`, if bound and trusted.
     pub(super) fn skills_in(
         &self,
         root: &Path,
         trusted: &[Declaration],
         system: Option<&BoundSystem>,
         engine: RulesFor,
+        extensions: &Loaded,
     ) -> Result<Skills, HarnessError> {
         let users = self.user_skills_of(engine);
-        let skills = Skills::resolve(root, trusted, &users, &self.linkable_skills_dirs());
+        let skills = Skills::resolve(root, trusted, &users, &self.linkable_skills_dirs())
+            .with_extensions(extensions);
         match system {
             Some(system) => skills.with_system(system).map_err(HarnessError::System),
             None => Ok(skills),
@@ -243,7 +272,9 @@ impl Harness {
         }
         let trusted = self.trusted_declarations(task)?;
         let system = task.system.as_ref().filter(|_| task.system_ready);
-        self.skills_in(&task.worktree.path, &trusted, system, engine)
+        let project = self.memory_project_of_task(task);
+        let extensions = self.extensions_of(project.as_deref()).unwrap_or_default();
+        self.skills_in(&task.worktree.path, &trusted, system, engine, &extensions)
     }
 
     /// Resolves the skills of `task` again; journaled (`skills.loaded`) when they are not
@@ -341,7 +372,9 @@ mod tests {
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
         let names = |engine| {
-            let skills = harness.skills_in(&root, &[], None, engine).unwrap();
+            let skills = harness
+                .skills_in(&root, &[], None, engine, &Loaded::default())
+                .unwrap();
             skills
                 .skills
                 .into_iter()
