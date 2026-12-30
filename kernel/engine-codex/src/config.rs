@@ -34,6 +34,7 @@ pub const DISABLED_FEATURES: &[&str] = &[
     "image_generation",
     "multi_agent",
     "hooks",
+    "memories",
     "tool_suggest",
     "view_image",
     "sleep_tool",

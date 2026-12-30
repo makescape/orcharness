@@ -524,6 +524,7 @@ fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_ho
     };
     assert!(argv.windows(2).any(|w| w == ["-c", store]), "{argv:?}");
     assert!(argv.windows(2).any(|w| w == ["--disable", "shell_tool"]));
+    assert!(argv.windows(2).any(|w| w == ["--disable", "memories"]));
     assert!(argv
         .windows(2)
         .any(|w| w == ["-c", "check_for_update_on_startup=false"]));

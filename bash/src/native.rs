@@ -353,6 +353,7 @@ fn codex(home: Option<&CodexHome>, catalog: Option<&Path>, native: Native) -> Re
         "computer_use",
         "image_generation",
         "hooks",
+        "memories",
         "tool_suggest",
         "view_image",
         "sleep_tool",

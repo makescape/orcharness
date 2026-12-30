@@ -3,9 +3,10 @@
 Native Claude Code keeps notes it writes for itself and loads their index at the start of every session. Through
 orcharness, Claude neither reads nor writes them: the bridge passes `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
 (`kernel/claude-sdk/src/main.ts`), the account is isolated (`CLAUDE_CONFIG_DIR`, [engine-accounts.md](engine-accounts.md)),
-and the model has only `run_code`. Codex has memories of its own, off unless the user turns them on; orcharness
-neither turns them on nor off. pi 1.7.0 and Unharnessed 0.9.8 have no agent-written memory. This page covers the
-design of a memory of orcharness's own (not built).
+and the model has only `run_code`. Codex has memories of its own, off unless the user turns them on; both harnesses
+pass `--disable memories`. Grok keeps notes under `GROK_HOME/memory-v2` when its service turns them on, in any folder
+but a temporary one: the Kernel passes `GROK_MEMORY=0`, Bash `--no-memory`. pi 1.7.0 and Unharnessed 0.9.8 have no
+agent-written memory. This page covers the design of a memory of orcharness's own (not built).
 
 ## Design: a memory kept by orcharness (proposal, not built)
 

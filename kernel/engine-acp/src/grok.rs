@@ -123,8 +123,10 @@ injectDefaultTools: false
 Follow the system prompt.
 ";
 
-/// Off: what it reads of other programs' configuration, its updates and its telemetry.
-const ENV: [(&str, &str); 12] = [
+/// Off: what it reads of other programs' configuration, its updates, its telemetry, and the memory it
+/// keeps from one session to the next: on by default, it would carry what a session read into every
+/// later one, unseen by the harness.
+const ENV: [(&str, &str); 13] = [
     ("GROK_CLAUDE_HOOKS_ENABLED", "0"),
     ("GROK_CLAUDE_MCPS_ENABLED", "0"),
     ("GROK_CLAUDE_SKILLS_ENABLED", "0"),
@@ -137,6 +139,7 @@ const ENV: [(&str, &str); 12] = [
     ("GROK_CURSOR_AGENTS_ENABLED", "0"),
     ("GROK_DISABLE_AUTOUPDATER", "1"),
     ("GROK_TELEMETRY_ENABLED", "0"),
+    ("GROK_MEMORY", "0"),
 ];
 
 fn program(_: &Path) -> OsString {
@@ -408,6 +411,14 @@ mod tests {
         );
         let other = servers(json!({ "mcpServers": [{ "name": "kernel" }, { "name": "mail" }] }));
         assert!(other.unwrap().contains("mail"));
+    }
+
+    /// On, it would bring what one session read into every later one.
+    #[test]
+    fn grok_starts_without_its_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path()).unwrap();
+        assert!(env.contains(&("GROK_MEMORY".into(), "0".into())));
     }
 
     #[test]
