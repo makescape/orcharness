@@ -32,8 +32,8 @@ use http::{next_event, request, Hangup, Response, Url};
 pub use lifecycle::{Backoff, Controls, HubEvent, Status, WeakControls};
 use lifecycle::{Clients, Outcome};
 pub use oauth::{
-    check_redirect, credential_reference, logout, CredentialStore, Login, LoginOptions, LoginState,
-    Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
+    check_redirect, credential_reference, logout, signed_in, CredentialStore, Login, LoginOptions,
+    LoginState, Registration, LOGIN_TIMEOUT, REFRESH_AHEAD,
 };
 use oauth::{Auth, AuthState};
 use protocol::{envelope, modern_headers, Era, HeaderParam};

@@ -135,6 +135,8 @@ pub struct ServerView {
     pub headers: Vec<String>,
     /// Why the fingerprint does not cover all of it.
     pub unpinned: Vec<Unpinned>,
+    /// For a service of an installed extension: whether a sign-in is kept for it.
+    pub signed_in: Option<bool>,
 }
 
 /// What a package holds, as the user reads it.
@@ -268,6 +270,7 @@ fn server_view(server: &servers::Server) -> ServerView {
         environment: Vec::new(),
         headers: Vec::new(),
         unpinned: server.unpinned(),
+        signed_in: None,
     };
     match &server.kind {
         servers::Kind::Stdio {
@@ -345,9 +348,20 @@ impl Harness {
             State::Active | State::Off => {
                 let copy = index::copy_of(root, &entry.id, &entry.digest);
                 match index::verified(&copy, &entry.digest) {
-                    Ok(snapshot) => Package::read(&snapshot, &entry.id)
-                        .ok()
-                        .map(|p| p.contents()),
+                    Ok(snapshot) => Package::read(&snapshot, &entry.id).ok().map(|package| {
+                        let mut contents = package.contents();
+                        for service in package.services() {
+                            let signed_in = self.extension_signed_in(&entry.id, &service);
+                            let mut components = contents.components.iter_mut();
+                            let server = components.find(|one| {
+                                matches!(one.kind, Kind::Server) && one.name == service.0
+                            });
+                            if let Some(server) = server.and_then(|one| one.server.as_mut()) {
+                                server.signed_in = signed_in;
+                            }
+                        }
+                        contents
+                    }),
                     Err(_) => {
                         // Told as it is now; kept so by the message or the start that meets it.
                         if let Some(suspended) = self.suspend_extension(&entry) {

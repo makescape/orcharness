@@ -447,6 +447,11 @@ pub struct ExtensionServer {
     pub headers: Vec<String>,
     /// Empty when the fingerprint covers all of it.
     pub unpinned: Vec<ExtensionUnpinned>,
+    /// For a service of an installed extension: whether a sign-in is kept for it on this machine.
+    /// The service is not asked. Absent for a review, a program, or when it cannot be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub signed_in: Option<bool>,
 }
 
 /// A variable a server is given.

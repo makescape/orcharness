@@ -312,6 +312,7 @@ fn server(server: core::ServerView) -> ExtensionServer {
             .collect(),
         headers: server.headers,
         unpinned: server.unpinned.into_iter().map(unpinned).collect(),
+        signed_in: server.signed_in,
     }
 }
 

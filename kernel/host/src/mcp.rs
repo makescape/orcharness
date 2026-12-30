@@ -132,6 +132,10 @@ impl CredentialStore for McpVault {
         self.0.remove(reference)
     }
 
+    fn contains(&self, reference: &str) -> Result<bool, String> {
+        self.0.contains(reference)
+    }
+
     fn lock_file(&self, reference: &str) -> Result<Option<std::fs::File>, String> {
         self.0.mcp_lock_file(reference).map(Some)
     }

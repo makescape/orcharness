@@ -5182,7 +5182,12 @@ headers: Array<string>,
 /**
  * Empty when the fingerprint covers all of it.
  */
-unpinned: Array<ExtensionUnpinned>, };
+unpinned: Array<ExtensionUnpinned>,
+/**
+ * For a service of an installed extension: whether a sign-in is kept for it on this machine.
+ * The service is not asked. Absent for a review, a program, or when it cannot be told.
+ */
+signedIn?: boolean, };
 
 /**
  * A variable a server is given.

@@ -58,6 +58,8 @@ command; installing accepts it, and no other card is shown when it starts. The m
   those variables, never a value. `PLUGIN_ROOT` and `PLUGIN_DATA`, and their `CLAUDE_` forms, name the copy and
   `<data>/extension-data/{id}`.
 - Sign-ins are the extension's own (`credential_scope`), and are erased with it.
+  `signedIn` of a server says whether one is kept on this machine; the service is not asked, so a sign-in it has since
+  revoked still reads as kept until a call fails.
 - The copy is checked once more before a server starts.
 
 ## Files, and what a crash leaves

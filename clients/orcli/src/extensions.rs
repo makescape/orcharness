@@ -204,6 +204,16 @@ fn component(lines: &mut Vec<String>, one: &Value) {
     if let Some(url) = server["url"].as_str() {
         lines.push(trf!("    reaches: {url}", "    joint : {url}"));
     }
+    // Said only when there is one: most services ask for none.
+    if server["signedIn"] == true {
+        lines.push(
+            tr!(
+                "    signed in: the sign-in is kept on this machine",
+                "    connecté : la connexion est gardée sur cette machine"
+            )
+            .to_owned(),
+        );
+    }
     let headers = texts(&server["headers"]).collect::<Vec<_>>().join(", ");
     if !headers.is_empty() {
         lines.push(trf!(

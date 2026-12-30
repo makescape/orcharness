@@ -1514,6 +1514,20 @@ fn a_removal_erases_the_sign_ins() {
         )],
     );
     install(&harness, &package, Scope::All);
+    let signed_in = || -> Vec<(String, Option<bool>)> {
+        let one = harness.extensions().unwrap().remove(0);
+        let servers = one.contents.unwrap().components.into_iter();
+        servers
+            .filter_map(|one| Some((one.name, one.server?.signed_in)))
+            .collect()
+    };
+    let said = |api, old| {
+        vec![
+            ("ext_small_api".to_owned(), Some(api)),
+            ("ext_small_old".to_owned(), Some(old)),
+        ]
+    };
+    assert_eq!(signed_in(), said(false, false));
     // Signed in as a client does, outside any session.
     for name in ["ext_small_api", "ext_small_old"] {
         let spec = harness.extension_server(name).unwrap().unwrap();
@@ -1521,6 +1535,7 @@ fn a_removal_erases_the_sign_ins() {
         let reference = orcharness_kernel_mcp::credential_reference(&spec);
         vault.0.lock().unwrap().insert(reference, "token".into());
     }
+    assert_eq!(signed_in(), said(true, true));
     vault
         .0
         .lock()

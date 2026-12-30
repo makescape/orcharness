@@ -42,6 +42,11 @@ pub trait CredentialStore: Send + Sync + std::fmt::Debug {
     fn put(&self, reference: &str, value: &str) -> Result<(), String>;
     /// Whether there was one.
     fn remove(&self, reference: &str) -> Result<bool, String>;
+    /// Whether there is one. A store that can tell without reading the value does: a keychain may
+    /// ask the user before it gives one.
+    fn contains(&self, reference: &str) -> Result<bool, String> {
+        Ok(self.get(reference)?.is_some())
+    }
     /// An unlocked handle to the stable lock file for a credential shared across
     /// processes. An in-memory store can use the default process-local lock.
     fn lock_file(&self, _reference: &str) -> Result<Option<std::fs::File>, String> {
@@ -1173,6 +1178,12 @@ const REMOVED: &str = "the OAuth credentials of this server were removed during 
 
 /// How long a logout waits for a refresh or a login completion of the same credential.
 const LOGOUT_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether a credential of `spec` is kept. The service is not asked: a credential it no longer
+/// accepts is only known at the next call.
+pub fn signed_in(store: &dyn CredentialStore, spec: &ServerSpec) -> Result<bool, String> {
+    store.contains(&credential_reference(spec))
+}
 
 /// Removes the stored credential of `spec`, after any change of it under way; whether
 /// there was one.

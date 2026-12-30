@@ -65,25 +65,40 @@ impl Harness {
         index.write()
     }
 
-    /// Erases the sign-in of one service of the extension `id`, if it has one.
-    pub(super) fn erase_extension_login(
-        &self,
-        id: &str,
-        (name, address): &(String, String),
-    ) -> Result<(), ExtensionError> {
-        let Some(store) = &self.config.mcp_credentials else {
-            return Ok(());
-        };
+    /// What names the sign-in of one service of the extension `id`; none for an address that does
+    /// not read, which was never signed in to.
+    fn extension_login(&self, id: &str, (name, address): &(String, String)) -> Option<ServerSpec> {
         let names = crate::harness::mcp_servers::variable_names(address);
         let mut url = address.clone();
         for (variable, value) in self.config.mcp_variables.lookup(&names) {
             url = url.replace(&format!("${{{variable}}}"), &value);
         }
-        // An address that does not read was never signed in to.
-        let Ok(mut spec) = ServerSpec::remote(name, TransportKind::StreamableHttp, &url) else {
+        let mut spec = ServerSpec::remote(name, TransportKind::StreamableHttp, &url).ok()?;
+        spec.credential_scope = scope_of(id);
+        Some(spec)
+    }
+
+    /// Whether one service of the extension `id` has a sign-in kept; none when that is not known.
+    pub(super) fn extension_signed_in(&self, id: &str, service: &(String, String)) -> Option<bool> {
+        let store = self.config.mcp_credentials.as_ref()?;
+        match self.extension_login(id, service) {
+            Some(spec) => orcharness_kernel_mcp::signed_in(&**store, &spec).ok(),
+            None => Some(false),
+        }
+    }
+
+    /// Erases the sign-in of one service of the extension `id`, if it has one.
+    pub(super) fn erase_extension_login(
+        &self,
+        id: &str,
+        service: &(String, String),
+    ) -> Result<(), ExtensionError> {
+        let Some(store) = &self.config.mcp_credentials else {
             return Ok(());
         };
-        spec.credential_scope = scope_of(id);
+        let Some(spec) = self.extension_login(id, service) else {
+            return Ok(());
+        };
         orcharness_kernel_mcp::logout(&**store, &spec)
             .map(drop)
             .map_err(|error| failed(crate::harness::shown::text(&error)))
