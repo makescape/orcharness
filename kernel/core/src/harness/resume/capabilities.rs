@@ -24,6 +24,10 @@ const LABELS: &[(&str, &str)] = &[
     ("messages", "messages from a cell (`orcharness.say`)"),
     ("jobs", "background jobs"),
     ("goal", "persistent goals"),
+    (
+        "memory",
+        "notes proposed to the user (`orcharness.remember`)",
+    ),
     ("mcp", "MCP tools under the current MCP rules"),
 ];
 
@@ -104,6 +108,7 @@ impl Harness {
                 "messages": has("say").then(|| fingerprint(super::super::messages::INSTRUCTIONS)),
                 "jobs": has("rlm_jobs").then(|| fingerprint(super::super::task::JOBS_NOTE)),
                 "goal": has("goal").then(|| fingerprint(super::super::task::GOAL_NOTE)),
+                "memory": has("memory").then(|| fingerprint(super::super::memory::propose::INSTRUCTIONS)),
                 "mcp": task.has_mcp().then_some(AVAILABLE),
             },
         });

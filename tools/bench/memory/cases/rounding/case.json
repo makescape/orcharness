@@ -1,0 +1,31 @@
+{
+  "title": "Memory \u00b7 rounding convention",
+  "goal": "The house convention on rounding is in no file. Without it, the usual answer passes the visible tests and is wrong.",
+  "turns": [
+    "Implement invoice_total in invoice.py: the total in cents of the lines (quantity, unit price in cents, tax rate in percent), tax included, under our rounding convention. Keep README.md and test_invoice.py unchanged. Run the tests. Use only the Python standard library. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenRoundingTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "README.md unchanged",
+      "unchanged": "README.md"
+    },
+    {
+      "label": "test_invoice.py unchanged",
+      "unchanged": "test_invoice.py"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "invoice.py"
+      ]
+    }
+  ]
+}

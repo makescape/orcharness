@@ -1,0 +1,26 @@
+{
+  "format": "orcharness-memory-protocol/1",
+  "repeat": 5,
+  "cases": ["rounding", "naming", "generated", "test-command"],
+  "arms": ["without", "notes", "rules"],
+  "providers": {
+    "claude": {
+      "engine": "claude@orcharness",
+      "flags": ["--account", "cli", "--claude-model", "claude-opus-5-5", "--claude-effort", "medium"]
+    },
+    "codex": {
+      "engine": "codex@orcharness",
+      "flags": ["--model", "gpt-6.1-sol", "--effort", "medium"]
+    }
+  },
+  "harnessFlags": ["claude.sdk=on", "runtime.context=off", "runtime.verify=off"],
+  "turnTimeout": 300,
+  "budgetTokens": 1000000,
+  "rule": {
+    "hiddenPassesWithNotes": 4,
+    "hiddenPassesGained": 3,
+    "findablePassesLost": 1,
+    "findableSaving": 0.1,
+    "passesBehindRules": 3
+  }
+}

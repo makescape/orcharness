@@ -425,6 +425,7 @@ impl Harness {
         self.refresh_rules(task, engine.takes_rules(), rules_for)?;
         self.refresh_skills(task, engine.takes_rules())?;
         self.refresh_agents(task, engine.takes_rules())?;
+        self.refresh_memory(task, engine)?;
         // The kernel may have written a secret file since: found before the turn's first cell.
         self.refresh_secrets(task, super::secrets::Look::Walk)?;
         self.collect_rlm_jobs(task)?;
@@ -671,6 +672,7 @@ impl Harness {
             if self.jobs_enabled() || user_shell {
                 self.record(&task.id, Some(turn), "turn.prompt_accepted", json!({}))?;
             }
+            self.memory_left(task, engine)?;
             *accepted = true;
         }
         self.confirm_model_selection(task, engine)?;
@@ -754,6 +756,10 @@ impl Harness {
                 }
                 *accepted = true;
             }
+            // Those of a conversation started over within the turn too.
+            if engine.prompt_accepted() {
+                self.memory_left(task, engine)?;
+            }
             self.confirm_model_selection(task, engine)?;
             // A retry or a fallback can finish without ever having received
             // the follow-up sent to the failed request.
@@ -797,7 +803,8 @@ impl Harness {
                                 }),
                             )?;
                             engine.reset_context()?;
-                            engine.continue_turn(&prompt)?;
+                            let notes = self.memory_block(task, engine, true)?;
+                            engine.continue_turn(&phases::before(notes, &prompt))?;
                             task.spend.start_turn();
                             Ok(())
                         });

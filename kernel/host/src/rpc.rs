@@ -2256,6 +2256,11 @@ fn route(
         | "harness_trust_project"
         | "harness_distrust_project"
         | "harness_trusted_projects" => trust(host, method, params),
+        "harness_memory"
+        | "harness_memory_add"
+        | "harness_memory_decide"
+        | "harness_memory_forget"
+        | "harness_memory_resume" => crate::memory::rpc(host, method, params),
         "harness_mcp_servers"
         | "harness_mcp_add"
         | "harness_mcp_remove"
@@ -5352,6 +5357,7 @@ Body.
             include_str!("maintenance/mod.rs"),
             include_str!("places/mod.rs"),
             include_str!("modules.rs"),
+            include_str!("memory.rs"),
         ];
         for name in &routed {
             let arm = format!("\"{name}\" =>");

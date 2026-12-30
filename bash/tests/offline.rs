@@ -70,11 +70,15 @@ fn turn(link: &mut Link, method: &str, call: Value) -> (Value, Vec<String>) {
                 let op = event["request"]["op"].as_str().unwrap().to_owned();
                 let result = match op.as_str() {
                     "servers" => json!({"servers": [{"name": "files"}]}),
+                    // The daemon's own question, for the user's notes: no command asks it.
+                    "memory" => json!({"enabled": false}),
                     "decide" => json!({"rule": "allow", "readOnly": true}),
                     "call" => json!({"content": [{"type": "text", "text": "sent"}]}),
                     _ => Value::Null,
                 };
-                asked.push(op);
+                if op != "memory" {
+                    asked.push(op);
+                }
                 link.ask(
                     "harness_mcp_reply",
                     json!({"id": event["id"], "result": result}),

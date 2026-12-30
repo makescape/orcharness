@@ -126,6 +126,9 @@ pub struct StatusView {
     /// Sessions with no way out but their model. Absent where a command's network is not cut.
     #[serde(flatten)]
     pub offline: orcharness_rpc::session::OfflineCapabilities,
+    /// Notes the user approved, given to the next sessions.
+    #[serde(flatten)]
+    pub memory: orcharness_rpc::memory::MemoryCapabilities,
     /// `harness_send` with `engine`: the open session switches engine between two turns
     /// (`orcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
     /// `engine` and sends on the session's engine.

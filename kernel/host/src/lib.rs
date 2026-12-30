@@ -82,6 +82,7 @@ mod mail;
 pub mod maintenance;
 pub mod mcp;
 mod mcp_gateway;
+mod memory;
 #[cfg(all(feature = "orchestration", target_os = "linux"))]
 pub mod mission_checks;
 #[cfg(feature = "orchestration")]

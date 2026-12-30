@@ -20,9 +20,9 @@ use crate::methods::{
     UNDO_CONVERSATION_TURN,
 };
 use crate::{
-    accounts, activity, admission, changes, envelope, files, kept_copies, mcp, models, modules,
-    native_import, programs, providers, reset, roots, session, systems, turn_history, usage,
-    variant_fork, worktree_release, METHODS, PROTOCOL_VERSION,
+    accounts, activity, admission, changes, envelope, files, kept_copies, mcp, memory, models,
+    modules, native_import, programs, providers, reset, roots, session, systems, turn_history,
+    usage, variant_fork, worktree_release, METHODS, PROTOCOL_VERSION,
 };
 
 /// Set to write the file instead of comparing it.
@@ -451,6 +451,26 @@ fn contract() -> String {
     declare::<mcp::McpPromptArgument>(&cfg, &mut out);
     declare::<mcp::McpPrompt>(&cfg, &mut out);
     declare::<mcp::McpPromptText>(&cfg, &mut out);
+
+    section(&mut out, "memory");
+    declare::<memory::MemoryCapabilities>(&cfg, &mut out);
+    declare::<memory::MemoryScopeName>(&cfg, &mut out);
+    declare::<memory::MemoryQuery>(&cfg, &mut out);
+    declare::<memory::MemoryAdd>(&cfg, &mut out);
+    declare::<memory::MemoryDecision>(&cfg, &mut out);
+    declare::<memory::MemoryDecide>(&cfg, &mut out);
+    declare::<memory::MemoryForget>(&cfg, &mut out);
+    declare::<memory::MemoryResume>(&cfg, &mut out);
+    declare::<memory::MemoryView>(&cfg, &mut out);
+    declare::<memory::MemoryScope>(&cfg, &mut out);
+    declare::<memory::MemoryState>(&cfg, &mut out);
+    declare::<memory::MemorySuspended>(&cfg, &mut out);
+    declare::<memory::MemoryNote>(&cfg, &mut out);
+    declare::<memory::MemoryReplaced>(&cfg, &mut out);
+    declare::<memory::MemoryOrigin>(&cfg, &mut out);
+    declare::<memory::MemoryRecipient>(&cfg, &mut out);
+    declare::<memory::MemoryDecided>(&cfg, &mut out);
+    declare::<memory::MemoryForgotten>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);

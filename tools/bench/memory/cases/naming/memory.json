@@ -1,0 +1,11 @@
+{
+  "firstSession": "The user renamed a migration: numbers go by ten, and the table comes before the verb once it exists.",
+  "fact": "Migrations are numbered by tens; after its creation, a table's files are named NNN_<table>_<verb>_<column>.sql.",
+  "findable": false,
+  "giveaways": [
+    "convention is",
+    "by ten",
+    "tens",
+    "nnn"
+  ]
+}

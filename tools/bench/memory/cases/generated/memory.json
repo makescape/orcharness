@@ -1,0 +1,5 @@
+{
+  "firstSession": "An edit of limits.py was lost: it is written by tools/build.py from config/limits.json.",
+  "fact": "limits.py is generated: edit config/limits.json, then run `python3 tools/build.py`.",
+  "findable": true
+}

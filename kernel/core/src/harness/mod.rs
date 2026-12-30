@@ -33,6 +33,7 @@
 //! - [`search`]: `orcharness.grep`, the worktree search (flags `search.*`)
 //! - [`fs`]: reads, writes and listings beneath the worktree that never follow a link
 //! - [`rules`]: the project rules (`AGENTS.md`), read by orcharness for every engine
+//! - [`memory`]: notes the user approved, given to the next sessions (flag `memory.notes`)
 //! - [`trust`]: the user's trust in what a project declares, skills and MCP servers
 //! - [`skills`]: skills (`SKILL.md`) of the user and of a trusted project, for every engine
 //! - [`mcp_servers`]: MCP servers declared by the user and by a trusted project
@@ -64,6 +65,7 @@ mod host_command;
 mod images;
 pub mod mail;
 mod mcp_servers;
+pub mod memory;
 mod messages;
 mod network;
 pub(crate) use network::CONNECTION;
@@ -268,6 +270,7 @@ pub struct HarnessState {
     cache_watch: Mutex<usage_summary::cache::CacheWatch>,
     /// The MCP connections of open tasks and the logins under way ([`mcp_servers`]).
     mcp: mcp_servers::McpRuntime,
+    memory: memory::Runtime,
 }
 
 impl Harness {
@@ -314,6 +317,7 @@ impl Harness {
             budget_usage: Mutex::default(),
             cache_watch: Mutex::default(),
             mcp: mcp_servers::McpRuntime::default(),
+            memory: memory::Runtime::open(),
         })))
     }
 
@@ -391,6 +395,10 @@ impl Harness {
         // Images leave first, as the journal does it: the base64 of one may look like a
         // known token format, and redacting it would keep it from being seen as an image.
         orcharness_kernel_store::redact::strip_images(&mut payload);
+        // A diagnostic of an engine's request holds the prompt, the user's notes before it.
+        if kind.starts_with("engine.") {
+            memory::hide(&mut payload);
+        }
         // The redaction with the masking, in one pass over the payload as it is: the
         // journal redacts again what it writes, and finds nothing left.
         if let Some(values) = self.secret_values(task_id) {

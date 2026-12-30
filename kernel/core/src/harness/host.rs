@@ -426,6 +426,9 @@ impl TurnHandler<'_> {
         match method {
             "chat.say" => self.say(params),
             "problem.report" => self.report(params),
+            super::memory::propose::METHOD if self.harness.memory_enabled() => {
+                self.propose_note(params)
+            }
             "env.info" => Ok(json!({
                 "taskId": self.task_id, "turn": self.turn,
                 "worktree": self.worktree, "sandbox": sandbox::backend(),
@@ -1059,6 +1062,8 @@ impl TurnHandler<'_> {
         let seen = match (&host_command, method) {
             (Some(command), _) => command.shown(),
             (None, "image.show") => show_params_summary(params),
+            // The journal keeps no text of a note: the cell's own code still holds it.
+            (None, super::memory::propose::METHOD) => super::memory::propose::seen(params),
             _ => params.clone(),
         };
         let seen = match &root_site {

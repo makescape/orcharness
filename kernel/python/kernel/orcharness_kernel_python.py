@@ -1572,6 +1572,14 @@ def _say(self, text, *, final=False):
     self.call("chat.say", text=text, final=final)
 
 
+def _remember(self, text, *, user=False, replaces=None):
+    """Propose `text`, one short fact worth knowing in the next sessions of the project (or of
+    all the user's projects, with `user=True`), or the correction of the note `replaces`. The
+    user approves or refuses it later: nothing waits, and no session reads it before."""
+    return self.call("memory.propose", text=str(text), user=bool(user),
+                     replaces=None if replaces is None else str(replaces))
+
+
 class JobHandle:
     """A background command of the task: it runs with the kernel's rights, in the worktree."""
 
@@ -2500,6 +2508,8 @@ def main():
     host = Host()
     if "say" in helpers:
         Host.say = _say
+    if "memory" in helpers:
+        Host.remember = _remember
     if "rlm_jobs" in helpers:
         Host.run = _run_command
         Host.start_job = _start_job

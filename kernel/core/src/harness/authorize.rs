@@ -801,6 +801,7 @@ impl Harness {
                 method if super::is_web_method(method) => {
                     !self.config.flags.on(crate::flags::Flag::WebAccess)
                 }
+                super::memory::propose::METHOD => !self.memory_enabled(),
                 _ => false,
             }
     }

@@ -19,6 +19,8 @@ The repository rules of the root `AGENTS.md` apply here; these add the rules of 
   `put` is the third (`src/folders.rs`, asked for by the owner on 28/12/2026, not by the bench): in a session a client
   opened on several folders, it asks the daemon to write one file outside the project, on a card of its own. Without
   additional folders, neither the command nor its section of the prompt exists.
+  `remember` is the fourth (`src/memory.rs`, PRD 09, asked for by the owner on 30/12/2026): it proposes a note to the
+  Kernel that keeps them, through the client, without a card. Without such a Kernel it does not exist either.
 - Linux (Bubblewrap) and macOS (Seatbelt) are supported. What differs between platforms stays in `src/os.rs`
   and the sandbox backends (`src/sandbox.rs`, `src/seatbelt.rs`); other modules call them, not `std::os::unix`
   or `/proc`.

@@ -1,0 +1,2 @@
+PROJECTS = 3
+UPLOADS = 10

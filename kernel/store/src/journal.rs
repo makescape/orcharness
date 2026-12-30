@@ -1010,6 +1010,46 @@ impl Journal {
         rows.map(|row| Self::decode(row?)).collect()
     }
 
+    /// The latest event of these kinds, outside any task, whose payload has `value` as `field`.
+    pub fn latest_about(
+        &self,
+        kinds: &[&str],
+        field: &str,
+        value: &str,
+    ) -> Result<Option<Event>, JournalError> {
+        let connection = self.connection()?;
+        let marks = vec!["?"; kinds.len()].join(", ");
+        let mut query = connection.prepare(&format!(
+            "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+             WHERE task_id = '' AND kind IN ({marks}) AND json_extract(payload, ?) = ?
+             ORDER BY seq DESC LIMIT 1"
+        ))?;
+        let path = format!("$.{field}");
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        values.extend(kinds.iter().map(|kind| kind as &dyn rusqlite::ToSql));
+        values.push(&path);
+        values.push(&value);
+        let row = query.query_row(values.as_slice(), Self::row).optional()?;
+        row.map(Self::decode).transpose()
+    }
+
+    /// Every event of these kinds, those of the ephemeral tasks running now included.
+    pub fn every_of(&self, kinds: &[&str]) -> Result<Vec<Event>, JournalError> {
+        let connection = self.connection()?;
+        let marks = vec!["?"; kinds.len()].join(", ");
+        let mut events = Vec::new();
+        for db in std::iter::once(&*connection).chain(connection.connections.ephemeral.values()) {
+            let mut query = db.prepare(&format!(
+                "SELECT seq, ts_ms, task_id, turn, kind, payload FROM events
+                 WHERE kind IN ({marks}) ORDER BY seq"
+            ))?;
+            for row in query.query_map(rusqlite::params_from_iter(kinds), Self::row)? {
+                events.push(Self::decode(row?)?);
+            }
+        }
+        Ok(events)
+    }
+
     /// FTS5 query syntax; the query is passed as a bound parameter.
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<Event>, JournalError> {
         let connection = self.connection()?;

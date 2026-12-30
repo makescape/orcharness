@@ -525,6 +525,11 @@ impl Harness {
         self.secret_registry().get(task_id).cloned()
     }
 
+    /// The values of every task open now.
+    pub(super) fn open_secret_values(&self) -> Vec<Arc<SecretValues>> {
+        self.secret_registry().values().cloned().collect()
+    }
+
     /// The values masked in every event journaled under `task_id` from now on.
     /// A cell that wrote a secret file sets them before `secrets.read` is journaled.
     pub(super) fn use_secret_values(&self, task_id: &str, values: Arc<SecretValues>) {
@@ -565,8 +570,8 @@ pub(super) fn walk(root: &Path) -> Walked {
 /// The values of every secret file of `root`, for a task that is not open here (a
 /// worker of an earlier launch, DEV-ESC-115): a folder that cannot be listed, or a
 /// secret file that cannot be read whole, is an error, never a value left unmasked.
-/// Within the same bounds as an open task's walk.
-#[cfg(feature = "orchestration")]
+/// Within the same bounds as an open task's walk. Also for a note the user writes while no
+/// session of its project is open ([`super::memory`]).
 pub(super) fn values_strict(root: &Path) -> Result<Vec<(String, Vec<String>)>, String> {
     let walked = walk_with(root, true)?;
     walked
@@ -587,6 +592,11 @@ pub(super) fn values_strict(root: &Path) -> Result<Vec<(String, Vec<String>)>, S
             Ok((path.clone(), values))
         })
         .collect()
+}
+
+/// The passwords in the addresses of the remotes of the repository at `root`.
+pub(super) fn remote_passwords(root: &Path) -> Option<(String, Vec<String>)> {
+    read(root, GIT_CONFIG).map(|(path, _, values)| (path, values))
 }
 
 /// [`walk`]; `strict`, a folder that cannot be listed stops it with an error instead

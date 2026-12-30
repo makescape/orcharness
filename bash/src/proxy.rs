@@ -858,11 +858,15 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         return reply(&mut client, "413 Content Too Large", "request body");
     }
 
-    if apart && (host == crate::docker::HOST || host == crate::folders::HOST) {
-        let reason = match host == crate::docker::HOST {
-            true => "a sub-agent that works in its own copy of the repository has no Docker",
-            false => crate::folders::APART,
-        };
+    let kept = [
+        (
+            crate::docker::HOST,
+            "a sub-agent that works in its own copy of the repository has no Docker",
+        ),
+        (crate::folders::HOST, crate::folders::APART),
+        (crate::memory::HOST, crate::memory::APART),
+    ];
+    if let Some((_, reason)) = kept.iter().find(|(name, _)| apart && host == *name) {
         decide(&mut client, false, reason, &[]);
         return;
     }
@@ -893,12 +897,11 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         return;
     }
 
-    if let Some(socket) = shared
-        .mcp_socket
-        .as_ref()
-        .filter(|_| host == crate::mcp::HOST || host == crate::folders::HOST)
-    {
+    if let Some(socket) = shared.mcp_socket.as_ref().filter(|_| {
+        [crate::mcp::HOST, crate::folders::HOST, crate::memory::HOST].contains(&host.as_str())
+    }) {
         let put = host == crate::folders::HOST;
+        let note = host == crate::memory::HOST;
         if len > crate::mcp::MAX_REQUEST {
             let what = if put { "file" } else { "MCP request" };
             return reply(&mut client, "413 Content Too Large", what);
@@ -911,12 +914,14 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
         let word = |name: &str| asked[name].as_str().unwrap_or_default().to_owned();
         // Each name has its own requests: `put` calls no server, `mcp` writes no file.
-        if put != (asked["op"] == "write") {
+        if put != (asked["op"] == "write") || note != (asked["op"] == "remember") {
             return reply(&mut client, "400 Bad Request", "invalid request");
         }
-        let reason = match put {
-            true => format!("put {}", word("path")),
-            false => format!("mcp {} {} {}", word("op"), word("server"), word("tool")),
+        let reason = match (put, note) {
+            (true, _) => format!("put {}", word("path")),
+            // The journal keeps no text of a note here.
+            (_, true) => "remember".to_owned(),
+            _ => format!("mcp {} {} {}", word("op"), word("server"), word("tool")),
         };
         if decide(&mut client, true, reason.trim_end(), &[])
             && let Err(error) = crate::mcp::forward(socket, &body, &mut client, &shared.waits)

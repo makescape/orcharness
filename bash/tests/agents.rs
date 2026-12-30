@@ -859,6 +859,65 @@ fn each_sub_agent_writes_in_its_own_copy_until_the_main_agent_integrates() {
     assert_eq!(files(&project), expected);
 }
 
+/// One that works in its own copy proposes no note, as it writes in no additional folder: its lead
+/// does, for the session. The client plays the Kernel that keeps the notes.
+#[test]
+fn a_sub_agent_cannot_propose() {
+    let trial = Trial::new("notes", json!({}), json!([]));
+    trial.repository();
+    let propose = "remember 'from the copy'; echo s=$?";
+    let codex = json!([{"bash": propose}, {"answer": "Said."}]);
+    fs::write(trial.bin().join("scenario.json"), codex.to_string()).unwrap();
+    let claude = json!({"steps": [{"call": "delegate", "input": apart(1)},
+        {"command": "remember 'from the lead'; echo s=$?"}, {"text": "Done."}]});
+    fs::write(trial.bin().join("script.json"), claude.to_string()).unwrap();
+    let mut rpc = trial.daemon();
+    rpc.call("harness_mcp_serve", Value::Null);
+    rpc.open(&trial, json!({}));
+    let (mut answered, mut proposed) = (0, Vec::new());
+    let over = |lines: &[Value]| {
+        let states = lines.iter().map(|line| &line["event"]["state"]);
+        states.filter(|state| *state == "idle").count() > 0
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let lines = rpc.told.lock().unwrap().clone();
+        for line in &lines[answered..] {
+            let event = &line["event"];
+            if event["type"] != "mcpRequest" {
+                continue;
+            }
+            let request = &event["request"];
+            let result = match request["op"].as_str().unwrap() {
+                "memory" => json!({"enabled": true, "block": null, "notes": []}),
+                "memoryPropose" => {
+                    proposed.push(request["text"].clone());
+                    json!({"id": "m0000000b", "version": 1, "state": "proposed", "new": true})
+                }
+                _ => json!({"servers": []}),
+            };
+            rpc.call(
+                "harness_mcp_reply",
+                json!({"id": event["id"], "result": result}),
+            );
+        }
+        answered = lines.len();
+        if over(&lines) {
+            break;
+        }
+        assert!(Instant::now() < until, "the turn did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(proposed, ["from the lead"]);
+    let log = trial.log("codex.log");
+    let told = log.iter().find(|line| line["tool_result"].is_object());
+    let told = told.unwrap()["tool_result"].to_string();
+    assert!(
+        told.contains("proposes no note") && told.contains("s=1"),
+        "{told}"
+    );
+}
+
 /// Two copies that contradict each other: the second patch names the file and writes nothing, not
 /// even the file it only adds. Its copy stays when the session goes, for its work is nowhere else.
 #[test]

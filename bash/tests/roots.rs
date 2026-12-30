@@ -540,6 +540,7 @@ fn what_moves_during_an_mcp_call_is_told_under_its_folder() {
             (Some("mcpRequest"), _) => {
                 let result = match event["request"]["op"].as_str().unwrap() {
                     "servers" => json!({"servers": [{"name": "files"}]}),
+                    "memory" => json!({"enabled": false}),
                     "decide" => json!({"rule": "allow", "readOnly": true}),
                     "call" => {
                         fs::write(trial.0.join("client/a.txt"), "the server's\n").unwrap();

@@ -218,6 +218,12 @@ pub const METHODS: &[Method] = &[
     works("harness_trust_project"),
     works("harness_distrust_project"),
     reads("harness_trusted_projects"),
+    // The notes kept between sessions ([`crate::memory`]).
+    reads("harness_memory"),
+    works("harness_memory_add"),
+    works("harness_memory_decide"),
+    works("harness_memory_forget"),
+    works("harness_memory_resume"),
     // Write the user's `mcp.json`, or start a server to list its tools.
     reads("harness_mcp_servers"),
     works("harness_mcp_add"),
@@ -390,6 +396,10 @@ mod tests {
             "harness_provider_instance_remove",
             "harness_trust_project",
             "harness_distrust_project",
+            "harness_memory_add",
+            "harness_memory_decide",
+            "harness_memory_forget",
+            "harness_memory_resume",
             "harness_mcp_add",
             "harness_mcp_remove",
             "harness_mcp_enable",

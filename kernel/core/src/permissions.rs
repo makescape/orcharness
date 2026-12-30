@@ -633,6 +633,8 @@ pub const READ_ONLY_HOST_METHODS: &[&str] = &[
     "goal.complete",
     "goal.block",
     "problem.report",
+    // Kept apart until the user decides: no model reads it, in Plan as elsewhere.
+    "memory.propose",
 ];
 /// Allowlist: any other method is refused before reaching the policy.
 /// `mcp.call` and `mcp.read` act on a server outside the kernel: decided by
@@ -669,6 +671,7 @@ pub const HOST_METHODS: &[&str] = &[
     "goal.complete",
     "goal.block",
     "problem.report",
+    "memory.propose",
 ];
 
 /// A command of the user's own `docker`, on the host: `command.once` for this one

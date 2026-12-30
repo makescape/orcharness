@@ -806,6 +806,43 @@ fn unknown_entries_are_listed_and_refused_even_in_a_marked_root() {
     assert!(ownership::opening(&data).is_ok());
 }
 
+/// A profile where the user kept a note.
+#[test]
+fn a_reset_accepts_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("flags.json"), r#"{"memory.notes":true}"#).unwrap();
+    let host = HarnessHost::open(data.clone());
+    let note = json!({ "key": "reset-key", "scope": "user", "text": "answer in French" });
+    crate::rpc::dispatch(&host, "harness_memory_add", note).unwrap();
+    assert!(data.join("memory/user.json").is_file());
+    host.reset_with(request(&data), &Fake::default()).unwrap();
+    assert!(!data.exists());
+}
+
+/// A profile where the user decided once whether a project may load what it declares.
+#[test]
+fn a_reset_accepts_a_project_trust_decision() {
+    let root = tempfile::tempdir().unwrap();
+    let base = orcharness_kernel_platform::canonicalize(root.path()).unwrap();
+    let (data, project) = (base.join("data"), base.join("project"));
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        project.join(".mcp.json"),
+        r#"{"mcpServers":{"a":{"command":"a"}}}"#,
+    )
+    .unwrap();
+    let host = HarnessHost::open(data.clone());
+    let view = host.project_trust(&project).unwrap();
+    let digests: Vec<_> = view.declarations.iter().map(|d| d.sha256.clone()).collect();
+    host.trust_project(&project, &digests).unwrap();
+    assert!(data.join("trust").is_dir());
+    host.reset_with(request(&data), &Fake::default()).unwrap();
+    assert!(!data.exists());
+    assert!(project.join(".mcp.json").is_file());
+}
+
 #[test]
 fn legacy_data_is_migrated_only_with_a_journal_and_known_entries() {
     let root = tempfile::tempdir().unwrap();

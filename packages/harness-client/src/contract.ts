@@ -53,7 +53,7 @@ event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `orcharness-kerneld` and `orcharness-kernel-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -4440,6 +4440,311 @@ export type McpPromptText = {
  * The text to send as the user's message.
  */
 text: string, };
+
+// ---------- memory ----------
+
+/**
+ * The notes in `harness_status`. Absent from an older host.
+ */
+export type MemoryCapabilities = {
+/**
+ * Version 1 serves the `harness_memory*` methods, whatever `memoryNotes` says. For Bash:
+ * it gives its sessions the notes of the Kernel beside it.
+ */
+memoryProtocol?: number,
+/**
+ * Notes are given and kept (flag `memory.notes`). Off, those kept are read and forgotten.
+ * Absent from Bash, which follows the Kernel.
+ */
+memoryNotes?: boolean, };
+
+/**
+ * Where a note holds.
+ */
+export type MemoryScopeName = "user" | "project";
+
+/**
+ * `harness_memory`: every note, or those of the user and of one project.
+ */
+export type MemoryQuery = {
+/**
+ * Any folder of the project.
+ */
+folder?: string, };
+
+/**
+ * `harness_memory_add`: a note the user wrote, answered as a [`MemoryNote`].
+ */
+export type MemoryAdd = {
+/**
+ * Drawn by the client, 8 to 200 bytes: sent again, the same note answers.
+ */
+key: string,
+/**
+ * Where it holds.
+ */
+scope: MemoryScopeName,
+/**
+ * Any folder of the project. For a note of the user, the one whose secrets it is checked
+ * against.
+ */
+folder?: string,
+/**
+ * One line, 1024 bytes at most.
+ */
+text: string, };
+
+/**
+ * What the user decides about a note.
+ */
+export type MemoryDecision = "approve" | "refuse" | "confirm";
+
+/**
+ * `harness_memory_decide`, about the version the user read. Sent again, it answers what the
+ * note became.
+ */
+export type MemoryDecide = {
+/**
+ * The note.
+ */
+id: string,
+/**
+ * The version read.
+ */
+version: number,
+/**
+ * The decision.
+ */
+decision: MemoryDecision,
+/**
+ * The user's own wording: also how a note already kept is corrected.
+ */
+text?: string,
+/**
+ * Another scope.
+ */
+scope?: MemoryScopeName,
+/**
+ * Any folder of the project, for a note of the user that becomes a project's, or for one
+ * of the two copies `harness_memory_resume` leaves.
+ */
+folder?: string, };
+
+/**
+ * `harness_memory_forget`: erases these notes wherever they are.
+ */
+export type MemoryForget = {
+/**
+ * 1 to 200 notes.
+ */
+ids: Array<string>, };
+
+/**
+ * `harness_memory_resume`: copies the notes of a project that is no longer at its path,
+ * answered as the [`MemoryScope`] of the new one. Each is given once approved.
+ */
+export type MemoryResume = {
+/**
+ * `project` of the scope they are kept under.
+ */
+project: string,
+/**
+ * Any folder of the project as it is now.
+ */
+folder: string, };
+
+/**
+ * The answer of `harness_memory`.
+ */
+export type MemoryView = {
+/**
+ * Notes are given and kept (flag `memory.notes`).
+ */
+enabled: boolean,
+/**
+ * The project of the folder asked about; absent without one.
+ */
+project?: string,
+/**
+ * The user's first, then the projects by path.
+ */
+scopes: Array<MemoryScope>,
+/**
+ * Files that cannot be read: their notes are not given, and nothing is written there.
+ */
+unreadable: Array<string>, };
+
+/**
+ * The notes of the user, or of one project.
+ */
+export type MemoryScope = {
+/**
+ * Whose notes these are.
+ */
+scope: MemoryScopeName,
+/**
+ * The project's folder.
+ */
+project?: string,
+/**
+ * `false`: nothing is at that path any more; `harness_memory_resume` brings the notes on.
+ */
+present: boolean,
+/**
+ * Bytes of the notes given.
+ */
+used: number,
+/**
+ * Bytes given at most.
+ */
+limit: number,
+/**
+ * Oldest first.
+ */
+notes: Array<MemoryNote>, };
+
+/**
+ * Where a note stands.
+ */
+export type MemoryState = "proposed" | "active" | "stale" | "suspended";
+
+/**
+ * Why a note is suspended.
+ */
+export type MemorySuspended = "file" | "folder" | "launch" | "moved";
+
+/**
+ * One note.
+ */
+export type MemoryNote = {
+/**
+ * Its identifier.
+ */
+id: string,
+/**
+ * Changes with its text: a decision names the one that was read.
+ */
+version: number,
+/**
+ * Word for word. What a changed file hid in it is escaped, and refused if approved.
+ */
+text: string,
+/**
+ * Where it stands.
+ */
+state: MemoryState,
+/**
+ * For a suspended one.
+ */
+why?: MemorySuspended,
+/**
+ * Who wrote it, and after what.
+ */
+origin: MemoryOrigin,
+/**
+ * Unix milliseconds.
+ */
+createdMs: number,
+/**
+ * Its last approval.
+ */
+confirmedMs?: number,
+/**
+ * When it stops being given; for a proposal, when it is erased.
+ */
+untilMs: number,
+/**
+ * The note a proposal corrects.
+ */
+replaces?: MemoryReplaced, };
+
+/**
+ * The note a proposal corrects.
+ */
+export type MemoryReplaced = {
+/**
+ * Its identifier.
+ */
+id: string,
+/**
+ * The text approving the correction erases; absent once it is gone.
+ */
+text?: string, };
+
+/**
+ * Who wrote a note.
+ */
+export type MemoryOrigin = {
+/**
+ * `false`: the user.
+ */
+agent: boolean,
+/**
+ * The session it was proposed in.
+ */
+session?: MemoryRecipient,
+/**
+ * The engine that proposed it.
+ */
+engine?: string,
+/**
+ * The turn it was proposed in.
+ */
+turn?: number,
+/**
+ * What that session had received from outside its project: a page, a search, an MCP
+ * server, a file.
+ */
+sources: Array<string>,
+/**
+ * `false`: its harness does not record what a session reads, so an empty `sources` says
+ * nothing.
+ */
+sourcesKnown: boolean, };
+
+/**
+ * A session, in one of the two harnesses.
+ */
+export type MemoryRecipient = {
+/**
+ * `kernel` or `bash`.
+ */
+harness: string,
+/**
+ * Its identifier in that harness.
+ */
+taskId: string, };
+
+/**
+ * The answer of `harness_memory_decide`.
+ */
+export type MemoryDecided = {
+/**
+ * The note as it is now; absent once refused.
+ */
+note?: MemoryNote,
+/**
+ * It is no longer kept.
+ */
+refused: boolean, };
+
+/**
+ * The answer of `harness_memory_forget`.
+ */
+export type MemoryForgotten = {
+/**
+ * Notes erased now: 0 when asked again.
+ */
+forgotten: number,
+/**
+ * Sessions that may keep their text: those it was given to, and the one that proposed it.
+ * A deleted session of the Kernel is no longer named.
+ */
+sessions: Array<MemoryRecipient>,
+/**
+ * Files that cannot be read, where one of these notes may still be.
+ */
+unreadable: number, };
 
 // ---------- providers ----------
 

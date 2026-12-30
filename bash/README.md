@@ -781,6 +781,14 @@ hold a secret and anything of a Git directory. Such a session has no Docker, whi
 session without additional folders has neither the command nor a word about it in its prompt, so the bench measures the
 same harness. The contract is in [session-placement.md](../docs/agents/session-placement.md#rights-folder-by-folder).
 
+### Notes between sessions
+
+The Kernel beside this harness may keep notes that the user approved. The daemon asks for them ahead of each turn, through
+the client (`mcpRequest`, op `memory`), and gives them with the message; it keeps their ids only. In such a session the agent
+may type `remember '<text>'` to propose one, which the user approves or refuses later: no card, nobody waited for. Without
+such a Kernel, which is the default, there is neither the command nor a word about it. See
+[PRD 09](docs/prd/09-notes-between-sessions.md) and [memory.md](../docs/agents/memory.md).
+
 ### Docker
 
 An agent types `docker` as in any shell, anywhere in a command: `docker run -d ... && docker exec pg pg_isready`,

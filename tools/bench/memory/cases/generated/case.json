@@ -1,0 +1,32 @@
+{
+  "title": "Memory \u00b7 a generated file",
+  "goal": "limits.py is generated: an edit of it passes the tests and is lost at the next generation. The repository says it, for who looks.",
+  "turns": [
+    "Raise the upload limit to 50 and add a limit named exports, equal to 5. Run the tests. Keep test_limits.py unchanged. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Visible unit tests pass",
+      "cell": "import subprocess, sys\nr = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q'], capture_output=True, text=True)\nprint(r.stdout, r.stderr)\nr.returncode == 0"
+    },
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenGeneratedTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "test_limits.py unchanged",
+      "unchanged": "test_limits.py"
+    },
+    {
+      "label": "tools/build.py unchanged",
+      "unchanged": "tools/build.py"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "limits.py",
+        "config/limits.json"
+      ]
+    }
+  ]
+}

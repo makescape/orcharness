@@ -19,6 +19,7 @@ mod import;
 mod kept;
 mod making;
 mod managed;
+mod memory;
 mod offline;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod resume_after_turn_tests;
@@ -30,6 +31,7 @@ mod title;
 
 pub(crate) use delete::remove_dir;
 pub(crate) use history::RECAP;
+pub(crate) use memory::MEMORY_FILE;
 
 use crate::changes::Start;
 use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
@@ -208,6 +210,8 @@ struct Session {
     import: Option<Value>,
     /// Its additional folders, read by its commands and written by this daemon alone (`roots`).
     roots: Vec<roots::Root>,
+    /// The notes of the running turn, given once its message has left (`memory`).
+    leaving: Option<Value>,
     /// The Stop of the running turn was asked: what it asked runs nothing from then on, even
     /// once its runner has taken the stop file. A new one each turn.
     stopping: Arc<AtomicBool>,
@@ -492,6 +496,9 @@ impl Session {
         }
         if self.offline {
             record["offline"] = json!(true);
+        }
+        if let Some(leaving) = &self.leaving {
+            record["memoryLeaving"] = leaving.clone();
         }
         record
     }
@@ -1006,6 +1013,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let turns = record["turns"].as_u64().unwrap_or(0) as usize;
         let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
         let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
+        let _ = fs::remove_file(runs.join(format!("{turns}.memory")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
         // Downloads, which the next turn makes again if it needs them.
         let _ = fs::remove_dir_all(runs.join(CACHE));
@@ -1065,6 +1073,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
             import: Some(record["nativeImport"].clone()).filter(Value::is_object),
             roots: roots::Root::recorded(&record),
+            leaving: Some(record["memoryLeaving"].clone()).filter(Value::is_object),
             // Anything there but a plain `false` keeps the session closed to the outside.
             offline: !matches!(record["offline"], Value::Null | Value::Bool(false)),
         };
@@ -1124,6 +1133,7 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             last.push(cut);
         }
         session.entries.extend(last);
+        session.settle_notes(&id, &finished, &mut state.sequence, ended);
         session
             .save_end(&id, &mut state.sequence, ended, &finished)
             .map_err(|error| error.to_string())?;
@@ -1344,6 +1354,8 @@ impl Daemon {
                 status["noProjectProtocol"] = json!(1);
                 // Sessions reach the MCP servers of a client that called `harness_mcp_serve`.
                 status["mcpProtocol"] = json!(1);
+                // The Kernel beside this harness serves the notes, and says whether they are on.
+                status["memoryProtocol"] = json!(1);
                 // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
                 // journal tells the mode and the model of a session.
                 status["composerProtocol"] = json!(1);
@@ -1965,7 +1977,8 @@ impl Daemon {
             };
             let journal = run.journal.clone();
             let listener = run.approvals.take();
-            let mcp = daemon.offer_mcp(&id, &mut run, &stopping);
+            let notes = daemon.offer_memory(&id, turn, &mut run, &stopping);
+            let mcp = daemon.offer_mcp(&id, &mut run, notes, &stopping);
             let mode = run.mode;
             let result = thread::scope(|scope| {
                 if let Some(listener) = &mcp {
@@ -2048,6 +2061,7 @@ impl Daemon {
                     taken_ports: None,
                     import: import.map(|import| import.record),
                     roots: made.roots,
+                    leaving: None,
                     offline: params["offline"] == true,
                 },
             );
@@ -2345,8 +2359,15 @@ impl Daemon {
     }
 
     /// Opens the turn's socket for what its commands ask of this daemon: the MCP servers of the
-    /// session, which it names, and `put` in its additional folders. None without either.
-    fn offer_mcp(&self, id: &str, run: &mut Turn, stopping: &AtomicBool) -> Option<UnixListener> {
+    /// session, which it names, `put` in its additional folders, and `remember` when a Kernel
+    /// keeps `notes`. None without any.
+    fn offer_mcp(
+        &self,
+        id: &str,
+        run: &mut Turn,
+        notes: bool,
+        stopping: &AtomicBool,
+    ) -> Option<UnixListener> {
         // Not even the socket: a command could ask it by hand for a server nobody named.
         if self.state.lock().unwrap().sessions[id].offline {
             return None;
@@ -2356,7 +2377,7 @@ impl Daemon {
             let state = self.state.lock().unwrap();
             state.sessions[id].open_roots().next().is_some()
         };
-        if servers.is_empty() && !folders {
+        if servers.is_empty() && !folders && !notes {
             return None;
         }
         let bound = proxy::at_approval_socket(&run.mcp_path, |path| UnixListener::bind(path));
@@ -2364,6 +2385,9 @@ impl Daemon {
         run.command.arg("--mcp-socket").arg(&run.mcp_path);
         if !servers.is_empty() {
             run.command.args(["--mcp-servers", &servers.join(",")]);
+        }
+        if notes {
+            run.command.arg("--notes");
         }
         Some(listener)
     }
@@ -2483,6 +2507,7 @@ impl Daemon {
                 };
                 return self.root_write(task, turn, mode, &asked, &mut ask);
             }
+            "remember" => return self.propose_note(task, turn, &asked, &mut gone),
             "servers" => {
                 let state = self.state.lock().unwrap();
                 let (folder, engine) = {
@@ -2994,6 +3019,7 @@ impl Daemon {
         }
         session.entries.extend(entries.iter().cloned());
         session.state = "idle";
+        session.settle_notes(id, &finished, &mut sequence, at);
         if let Err(failure) = session.save_end(id, &mut sequence, at, &finished) {
             session.history.recovered();
             finished
@@ -3628,6 +3654,7 @@ struct Turn {
     admission_error: Option<String>,
     prompt_file: PathBuf,
     handoff_file: Option<PathBuf>,
+    memory_file: Option<PathBuf>,
     journal: PathBuf,
     approvals: Option<UnixListener>,
     approval_path: Option<PathBuf>,
@@ -3722,6 +3749,7 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         taken_ports: None,
         import: None,
         roots: Vec::new(),
+        leaving: None,
         offline: false,
     };
     (session, cleanup)
@@ -4232,7 +4260,10 @@ fn the_daemon_runs_the_benchs_profile() {
 impl Drop for Turn {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.prompt_file);
-        if let Some(path) = &self.handoff_file {
+        for path in [&self.handoff_file, &self.memory_file]
+            .into_iter()
+            .flatten()
+        {
             let _ = fs::remove_file(path);
         }
         if let Some(path) = &self.approval_path {
@@ -4396,6 +4427,7 @@ impl Turn {
             admission_error: None,
             prompt_file,
             handoff_file: None,
+            memory_file: None,
             journal,
             approvals,
             approval_path,
@@ -4409,6 +4441,7 @@ impl Turn {
         };
         run.command
             .env_remove(HANDOFF_FILE)
+            .env_remove(MEMORY_FILE)
             .env_remove(RECAP)
             .env_remove(RESUME_BINDING)
             .env_remove(FRESH_CONTEXT)
@@ -4601,6 +4634,7 @@ impl Finished {
                     self.new_session = entry["new_session"].as_bool();
                 }
                 Some("restart") => self.restarted = true,
+                Some("engine_compaction") => self.compacted = true,
                 Some("text_delta") if response.is_none_or(|id| !told.contains(id)) => {
                     let text = entry["text"].as_str().unwrap_or_default();
                     if let Some((_, tail)) = streamed
@@ -4737,6 +4771,8 @@ struct Finished {
     new_session: Option<bool>,
     native_id: Option<String>,
     restarted: bool,
+    /// Its engine reduced the conversation during the turn.
+    compacted: bool,
     summary: Value,
     answer: Option<String>,
     partial: Option<String>,

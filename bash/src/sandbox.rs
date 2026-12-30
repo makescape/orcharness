@@ -427,9 +427,10 @@ pub fn quote(s: &str) -> String {
 }
 
 /// This binary's own commands in the sandbox, and the variable that asks init for each.
-const COMMANDS: [(&str, &str); 3] = [
+const COMMANDS: [(&str, &str); 4] = [
     ("mcp", crate::mcp::ENABLED),
     ("put", crate::folders::ENABLED),
+    ("remember", crate::memory::ENABLED),
     ("docker", crate::docker::ENABLED),
 ];
 
@@ -471,6 +472,8 @@ pub struct Sandbox {
     pub read_only: bool,
     /// Gives the session the `mcp` command.
     pub mcp: bool,
+    /// Gives the session the `remember` command.
+    pub notes: bool,
     /// Seatbelt: the TCP ports of other programs, which the session's localhost leaves out
     /// (`taken_ports`); `Err`: it has no localhost, and why.
     pub loopback: Result<Vec<u16>, String>,
@@ -968,6 +971,7 @@ impl Sandbox {
         Ok(Sandbox {
             read_only: false,
             mcp: false,
+            notes: false,
             loopback: Err("the ports in use were not read".into()),
             cache: None,
             copies: None,
@@ -1020,6 +1024,7 @@ impl Sandbox {
         Sandbox {
             read_only: self.read_only,
             mcp: self.mcp,
+            notes: self.notes,
             loopback: self.loopback.clone(),
             cache: self.cache.clone(),
             copies: self.copies.clone(),
@@ -1193,7 +1198,7 @@ impl Sandbox {
 
     /// What tells init which commands of this binary to install.
     fn commands(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
-        let given = [self.mcp, !self.folders.is_empty(), self.docker];
+        let given = [self.mcp, !self.folders.is_empty(), self.notes, self.docker];
         let enabled = COMMANDS.iter().zip(given).filter(|(_, given)| *given);
         enabled.map(|((_, variable), _)| (*variable, "1"))
     }

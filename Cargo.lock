@@ -1981,6 +1981,7 @@ version = "0.1.5"
 dependencies = [
  "aho-corasick",
  "core-foundation-sys",
+ "getrandom 0.3.4",
  "icu_casemap",
  "icu_normalizer",
  "ignore",

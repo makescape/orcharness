@@ -364,6 +364,7 @@ impl Daemon {
             import: None,
             // A right given to one session, never inherited (the Kernel's forks too).
             roots: Vec::new(),
+            leaving: None,
             offline: false,
         };
         let proof = origin.proof(&child, &id);

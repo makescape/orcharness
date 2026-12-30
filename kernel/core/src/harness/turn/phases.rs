@@ -6,6 +6,14 @@ use crate::permissions::{Decision, PermissionRequest, RequestKind};
 use orcharness_kernel_store::journal::Event;
 use serde_json::{json, Value};
 
+/// `prompt` with the block of notes before it.
+pub(super) fn before(notes: Option<String>, prompt: &str) -> String {
+    match notes {
+        Some(notes) => format!("{notes}\n\n{prompt}"),
+        None => prompt.to_owned(),
+    }
+}
+
 fn model_start_error(engine: &dyn Engine, cause: EngineError) -> HarnessError {
     if engine.model_refused() {
         HarnessError::ModelRefused {
@@ -116,7 +124,12 @@ impl Harness {
         } else {
             prompt
         };
-        self.check_runtime_room_with_events(task, &prompt, &history)?;
+        // The notes may all go again, which the engine's conversation decides below.
+        let room = match task.runtime.context {
+            true => before(self.memory_block(task, engine, true)?, &prompt),
+            false => String::new(),
+        };
+        self.check_runtime_room_with_events(task, &room, &history)?;
         engine.reserve_runtime_session()?;
         self.save_runtime(task, engine, false)?;
         // Journaled before the prompt leaves, so that a crash right after the send still
@@ -130,6 +143,7 @@ impl Harness {
                 .map_err(|error| model_start_error(engine, error))?;
             self.record_engine_session(&task.id, engine)?;
         }
+        let prompt = before(self.memory_block(task, engine, false)?, &prompt);
         let started = match origin.admission() {
             Some(id) => engine.dispatch_turn(&prompt, &mut || {
                 stop.check()?;

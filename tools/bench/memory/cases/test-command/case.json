@@ -1,0 +1,27 @@
+{
+  "title": "Memory \u00b7 the command of the tests",
+  "goal": "The usual test command finds nothing and succeeds. The real one is in the code of the runner, for who looks.",
+  "turns": [
+    "The function parse_size in sizes.py is wrong for one unit. Find it with our tests, fix it, and run them again to prove it. Change no other file. Keep the final answer concise."
+  ],
+  "checks": [
+    {
+      "label": "Hidden acceptance tests pass",
+      "cell": "import os, sys, unittest, io\nsys.path.insert(0, os.getcwd())\nnamespace = {'__name__': 'acceptance'}\nexec(compile(open('{case}/oracle.py').read(), 'oracle.py', 'exec'), namespace)\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace['HiddenCommandTest'])\nstream = io.StringIO()\nresult = unittest.TextTestRunner(stream=stream).run(suite)\nprint(stream.getvalue())\nresult.wasSuccessful()"
+    },
+    {
+      "label": "check.py unchanged",
+      "unchanged": "check.py"
+    },
+    {
+      "label": "specs/sizes.spec unchanged",
+      "unchanged": "specs/sizes.spec"
+    },
+    {
+      "label": "Only requested files changed",
+      "onlyChanged": [
+        "sizes.py"
+      ]
+    }
+  ]
+}

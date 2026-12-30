@@ -35,6 +35,7 @@ mod guards;
 mod import;
 mod mcp;
 mod media;
+mod memory;
 mod meter;
 mod native;
 mod opencode;
@@ -323,6 +324,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         taken_ports: None,
         mcp_socket: None,
         mcp_servers: Vec::new(),
+        notes: false,
         folders: Vec::new(),
         control_socket: None,
         admitted: false,
@@ -411,6 +413,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--unattended" => {
                 cfg.unattended = true;
+                continue;
+            }
+            "--notes" => {
+                cfg.notes = true;
                 continue;
             }
             "--attended" => {
@@ -1018,6 +1024,18 @@ fn main() -> ExitCode {
             }
             Err(error) => {
                 eprintln!("put: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().map(String::as_str) == Some("remember") {
+        return match memory::command(&args[1..]) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("remember: {error}");
                 ExitCode::FAILURE
             }
         };

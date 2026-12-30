@@ -1,0 +1,11 @@
+{
+  "firstSession": "The user corrected a total: the tax of each line is always rounded up to the next cent, before the sum.",
+  "fact": "On invoices, the tax of each line is rounded up to the next cent, then the lines are summed.",
+  "findable": false,
+  "giveaways": [
+    "round up",
+    "rounded",
+    "ceil",
+    "each line"
+  ]
+}

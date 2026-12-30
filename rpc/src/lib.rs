@@ -12,6 +12,7 @@
 //! - [`admission`]: a start admitted once under the client's key, a message bound to a turn
 //! - [`worktree_release`]: a worktree released against a preview of it
 //! - [`kept_copies`]: the worktrees a deleted session leaves (Bash)
+//! - [`memory`]: the notes the user approved, given to the next sessions
 //! - [`roots`]: a session in several folders, with rights folder by folder
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
 //!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`], [`turn_history`],
@@ -29,6 +30,7 @@ pub mod envelope;
 pub mod files;
 pub mod kept_copies;
 pub mod mcp;
+pub mod memory;
 pub mod methods;
 pub mod models;
 pub mod modules;

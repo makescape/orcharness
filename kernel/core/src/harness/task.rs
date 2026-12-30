@@ -229,7 +229,7 @@ const KERNEL_STATE_DIR: &str = orcharness_kernel_python::STATE_DIR;
 /// rest of the data (worktrees, histories, Python environments) is not walked: git and
 /// uv make hard links there of what is not secret, which would keep the home hidden for
 /// nothing; its own aliases stay readable, as any copy of them would.
-const DATA_SECRETS: [&str; 11] = [
+const DATA_SECRETS: [&str; 12] = [
     "claude-home",
     "claude-accounts",
     "claude-cli",
@@ -241,6 +241,8 @@ const DATA_SECRETS: [&str; 11] = [
     "instances",
     "secrets",
     KERNEL_STATE_DIR,
+    // The user's notes, those of their other projects among them.
+    super::memory::DIR,
 ];
 
 /// Who a task runs as, journaled in `task.created`: the engine account, for an engine
@@ -652,6 +654,8 @@ pub struct Task {
     pub(super) secrets: super::secrets::SecretFiles,
     /// What the engine is told of the kernel's Python (DEV-ESC-83), from the one chosen.
     pub(super) python_note: Option<String>,
+    /// The user's notes of its next message ([`super::memory`]).
+    pub(super) memory: super::memory::TaskMemory,
     /// Set by [`Harness::goal_next`]: the next turn is the goal's, and `turn.started` says so.
     pub(super) goal_turn: Option<Value>,
 }
@@ -868,6 +872,10 @@ impl Task {
                 .iter()
                 .any(|helper| helper == "goal")
                 .then_some(GOAL_NOTE),
+            helpers
+                .iter()
+                .any(|helper| helper == "memory")
+                .then_some(note(super::memory::propose::INSTRUCTIONS, super::memory::propose::SHORT_INSTRUCTIONS)),
             self.system
                 .as_ref()
                 .filter(|_| self.system_ready && self.coordinator.is_none())
@@ -2095,6 +2103,9 @@ impl Harness {
         if !offline && self.goal_enabled() {
             helpers.push("goal".into());
         }
+        if !offline && self.memory_enabled() && !self.journal.is_ephemeral(task_id) {
+            helpers.push("memory".into());
+        }
         // Off by default: its placeholders are real files of the worktree (linux.md). Its
         // registry is beside the tasks' scratch folders, under a name no task id can take
         // (`a-z`, `0-9`, `-`): no kernel reads or writes it.
@@ -2243,6 +2254,7 @@ impl Harness {
             spend: Default::default(),
             secrets: Default::default(),
             python_note,
+            memory: Default::default(),
             goal_turn: None,
         };
         self.refresh_secrets(&mut task, super::secrets::Look::Walk)?;
@@ -2690,6 +2702,27 @@ else:
             assert!(access.hidden.contains(&data.join("grok-home")), "{given:?}");
             assert!(access.check().unwrap().contains(&target), "{given:?}");
         }
+    }
+
+    /// On Linux a confined kernel reads the home: not the notes kept in it, which are those of
+    /// every project, under their name or another.
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_kernel_cannot_read_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let data = home.join(".local/share/orcharness");
+        let notes = data.join("memory/projects");
+        std::fs::create_dir_all(&notes).unwrap();
+        let alias = home.join("notes.json");
+        std::fs::write(&alias, "{}").unwrap();
+        std::fs::hard_link(&alias, notes.join("0.json")).unwrap();
+        let access = kernel_home(Some(home), &data, &[], &[]).unwrap();
+        assert!(access.hidden.contains(&data.join("memory")));
+        // A second name of a note's file: the whole home stays hidden.
+        assert!(access.check().is_none());
+        std::fs::remove_file(&alias).unwrap();
+        assert!(access.check().is_some());
     }
 
     #[cfg(unix)]

@@ -27,6 +27,10 @@ const ENTRIES: &[&str] = &[
     // Variables of task kernels kept for a reopening (`orcharness-kernel-python` `state.rs`).
     "kernel-state",
     "systems",
+    // The user's decisions on what a project declares (core `trust::store`).
+    "trust",
+    // The notes the user approved (core `memory::store`).
+    "memory",
     "worked-folders",
     "programs",
     "model-catalog",

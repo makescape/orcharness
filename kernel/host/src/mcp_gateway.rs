@@ -1,7 +1,9 @@
 //! `harness_mcp_gateway`: the MCP servers of a session another harness runs on this machine
 //! (orcharness-bash, through the client that started both). That harness asks the user before a
-//! call; this host keeps the servers, their credentials and the user's permission rules.
+//! call; this host keeps the servers, their credentials and the user's permission rules. The
+//! notes kept between sessions reach that harness here too (`memory`, core `harness::memory`).
 use crate::HarnessHost;
+use orcharness_kernel_core::harness::memory::{Proposal, Received, SessionNotes};
 use orcharness_kernel_core::harness::{McpGateway, RulesFor};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -59,7 +61,39 @@ enum Op {
     Close {
         session: String,
     },
+    /// The notes to put before the next message of a session whose conversation holds `held`;
+    /// `whole`: it is new or was reduced. No server is listed first.
+    #[serde(rename_all = "camelCase")]
+    Memory {
+        session: String,
+        engine: String,
+        /// None: a session without a project.
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        #[serde(default)]
+        held: Vec<Received>,
+        #[serde(default)]
+        whole: bool,
+    },
+    /// A note the agent of a session proposes: kept apart until the user decides.
+    #[serde(rename_all = "camelCase")]
+    MemoryPropose {
+        session: String,
+        engine: String,
+        turn: u32,
+        text: String,
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        /// For every project of the user.
+        #[serde(default)]
+        user: bool,
+        #[serde(default)]
+        replaces: Option<String>,
+    },
 }
+
+/// The harness that asks through this gateway.
+const BASH: &str = "bash";
 
 struct Session {
     gateway: Mutex<McpGateway>,
@@ -156,6 +190,17 @@ fn started(
     work(gateway)
 }
 
+/// Names another harness gives, as the journal keeps them.
+fn named(names: &[&str]) -> Result<(), String> {
+    let fine = |name: &&str| {
+        (1..=200).contains(&name.len()) && !name.chars().any(|c| c.is_control() || c == ' ')
+    };
+    match names.iter().all(fine) {
+        true => Ok(()),
+        false => Err("invalid session or engine".into()),
+    }
+}
+
 pub(crate) fn rpc(
     host: &HarnessHost,
     params: &Value,
@@ -237,6 +282,59 @@ pub(crate) fn rpc(
             Ok(json!(running.is_some()))
         }
         Op::Close { session } => Ok(json!(lock(&sessions.0).remove(&session).is_some())),
+        Op::Memory {
+            session,
+            engine,
+            folder,
+            held,
+            whole,
+        } => {
+            named(&[&session, &engine])?;
+            let served = ready.harness.memory_serve(SessionNotes {
+                harness: BASH,
+                session: &session,
+                engine: &engine,
+                folder: folder.as_deref(),
+                held,
+                whole,
+            });
+            Ok(match served.map_err(|e| e.to_string())? {
+                None => json!({ "enabled": false }),
+                Some(served) => json!({
+                    "enabled": true, "block": served.block, "notes": served.notes,
+                    "added": served.added, "withdrawn": served.withdrawn,
+                }),
+            })
+        }
+        Op::MemoryPropose {
+            session,
+            engine,
+            turn,
+            text,
+            folder,
+            user,
+            replaces,
+        } => {
+            named(&[&session, &engine])?;
+            let proposed = ready.harness.memory_propose(Proposal {
+                harness: BASH,
+                session: &session,
+                engine: &engine,
+                turn,
+                folder: folder.as_deref(),
+                text: &text,
+                user,
+                replaces: replaces.as_deref(),
+                // That harness does not record what its commands read.
+                sources: Vec::new(),
+                sources_known: false,
+            });
+            let proposed = proposed.map_err(|e| e.to_string())?;
+            Ok(json!({
+                "id": proposed.id, "version": proposed.version, "new": proposed.new,
+                "state": if proposed.waits { "proposed" } else { "kept" },
+            }))
+        }
     }
 }
 

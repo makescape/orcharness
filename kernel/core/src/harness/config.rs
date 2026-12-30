@@ -119,6 +119,9 @@ pub enum HarnessError {
     /// A project trust declaration or decision could not be processed.
     #[error("project trust: {0}")]
     Trust(String),
+    /// A note was not kept, given or read.
+    #[error(transparent)]
+    Memory(#[from] super::memory::MemoryError),
     /// MCP configuration, connection or another server operation failed.
     #[error("MCP servers: {0}")]
     Mcp(String),

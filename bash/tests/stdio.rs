@@ -1021,6 +1021,7 @@ fn play_slow_mcp_turn(
                 }
                 let result = match request["op"].as_str().unwrap() {
                     "servers" => json!({"servers": [{"name": "tools"}], "untrusted": false}),
+                    "memory" => json!({"enabled": false}),
                     "tools" => json!([{"name": "echo", "description": "Echoes", "readOnly": true,
                         "inputSchema": {"type": "object"}}]),
                     "decide" => json!({"readOnly": request["tool"] == "echo",
@@ -1189,6 +1190,7 @@ fn a_killed_mcp_command_takes_its_card_away_and_a_late_answer_calls_nothing() {
             (Some("mcpRequest"), _) => {
                 let result = match event["request"]["op"].as_str().unwrap() {
                     "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "memory" => json!({"enabled": false}),
                     "decide" => json!({"rule": null, "readOnly": false}),
                     "cancel" => continue,
                     op => panic!("{op} after its command was killed"),
@@ -1240,6 +1242,7 @@ fn a_turn_grant_to_a_killed_mcp_command_calls_nothing_and_holds_for_no_other() {
             (Some("mcpRequest"), _) => {
                 let result = match event["request"]["op"].as_str().unwrap() {
                     "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "memory" => json!({"enabled": false}),
                     "decide" => json!({"rule": null, "readOnly": false}),
                     "cancel" => continue,
                     op => panic!("{op}: {}", event["request"]),
@@ -1298,6 +1301,7 @@ fn stopping_the_turn_takes_its_mcp_card_away_and_calls_nothing() {
             Some("mcpRequest") => {
                 let result = match event["request"]["op"].as_str().unwrap() {
                     "servers" => json!({"servers": [{"name": "tools"}]}),
+                    "memory" => json!({"enabled": false}),
                     "decide" => json!({"rule": null, "readOnly": false}),
                     "cancel" => continue,
                     op => panic!("{op} without the user's agreement"),

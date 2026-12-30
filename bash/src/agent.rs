@@ -73,6 +73,8 @@ pub struct Config {
     /// The daemon's socket for MCP calls, and the servers the session may name.
     pub mcp_socket: Option<PathBuf>,
     pub mcp_servers: Vec<String>,
+    /// The session may propose notes (`memory`): `remember` asks the daemon, on the same socket.
+    pub notes: bool,
     /// The additional folders of the session, read-only (`folders`): `put` asks the daemon, on
     /// the same socket, to write a file there.
     pub folders: Vec<PathBuf>,
@@ -465,7 +467,8 @@ pub struct Harness<'a> {
     /// sub-agent, which nobody speaks to.
     pub(crate) control: Option<Arc<control::Control>>,
     /// What accompanies the user's message once: unfinished sub-agent work, or the
-    /// current visible prefix after an edit. These must never be combined.
+    /// current visible prefix after an edit. These must never be combined. Before either, the
+    /// user's notes (`daemon::MEMORY_FILE`).
     left: Option<String>,
 }
 
@@ -985,6 +988,9 @@ fn with_rules(
     if !cfg.folders.is_empty() {
         system.push_str(&crate::folders::prompt(&cfg.folders));
     }
+    if cfg.notes {
+        system.push_str(crate::memory::PROMPT);
+    }
     Ok((system, rules.map(|rules| rules.len())))
 }
 
@@ -1144,6 +1150,7 @@ fn attempt(
         .map_or_else(sandbox::taken_ports, Ok);
     sandbox.copies = cfg.copies.clone();
     sandbox.mcp = !cfg.mcp_servers.is_empty();
+    sandbox.notes = cfg.notes;
     sandbox.open_folders(&cfg.folders);
     sandbox.docker = docker.is_some();
     // The folder also holds the count of the user's answers (`proxy::WAITED`), which the
@@ -1277,6 +1284,16 @@ fn attempt(
         let left = h.left.take().unwrap_or_default();
         h.left = Some(format!("{}\n\n{left}", crate::import::NOTE));
     }
+    // The user's notes: with the message, before anything else that goes with it. The system
+    // prompt keeps its cache, and the task written above holds none of them.
+    if daemon && let Some(path) = std::env::var_os(crate::daemon::MEMORY_FILE) {
+        let notes = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let notes = h.redactor.apply(&notes);
+        h.left = Some(match h.left.take() {
+            Some(left) => format!("{notes}\n\n{left}"),
+            None => format!("{notes}\n"),
+        });
+    }
     h.start_facts = json!({
         "system_bytes": system.len(),
         "system_fnv1a64": fnv1a64(system.as_bytes()),
@@ -1387,6 +1404,7 @@ pub mod tests {
             taken_ports: None,
             mcp_socket: None,
             mcp_servers: Vec::new(),
+            notes: false,
             folders: Vec::new(),
             control_socket: None,
             admitted: false,

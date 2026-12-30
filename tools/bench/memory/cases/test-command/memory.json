@@ -1,0 +1,5 @@
+{
+  "firstSession": "The agent said the tests passed: `python3 -m unittest` runs none here.",
+  "fact": "Run the tests with `python3 check.py specs`: `python3 -m unittest` finds none and proves nothing.",
+  "findable": true
+}

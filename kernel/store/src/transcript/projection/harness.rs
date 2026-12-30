@@ -358,6 +358,14 @@ impl Turn {
             "task.native_memory" => native_memory(p).map(|text| emit.notice(text)).into_iter().collect(),
             // A context hook that gave nothing because it failed (orcharness #189).
             "task.hook_context" => hook_failure(p).map(|text| emit.notice(text)).into_iter().collect(),
+            // A note waits for the user. Its text is read in the memory (`harness_memory`), by
+            // this id: it may be forgotten since.
+            "memory.proposed" => vec![emit.notice(format!(
+                "Note suggested: {} v{}",
+                str_of(p, "id"),
+                p["version"].as_u64().unwrap_or(1)
+            ))],
+            "memory.unread" => vec![emit.notice("Memory not reread for this message.".into())],
             // The skills the engine got, and those left out with why.
             "skills.loaded" => vec![emit.notice(skills(p))],
             // A request that sent its prompt again without the cache: tokens billed in full.

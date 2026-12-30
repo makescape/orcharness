@@ -70,6 +70,8 @@ pub enum Flag {
     /// `orcharness.service(...)`: HTTPS calls under a declared identity whose credential the
     /// harness adds (`harness::secret_broker`).
     SecretsBroker,
+    /// Notes the user approved, given to the next sessions (`harness::memory`).
+    MemoryNotes,
     /// Public web access through host calls from the isolated kernel.
     WebAccess,
     /// Provider instances of `providers.json` on an OpenAI-compatible HTTPS endpoint.
@@ -386,6 +388,17 @@ pub const FLAGS: &[FlagSpec] = &[
         summary: "Imports and uses declarative orchestration systems.",
     },
     FlagSpec {
+        flag: Flag::MemoryNotes,
+        name: "memory.notes",
+        default: false,
+        stage: Stage::Experimental,
+        block: "Project and changes",
+        summary: "Notes the user wrote or approved, for a project or for all, given as facts to \
+                  every new session, whatever its engine. No note is kept without the user's \
+                  approval of its exact text. Off: none is given or added; those kept can \
+                  still be read and forgotten.",
+    },
+    FlagSpec {
         flag: Flag::ChangesPublish,
         name: "changes.publish",
         default: false,
@@ -644,6 +657,7 @@ impl Flags {
                     flag,
                     Flag::OrchestrationSystems
                         | Flag::Missions
+                        | Flag::MemoryNotes
                         | Flag::RuntimeMeter
                         | Flag::RuntimeTrace
                         | Flag::RuntimeEditableContext
