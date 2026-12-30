@@ -430,6 +430,7 @@ impl Harness {
         task: &mut Task,
         engine: &mut dyn Engine,
     ) -> Result<(), HarnessError> {
+        self.org_turn(&task.id, engine, task.mode())?;
         self.check_task_system(task)?;
         let _place = self.take_place(task, task.turn, engine.id())?;
         if let Some(report) = engine.compact_history()? {

@@ -34,11 +34,14 @@ pub(crate) use delete::remove_dir;
 pub(crate) use history::RECAP;
 pub(crate) use memory::MEMORY_FILE;
 
+use crate::audit::Entry;
 use crate::changes::Start;
+use crate::org::{Org, Whose};
 use crate::os::{self, Listener as UnixListener, Stream as UnixStream};
 use crate::proxy::{self, APPROVAL_TIMEOUT, Decision};
 use making::{Made, Making};
 use orcharness_rpc::admission::ExpectedTurn;
+use orcharness_rpc::policy::AuditActor;
 use orcharness_rpc::{Event, PROTOCOL_VERSION, Request, Response, session::AnswerCard};
 use orcharness_rpc::{
     methods::{
@@ -757,7 +760,7 @@ enum Reply {
 }
 
 /// The card for the start of an MCP server that can run the project's code.
-const MCP_START: &str = "bash.mcp.start";
+pub(crate) const MCP_START: &str = "bash.mcp.start";
 /// What an MCP call that the Stop overtook reads.
 const STOPPED: &str = "the turn was stopped: the call was not made";
 
@@ -767,6 +770,8 @@ type Decided = (Decision, Option<String>, Option<McpGrant>);
 
 struct Daemon {
     data: PathBuf,
+    /// What the organization of this machine imposes, and its audit log (`org`).
+    org: Org,
     state: Mutex<State>,
     settled: Condvar,
     /// Asked to stop: no more clients. Out of `state`, whose lock a call may hold for a while:
@@ -930,12 +935,16 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     let _ = fs::remove_dir_all(data.join(SETTINGS));
     crate::changes::settings::keep_in(data.join(SETTINGS));
     crate::acp::keep_data(&data);
+    // Rules that cannot be used refuse every turn, never this opening: the threads stay readable,
+    // and the client can say what is wrong.
+    let org = Org::of_daemon(&data);
     if stdio {
         // Taken before any child starts: none can write into the RPC stream.
         let output = os::take_stdout().map_err(|error| error.to_string())?;
         let daemon = Arc::new(Daemon {
             state: Mutex::new(read_sessions(&data)?),
             data,
+            org,
             settled: Condvar::new(),
             ending: AtomicBool::new(false),
         });
@@ -959,6 +968,7 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     let state = read_sessions(&data)?;
     let daemon = Arc::new(Daemon {
         data,
+        org,
         state: Mutex::new(state),
         settled: Condvar::new(),
         ending: AtomicBool::new(false),
@@ -1398,6 +1408,8 @@ impl Daemon {
                 if let Some(build) = BUILD {
                     status["buildId"] = json!(build);
                 }
+                // What the organization imposes: `available` stays true when it cannot be used.
+                self.org.announce(&mut status);
                 // One sub-agent of `delegate` stops alone (`harness_interrupt_agent`).
                 status["agentInterruptProtocol"] = json!(1);
                 // The engines whose running turn takes a message (`harness_steer`).
@@ -1445,6 +1457,9 @@ impl Daemon {
                     }))
                     .collect::<Vec<_>>()
             )),
+            "harness_policy" => Ok(self.org.view()),
+            "harness_audit" => self.org.page(params),
+            "harness_audit_note" => self.org.note(params),
             "harness_models" => {
                 let engine = engine(&engine_name(params["engine"].as_str())?)?;
                 Ok(json!(engine.models()?))
@@ -1456,6 +1471,12 @@ impl Daemon {
                 let login = Login::asked(params, &call.engine)?.unwrap_or_default();
                 login.check_home()?;
                 call.engine = provider(&call.engine).to_owned();
+                self.org.ready()?;
+                self.org
+                    .check_engine(&call.engine, crate::org::login(&call.engine))?;
+                let asked = Entry::new("request").by(AuditActor::of(params)?);
+                let asked = asked.word("kind", "rewrite").word("engine", &call.engine);
+                self.org.write(asked)?;
                 let answer = crate::rewrite::text(&call, login.home.as_deref(), &self.ending)?;
                 Ok(json!(answer))
             }
@@ -1573,6 +1594,7 @@ impl Daemon {
                     return Err("Stop the Bash turn before closing its session".into());
                 }
                 session.state = "closed";
+                let _ = self.org.write(Entry::new("session.closed").session(task));
                 let _ = fs::remove_dir_all(session.runs.join(CACHE));
                 if let Some(title) = state.titles.get(task) {
                     title.cancel();
@@ -1900,6 +1922,9 @@ impl Daemon {
             _ => return Err("Bash supports Plan, Auto and YOLO (full)".into()),
         };
         offline::asked(params, mode, requested_engine.as_deref())?;
+        let actor = AuditActor::of(params)?;
+        // Before anything of the message is kept: refused, its key stays free.
+        self.admit(&id, requested_engine.as_deref(), mode, actor)?;
         if params["placement"]
             .as_str()
             .is_some_and(|place| !matches!(place, "folder" | "worktree"))
@@ -2024,6 +2049,62 @@ impl Daemon {
             daemon.finished(&id, turn, result);
         });
         Ok(response)
+    }
+
+    /// Whether the rules let the message for `id` be kept, on the engine it asks for or the
+    /// session's own. The log must take it: one that cannot be written refuses here.
+    fn admit(
+        &self,
+        id: &str,
+        engine: Option<&str>,
+        mode: &str,
+        actor: AuditActor,
+    ) -> Result<(), String> {
+        let own = || {
+            let state = self.state.lock().unwrap();
+            let session = state.sessions.get(id);
+            session.map_or_else(|| ENGINE.to_owned(), |session| session.engine.clone())
+        };
+        let engine = engine.map_or_else(own, str::to_owned);
+        let engine = provider(&engine);
+        let entry = |event| {
+            let entry = Entry::new(event).by(actor).session(id);
+            entry.word("engine", engine).word("mode", mode)
+        };
+        if let Err(refusal) = self.org.check(engine, mode) {
+            let _ = self
+                .org
+                .write(entry("turn.refused").word("key", refusal.key));
+            return Err(refusal.into());
+        }
+        Ok(self.org.write(entry("turn.requested"))?)
+    }
+
+    /// What of the turn `turn` the log must hold before it is written anywhere else.
+    fn tell_turn(
+        &self,
+        session: &Session,
+        whose: &Whose,
+        (engine, mode, first): (&str, &str, bool),
+    ) -> Result<(), String> {
+        let entry = |event| {
+            Org::entry(event, &whose.task, whose.turn as usize, whose.actor)
+                .project(&session.folder)
+        };
+        if first {
+            self.org
+                .write(entry("session.created").word("mode", mode))?;
+        } else if engine != session.engine {
+            let engine = provider(engine);
+            self.org
+                .write(entry("engine.changed").word("engine", engine))?;
+        }
+        if let Some(from) = session.mode.as_deref().filter(|from| *from != mode) {
+            let changed = entry("mode.changed").word("from", from).word("to", mode);
+            self.org.write(changed)?;
+        }
+        let started = entry("turn.started").word("engine", provider(engine));
+        Ok(self.org.write(started.word("mode", mode))?)
     }
 
     /// The next turn of the session `id`, or the first one of a new session, whose folder is
@@ -2192,6 +2273,7 @@ impl Daemon {
                 fast: fast.as_deref(),
                 account_home: login.home.as_deref(),
                 handoff: recap.as_deref().or(handoff.as_deref()),
+                searches: self.org.web(),
             },
         )?;
         if engine == ENGINE && next_history.protected() {
@@ -2205,9 +2287,16 @@ impl Daemon {
         } else if let Some(file) = session.import_file() {
             run.command.arg("--import").arg(file);
         }
-        if mode == "full" && params["npmRegistry"] == true {
+        if mode == "full" && params["npmRegistry"] == true && self.org.npm() {
             run.command.arg("--npm-registry");
         }
+        let whose = Whose {
+            task: id.to_owned(),
+            turn: turn as u64,
+            actor: AuditActor::of(params)?,
+        };
+        self.tell_turn(session, &whose, (&engine, mode, first))?;
+        run.command.args(self.org.arguments(&self.data, whose));
         // Said by the client for this turn, never kept: nobody answers its cards (orcli -p), or
         // a person does (inser, orcli's window). Saying nothing keeps Docker's card.
         if params["unattended"] == true {
@@ -2325,11 +2414,19 @@ impl Daemon {
             );
         }
         emit(state, status(id, "running", None));
+        // Claude writes it: asked of the rules apart from the turn's own engine.
+        let titled = || {
+            let request = Org::entry("request", id, turn, AuditActor::Schedule);
+            let request = request.word("kind", "title").word("engine", "claude");
+            let claude = self.org.check_engine("claude", crate::org::login("claude"));
+            claude.and_then(|()| self.org.write(request)).is_ok()
+        };
         if run.admission_error.is_none()
             && params["attended"] == true
             && params["unattended"] != true
             && let Some(asked) = state.sessions[id].untitled()
             && !state.titles.contains_key(id)
+            && titled()
         {
             self.start_title(state, id, if turn == 1 { text } else { &asked });
         }
@@ -2429,12 +2526,25 @@ impl Daemon {
             &mut || stopping.load(Ordering::Acquire) || Instant::now() > deadline,
         );
         let listed = listed.ok()?;
+        if let Err(refusal) = self.same_rules(&listed) {
+            eprintln!("no MCP server in this turn: {refusal}");
+            return None;
+        }
         let servers = listed["servers"].as_array()?.iter();
         let mut names: Vec<String> = servers
             .filter_map(|server| Some(server["name"].as_str()?.to_owned()))
             .collect();
         names.sort_unstable();
         Some(names)
+    }
+
+    /// The Kernel that holds the servers chose them under its own rules: those of another file
+    /// than ours, or of none, give this session nothing.
+    fn same_rules(&self, listed: &Value) -> Result<(), String> {
+        match listed["policyDigest"].as_str() == self.org.digest() {
+            true => Ok(()),
+            false => Err(crate::org_policy::Refusal::changed().into()),
+        }
     }
 
     fn listen_for_mcp(
@@ -2538,10 +2648,12 @@ impl Daemon {
                 };
                 drop(state);
                 let engine = if engine == ENGINE { "claude" } else { &engine };
-                return self.ask_mcp(
+                let listed = self.ask_mcp(
                     json!({"op": "servers", "session": task, "folder": folder, "engine": engine}),
                     &mut gone,
-                );
+                )?;
+                self.same_rules(&listed)?;
+                return Ok(listed);
             }
             "tools" => {
                 let request = json!({"op": "tools", "session": task, "server": server});
@@ -2562,7 +2674,16 @@ impl Daemon {
             return Err("Plan mode: only a tool its server marks read-only may be called".into());
         }
         let mut grant = None;
+        let mut by = if rule == Some("allow") {
+            "rule"
+        } else {
+            "mode"
+        };
         if mode != "full" && rule != Some("allow") {
+            by = match self.granted(task, turn, &server, &tool) {
+                true => "grant",
+                false => "human",
+            };
             asking.set(true);
             let arguments = &asked["arguments"];
             let (decision, note, given) =
@@ -2578,6 +2699,13 @@ impl Daemon {
                 (Decision::Deny, None) => return Err("the user did not approve this call".into()),
                 (Decision::Unanswered, _) => return Err(proxy::UNANSWERED.into()),
             }
+        }
+        // The log has the answer to a card already (`finish_card`).
+        if by != "human" {
+            let exit = Org::entry("exit", task, turn, self.org.actor(task));
+            let exit = exit.word("kind", "mcp.call").word("server", &server);
+            let exit = exit.word("tool", &tool).word("decision", "allow");
+            self.org.write(exit.word("by", by))?;
         }
         let call = json!({"op": "call", "session": task, "server": server, "tool": tool,
             "arguments": asked["arguments"]});
@@ -2671,6 +2799,14 @@ impl Daemon {
         self.await_mcp(id, session, &answer, gone)
     }
 
+    /// Whether the user allowed this tool past the call that asked.
+    fn granted(&self, task: &str, turn: usize, server: &str, tool: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.sessions[task].mcp_grants.iter().any(|grant| {
+            grant.server == server && grant.tool == tool && grant.turn.is_none_or(|t| t == turn)
+        })
+    }
+
     /// Asks the user, unless this tool was allowed for the turn or the session. The card goes
     /// away with the command that waits for it.
     fn mcp_card(
@@ -2682,13 +2818,7 @@ impl Daemon {
         arguments: &Value,
         gone: &mut dyn FnMut() -> bool,
     ) -> Decided {
-        let granted = self.state.lock().unwrap().sessions[task]
-            .mcp_grants
-            .iter()
-            .any(|grant| {
-                grant.server == server && grant.tool == tool && grant.turn.is_none_or(|t| t == turn)
-            });
-        if granted {
+        if self.granted(task, turn, server, tool) {
             return (Decision::Allow, None, None);
         }
         let card = |id: &str| {
@@ -2754,7 +2884,8 @@ impl Daemon {
             if gone() || Instant::now() > deadline {
                 let mut state = self.state.lock().unwrap();
                 if state.cards.contains_key(id) {
-                    let _ = finish_card(&mut state, id, Decision::Unanswered, None, None);
+                    let unanswered = Decision::Unanswered;
+                    let _ = finish_card(&mut state, &self.org, id, unanswered, None, None, None);
                 }
                 return (Decision::Unanswered, None, None);
             }
@@ -2913,13 +3044,15 @@ impl Daemon {
             })
             .collect();
         for id in expired {
-            let _ = finish_card(&mut state, &id, Decision::Unanswered, None, None);
+            let unanswered = Decision::Unanswered;
+            let _ = finish_card(&mut state, &self.org, &id, unanswered, None, None, None);
         }
     }
 
     fn answer(&self, params: &Value) -> Answer {
         let answer: AnswerCard =
             serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
+        let who = Some(AuditActor::of(params)?);
         let mut state = self.state.lock().unwrap();
         let pending = state
             .cards
@@ -2929,8 +3062,10 @@ impl Daemon {
         if pending.deadline <= Instant::now() || state.sessions[task].stop_file().exists() {
             let _ = finish_card(
                 &mut state,
+                &self.org,
                 &answer.card_id,
                 Decision::Unanswered,
+                None,
                 None,
                 None,
             );
@@ -2982,8 +3117,8 @@ impl Daemon {
                     .then_some(pending.card["turn"].as_u64().unwrap_or(0) as usize),
             }
         });
-        finish_card(&mut state, &answer.card_id, decision, note, grant)
-            .map_err(|error| error.to_string())?;
+        let id = &answer.card_id;
+        finish_card(&mut state, &self.org, id, decision, note, grant, who)?;
         Ok(Value::Null)
     }
 
@@ -3048,6 +3183,13 @@ impl Daemon {
                 .error
                 .get_or_insert_with(|| format!("Cannot persist the Bash session: {failure}"));
         }
+        let outcome = if finished.error.is_none() {
+            "finished"
+        } else {
+            "failed"
+        };
+        let ended = Org::entry("turn.finished", id, turn, self.org.actor(id));
+        let _ = self.org.write(ended.word("outcome", outcome));
         state.sequence = sequence;
         if !entries.is_empty() {
             emit(
@@ -3253,13 +3395,18 @@ fn confirmed(mut stream: &UnixStream) -> bool {
     alive && ack == *b"!"
 }
 
+/// `who` answered; none when nobody did in time.
 fn finish_card(
     state: &mut State,
+    org: &Org,
     id: &str,
     decision: Decision,
     note: Option<&str>,
     grant: Option<McpGrant>,
-) -> std::io::Result<()> {
+    who: Option<AuditActor>,
+) -> Result<(), String> {
+    // Before the answer leaves: a yes the log did not take is no yes, and the card stays.
+    org.answered(&state.cards[id].card, decision, who)?;
     let pending = state.cards.remove(id).expect("pending card under lock");
     let result = match pending.reply {
         Reply::Proxy(mut stream) => {
@@ -3278,7 +3425,7 @@ fn finish_card(
             "type": "cardClosed", "taskId": pending.card["taskId"], "cardId": id,
         }),
     );
-    result
+    result.map_err(|error| error.to_string())
 }
 
 fn thread_proof(id: &str) -> String {
@@ -3730,6 +3877,8 @@ struct TurnEngine<'a> {
     fast: Option<&'a str>,
     account_home: Option<&'a Path>,
     handoff: Option<&'a str>,
+    /// Its provider may search the web for it.
+    searches: bool,
 }
 
 /// A session in a private temporary folder, removed with the guard.
@@ -4098,6 +4247,7 @@ fn code_mode_reaches_the_runner_without_changing_the_plan_profile() {
                 fast: None,
                 account_home: None,
                 handoff: None,
+                searches: true,
             };
             // Only inspect the command. No engine process, credentials or sockets.
             let (_turn, args) = runner_args(&session, engine);
@@ -4139,6 +4289,7 @@ fn every_entry_of_a_turn_says_when_it_was() {
 fn an_mcp_card_is_announced_before_it_shows() {
     let (session, _cleanup) = fixture_session("mcp-card-beat");
     let daemon = Arc::new(Daemon {
+        org: Default::default(),
         data: session.runs.clone(),
         state: Mutex::new(State::default()),
         settled: Condvar::new(),
@@ -4171,7 +4322,8 @@ fn an_mcp_card_is_announced_before_it_shows() {
     };
     assert!(beats.load(Ordering::SeqCst) > 0);
     let mut state = daemon.state.lock().unwrap();
-    finish_card(&mut state, &id, Decision::Deny, None, None).unwrap();
+    let org = Org::default();
+    finish_card(&mut state, &org, &id, Decision::Deny, None, None, None).unwrap();
     drop(state);
     assert_eq!(asking.join().unwrap(), Decision::Deny);
 }
@@ -4181,6 +4333,7 @@ fn an_mcp_card_is_announced_before_it_shows() {
 fn a_call_goes_before_the_stop_or_not_at_all() {
     let (session, _cleanup) = fixture_session("send-call");
     let daemon = Daemon {
+        org: Default::default(),
         data: session.runs.clone(),
         state: Mutex::new(State::default()),
         settled: Condvar::new(),
@@ -4242,6 +4395,7 @@ fn the_daemon_runs_the_benchs_profile() {
         fast: None,
         account_home: None,
         handoff: None,
+        searches: true,
     };
     let (_turn, args) = runner_args(&session, engine);
     let daemon = crate::parse(&args).unwrap().0;
@@ -4386,7 +4540,10 @@ impl Turn {
             // The provider searches, not this machine: Plan keeps it, as its own CLIs do, and its
             // commands still have no network.
             "codex" | ENGINE => {
-                command.args(["--subagents", "--web-search"]);
+                command.arg("--subagents");
+                if engine.searches {
+                    command.arg("--web-search");
+                }
             }
             "grok" | "opencode" => {}
             agent => {

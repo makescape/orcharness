@@ -307,7 +307,20 @@ pub struct ClaudeConfig {
     /// A gateway reached instead of Anthropic's API, with the instance's key in
     /// [`AUTH_TOKEN_ENV`]: its address and model aliases are orcharness's constants.
     pub gateway: Option<Gateway>,
+    /// Claude Code's own managed MCP file, named when it explains a start that failed. Another
+    /// place in a test alone.
+    #[doc(hidden)]
+    pub managed_mcp: PathBuf,
 }
+
+/// Where the administrator of a machine puts it, by Claude Code's documentation.
+const MANAGED_MCP: &str = if cfg!(target_os = "macos") {
+    "/Library/Application Support/ClaudeCode/managed-mcp.json"
+} else if cfg!(windows) {
+    r"C:\Program Files\ClaudeCode\managed-mcp.json"
+} else {
+    "/etc/claude-code/managed-mcp.json"
+};
 
 /// A gateway to Claude models other than Anthropic's API, as its documentation sets
 /// Claude Code up for it. Never an address a user or a file gives.
@@ -540,6 +553,7 @@ impl ClaudeConfig {
             prompt_cache_ttl: None,
             secret_env: Default::default(),
             gateway: None,
+            managed_mcp: MANAGED_MCP.into(),
         }
     }
 

@@ -235,7 +235,7 @@ impl Harness {
         let proxy = self
             .config
             .proxy
-            .filter(|_| self.config.flags.on(crate::flags::Flag::WebAccess))
+            .filter(|_| self.config.flags.on(crate::flags::Flag::WebAccess) && self.org_network())
             .map(|start| {
                 Arc::new(TaskProxy {
                     harness: Arc::downgrade(&self.0),
@@ -445,7 +445,12 @@ impl TaskProxy {
                 .unwrap_or_else(|| format!("refused by policy ({})", request.key()));
             return refuse("policy", reason);
         }
-        if REGISTRIES.contains(&host.as_str()) {
+        // Before a card, a grant or the engine's own judgement: none of them widens a rule.
+        let registry = REGISTRIES.contains(&host.as_str());
+        if let Err(refusal) = harness.org_host(&host, registry) {
+            return refuse("organization", refusal.to_string());
+        }
+        if registry {
             return record("allow", "registry", None).map(|()| allowed(Lease::Kernel));
         }
         let lease = |turn_wide: bool, epoch: u64| match turn_wide {

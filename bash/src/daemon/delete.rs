@@ -23,6 +23,9 @@ impl Daemon {
             return Err("A new Bash turn started: stop it before deleting its session".into());
         }
         let _reservation = managed::before_delete(&state, task, &self.data)?;
+        // The journal goes with the session: this line alone will say it was there.
+        let deleted = crate::audit::Entry::new("session.deleted").session(task);
+        self.org.write(deleted)?;
         if let Some(title) = state.titles.get(task) {
             title.cancel();
         }

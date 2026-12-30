@@ -67,6 +67,9 @@ pub struct ServerSpec {
     /// The installed package it comes from, for a server that is nobody's of this machine: it
     /// starts from that copy, with the few variables it is given and no other.
     pub package: Option<Package>,
+    /// It is described by the rules of this machine's organization: it starts with the variables
+    /// they give and no other, whoever declared a server of that name.
+    pub imposed: bool,
 }
 
 /// An installed package of a server: where it is started from and what it may keep.
@@ -268,6 +271,7 @@ impl ServerSpec {
             oauth: None,
             credential_scope: "cli".into(),
             package: None,
+            imposed: false,
         })
     }
 
@@ -295,6 +299,7 @@ impl ServerSpec {
             oauth: Some(OAuth::Off),
             credential_scope: "client".into(),
             package: None,
+            imposed: false,
         })
     }
 
@@ -335,6 +340,7 @@ impl ServerSpec {
             oauth: None,
             credential_scope: "cli".into(),
             package: None,
+            imposed: false,
         })
     }
 

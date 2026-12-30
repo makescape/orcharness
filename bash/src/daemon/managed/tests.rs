@@ -25,6 +25,7 @@ impl Fixture {
             File::create(root.join("answers")).unwrap(),
         )));
         let daemon = Arc::new(Daemon {
+            org: Default::default(),
             state: Mutex::new(read_sessions(&data).unwrap()),
             data,
             settled: Condvar::new(),

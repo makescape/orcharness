@@ -945,6 +945,62 @@ fn a_bridge_ending_before_the_answer_is_seen_whichever_comes_first() {
     assert!(ended_before_answer(&error));
 }
 
+/// What the rules of an organization read: the login's own word, and a key or a gateway of ours
+/// whatever that login says.
+#[test]
+fn the_connection_is_what_the_login_says_unless_a_key_is_ours() {
+    use orcharness_kernel_core::engine_env::SecretEnv;
+    let dir = tempfile::tempdir().unwrap();
+    let paid = |source: Option<&str>, key: bool| {
+        let mut config = ClaudeConfig::isolated(dir.path());
+        if key {
+            let value =
+                orcharness_kernel_core::engine_env::SecretValue::new("not-a-real-key".into());
+            config.secret_env = SecretEnv::new(vec![("ANTHROPIC_API_KEY".into(), value)]);
+        }
+        let account = auth::Status {
+            auth_method: source.map(str::to_owned),
+            ..Default::default()
+        };
+        ClaudeEngine::new(config, Duration::from_secs(1), account).connection()
+    };
+    assert_eq!(paid(Some("claude.ai"), false), Connection::Account);
+    assert_eq!(paid(Some("claude.ai"), true), Connection::Api);
+    assert_eq!(paid(Some("apiKeyHelper"), false), Connection::Api);
+    assert_eq!(paid(Some("api_key"), false), Connection::Api);
+    assert_eq!(paid(Some("bedrock"), false), Connection::Other);
+    assert_eq!(paid(None, false), Connection::Other);
+}
+
+/// With its administrator's own MCP file, Claude Code quits as soon as it is given
+/// `--strict-mcp-config`, and its words name no file: ours do. Any other end is told as it was.
+#[cfg(unix)]
+#[test]
+fn a_managed_mcp_file_is_named_when_claude_code_quits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ClaudeConfig::isolated(dir.path());
+    let quits = |said: &str| format!("read line; echo '{said}' >&2; exit 1; #");
+    config.sandbox = None;
+    config.request_timeout = Duration::from_secs(10);
+    config.managed_mcp = dir.path().join("managed-mcp.json");
+    let named = format!("{} is on this machine", config.managed_mcp.display());
+    let mut start = |said: &str| {
+        config.program = ["/bin/sh", "-c", &quits(said)].map(Into::into).to_vec();
+        let (limit, stop) = (Duration::from_secs(10), Default::default());
+        let started = launch(&config, dir.path(), None, limit, &stop);
+        started.err().expect("it quits at once").error.0
+    };
+    assert!(!start("not signed in").contains("managed-mcp.json"));
+    let theirs =
+        "You cannot dynamically configure MCP servers when an enterprise MCP config is present";
+    let error = start(theirs);
+    assert!(error.contains(&named), "{error}");
+    std::fs::write(dir.path().join("managed-mcp.json"), "{}").unwrap();
+    let error = start("");
+    assert!(error.starts_with("Claude Code did not start. "), "{error}");
+    assert!(error.contains(&named), "{error}");
+}
+
 /// The sandbox an app's session has, which reads its project: the title starts under it too
 /// (22/12/2026: it was refused in the application alone, no test granted the project).
 #[cfg(unix)]

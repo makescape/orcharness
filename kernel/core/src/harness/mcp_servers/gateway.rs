@@ -56,6 +56,9 @@ impl Harness {
         engine: RulesFor,
         session: &str,
     ) -> Result<McpGateway, HarnessError> {
+        // The other harness holds its own rules against the same file: neither serves the other
+        // under rules it no longer has.
+        self.org_policy().ready()?;
         let (root, dir) = self.task_root(folder)?;
         let project = self.project_of_folder(folder)?;
         let found = Declarations::read_down(&root, &dir);

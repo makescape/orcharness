@@ -471,6 +471,16 @@ impl Engine for AcpEngine {
         self.config.agent.id
     }
 
+    /// The login its own program keeps, unless it was given a key. OpenCode chooses among the
+    /// providers signed in there, which a rule that allows it accepts.
+    fn connection(&self) -> orcharness_kernel_core::org_policy::Connection {
+        use orcharness_kernel_core::org_policy::Connection;
+        match self.config.secret_env.is_empty() {
+            true => Connection::Account,
+            false => Connection::Api,
+        }
+    }
+
     fn abandon_turn(&mut self, reason: &str) {
         self.stop(reason, true);
     }

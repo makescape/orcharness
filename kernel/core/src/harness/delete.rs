@@ -67,6 +67,9 @@ impl Harness {
             Ok(None) => {}
         }
         let _exclusive = self.exclude_worktree_readers(task_id)?;
+        // The journal goes with the task: this line alone will say it was there.
+        #[cfg(unix)]
+        self.audit(crate::audit::Entry::new("session.deleted").session(task_id))?;
         self.delete_runtime(task_id)?;
         self.delete_native_sessions(task_id, &events)?;
         self.forget_secrets(task_id);

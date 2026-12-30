@@ -366,6 +366,7 @@ fn verified_session_folder_binds_the_original_directory_and_creation() {
         fs::File::create(data.join("rpc")).unwrap(),
     )));
     let daemon = Arc::new(Daemon {
+        org: Default::default(),
         data,
         state: Mutex::new(State::default()),
         settled: Condvar::new(),

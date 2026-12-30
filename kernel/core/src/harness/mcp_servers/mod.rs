@@ -719,6 +719,12 @@ impl Harness {
         account: bool,
     ) -> Result<ServerSpec, HarnessError> {
         let (_, _, entry) = self.user_entry(name, source, account)?;
+        // A credential may always be forgotten, whatever the rules say of its server.
+        if !account {
+            if let Some(spec) = self.imposed(&entry.name).map_err(HarnessError::Mcp)? {
+                return Ok(spec);
+            }
+        }
         let found = self.config.mcp_variables.lookup(&entry.variables());
         let mut spec = entry.resolve(&found).map_err(HarnessError::Mcp)?;
         spec.credential_scope = USER_SCOPE.into();
@@ -758,7 +764,12 @@ impl Harness {
             return Ok(probe(Vec::new(), Status::Disabled));
         }
         let found = self.config.mcp_variables.lookup(&entry.variables());
-        let spec = match entry.resolve(&found) {
+        let resolved = match self.imposed(&name) {
+            Ok(Some(spec)) => Ok(spec),
+            Ok(None) => entry.resolve(&found),
+            Err(refusal) => Err(refusal),
+        };
+        let spec = match resolved {
             Ok(mut spec) => {
                 spec.credential_scope = USER_SCOPE.into();
                 spec
@@ -1065,7 +1076,30 @@ impl Harness {
             slots.iter().map(|slot| slot.name.clone()).collect();
         names.extend(self.config.mcp_servers.iter().map(|spec| spec.name.clone()));
         let mut entries = Vec::new();
+        let mut servers: Vec<Found> = Vec::new();
+        let barred = |spec: &ServerSpec| no_stdio && spec.transport == TransportKind::Stdio;
         for slot in slots {
+            let off = matches!(&slot.entry, Ok(entry) if entry.disabled);
+            // Under rules on servers, a declaration only says that this one is wanted: what
+            // starts is what they describe, whatever was declared under its name.
+            match self.imposed(&slot.name) {
+                Ok(None) => {}
+                _ if off => continue,
+                Ok(Some(spec)) if !barred(&spec) => {
+                    let Declared { source, file, .. } = slot;
+                    servers.push(Found { source, file, spec });
+                    continue;
+                }
+                Ok(Some(_)) => {
+                    let reason = "stdio is unavailable to mission workers";
+                    skip(&slot.name, &slot.source, reason.into());
+                    continue;
+                }
+                Err(refusal) => {
+                    skip(&slot.name, &slot.source, refusal);
+                    continue;
+                }
+            }
             match slot.entry {
                 Ok(entry) if entry.disabled => {}
                 Ok(entry) if no_stdio && matches!(entry.kind, format::Kind::Stdio { .. }) => {
@@ -1087,7 +1121,6 @@ impl Harness {
         variables.sort();
         variables.dedup();
         let values = self.config.mcp_variables.lookup(&variables);
-        let mut servers: Vec<Found> = Vec::new();
         for (source, file, entry) in entries {
             match entry.resolve(&values) {
                 Ok(mut spec) => {
@@ -1104,7 +1137,14 @@ impl Harness {
         }
         for spec in &self.config.mcp_servers {
             servers.retain(|found| found.spec.name != spec.name);
-            if no_stdio && spec.transport == TransportKind::Stdio {
+            let spec = match self.imposed(&spec.name) {
+                Ok(imposed) => imposed.unwrap_or_else(|| spec.clone()),
+                Err(refusal) => {
+                    skip(&spec.name, "cli", refusal);
+                    continue;
+                }
+            };
+            if barred(&spec) {
                 skip(
                     &spec.name,
                     "cli",
@@ -1115,7 +1155,7 @@ impl Harness {
             servers.push(Found {
                 source: "cli".into(),
                 file: None,
-                spec: spec.clone(),
+                spec,
             });
         }
         // What the user's client holds: a declared server of the same name wins, and a
@@ -1130,7 +1170,12 @@ impl Harness {
                 );
                 continue;
             }
-            match ServerSpec::client(&name) {
+            let spec = match self.imposed(&name) {
+                Ok(Some(spec)) => Ok(spec),
+                Ok(None) => ServerSpec::client(&name),
+                Err(refusal) => Err(refusal),
+            };
+            match spec {
                 Ok(spec) => {
                     names.insert(name);
                     servers.push(Found {
@@ -1150,6 +1195,54 @@ impl Harness {
         })
     }
 
+    /// The server the rules of the organization describe under `name`, ready to start. `None`:
+    /// they say nothing of servers. An error: they do not allow this one, or its program is no
+    /// longer the administrator's.
+    pub(super) fn imposed(&self, name: &str) -> Result<Option<ServerSpec>, String> {
+        use crate::org_policy::{trusted_program, Reached};
+        let guard = self.org_policy();
+        let Some(server) = guard.rules().map(|rules| rules.server(name)) else {
+            return Ok(None);
+        };
+        let Some(server) = server? else {
+            return Ok(None);
+        };
+        let mut spec = match &server.reached {
+            Reached::Command(command) => {
+                let source = guard.source().ok_or("no rules are read here")?;
+                trusted_program(Path::new(&command[0]), source)
+                    .map_err(|why| format!("policy:mcp: the program of {name}: {why}."))?;
+                ServerSpec::stdio(name, command.clone())?.with_env(server.environment.clone())?
+            }
+            Reached::Url(url) => ServerSpec::remote(name, TransportKind::StreamableHttp, url)?,
+        };
+        // Long enough to be a secret, and not a word every answer holds.
+        let values = server.environment.iter().map(|(_, value)| value);
+        spec.secrets = values.filter(|value| value.len() >= 8).cloned().collect();
+        spec.credential_scope = USER_SCOPE.into();
+        spec.imposed = true;
+        Ok(Some(spec))
+    }
+
+    /// `specs` as the rules allow them, and those they leave out, as `mcp.servers` tells it.
+    pub(super) fn allowed_servers(
+        &self,
+        specs: Vec<ServerSpec>,
+        source: &str,
+    ) -> (Vec<ServerSpec>, Vec<Value>) {
+        let mut skipped = Vec::new();
+        let kept = specs
+            .into_iter()
+            .filter_map(|spec| match self.imposed(&spec.name) {
+                Ok(imposed) => Some(imposed.unwrap_or(spec)),
+                Err(reason) => {
+                    skipped.push(json!({ "name": spec.name, "source": source, "reason": reason }));
+                    None
+                }
+            });
+        (kept.collect(), skipped)
+    }
+
     /// Servers a driver gives this one task, on top of the harness's, before its
     /// engine starts: a case of the bench brings its own. A name already there is
     /// replaced. Journaled in `mcp.servers`, with the source `driver`.
@@ -1161,7 +1254,12 @@ impl Harness {
         if self.task_bars_stdio(&task.id)? {
             servers.retain(|server| server.transport != TransportKind::Stdio);
         }
+        let (servers, skipped) = self.allowed_servers(servers, "driver");
         if servers.is_empty() {
+            if !skipped.is_empty() {
+                let left_out = json!({ "servers": [], "skipped": skipped });
+                self.record(&task.id, None, "mcp.servers", left_out)?;
+            }
             return Ok(());
         }
         let mut all: Vec<ServerSpec> = task.mcp.as_ref().map_or(&[][..], Hub::servers).to_vec();
@@ -1183,7 +1281,7 @@ impl Harness {
             })
             .collect();
         task.mcp = Some(hub);
-        let mut payload = json!({ "servers": shown, "skipped": [] });
+        let mut payload = json!({ "servers": shown, "skipped": skipped });
         let values = self.secret_values(&task.id);
         shown::value(&mut payload, values.as_deref());
         self.record(&task.id, None, "mcp.servers", payload)?;

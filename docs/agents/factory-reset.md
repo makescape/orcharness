@@ -191,3 +191,6 @@ are read conservatively with no checkpoint refs authorized for deletion.
 [Extensions](extensions.md) are data of the profile: `extensions/` and `extension-data/` leave with the quarantine. The OAuth
 sign-ins of remote MCP servers, theirs and the user's own, are not in the inventory of vault references: on macOS their
 `mcp-oauth-…` entries stay in the keychain after a reset. Removing an extension erases its own.
+
+The [audit log](org-policy.md#the-audit-log) of an organization (`audit/`) is in the inventory, but no reset starts while the rules
+of the machine ask for it, or cannot be read: `policy:audit` or `policy:invalid`.

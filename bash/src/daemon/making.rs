@@ -301,6 +301,7 @@ mod tests {
     #[test]
     fn a_start_that_is_answered_is_not_under_way() {
         let daemon = Daemon {
+            org: Default::default(),
             data: PathBuf::new(),
             state: Mutex::default(),
             settled: Condvar::new(),

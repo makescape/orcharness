@@ -232,6 +232,7 @@ pub fn start(
     approval_socket: Option<std::path::PathBuf>,
     mcp_socket: Option<std::path::PathBuf>,
     docker: Option<Arc<crate::docker::Docker>>,
+    org: Arc<crate::org::Org>,
 ) -> std::io::Result<(String, Approvals)> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
@@ -240,6 +241,7 @@ pub fn start(
     let listener = UnixListener::bind(socket)?;
     let shared = Arc::new(Shared {
         policy,
+        org,
         approval_socket,
         judged: AtomicBool::new(false),
         hosts: Mutex::default(),
@@ -283,6 +285,8 @@ pub fn start(
 
 struct Shared {
     policy: Arc<Policy>,
+    /// What the organization imposes, asked before any of what follows.
+    org: Arc<crate::org::Org>,
     approval_socket: Option<std::path::PathBuf>,
     /// The commands are judged before they run ([`Approvals::judged`]).
     judged: AtomicBool,
@@ -767,7 +771,7 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         let Some(write) = events.as_mut() else {
             return false;
         };
-        write(json!({
+        let row = json!({
             "role": "proxy",
             "method": req.method,
             "host": host,
@@ -775,8 +779,10 @@ fn handle(mut client: UnixStream, shared: &Shared) {
             "decision": decision,
             "reason": reason,
             "secrets": secrets,
-        }))
-        .is_ok()
+        });
+        let judged = |docker: &Arc<crate::docker::Docker>| docker.judged.load(SeqCst);
+        let judged = shared.docker.as_ref().is_some_and(judged);
+        shared.org.proxied(&row, judged).is_ok() && write(row).is_ok()
     };
     // Logged before anything leaves; `false` when nothing may be forwarded.
     let decide = |client: &mut UnixStream, allowed: bool, reason: &str, secrets: &[&str]| {
@@ -791,14 +797,21 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         allowed
     };
 
+    let registry = REGISTRIES.contains(&host.as_str());
     if connect {
+        // Before a host given in advance, npm's registry, a card or what Claude Code's auto mode
+        // let through: none of them widens a rule.
+        if let Err(refusal) = shared.org.check_host(&host, registry && port == 443) {
+            decide(&mut client, false, &refusal.to_string(), &[]);
+            return;
+        }
         let preset = policy.allowed(&host);
         let npm = policy.npm_registry && host == NPM_REGISTRY && port == 443;
         let approvable = shared
             .approval_socket
             .as_ref()
             .filter(|_| port == 443 && valid_approval_host(&host));
-        let registry = approvable.is_some() && REGISTRIES.contains(&host.as_str());
+        let registry = approvable.is_some() && registry;
         if !preset && !npm && approvable.is_none() {
             let reason = if policy.secret_host(&host) {
                 "HTTPS tunnels cannot carry secrets: use a plain http:// URL, the proxy adds TLS"
@@ -871,6 +884,14 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         return;
     }
 
+    if host == crate::docker::HOST
+        && let Some(rules) = shared.org.rules()
+        && let Err(refusal) = rules.check_host_command("command.docker")
+    {
+        decide(&mut client, false, &refusal.to_string(), &[]);
+        return;
+    }
+
     if let Some(docker) = shared
         .docker
         .as_ref()
@@ -928,6 +949,11 @@ fn handle(mut client: UnixStream, shared: &Shared) {
         {
             reply(&mut client, "502 Bad Gateway", &format!("harness: {error}"));
         }
+        return;
+    }
+
+    if let Err(refusal) = shared.org.check_host(&host, false) {
+        decide(&mut client, false, &refusal.to_string(), &[]);
         return;
     }
 
@@ -1297,6 +1323,7 @@ mod tests {
             None,
             None,
             None,
+            Arc::default(),
         )
         .unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
@@ -1371,6 +1398,13 @@ mod tests {
 
     /// `start_auto`, with what starts a new turn of approvals.
     fn start_approving(name: &str) -> (PathBuf, String, mpsc::Receiver<Value>, Events, Approvals) {
+        start_ruled(name, Arc::default())
+    }
+
+    fn start_ruled(
+        name: &str,
+        org: Arc<crate::org::Org>,
+    ) -> (PathBuf, String, mpsc::Receiver<Value>, Events, Approvals) {
         let dir = std::env::temp_dir().join(format!("lh-auto-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("outputs")).unwrap();
@@ -1386,10 +1420,39 @@ mod tests {
             cards,
             None,
             None,
+            org,
         )
         .unwrap();
         let auth = format!("Basic {}", base64(format!("lh:{credential}").as_bytes()));
         (socket, auth, rx, events, approvals)
+    }
+
+    /// The rules come first: before a card, and before what Claude Code's auto mode let through.
+    #[test]
+    fn a_judged_run_asks_the_rule_first() {
+        const RULES: &str = r#"{"schema": 1, "organization": "Example", "engines": ["claude"],
+            "maxMode": "auto", "network": "registries", "hostCommands": false, "mcp": {}}"#;
+        let org = Arc::new(crate::org::Org::under(RULES));
+        let (socket, auth, events, _slot, approvals) = start_ruled("ruled", org);
+        for judged in [false, true] {
+            approvals.judged(judged);
+            for (head, key) in [
+                ("CONNECT example.org:443 HTTP/1.1", "network"),
+                ("CONNECT registry.npmjs.org:8443 HTTP/1.1", "network"),
+                ("CONNECT registry.npmjs.org.example:443 HTTP/1.1", "network"),
+                ("GET http://registry.npmjs.org/hono HTTP/1.1", "network"),
+                ("POST http://docker.invalid/ HTTP/1.1", "hostCommands"),
+            ] {
+                let head = head.replace("docker.invalid", crate::docker::HOST);
+                let answer = send(&socket, &head, &auth);
+                assert!(answer.starts_with("HTTP/1.1 403"), "{head}: {answer}");
+                let refused = format!("policy:{key}: Example does not allow");
+                assert!(answer.contains(&refused), "{head}: {answer}");
+                let row = events.recv().unwrap();
+                assert_eq!(row["decision"], "denied");
+                assert!(row["reason"].as_str().unwrap().starts_with(&refused));
+            }
+        }
     }
 
     /// What Claude Code's auto mode let through reaches a public host without a card (D3'),

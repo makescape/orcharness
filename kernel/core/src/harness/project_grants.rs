@@ -159,6 +159,7 @@ impl Harness {
         turn: u32,
         candidate: &Candidate,
         ambiguous: Option<&str>,
+        request: &crate::permissions::PermissionRequest,
     ) -> Result<bool, HarnessError> {
         let _guard = self.project_grants_guard();
         let Some(rule) = self
@@ -174,7 +175,7 @@ impl Harness {
         if let Some(reason) = ambiguous {
             receipt["ambiguous"] = json!(reason);
         }
-        self.record(task_id, Some(turn), "permission.decided", receipt)?;
+        self.decided(task_id, turn, request, receipt)?;
         Ok(true)
     }
 }

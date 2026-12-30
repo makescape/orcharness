@@ -13,6 +13,9 @@ mod agent;
 #[cfg(feature = "api")]
 mod api;
 mod attachments;
+#[path = "../../shared/audit.rs"]
+#[allow(dead_code)] // orcli alone checks an export.
+mod audit;
 mod bash;
 mod changes;
 mod claude;
@@ -39,6 +42,10 @@ mod memory;
 mod meter;
 mod native;
 mod opencode;
+mod org;
+#[path = "../../shared/org_policy.rs"]
+#[allow(dead_code)] // The Kernel alone starts the MCP servers.
+mod org_policy;
 mod os;
 mod proxy;
 mod refusal;
@@ -116,6 +123,8 @@ options:
   --attended              a person answers the cards: in Auto, Claude Code's auto mode judges the commands,
                           Docker's included (without it: Docker asks on a card)
   --skills-dir <dir>      skills directory (default <workdir>/skills)
+  --audit <dir>           where the audit log goes, outside the workdir: needed when the organization's rules
+                          (docs/agents/org-policy.md) ask for one, unused otherwise
   --journal <file>        new JSONL journal, outside the workdir (default ./orcharness-bash-<unix time>-<pid>.jsonl,
                           or in the temp dir when . is inside the workdir)
   --base-url <url>        api only: base URL (default $ANTHROPIC_BASE_URL, else https://api.anthropic.com)
@@ -338,6 +347,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         unattended: false,
         attended: false,
         policy: Arc::default(),
+        connection: org_policy::Connection::Account,
+        org: Arc::default(),
         session: None,
         resume: false,
         import: None,
@@ -362,6 +373,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut base_url = None;
     let mut skills_dir = None;
     let mut journal = None;
+    let (mut audit, mut known, mut whose) = (None, None, None);
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -513,6 +525,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--max-timeout" => cfg.max_timeout = num(value)?,
             "--skills-dir" => skills_dir = Some(PathBuf::from(value)),
             "--journal" => journal = Some(PathBuf::from(value)),
+            "--audit" => audit = Some(PathBuf::from(value)),
+            // The daemon's: the rules it checked, and whose turn this is.
+            "--policy" => known = Some(value.clone()),
+            "--audited" => {
+                whose = Some(org::Whose::parse(value).ok_or("--audited: not a turn")?);
+            }
             "--base-url" => base_url = Some(value.clone()),
             "--sandbox" => {
                 cfg.sandbox = match value.as_str() {
@@ -644,6 +662,24 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             format!("--agent {id}: no such ACP agent on this machine{why}")
         })?);
     }
+    let url = base_url
+        .clone()
+        .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+        .unwrap_or_else(|| "https://api.anthropic.com".into());
+    cfg.connection = org::connection(cfg.backend, Some(&url));
+    if let Some(folder) = &mut audit {
+        let real =
+            resolved(folder).map_err(|why| format!("--audit {}: {why}", folder.display()))?;
+        let work = resolved(&cfg.workdir).unwrap_or_else(|_| cfg.workdir.clone());
+        if real.starts_with(&work) || work.starts_with(&real) {
+            return Err(format!(
+                "--audit {}: the model could change a log kept in the project",
+                folder.display()
+            ));
+        }
+        *folder = real;
+    }
+    cfg.org = Arc::new(org::Org::of_run(audit, known, whose));
     if delegate {
         cfg.delegates = engines::delegates(&cfg);
     }
@@ -950,10 +986,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         allow_hosts,
         npm_registry,
     });
-    let base_url = base_url
-        .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
-        .unwrap_or_else(|| "https://api.anthropic.com".into());
-    Ok((cfg, base_url, secrets))
+    Ok((cfg, url, secrets))
 }
 
 fn main() -> ExitCode {

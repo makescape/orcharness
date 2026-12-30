@@ -227,6 +227,9 @@ impl Harness {
                 "policy",
             );
         }
+        if let Err(refusal) = self.org_call(&request.name) {
+            return (super::org::refused(&refusal), "organization");
+        }
         let guarded = crate::taint::guard(true, self.config.policy.evaluate(request), taint);
         let evaluation = mode.apply(request, guarded);
         let key = request.key();
@@ -292,12 +295,8 @@ impl Harness {
         {
             let label = (!taint.is_empty()).then(|| crate::taint::card_label(taint));
             let receipt = json!({ "key": key, "by": "engine", "decision": Decision::Allow });
-            self.record(
-                task_id,
-                Some(turn),
-                "permission.decided",
-                marked(receipt, &label, false, &None),
-            )?;
+            let receipt = marked(receipt, &label, false, &None);
+            self.decided(task_id, turn, &request, receipt)?;
             return Ok(Decision::Allow);
         }
         self.decide(
@@ -351,12 +350,8 @@ impl Harness {
             let label = (!taint.is_empty()).then(|| crate::taint::card_label(taint));
             let connection = super::network::connection_of(&request);
             let receipt = json!({ "key": key, "by": "engine", "decision": Decision::Allow });
-            self.record(
-                task_id,
-                Some(turn),
-                "permission.decided",
-                marked(receipt, &label, false, &connection),
-            )?;
+            let receipt = marked(receipt, &label, false, &connection);
+            self.decided(task_id, turn, &request, receipt)?;
             return Ok((Decision::Allow, Scope::Once, Some("engine")));
         }
         // Between two turns no answer for one applies, and its card offers the command alone.
@@ -525,7 +520,7 @@ impl Harness {
                 // Why an `allow` did not decide this call, journaled whoever decides it.
                 let ambiguous = mcp.as_ref().and_then(|v| v.ambiguous.as_deref());
                 if let Some(candidate) = &project_rule {
-                    if self.use_project_grant(task_id, turn, candidate, ambiguous)? {
+                    if self.use_project_grant(task_id, turn, candidate, ambiguous, &request)? {
                         return Ok(Decision::Allow);
                     }
                 }
@@ -540,12 +535,8 @@ impl Harness {
                     // Said as it was: the model learns nothing new from a second card.
                     let decision = Decision::Deny { reason };
                     let receipt = json!({ "key": key, "by": "refusal", "decision": decision });
-                    self.record(
-                        task_id,
-                        Some(turn),
-                        "permission.decided",
-                        marked(receipt, &label, native_exit, &connection),
-                    )?;
+                    let receipt = marked(receipt, &label, native_exit, &connection);
+                    self.decided(task_id, turn, &request, receipt)?;
                     return Ok(decision);
                 }
                 let covering = evaluation
@@ -561,12 +552,8 @@ impl Harness {
                     if let Some(reason) = ambiguous {
                         receipt["ambiguous"] = json!(reason);
                     }
-                    self.record(
-                        task_id,
-                        Some(turn),
-                        "permission.decided",
-                        marked(receipt, &label, native_exit, &connection),
-                    )?;
+                    let receipt = marked(receipt, &label, native_exit, &connection);
+                    self.decided(task_id, turn, &request, receipt)?;
                     return Ok(Decision::Allow);
                 }
                 let mut full_input = input.clone();
@@ -697,12 +684,8 @@ impl Harness {
                         receipt["proposalId"] = json!(proposal);
                     }
                 }
-                self.record(
-                    task_id,
-                    Some(turn),
-                    "permission.decided",
-                    marked(receipt, &label, native_exit, &connection),
-                )?;
+                let receipt = marked(receipt, &label, native_exit, &connection);
+                self.decided(task_id, turn, &request, receipt)?;
                 // Kept once journaled, as a grant: withdrawn with its asker, it was no answer.
                 if let (Some(held), Decision::Deny { reason }) = (&held, &decision) {
                     if by == "human" && open {
@@ -731,12 +714,8 @@ impl Harness {
         if let Some((name, value)) = by.1 {
             receipt[name] = value;
         }
-        self.record(
-            task_id,
-            Some(turn),
-            "permission.decided",
-            marked(receipt, &label, native_exit, &connection),
-        )?;
+        let receipt = marked(receipt, &label, native_exit, &connection);
+        self.decided(task_id, turn, &request, receipt)?;
         Ok(decision)
     }
 }

@@ -119,6 +119,7 @@ fn live_web_search_through_claude() {
         data: &Path,
         worktree: &Path,
         deadline: &AgentDeadline,
+        _: &orcharness_kernel_core::harness::Borrowable<'_>,
     ) -> Result<Box<dyn Engine>, EngineError> {
         let config = ClaudeConfig::for_account(data, &AccountId::cli());
         Ok(Box::new(ClaudeEngine::connect_web_search(

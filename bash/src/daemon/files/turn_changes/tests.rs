@@ -30,6 +30,7 @@ fn open(tag: &str) -> (Arc<Daemon>, Arc<Writer>, PathBuf, crate::agent::RunDir) 
         fs::File::create(data.join("rpc")).unwrap(),
     )));
     let daemon = Arc::new(Daemon {
+        org: Default::default(),
         data,
         state: Mutex::new(State::default()),
         settled: Condvar::new(),

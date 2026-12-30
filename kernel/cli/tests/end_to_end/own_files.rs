@@ -733,7 +733,7 @@ fn the_files_of_an_ordinary_project_do_not_taint_and_the_users_still_do() {
 
 /// A `docker` that says how it was called.
 #[cfg(unix)]
-fn fake_docker(folder: &Path) {
+pub(crate) fn fake_docker(folder: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(folder).unwrap();
     let program = folder.join("docker");
@@ -743,7 +743,7 @@ fn fake_docker(folder: &Path) {
 
 /// The human at the window, who alone can approve a host command.
 #[cfg(unix)]
-struct Human(Arc<Scripted>);
+pub(crate) struct Human(pub(crate) Arc<Scripted>);
 
 #[cfg(unix)]
 impl Approver for Human {

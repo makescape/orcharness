@@ -265,6 +265,13 @@ impl<'a> Harness<'a> {
             Ok(asked) => asked,
             Err(why) => return refused(&why),
         };
+        // They were offered none the rules refuse; the last word is here, on what would start.
+        for asked in &asked {
+            let connection = crate::org::connection(asked.engine.kind, None);
+            if let Err(refusal) = run.org.check_engine(&asked.engine.id, connection) {
+                return refused(&refusal.to_string());
+            }
+        }
         // Before anything starts: all the copies are made, or no sub-agent works.
         let copies = match self.copies(&asked) {
             Ok(copies) => copies,
@@ -286,6 +293,7 @@ impl<'a> Harness<'a> {
             .map(|((asked, dir), copy)| Config {
                 task: asked.prompt.to_owned(),
                 backend: asked.engine.kind,
+                connection: crate::org::connection(asked.engine.kind, None),
                 agent: asked.engine.agent.clone(),
                 model: asked
                     .model
@@ -356,6 +364,8 @@ impl<'a> Harness<'a> {
             if n == 0 {
                 row["agents"] = json!(call);
             }
+            let started = crate::audit::Entry::new("agent.started");
+            run.org.write(started.word("engine", &asked.engine.id))?;
             lane.write(row)?;
         }
         // What Claude Code's classifier lets through is the run's own commands, not theirs.

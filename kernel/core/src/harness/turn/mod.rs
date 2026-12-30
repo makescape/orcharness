@@ -392,6 +392,9 @@ impl Harness {
         editor_prompt: Option<EditorMessage<'_>>,
         origin: TurnOrigin<'_>,
     ) -> Result<TurnSummary, HarnessError> {
+        // First, on what would really run: no hook, no title, no word to the model before it.
+        self.turn_actor(&task.id, !origin.operator());
+        self.org_turn(&task.id, engine, task.mode())?;
         super::assembly_recovery::ensure_resolved(
             &self
                 .journal
@@ -502,6 +505,8 @@ impl Harness {
             &format!("orcharness {} · before turn {turn}", task.id),
             &task.scratch,
         )?;
+        #[cfg(unix)]
+        self.audit_turn(task, turn, engine)?;
         let mut journaled = json!({"commit":before.commit, "base":task.worktree.base});
         if before.exact {
             journaled["exact"] = json!(true);
@@ -514,7 +519,7 @@ impl Harness {
             .flatten()
         {
             task.spend.title_possible = true;
-            self.start_session_title(task, engine.name(), started, request);
+            self.start_session_title(task, (engine.id(), engine.name()), started, request);
         }
         self.record_hooks(task, turn, hooks.events)?;
         task.goal_turn = None;

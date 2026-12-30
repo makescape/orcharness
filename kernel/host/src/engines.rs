@@ -1172,15 +1172,18 @@ pub(crate) fn web_search_fallback(
     data_dir: &Path,
     worktree: &Path,
     deadline: &orcharness_kernel_core::harness::AgentDeadline,
+    borrowable: &orcharness_kernel_core::harness::Borrowable<'_>,
 ) -> Result<Box<dyn Engine>, orcharness_kernel_core::engine::EngineError> {
     use orcharness_kernel_core::engine::EngineError;
+    use orcharness_kernel_core::org_policy::Connection;
 
     let claude = EngineChoice::parse("claude").expect("registered Claude");
     let codex = EngineChoice::parse("codex").expect("registered Codex");
     let mut reasons = Vec::new();
 
     let claude_program = claude.program(data_dir).expect("Claude program spec");
-    match claude_program.require() {
+    let allowed = |id| borrowable(id, Connection::Account);
+    match allowed("claude").and_then(|()| claude_program.require()) {
         Ok((path, _)) => {
             let accounts = claude_accounts::list(data_dir).unwrap_or_else(|error| {
                 reasons.push(format!("Claude accounts: {error}"));
@@ -1197,7 +1200,10 @@ pub(crate) fn web_search_fallback(
                 let mut config = ClaudeConfig::for_account(data_dir, &id);
                 config.program = vec![path.clone().into_os_string()];
                 match ClaudeEngine::connect_web_search(config, worktree, data_dir, deadline) {
-                    Ok(engine) => return Ok(Box::new(engine)),
+                    Ok(engine) => match borrowable("claude", engine.connection()) {
+                        Ok(()) => return Ok(Box::new(engine)),
+                        Err(refused) => reason = refused,
+                    },
                     Err(error) => reason = error.to_string(),
                 }
             }
@@ -1207,7 +1213,7 @@ pub(crate) fn web_search_fallback(
     }
 
     let codex_program = codex.program(data_dir).expect("Codex program spec");
-    match codex_config(data_dir, Some(&codex_program)) {
+    match allowed("codex").and_then(|()| codex_config(data_dir, Some(&codex_program))) {
         Ok(config) => {
             let accounts = codex_accounts::list(data_dir).unwrap_or_else(|error| {
                 reasons.push(format!("Codex accounts: {error}"));
@@ -1218,7 +1224,12 @@ pub(crate) fn web_search_fallback(
                 deadline.remaining().map_err(EngineError)?;
                 let config = config.clone().on_account(data_dir, &account.id);
                 match CodexEngine::connect_web_search(config, worktree, data_dir, deadline) {
-                    Ok(engine) if engine.account.kind.is_some() => return Ok(Box::new(engine)),
+                    Ok(engine) if engine.account.kind.is_some() => {
+                        match borrowable("codex", engine.connection()) {
+                            Ok(()) => return Ok(Box::new(engine)),
+                            Err(refused) => reason = refused,
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) => reason = error.to_string(),
                 }
@@ -1304,6 +1315,11 @@ impl AgentSource for Agents {
 
     fn withheld(&self) -> Vec<String> {
         self.engine.withheld_engines()
+    }
+
+    fn connection(&self, engine: &str) -> Option<orcharness_kernel_core::org_policy::Connection> {
+        let choice = EngineChoice::parse_on(engine, &self.data_dir).ok()?;
+        Some(self.identity_for(choice).ok()?.connection())
     }
 
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {

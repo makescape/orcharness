@@ -1817,6 +1817,11 @@ impl Harness {
     /// Between two turns. A kernel changing side of the sandbox restarts and loses
     /// its Python state; earlier answers no longer hold, as with a new policy.
     pub fn set_mode(&self, task: &mut Task, mode: PermissionMode) -> Result<(), HarnessError> {
+        // The task's own mode changes nothing: left wider by an earlier rule, it only refuses
+        // turns until another one is chosen.
+        if mode != task.mode {
+            self.org_mode(mode)?;
+        }
         if task.reader.is_some() && mode != PermissionMode::Plan {
             return Err(HarnessError::Plan(
                 "a side chat can only read its owner's checkout in Plan mode".into(),
@@ -2090,6 +2095,7 @@ impl Harness {
             && !rooted
             && !offline
             && self.approver.interactive_commands()
+            && self.org_call("command.once").is_ok()
             && Confinement::current() == Some(Confinement::Sandbox)
         {
             helpers.push("host_command".into());
@@ -2194,6 +2200,9 @@ impl Harness {
             })
             .cloned()
             .collect();
+        // Those the command line gave: `attach_mcp`, which says what it leaves out, is not
+        // always called.
+        let (servers, _) = self.allowed_servers(servers, "cli");
         let mcp = (!offline && !servers.is_empty()).then(|| {
             let folder = Some(worktree.path.clone());
             self.hub(servers, folder, Some(task_id))
@@ -2363,6 +2372,7 @@ impl Harness {
         self.projects().remove(&task.id);
         self.rooted().remove(&task.id);
         self.proxies().remove(&task.id);
+        self.forget_actor(&task.id);
         #[cfg(feature = "orchestration")]
         paused?;
         jobs.and(closed.map(drop)).and(forgotten)

@@ -34,6 +34,8 @@ const ENTRIES: &[&str] = &[
     // The extensions the user installed, and what their servers keep (core `extensions::index`).
     "extensions",
     "extension-data",
+    // The log the rules of an organization ask for (core `audit`): never erased while they do.
+    "audit",
     "worked-folders",
     "programs",
     "model-catalog",

@@ -151,6 +151,7 @@ fn live_web_search_through_codex_with_mcp_configured() {
         data: &Path,
         worktree: &Path,
         deadline: &AgentDeadline,
+        _: &orcharness_kernel_core::harness::Borrowable<'_>,
     ) -> Result<Box<dyn Engine>, EngineError> {
         let mut config = CodexConfig::isolated(data).with_cli_login();
         config.accepted_versions = vec![config

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Defines `ask(host, port=443, url=…)`, the status the proxy answers.
-const ASK: &str = r#"
+pub(crate) const ASK: &str = r#"
 import base64, os, socket, threading, urllib.parse
 def ask(host, port=443, url=None):
     proxy = urllib.parse.urlparse(url or os.environ['HTTPS_PROXY'])
@@ -50,7 +50,10 @@ impl Drop for Double {
     }
 }
 
-fn double(gate: Arc<dyn ProxyGate>, port: u16) -> std::io::Result<Box<dyn RunningProxy>> {
+pub(crate) fn double(
+    gate: Arc<dyn ProxyGate>,
+    port: u16,
+) -> std::io::Result<Box<dyn RunningProxy>> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let port = listener.local_addr()?.port();
     let stopped = Arc::new(AtomicBool::new(false));
@@ -232,7 +235,7 @@ fn turn(harness: &Harness, task: &mut Task, cells: &[&str]) -> Vec<Value> {
     results[results.len() - cells.len()..].to_vec()
 }
 
-fn connections(harness: &Harness, task: &str) -> Vec<(String, String, String)> {
+pub(crate) fn connections(harness: &Harness, task: &str) -> Vec<(String, String, String)> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     harness
         .journal()

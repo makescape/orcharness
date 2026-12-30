@@ -9,7 +9,7 @@ use orcharness_kernel_sandbox::testing::{backend_or_skip, skip};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -160,12 +160,17 @@ impl Drop for Daemon {
 
 impl Daemon {
     pub fn open(setup: &Setup) -> Self {
+        Self::open_with(setup, &[])
+    }
+
+    pub fn open_with(setup: &Setup, variables: &[(&str, &Path)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_orcharness-kerneld"))
             .arg(local::STDIO_ARG)
             .arg("--data")
             .arg(&setup.data)
             .env("ORCHARNESS_KERNEL_CODEX", setup.dir.path().join("codex"))
             .env(orcharness_kernel_host::model_catalog::REFRESH_ENV, "off")
+            .envs(variables.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

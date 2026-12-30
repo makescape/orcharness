@@ -288,6 +288,7 @@ mod tests {
         let socket = data.path().join(SOCKET);
         let listener = UnixListener::bind(&socket).unwrap();
         let daemon = Arc::new(Daemon {
+            org: Default::default(),
             data: data.path().into(),
             state: Mutex::default(),
             settled: Condvar::new(),

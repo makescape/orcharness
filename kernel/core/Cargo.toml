@@ -13,6 +13,9 @@ default = ["orchestration"]
 # verification and compaction of the experimental task loop. Off, the core still reads
 # what past sessions journaled about them.
 orchestration = []
+# The tests of the built programs alone: the organization's rules are read where
+# `ORCHARNESS_POLICY_FIXTURE` says, not at their one place. Never in a build for the user.
+policy-fixture = []
 
 [dependencies]
 aho-corasick.workspace = true
@@ -24,6 +27,8 @@ orcharness-kernel-frames.workspace = true
 orcharness-kernel-sandbox.workspace = true
 orcharness-kernel-search.workspace = true
 orcharness-kernel-store.workspace = true
+# Serde alone: the organization's rules have the same types on the wire (`shared/org_policy.rs`).
+orcharness-rpc.workspace = true
 getrandom = "0.3"
 ignore.workspace = true
 image.workspace = true

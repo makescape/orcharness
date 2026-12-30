@@ -53,7 +53,7 @@ event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `orcharness-kerneld` and `orcharness-kernel-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_extensions" | "harness_extension_review" | "harness_extension_install" | "harness_extension_set" | "harness_extension_remove" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_extensions" | "harness_extension_review" | "harness_extension_install" | "harness_extension_set" | "harness_extension_remove" | "harness_policy" | "harness_audit" | "harness_audit_note" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -5244,6 +5244,352 @@ path: string,
  * The remark, in English.
  */
 text: string, };
+
+// ---------- organization rules and audit log ----------
+
+/**
+ * The rules in `harness_status`. Absent from an older engine, which enforces none: a client on a
+ * machine that has rules must not use it.
+ */
+export type PolicyCapabilities = {
+/**
+ * Version 1 enforces the rules of this machine and serves `harness_policy`.
+ */
+policyProtocol?: number,
+/**
+ * Where the rules stand now.
+ */
+policyState?: PolicyState,
+/**
+ * SHA-256 of the file this engine applies, in lowercase hexadecimal. Absent without one.
+ */
+policyDigest?: string,
+/**
+ * Version 1 keeps the audit log when the rules ask for it, and serves `harness_audit` and
+ * `harness_audit_note`.
+ */
+auditProtocol?: number, };
+
+/**
+ * Where the rules of a machine stand for the engine that answers.
+ */
+export type PolicyState = "none" | "applied" | "invalid" | "changed";
+
+/**
+ * An engine and how it signs in, as `engines` names them.
+ */
+export type PolicyEngine = "claude" | "codex" | "grok" | "opencode" | "claude:api" | "claude:openrouter";
+
+/**
+ * The widest permission mode, from the narrowest.
+ */
+export type PolicyMode = "plan" | "auto" | "full";
+
+/**
+ * What a command may reach, and with it the web search of the engines.
+ */
+export type PolicyNetwork = "cards" | "registries" | "none";
+
+/**
+ * What a rule closes: the one value `remote` and `updates` take.
+ */
+export type PolicyOff = "off";
+
+/**
+ * An MCP server the rules allow, started or reached as they describe it. Never the value of a
+ * variable: only the names are told.
+ */
+export type PolicyServer = {
+/**
+ * The program, by its absolute path, and its arguments.
+ */
+command?: Array<string>,
+/**
+ * The address, for a remote server.
+ */
+url?: string,
+/**
+ * The names of the only variables it gets.
+ */
+environment: Array<string>, };
+
+/**
+ * How long the audit log is kept.
+ */
+export type PolicyAudit = {
+/**
+ * Days, 30 to 1095.
+ */
+retentionDays: number, };
+
+/**
+ * The rules as an engine applies them. A key that is absent leaves its choice to the user.
+ */
+export type PolicyRules = {
+/**
+ * The engines that may run, each with how it signs in.
+ */
+engines?: Array<PolicyEngine>,
+/**
+ * The widest mode.
+ */
+maxMode?: PolicyMode,
+/**
+ * What a command may reach.
+ */
+network?: PolicyNetwork,
+/**
+ * `false`: no Docker, no command outside the sandbox, none of the user's `hooks.json`.
+ */
+hostCommands?: boolean,
+/**
+ * The MCP servers a session may have, by name.
+ */
+mcp?: { [key in string]: PolicyServer },
+/**
+ * Paired devices, links and the control over MCP. The client applies it.
+ */
+remote?: PolicyOff,
+/**
+ * The updates of the application and of its engines. The client applies it.
+ */
+updates?: PolicyOff,
+/**
+ * The audit log is kept.
+ */
+audit?: PolicyAudit, };
+
+/**
+ * What is wrong with the file.
+ */
+export type PolicyProblem = {
+/**
+ * The key at fault (`engines`, `mcp.tool.command`), or `file` for the file itself.
+ */
+key: string,
+/**
+ * One sentence, without the value of a variable.
+ */
+reason: string, };
+
+/**
+ * Where the audit log stands.
+ */
+export type AuditState = "open" | "nearlyFull" | "closed";
+
+/**
+ * The audit log in `harness_policy`.
+ */
+export type AuditStatus = {
+/**
+ * Where it stands.
+ */
+state: AuditState,
+/**
+ * What it holds.
+ */
+bytes: number,
+/**
+ * What it may hold.
+ */
+limitBytes: number,
+/**
+ * Why it is closed.
+ */
+reason?: string, };
+
+/**
+ * `harness_policy`, without parameters: the rules this engine applies.
+ */
+export type PolicyView = {
+/**
+ * Where the rules stand now.
+ */
+state: PolicyState,
+/**
+ * Who sets them, by the name the file gives.
+ */
+organization: string | null,
+/**
+ * SHA-256 of the file this engine read when it started.
+ */
+digest: string | null,
+/**
+ * Those rules, `null` without a usable file.
+ */
+rules: PolicyRules | null,
+/**
+ * What is wrong, when `state` is `invalid`.
+ */
+problem: PolicyProblem | null,
+/**
+ * The audit log, when the rules ask for one.
+ */
+audit?: AuditStatus, };
+
+/**
+ * Who asked for an action, as the client that sends it says. An engine cannot check it.
+ */
+export type AuditActor = "user" | "device" | "mcp" | "schedule";
+
+/**
+ * `actor` of `harness_start`, `harness_resume`, `harness_send`, `harness_send_fresh` and
+ * `harness_answer`: who the audit log names.
+ */
+export type AuditedBy = {
+/**
+ * Absent: the user. An older engine ignores it.
+ */
+actor?: AuditActor, };
+
+/**
+ * What a client does by itself and tells the log (`harness_audit_note`): no other action has a
+ * name here.
+ */
+export type AuditNoteEvent = "updateChecked" | "updateInstalled" | "accessOpened" | "accessClosed" | "accessInvited" | "accessRevoked" | "linkShared" | "logExported";
+
+/**
+ * What a note may say beside its event.
+ */
+export type AuditNoteDetail = {
+/**
+ * The version of an update. Written without what follows a `+`, and as `other` when it is no
+ * version.
+ */
+version?: string,
+/**
+ * How many lines an export holds.
+ */
+lines?: number, };
+
+/**
+ * `harness_audit_note`: one action of the client, written before it happens. Answers `null`, and
+ * writes nothing where the rules ask for no log. An error starts with `policy:`: the log did not
+ * take it, and an action that widens anything must not happen.
+ */
+export type AuditNote = {
+/**
+ * What the client is about to do.
+ */
+event: AuditNoteEvent,
+/**
+ * What it says of it.
+ */
+detail?: AuditNoteDetail,
+/**
+ * Who asked for it; absent, the user.
+ */
+actor?: AuditActor, };
+
+/**
+ * `harness_audit`: a page of the audit log.
+ */
+export type AuditQuery = {
+/**
+ * The lines before this one; absent, the last ones.
+ */
+beforeSeq?: number,
+/**
+ * At most this many, 1 to 500; absent, 500.
+ */
+limit?: number, };
+
+/**
+ * A page of the log, its lines from the oldest. Each is the exact text of the file, without its
+ * end of line: what an export must keep, byte for byte.
+ */
+export type AuditPage = {
+/**
+ * JSON objects ([`AuditLine`]), as text.
+ */
+lines: Array<string>,
+/**
+ * Older lines remain.
+ */
+hasMore: boolean, };
+
+/**
+ * One line of the log, for a client that shows it.
+ */
+export type AuditLine = {
+/**
+ * Its number, one more than the line before.
+ */
+seq: number,
+/**
+ * Unix time in milliseconds.
+ */
+tsMs: number,
+/**
+ * Drawn at random for this log: never the name of the machine.
+ */
+machine: string,
+/**
+ * The system account.
+ */
+user: string,
+/**
+ * Who asked.
+ */
+actor: string,
+/**
+ * What happened (`turn.started`, `card.decided`…).
+ */
+event: string,
+/**
+ * The session, when there is one.
+ */
+session: string | null,
+/**
+ * Its turn, when there is one.
+ */
+turn: number | null,
+/**
+ * The last folder of the project, never its path.
+ */
+project: string | null,
+/**
+ * Words, numbers and yes or no, never a text.
+ */
+detail: Record<string, string | number | boolean>,
+/**
+ * SHA-256 of the rules in force.
+ */
+policy: string,
+/**
+ * `hash` of the line before, across files; 64 zeros for the first of all.
+ */
+prev: string,
+/**
+ * SHA-256 of this line's own text up to `,"hash"`.
+ */
+hash: string, };
+
+/**
+ * The last line of an exported log, after its lines and in the same file: what makes a removed
+ * end visible.
+ */
+export type AuditExportEnd = {
+/**
+ * The version of this format, 1.
+ */
+export: number,
+/**
+ * How many lines come before this one.
+ */
+lines: number,
+/**
+ * `seq` of the first of them.
+ */
+firstSeq: number,
+/**
+ * `seq` of the last of them.
+ */
+lastSeq: number,
+/**
+ * `hash` of the last of them.
+ */
+head: string, };
 
 // ---------- providers ----------
 

@@ -19,3 +19,6 @@ ureq = { version = "3.5.2", features = ["json"] }
 [features]
 # The direct Messages API backend (x-api-key), kept as a fallback (PRD 05).
 api = []
+# The tests of the built program alone: the organization's rules are read where
+# `ORCHARNESS_POLICY_FIXTURE` says, not at their one place. Never in a build for the user.
+policy-fixture = []

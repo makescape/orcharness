@@ -396,6 +396,31 @@ fn orcharness_kernel_server_asked_for_host_runs_with_the_account_rights_and_refu
     window.call("server_shutdown", Value::Null).unwrap();
 }
 
+/// A rule that stops at Auto is nothing without the sandbox: the `host` backend, asked for or
+/// fallen back to, starts no turn in any mode, and says so before a message is kept.
+#[cfg(feature = "policy-fixture")]
+#[test]
+fn the_host_backend_is_refused_by_policy() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let home = home(dir.path(), "ruled", false);
+    let agent = agent(dir.path(), &python, &canary(&home));
+    let rules = dir.path().join("rules").join("policy.json");
+    std::fs::create_dir(rules.parent().unwrap()).unwrap();
+    let auto = r#"{"schema": 1, "organization": "Example", "maxMode": "auto"}"#;
+    std::fs::write(&rules, auto).unwrap();
+    let variable = ("ORCHARNESS_POLICY_FIXTURE", rules.to_str().unwrap());
+    let server = spawn_with(&home, &agent, Some("host"), &[variable]);
+    let window = connect(&server);
+    let folder = folder(dir.path(), "ruled-project");
+    for (mode, value) in [("auto", "sandbox=host"), ("full", "full")] {
+        let error = start(&window, "desk-ruled", &folder, mode).unwrap_err();
+        assert!(error.starts_with("policy:maxMode: "), "{error}");
+        assert!(error.contains(value), "{error}");
+    }
+    assert!(!folder.join("out/written.txt").exists());
+}
+
 /// The server where a package puts it, `bin/`, which named its build before.
 fn installed(dir: &Path) -> PathBuf {
     let bin = dir.join("package").join("bin");

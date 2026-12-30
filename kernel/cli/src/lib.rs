@@ -3,7 +3,8 @@
 //! their former module names; the bench lives in `orcharness-kernel-bench`.
 
 pub use orcharness_kernel_core::{
-    analysis, engine, flags, harness, image, permissions, refusal, secret_values, taint, usage,
+    analysis, audit, engine, flags, harness, image, org_policy, permissions, refusal,
+    secret_values, taint, usage,
 };
 pub use orcharness_kernel_engine_acp as acp;
 pub use orcharness_kernel_engine_claude as claude;

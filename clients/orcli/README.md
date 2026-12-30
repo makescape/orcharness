@@ -139,6 +139,9 @@ orcli mcp auth <name>      Signs in to an MCP server with OAuth: its page in the
 orcli mcp logout <name>    Removes the OAuth credentials of an MCP server
                                auth, logout: --source claude|codex|opencode|user names the declaration
                                of a name Claude's and Codex's own files declare differently
+orcli policy check [<json>]    The rules your organization imposes on this machine, or a draft of them
+orcli audit verify [<jsonl>]   Checks the audit log those rules ask for, by itself and against an export
+                               (--data <folder>: the engine's data), see docs/agents/org-policy.md
 orcli completions <shell>  Prints a completion script (bash, zsh, fish or powershell)
 orcli check-package <dir>  Whether this orcli can run the harness package in that folder:
                                its manifest, then its daemon's `--rpc-protocol`, must say its RPC protocol

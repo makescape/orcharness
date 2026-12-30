@@ -181,6 +181,7 @@ impl HarnessHost {
                     },
                     memory: crate::memory::capabilities(ready.harness.memory_enabled()),
                     extensions: crate::extensions::capabilities(ready.harness.extensions_enabled()),
+                    policy: crate::org::capabilities(&ready.harness),
                     code_mode: orcharness_rpc::session::CodeModeCapabilities {
                         code_mode_protocol: ready.harness.jobs_enabled().then_some(1),
                     },
@@ -267,6 +268,7 @@ impl HarnessHost {
                 offline: Default::default(),
                 memory: Default::default(),
                 extensions: Default::default(),
+                policy: Default::default(),
                 engine_switch_protocol: None,
                 fresh_context_protocol: None,
                 scheduled_turn_protocol: None,

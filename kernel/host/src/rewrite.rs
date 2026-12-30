@@ -73,7 +73,7 @@ impl HarnessHost {
         let _alone = REWRITING.lock().unwrap_or_else(|held| held.into_inner());
         let reply = ready
             .harness
-            .rewrite_text(&call.prompt(), LIMIT, |deadline| {
+            .rewrite_text(choice.id(), &call.prompt(), LIMIT, |deadline| {
                 connect(choice, &model, deadline)
             })?;
         RewriteTextCall::answer(&reply)

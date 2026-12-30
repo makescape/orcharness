@@ -1248,6 +1248,11 @@ pub trait Engine: Send {
     fn id(&self) -> &str {
         self.name()
     }
+    /// How it is paid, as it is connected: what the rules of an organization name after its id.
+    /// An engine that does not say is refused as soon as there is a rule on engines.
+    fn connection(&self) -> crate::org_policy::Connection {
+        crate::org_policy::Connection::Other
+    }
     /// The CLI version reported by this engine when available.
     fn cli_version(&self) -> Option<&str> {
         None

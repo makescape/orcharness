@@ -17,6 +17,8 @@ tbench = ["orcharness-kernel-sandbox/container", "orcharness-kernel-engine-claud
 # Antigravity (`agy`), the native ACP agent on standby: built only on request
 # (`cargo build --features agy`, docs/agents/acp-native-agents.md). Never in a build for the user.
 agy = ["orcharness-kernel-host/agy", "orcharness-kernel-engine-acp/agy"]
+# The tests of the built program alone, never a package (core `policy-fixture`).
+policy-fixture = ["orcharness-kernel-host/policy-fixture"]
 
 [dependencies]
 orcharness-kernel-api.workspace = true

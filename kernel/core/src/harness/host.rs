@@ -1034,6 +1034,16 @@ impl TurnHandler<'_> {
             }
             return Err(error);
         }
+        // Before a card, a grant or a judgement of the engine, which would all be about a call
+        // nobody here may allow.
+        if let Err(refusal) = self.harness.org_call(method) {
+            #[cfg(unix)]
+            (self.harness).audit_refused(&self.task_id, self.turn, method);
+            if !self.record("host.result", super::org::refused_call(method, &refusal)) {
+                return Err("journal unavailable: call refused".into());
+            }
+            return Err(refusal.to_string());
+        }
         // Whatever stops the cell stops its wait on an MCP server too, as for the web.
         let control = self.turn_control;
         let stopped = || interrupted() || control.interrupted() || control.stopped().is_some();

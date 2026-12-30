@@ -212,6 +212,12 @@ impl Harness {
                 return run;
             }
         };
+        // Said at each message: a hook can be a guard its user counts on.
+        if let Err(refusal) = self.org_hooks() {
+            let error = format!("{refusal} None of them runs.");
+            run.events.push(json!({ "file": path, "error": error }));
+            return run;
+        }
         let cwd = task.worktree.path.join(&task.rules.dir);
         let events = [
             ("SessionStart", &file.session_start, turn == 1),
@@ -318,6 +324,10 @@ impl Harness {
         let Some(path) = &self.config.user_hooks else {
             return Ok(None);
         };
+        // The message said so (run_hooks).
+        if self.org_hooks().is_err() {
+            return Ok(None);
+        }
         // An unreadable file refuses nothing: the next message says why (run_hooks).
         let Ok(Some((path, file))) = read(path, site.protected) else {
             return Ok(None);

@@ -87,8 +87,11 @@ pub use mission::{
     MissionVerification, MissionVerificationPolicy, MissionWorkerReport,
     OperatorDecision as MissionOperatorDecision,
 };
+mod org;
 mod outputs;
 pub mod placement;
+#[cfg(feature = "policy-fixture")]
+pub use org::FIXTURE as POLICY_FIXTURE;
 mod places;
 #[cfg(feature = "orchestration")]
 mod plan;
@@ -107,7 +110,7 @@ mod rules;
 mod runtime;
 mod web;
 pub(crate) use web::is_web_method;
-pub use web::WebPage;
+pub use web::{Borrowable, WebPage};
 mod search;
 mod secret_broker;
 mod secret_watch;
@@ -274,6 +277,8 @@ pub struct HarnessState {
     mcp: mcp_servers::McpRuntime,
     memory: memory::Runtime,
     extensions: extensions::Runtime,
+    /// The rules of this machine's organization, read once, and their audit log ([`org`]).
+    org: org::Org,
 }
 
 impl Harness {
@@ -298,7 +303,10 @@ impl Harness {
         let next_card = AtomicU64::new(journal.last_seq()?.unwrap_or(0) as u64);
         config.budget.check().map_err(HarnessError::InvalidBudget)?;
         let places = places::Places::new(config.max_agents.clone());
-        Ok(Self(Arc::new(HarnessState {
+        // Rules that cannot be used refuse every turn, never this opening: the threads stay
+        // readable, and the client can say what is wrong.
+        let org = org::Org::open(&config);
+        let harness = Self(Arc::new(HarnessState {
             config,
             journal,
             transcripts,
@@ -322,7 +330,11 @@ impl Harness {
             mcp: mcp_servers::McpRuntime::default(),
             memory: memory::Runtime::open(),
             extensions: extensions::Runtime::default(),
-        })))
+            org,
+        }));
+        #[cfg(unix)]
+        harness.open_audit();
+        Ok(harness)
     }
 
     /// Access to the journal used for this harness's tasks.
@@ -408,6 +420,9 @@ impl Harness {
         if let Some(values) = self.secret_values(task_id) {
             values.sanitize_value(&mut payload);
         }
+        // Before the journal: an action the audit log could not take is not told as done.
+        #[cfg(unix)]
+        self.audit_event(task_id, turn, kind, &payload)?;
         let event = self.journal.append(task_id, turn, kind, payload)?;
         self.transcripts.append(&self.journal, &event);
         self.sink.publish(&event);

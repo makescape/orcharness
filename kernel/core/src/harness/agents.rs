@@ -73,6 +73,13 @@ pub trait AgentSource: Send + Sync {
     /// The registry id of the task's own engine: a declared agent without one runs on it.
     fn home_engine(&self) -> &str;
 
+    /// How a sub-agent on `engine` would be paid, when it can be said before it is connected:
+    /// the rules of an organization then refuse it before its program starts.
+    fn connection(&self, engine: &str) -> Option<crate::org_policy::Connection> {
+        let _ = engine;
+        None
+    }
+
     /// The engines it can connect, by registry id; empty when it does not say, and a
     /// declared agent's engine is then not checked before `delegate`.
     fn engines(&self) -> Vec<String> {
@@ -255,6 +262,8 @@ impl Harness {
                     .or_else(|| spec.engine.clone())
                     .unwrap_or_default();
                 if !engine.is_empty() {
+                    self.org_agent(&engine, source.connection(&engine))
+                        .map_err(|refusal| format!("delegate: {refusal}"))?;
                     task.rules
                         .check(super::RulesFor::of(&engine))
                         .map_err(|error| format!("delegate: {error}"))?;
@@ -773,6 +782,9 @@ impl Run<'_> {
             false => self.source.connect(name, worktree, notes, context),
         }
         .map_err(Failure::Engine)?;
+        // What it says of itself, now that it can: no prompt was sent.
+        (self.harness.org_engine(engine.as_ref()))
+            .map_err(|refusal| Failure::Engine(refusal.to_string()))?;
         engine.set_model(&launch.choice)?;
         if engine.uses_native_tools() {
             engine.set_mode(crate::permissions::PermissionMode::Plan)?;

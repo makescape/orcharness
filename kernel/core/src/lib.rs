@@ -48,6 +48,11 @@ pub mod semver;
 pub mod taint;
 pub mod usage;
 
+/// The log the organization of this machine may ask for.
+#[cfg_attr(not(unix), allow(dead_code))] // Nothing is written on Windows yet.
+#[path = "../../../shared/audit.rs"]
+#[allow(missing_docs)]
+pub mod audit;
 /// One file of the user's folder, looked at or replaced beneath it.
 #[cfg(unix)]
 #[path = "../../../shared/folder_file.rs"]
@@ -58,6 +63,11 @@ pub(crate) mod folder_file;
 pub(crate) mod folder_file;
 #[path = "../../../shared/folder_watch.rs"]
 pub(crate) mod folder_watch;
+/// What the organization of this machine imposes.
+#[cfg_attr(not(unix), allow(dead_code))] // No file is read on Windows yet.
+#[path = "../../../shared/org_policy.rs"]
+#[allow(missing_docs)]
+pub mod org_policy;
 #[path = "../../../shared/root_ledger.rs"]
 pub(crate) mod root_ledger;
 #[path = "../../../shared/secret_names.rs"]

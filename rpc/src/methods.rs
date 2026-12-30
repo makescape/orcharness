@@ -231,6 +231,11 @@ pub const METHODS: &[Method] = &[
     works("harness_extension_install"),
     works("harness_extension_set"),
     works("harness_extension_remove"),
+    // The rules of an organization, and the audit log ([`crate::policy`]).
+    reads("harness_policy"),
+    reads("harness_audit"),
+    // An action of the client itself, in that log before it happens.
+    works("harness_audit_note"),
     // Write the user's `mcp.json`, or start a server to list its tools.
     reads("harness_mcp_servers"),
     works("harness_mcp_add"),
@@ -403,6 +408,7 @@ mod tests {
             "harness_provider_instance_remove",
             "harness_trust_project",
             "harness_distrust_project",
+            "harness_audit_note",
             "harness_memory_add",
             "harness_memory_decide",
             "harness_memory_forget",

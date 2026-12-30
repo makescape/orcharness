@@ -100,6 +100,10 @@ pub struct Config {
     /// does Claude Code's classifier stand in for Docker's card (`claude::classified`).
     pub attended: bool,
     pub policy: Arc<proxy::Policy>,
+    /// How the engine is paid, as the rules of an organization name it (`org::connection`).
+    pub connection: crate::org_policy::Connection,
+    /// What the organization of this machine imposes on the run, and its audit log.
+    pub org: Arc<crate::org::Org>,
     /// claude only (PRD 05): `--session-id` (new kept session) or, with `resume`, `--resume`.
     pub session: Option<String>,
     pub resume: bool,
@@ -1020,8 +1024,11 @@ pub fn run(
     backend: &mut dyn Backend,
     credential: &str,
 ) -> Result<(String, Value), String> {
+    // Before a file, a sandbox or an engine: the daemon said yes for its own command line, and a
+    // run by hand was asked nothing yet.
+    cfg.org.check_run(cfg)?;
     let mut journaled = false;
-    match attempt(cfg, backend, credential, &mut journaled) {
+    let ended = match attempt(cfg, backend, credential, &mut journaled) {
         // The Stop cut what prepares the engine (the sandbox's check, a file read there): nothing
         // is broken.
         Err(error) if cfg.stopping() => {
@@ -1029,7 +1036,9 @@ pub fn run(
             stopped(cfg, journaled)
         }
         ended => ended,
-    }
+    };
+    cfg.org.run_ended(ended.is_ok());
+    ended
 }
 
 /// The end of a run that the Stop cut before its engine started.
@@ -1092,7 +1101,8 @@ fn attempt(
     // Empty until the journal exists: the proxy forwards nothing before.
     let events: proxy::Events = Arc::new(Mutex::new(None));
     // Docker has the account's rights: it would write in an additional folder without its card.
-    let docker = (cfg.sandbox.isolated() && cfg.folders.is_empty()).then(|| {
+    let hosted = cfg.org.host_commands();
+    let docker = (hosted && cfg.sandbox.isolated() && cfg.folders.is_empty()).then(|| {
         let approval = cfg.approval_socket.as_deref();
         let unattended = cfg.unattended;
         crate::docker::Docker::find(
@@ -1112,6 +1122,7 @@ fn attempt(
         cfg.approval_socket.clone(),
         cfg.mcp_socket.clone(),
         docker.clone(),
+        Arc::clone(&cfg.org),
     )
     .map_err(|e| format!("proxy: {e}"))?;
     secrets.push(&credential);
@@ -1416,6 +1427,8 @@ pub mod tests {
             unattended: false,
             attended: false,
             policy: Arc::default(),
+            connection: crate::org_policy::Connection::Account,
+            org: Arc::default(),
             session: None,
             resume: false,
             import: None,

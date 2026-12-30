@@ -247,6 +247,10 @@ kernel cannot ([engine sandbox](docs/agents/permission-modes.md#engine-sandbox-e
   in `kernel/sandbox/src/backend.rs`), where children run with the account's rights, the engine is not
   sandboxed and stdio MCP servers run unconfined, as everywhere. Plan and `delegate` are refused there; the reason is logged and
   shown ([remote hosts](docs/agents/remote-hosts.md)). SSH login is the only authentication to the remote daemon.
+- **Rules of an organization** (`policy.json`, owned by `root`) hold Orcharness, not the machine: the same user can run an
+  engine's program in a terminal, or a build of their own. They come before every card, grant and judgement of an engine. The
+  audit log they ask for belongs to the user on disk, and proves nothing before a first export
+  ([rules of an organization](docs/agents/org-policy.md#what-it-does-not-do)).
 - **`engine.sandbox` off**: a user flag; the engine then runs unconfined while the kernel keeps its profile.
 - **The minimal harness (`orcharness-bash`)** has its own sandbox, not the kernel's
   ([bash/README.md](bash/README.md#macos)). In Auto its commands reach seven public package registries without a

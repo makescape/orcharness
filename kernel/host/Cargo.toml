@@ -14,6 +14,8 @@ server = ["orcharness-kernel-sandbox/host"]
 # Antigravity (`agy`), the native ACP agent on standby: its registry entry exists only in a
 # build with this feature (`docs/agents/acp-native-agents.md`). Off by default.
 agy = ["orcharness-kernel-engine-acp/agy"]
+# The tests of the built daemon alone, never a package (core `policy-fixture`).
+policy-fixture = ["orcharness-kernel-core/policy-fixture"]
 
 [[bin]]
 name = "orcharness-kernel-server"

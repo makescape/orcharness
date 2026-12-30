@@ -6,7 +6,7 @@ use orcharness_kernel::engine::{
     Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage, ToolResult,
 };
 use orcharness_kernel::flags::Flags;
-use orcharness_kernel::harness::{AgentDeadline, AgentSource, Task, WebPage};
+use orcharness_kernel::harness::{AgentDeadline, AgentSource, Borrowable, Task, WebPage};
 use orcharness_kernel::permissions::{Decision, PermissionMode, StaticApprover};
 use orcharness_kernel::{transcript, Harness, HarnessConfig};
 use serde_json::{json, Value};
@@ -24,7 +24,12 @@ fn fetch(url: &str, _: usize, _: &dyn Fn() -> bool) -> Result<WebPage, String> {
     })
 }
 
-fn search(_: &Path, _: &Path, _: &AgentDeadline) -> Result<Box<dyn Engine>, EngineError> {
+fn search(
+    _: &Path,
+    _: &Path,
+    _: &AgentDeadline,
+    _: &Borrowable<'_>,
+) -> Result<Box<dyn Engine>, EngineError> {
     Ok(Box::new(ScriptedEngine::new(vec![
         EngineStep::Event {
             kind: "web.search_performed".into(),
@@ -476,7 +481,12 @@ fn a_stop_while_another_session_takes_over_sends_it_nothing() {
     );
 }
 
-fn repeating(_: &Path, _: &Path, _: &AgentDeadline) -> Result<Box<dyn Engine>, EngineError> {
+fn repeating(
+    _: &Path,
+    _: &Path,
+    _: &AgentDeadline,
+    _: &Borrowable<'_>,
+) -> Result<Box<dyn Engine>, EngineError> {
     let used = || {
         EngineStep::Usage(vec![TokenUsage {
             cost_usd: Some(0.5),
@@ -526,11 +536,17 @@ impl Engine for Silent {
     }
 }
 
-fn silent(_: &Path, _: &Path, _: &AgentDeadline) -> Result<Box<dyn Engine>, EngineError> {
+fn silent(
+    _: &Path,
+    _: &Path,
+    _: &AgentDeadline,
+    _: &Borrowable<'_>,
+) -> Result<Box<dyn Engine>, EngineError> {
     Ok(Box::new(Silent(Default::default())))
 }
 
-type Fallback = fn(&Path, &Path, &AgentDeadline) -> Result<Box<dyn Engine>, EngineError>;
+type Fallback =
+    fn(&Path, &Path, &AgentDeadline, &Borrowable<'_>) -> Result<Box<dyn Engine>, EngineError>;
 
 fn searching_with(dir: &Path, search: Fallback) -> Option<(Harness, Task)> {
     orcharness_kernel::sandbox::backend()?;

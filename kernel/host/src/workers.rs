@@ -86,6 +86,9 @@ impl WorkerSource for HostWorkers {
         let _work = crate::reset::gate::machine(&self.data_dir).enter()?;
         let choice = EngineChoice::parse_on(&start.engine, &self.data_dir)?;
         let bound = self.bound_for(choice)?;
+        self.harness
+            .vet_org_start(&task.id, choice.id(), bound.connection(), task.mode())
+            .map_err(|error| error.to_string())?;
         let task_id = task.id.clone();
         let repo = task.worktree.repo.clone();
         let first = Turn {

@@ -105,6 +105,9 @@ impl Harness {
             }
         }
         self.budget_left(task)?;
+        if review.is_none() {
+            self.org_engine(parent)?;
+        }
         // Confined read-only whatever the task's mode, its kernel inherits the task's
         // folder: checked before any engine of it connects (a second app-server, its
         // catalog written), never after.
@@ -140,6 +143,8 @@ impl Harness {
             )
             .into());
         }
+        // A reviewer may be another engine: what it says of itself, before it is asked anything.
+        self.org_engine(engine.as_ref())?;
         engine.set_mode(crate::permissions::PermissionMode::Plan)?;
         if role == "handoff" {
             // The caller is waiting to admit the switch request. Stop well before

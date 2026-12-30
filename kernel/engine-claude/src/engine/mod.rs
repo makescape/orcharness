@@ -42,6 +42,7 @@ use orcharness_kernel_core::engine::{
     SessionTitleRequest, SteeringLine, SteeringPoll, SteeringResult, StoppedUsage, TokenUsage,
     ToolResult,
 };
+use orcharness_kernel_core::org_policy::Connection;
 use orcharness_kernel_core::permissions::PermissionMode;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -391,14 +392,35 @@ fn launch(
     turn_timeout: Duration,
     stop: &orcharness_kernel_core::engine::StopProbe,
 ) -> Result<(ClaudeProcess, Value), LaunchFailure> {
-    launch_or_shipped(
+    let launched = launch_or_shipped(
         config,
         cwd,
         web_search,
         turn_timeout,
         stop,
         crate::sdk::shipped,
-    )
+    );
+    launched.map_err(|mut failure| {
+        let ended = failure.exit.is_some();
+        if let Some(note) = managed_mcp(ended, &failure.error.0, &config.managed_mcp) {
+            failure.error.0 = format!("{note} ({})", failure.error.0);
+        }
+        failure
+    })
+}
+
+/// Why Claude Code quit instead of starting, when its administrator's own MCP file explains it:
+/// with that file, it exits as soon as it is given `--strict-mcp-config`, as every session here
+/// is ([managed MCP](https://code.claude.com/docs/en/managed-mcp)). Its own words name no file.
+fn managed_mcp(ended: bool, error: &str, file: &Path) -> Option<String> {
+    (error.contains("enterprise MCP config") || ended && file.exists()).then(|| {
+        format!(
+            "Claude Code did not start. {} is on this machine: with that file, Claude Code refuses \
+             the MCP options orcharness starts it with, and quits. Only your administrator can \
+             remove it; the `mcp` key of the organization's rules replaces it for orcharness",
+            file.display()
+        )
+    })
 }
 
 /// [`launch`], the shipped bridge given by `shipped`.
@@ -1357,6 +1379,27 @@ impl Engine for ClaudeEngine {
                 }),
             }
         }))
+    }
+
+    fn connection(&self) -> Connection {
+        if self.config.gateway.is_some() {
+            return Connection::Openrouter;
+        }
+        // The one other token a build may set is the operator's own subscription (`tbench`).
+        let names = self.config.secret_env.names();
+        if names.iter().any(|name| *name != "CLAUDE_CODE_OAUTH_TOKEN") {
+            return Connection::Api;
+        }
+        // Without a key of ours, the login says what it is: one signed in on the console is
+        // billed to the API whatever its folder is called.
+        let source = self.account.auth_method.as_deref().unwrap_or_default();
+        let plain = source.to_ascii_lowercase().replace(['_', ' '], "");
+        match source {
+            "claude.ai" | "oauth_token" => Connection::Account,
+            _ if plain.contains("apikey") => Connection::Api,
+            // Another cloud, or a word of a later version.
+            _ => Connection::Other,
+        }
     }
 
     fn cli_version(&self) -> Option<&str> {

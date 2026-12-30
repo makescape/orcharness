@@ -5,6 +5,7 @@ const ID: &str = "desk-after-turn";
 
 fn open(data: &Path) -> Arc<Daemon> {
     Arc::new(Daemon {
+        org: Default::default(),
         data: data.to_owned(),
         state: Mutex::new(read_sessions(data).unwrap()),
         settled: Condvar::new(),

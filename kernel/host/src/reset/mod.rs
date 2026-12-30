@@ -288,6 +288,15 @@ impl HarnessHost {
     ) -> Result<(ResetReport, T), String> {
         supported()?;
         let ready = self.ready_ref()?;
+        // Rules that cannot be read may well ask for the log: nothing is erased on a doubt.
+        ready.harness.org_policy().ready()?;
+        if ready.harness.audit_imposed() {
+            return Err(
+                "policy:audit: the organization keeps an audit log of this machine, which a reset \
+                 would erase."
+                    .into(),
+            );
+        }
         let asked = fs::original(Path::new(&request.data_dir))?;
         if asked != ready.reset_data_dir {
             return Err("reset refused: this folder is not the one this host opened".into());

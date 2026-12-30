@@ -884,6 +884,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                             | "attachments"
                             | "images"
                             | "attended"
+                            | "actor"
                     )
                 })
             }) || params["engine"] != "claude"
@@ -2133,6 +2134,7 @@ fn route(
     {
         return Err("Additional directories can only be granted at session start".into());
     }
+    crate::org::note_actor(host, method, params)?;
     if params.get("offline").is_some() && method != "harness_start" {
         return Err("A session is offline from its start: harness_start alone takes it".into());
     }
@@ -2280,6 +2282,9 @@ fn route(
         | "harness_extension_install"
         | "harness_extension_set"
         | "harness_extension_remove" => crate::extensions::rpc(host, method, params),
+        "harness_policy" | "harness_audit" | "harness_audit_note" => {
+            crate::org::rpc(host, method, params)
+        }
         "harness_mcp_servers"
         | "harness_mcp_add"
         | "harness_mcp_remove"
@@ -5436,6 +5441,7 @@ Body.
             include_str!("modules.rs"),
             include_str!("memory.rs"),
             include_str!("extensions.rs"),
+            include_str!("org.rs"),
         ];
         for name in &routed {
             let arm = format!("\"{name}\" =>");

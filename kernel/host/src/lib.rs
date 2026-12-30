@@ -91,6 +91,7 @@ mod mission_reconciliation;
 pub mod model_catalog;
 pub mod modules;
 mod native_import;
+mod org;
 pub mod places;
 mod prepare;
 pub mod programs;
@@ -172,6 +173,16 @@ impl HarnessHost {
     /// Opens the host at this data directory and retains initialization errors for status.
     pub fn open(data_dir: PathBuf) -> Self {
         Self(Self::ready(data_dir, |_| {}))
+    }
+
+    /// [`Self::open`] with the organization's rules read from `rules`: for the tests, which cannot
+    /// give a file to `root`.
+    #[doc(hidden)]
+    pub fn open_under(
+        data_dir: PathBuf,
+        rules: Option<orcharness_kernel_core::org_policy::Source>,
+    ) -> Self {
+        Self(Self::ready(data_dir, |config| config.org_policy = rules))
     }
 
     /// Embedders can install an executor that supplies both full stop proof

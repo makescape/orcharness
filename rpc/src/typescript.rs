@@ -21,7 +21,7 @@ use crate::methods::{
 };
 use crate::{
     accounts, activity, admission, changes, envelope, extensions, files, kept_copies, mcp, memory,
-    models, modules, native_import, programs, providers, reset, roots, session, systems,
+    models, modules, native_import, policy, programs, providers, reset, roots, session, systems,
     turn_history, usage, variant_fork, worktree_release, METHODS, PROTOCOL_VERSION,
 };
 
@@ -501,6 +501,30 @@ fn contract() -> String {
     declare::<extensions::ExtensionIgnored>(&cfg, &mut out);
     declare::<extensions::ExtensionNotice>(&cfg, &mut out);
     declare::<extensions::ExtensionWarning>(&cfg, &mut out);
+
+    section(&mut out, "organization rules and audit log");
+    declare::<policy::PolicyCapabilities>(&cfg, &mut out);
+    declare::<policy::PolicyState>(&cfg, &mut out);
+    declare::<policy::PolicyEngine>(&cfg, &mut out);
+    declare::<policy::PolicyMode>(&cfg, &mut out);
+    declare::<policy::PolicyNetwork>(&cfg, &mut out);
+    declare::<policy::PolicyOff>(&cfg, &mut out);
+    declare::<policy::PolicyServer>(&cfg, &mut out);
+    declare::<policy::PolicyAudit>(&cfg, &mut out);
+    declare::<policy::PolicyRules>(&cfg, &mut out);
+    declare::<policy::PolicyProblem>(&cfg, &mut out);
+    declare::<policy::AuditState>(&cfg, &mut out);
+    declare::<policy::AuditStatus>(&cfg, &mut out);
+    declare::<policy::PolicyView>(&cfg, &mut out);
+    declare::<policy::AuditActor>(&cfg, &mut out);
+    declare::<policy::AuditedBy>(&cfg, &mut out);
+    declare::<policy::AuditNoteEvent>(&cfg, &mut out);
+    declare::<policy::AuditNoteDetail>(&cfg, &mut out);
+    declare::<policy::AuditNote>(&cfg, &mut out);
+    declare::<policy::AuditQuery>(&cfg, &mut out);
+    declare::<policy::AuditPage>(&cfg, &mut out);
+    declare::<policy::AuditLine>(&cfg, &mut out);
+    declare::<policy::AuditExportEnd>(&cfg, &mut out);
 
     section(&mut out, "providers");
     declare::<providers::AuthMethod>(&cfg, &mut out);

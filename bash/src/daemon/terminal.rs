@@ -135,6 +135,7 @@ mod tests {
             .unwrap();
         }
         Daemon {
+            org: Default::default(),
             data: data.to_owned(),
             state: Mutex::new(read_sessions(data).unwrap()),
             settled: Condvar::new(),

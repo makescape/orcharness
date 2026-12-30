@@ -975,6 +975,7 @@ impl HarnessHost {
             }
             let (mut spec, print) =
                 self.new_task(&wanted, permission_mode, turn.runtime.as_ref())?;
+            self.admit_org(&task_id, engine, &spec.bound, Some(permission_mode))?;
             let Some(prepared) = prepared else {
                 spec.mcp_disabled = mcp_disabled.to_vec();
                 spec.extra_directories = directories;
@@ -1100,6 +1101,16 @@ impl HarnessHost {
         // The instance named wins over the account; either must be ready, never replaced.
         let account = engine_account(engine, Some(new.account.clone()));
         let bound = self.bind_instance(engine, new.instance, &account)?;
+        // Before a worktree, a program or a key: nothing of a refused task ever exists.
+        ready
+            .harness
+            .vet_org_start(
+                new.task_id,
+                engine.id(),
+                bound.connection(),
+                permission_mode,
+            )
+            .map_err(|error| error.to_string())?;
         let (placement, copy) = ready
             .harness
             .place_for(new.repo, new.expected, new.task_id)?;
@@ -1524,6 +1535,7 @@ impl HarnessHost {
             {
                 return Err("fresh context: reopen the original Claude session".into());
             }
+            self.admit_org_open(&view, request.turn.permission_mode)?;
             let answer = session.send_fresh(request)?;
             drop(sessions);
             return answer
@@ -1655,6 +1667,12 @@ impl HarnessHost {
         } else {
             self.bind_instance(engine, target.instance.as_ref(), &target.account)?
         };
+        let mode = match &opening {
+            Opening::Message(turn, _) | Opening::AfterTurn(turn, ..) => turn.permission_mode,
+            Opening::Fresh(request) => request.turn.permission_mode,
+            Opening::Goal(..) => None,
+        };
+        self.admit_org(&task_id, engine, &bound, mode)?;
         let events = ready
             .harness
             .journal()
@@ -2031,6 +2049,7 @@ impl HarnessHost {
             .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
         check_existing_output_schema(&ready.harness, task_id, &turn, session.view().engine)?;
         self.refuse_during_update(session.view().engine)?;
+        self.admit_org_open(&session.view(), turn.permission_mode)?;
         session.send(turn)
     }
 
@@ -2057,6 +2076,7 @@ impl HarnessHost {
             .ok_or_else(|| format!("task {task_id} unknown in this app window"))?;
         check_existing_output_schema(&ready.harness, task_id, &turn, session.view().engine)?;
         self.refuse_during_update(session.view().engine)?;
+        self.admit_org_open(&session.view(), turn.permission_mode)?;
         session.send_keyed(turn, identity)
     }
 
@@ -2165,6 +2185,8 @@ impl HarnessHost {
             target.instance,
         )?;
         let bound = self.bind_instance(engine, target.instance.as_ref(), &target.account)?;
+        // Before the switch: the session stays on its engine, and the message with its client.
+        self.admit_org(task_id, engine, &bound, turn.permission_mode)?;
         // A card or a question waits for the user: its turn is not over.
         let waiting = ready
             .approver

@@ -157,6 +157,7 @@ mod tests {
         let (session, _fixture) = fixture_session("closed-title");
         let data = session.runs.clone();
         let daemon = Arc::new(Daemon {
+            org: Default::default(),
             data: data.clone(),
             state: Mutex::new(State::default()),
             settled: Condvar::new(),

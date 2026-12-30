@@ -64,6 +64,7 @@ impl Harness {
                 "side question requires 1 to {QUESTION_BYTES} bytes"
             ));
         }
+        self.org_apart(engine).map_err(|error| error.to_string())?;
         let created = events
             .iter()
             .find(|e| e.kind == "task.created")
@@ -95,7 +96,8 @@ impl Harness {
             super::resume::side_question_recap(events), redact(question)
         );
         let deadline = AgentDeadline::with_timeout(DEADLINE, TurnControl::default());
-        let mut engine = connect(&deadline)?;
+        let mut engine =
+            self.connect_apart(Some(task_id), "side_question", || connect(&deadline))?;
         // Its context is the session's: an engine's error could quote it.
         let failed = |_: &str| "the side question request failed".to_owned();
         only_answer(&mut *engine, &prompt, &deadline, "side question", &failed)
@@ -107,6 +109,7 @@ impl Harness {
     /// request, refuses it.
     pub fn rewrite_text(
         &self,
+        engine: &str,
         prompt: &str,
         limit: Duration,
         connect: impl FnOnce(&AgentDeadline) -> Result<Box<dyn Engine>, String>,
@@ -114,11 +117,30 @@ impl Harness {
         if !self.config.budget.is_empty() {
             return Err("text rewriting is unavailable under a budget".into());
         }
+        self.org_apart(engine).map_err(|error| error.to_string())?;
         let deadline = AgentDeadline::with_timeout(limit, TurnControl::default());
-        let mut engine = connect(&deadline)?;
+        let mut engine = self.connect_apart(None, "rewrite", || connect(&deadline))?;
         only_answer(&mut *engine, prompt, &deadline, "text request", &|error| {
             format!("the text request failed: {error}")
         })
+    }
+
+    /// The engine of a request away from the turns, once the rules allow the login it is really
+    /// on, and the audit log holds its kind.
+    fn connect_apart(
+        &self,
+        task_id: Option<&str>,
+        kind: &'static str,
+        connect: impl FnOnce() -> Result<Box<dyn Engine>, String>,
+    ) -> Result<Box<dyn Engine>, String> {
+        let engine = connect()?;
+        self.org_engine(engine.as_ref())?;
+        #[cfg(unix)]
+        self.audit_request(task_id, kind, engine.id())
+            .map_err(|error| error.to_string())?;
+        #[cfg(not(unix))]
+        let _ = (task_id, kind);
+        Ok(engine)
     }
 }
 

@@ -74,6 +74,8 @@ script.json:
                 follows; "old": a Claude Code whose results name no message
 
   auth          what `auth status` says (default: signed in, no more)
+  account       what the answer to `initialize` says of the login (default: a subscription)
+  managed_mcp   quit at once, as Claude Code does on a machine with a `managed-mcp.json`
 
 system/init and the result carry the --session-id or --resume value as session_id (default S1).
 With --fork-session, --resume names a file: the session of --session-id starts from it, logged as
@@ -492,14 +494,21 @@ def on_request(request_id, request):
         if request.get("sdkMcpServers"):
             log({"mcp_initialize": mcp({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                                         "params": {"protocolVersion": "2025-11-25"}})})
+    said = {}
+    if request["subtype"] == "initialize":
+        said["account"] = SCRIPT.get("account", {"apiProvider": "firstParty", "tokenSource": "claude.ai"})
     send({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
-                                                   "response": {}}})
+                                                   "response": said}})
     if request["subtype"] == "initialize" and request.get("sdkMcpServers"):
         mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
         log({"tools_list": mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})})
 
 
 def main():
+    if SCRIPT.get("managed_mcp"):
+        sys.stderr.write("You cannot dynamically configure MCP servers when an enterprise MCP "
+                         "config is present\n")
+        sys.exit(1)
     log({"argv": ARGV, "env": dict(os.environ), "cwd": os.getcwd()})
     if "--system-prompt-file" in ARGV:
         with open(ARGV[ARGV.index("--system-prompt-file") + 1]) as f:

@@ -1,0 +1,644 @@
+{
+  "version": 1,
+  "about": [
+    "What a policy file gives, for every program that reads one. `file` is the text of the file, null without one.",
+    "`state` and `problem` (the key at fault) are those of harness_policy. Each of `starts` is a turn asked for under that file:",
+    "`refused` is the key of `policy:{key}: ` in its refusal, null when it may start, and `text` the whole refusal when it matters.",
+    "`unconfined` says what is missing of the sandbox. Whose the file is, its links, its size and its rights are each program's own tests."
+  ],
+  "cases": [
+    {
+      "name": "no file: nothing is imposed",
+      "file": null,
+      "state": "none",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "openrouter", "connection": "other", "mode": "full", "unconfined": "sandbox=none", "refused": null}
+      ]
+    },
+    {
+      "name": "an organization alone imposes nothing",
+      "file": "{\"schema\": 1, \"organization\": \"Example\"}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": null},
+        {"engine": "openrouter", "connection": "other", "mode": "full", "unconfined": "sandbox=none", "refused": null}
+      ]
+    },
+    {
+      "name": "one engine, on its account",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"]}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": null},
+        {"engine": "codex", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow codex."},
+        {"engine": "claude", "connection": "api", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow claude:api."},
+        {"engine": "claude", "connection": "openrouter", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow claude:openrouter."},
+        {"engine": "claude", "connection": "other", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow claude:other."},
+        {"engine": "openrouter", "connection": "other", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow openrouter:other."},
+        {"engine": "grok", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow grok."},
+        {"engine": "Claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow Claude."}
+      ]
+    },
+    {
+      "name": "an engine by its key, not by its account",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude:api\", \"claude:openrouter\"]}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "api", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "openrouter", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow claude."}
+      ]
+    },
+    {
+      "name": "every engine of the list",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"codex\", \"grok\", \"opencode\"]}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "codex", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "grok", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "opencode", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "codex", "connection": "api", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow codex:api."},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow claude."}
+      ]
+    },
+    {
+      "name": "no engine at all",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": []}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow claude."},
+        {"engine": "codex", "connection": "account", "mode": "auto", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow codex."}
+      ]
+    },
+    {
+      "name": "Auto at most",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"maxMode\": \"auto\"}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "plan", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": "maxMode", "text": "policy:maxMode: Example does not allow full."},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": "engine.sandbox=off", "refused": "maxMode", "text": "policy:maxMode: Example does not allow engine.sandbox=off."},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": "sandbox=none", "refused": "maxMode", "text": "policy:maxMode: Example does not allow sandbox=none."},
+        {"engine": "claude", "connection": "account", "mode": "plan", "unconfined": "sandbox=host", "refused": "maxMode", "text": "policy:maxMode: Example does not allow sandbox=host."},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": "sandbox=docker", "refused": "maxMode", "text": "policy:maxMode: Example does not allow sandbox=docker."},
+        {"engine": "codex", "connection": "account", "mode": "full", "unconfined": null, "refused": "engines", "text": "policy:engines: Example does not allow codex."}
+      ]
+    },
+    {
+      "name": "Plan at most",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": \"plan\"}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "plan", "unconfined": null, "refused": null},
+        {"engine": "codex", "connection": "account", "mode": "plan", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "maxMode", "text": "policy:maxMode: Example does not allow auto."},
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": "maxMode", "text": "policy:maxMode: Example does not allow full."}
+      ]
+    },
+    {
+      "name": "Full at most is a rule that holds nothing back",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": \"full\"}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": "sandbox=none", "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "every key, as the documentation shows it",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"maxMode\": \"auto\", \"network\": \"registries\", \"hostCommands\": false, \"mcp\": {\"tool\": {\"command\": [\"/Library/Example/tool\"], \"environment\": {}}}, \"remote\": \"off\", \"updates\": \"off\", \"audit\": {\"retentionDays\": 365}}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": "maxMode", "text": "policy:maxMode: Example does not allow full."}
+      ]
+    },
+    {
+      "name": "no network, no server",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"maxMode\": \"plan\", \"network\": \"none\", \"hostCommands\": false, \"mcp\": {}}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "plan", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "cards leave the network as it is",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"network\": \"cards\", \"hostCommands\": true}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "no host command, with a free network",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": \"auto\", \"hostCommands\": false}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "a remote server and one with variables",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"far\": {\"url\": \"https://mcp.example.com/v1\"}, \"near\": {\"command\": [\"/opt/near\", \"--stdio\"], \"environment\": {\"LEVEL\": \"1\"}}}}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "the audit log, kept as long as usual",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": {}}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "the audit log, at its bounds",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": {\"retentionDays\": 1095}}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null}
+      ]
+    },
+    {
+      "name": "spaces and another order change nothing",
+      "file": "{\n  \"maxMode\" : \"auto\",\n  \"organization\" : \"Example\",\n  \"schema\" : 1\n}\n",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": null},
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": "maxMode", "text": "policy:maxMode: Example does not allow full."}
+      ]
+    },
+    {
+      "name": "a name in another alphabet",
+      "file": "{\"schema\": 1, \"organization\": \"Société Été\", \"maxMode\": \"auto\"}",
+      "state": "applied",
+      "problem": null,
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "full", "unconfined": null, "refused": "maxMode", "text": "policy:maxMode: Société Été does not allow full."}
+      ]
+    },
+    {
+      "name": "an empty file",
+      "file": "",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a file cut short",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"cla",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "two documents",
+      "file": "{\"schema\": 1, \"organization\": \"Example\"}{\"schema\": 1, \"organization\": \"Example\"}",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a list",
+      "file": "[1]",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a comment",
+      "file": "// ours\n{\"schema\": 1, \"organization\": \"Example\"}",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a key twice",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"engines\": [\"codex\"]}",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a key twice further down",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"url\": \"https://a.example\"}, \"tool\": {\"url\": \"https://b.example\"}}}",
+      "state": "invalid",
+      "problem": "file",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "no version",
+      "file": "{\"organization\": \"Example\"}",
+      "state": "invalid",
+      "problem": "schema",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a later version",
+      "file": "{\"schema\": 2, \"organization\": \"Example\"}",
+      "state": "invalid",
+      "problem": "schema",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a version as text",
+      "file": "{\"schema\": \"1\", \"organization\": \"Example\"}",
+      "state": "invalid",
+      "problem": "schema",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "no organization",
+      "file": "{\"schema\": 1}",
+      "state": "invalid",
+      "problem": "organization",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an empty organization",
+      "file": "{\"schema\": 1, \"organization\": \" \"}",
+      "state": "invalid",
+      "problem": "organization",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an organization on two lines",
+      "file": "{\"schema\": 1, \"organization\": \"Exa\\nmple\"}",
+      "state": "invalid",
+      "problem": "organization",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an unknown key",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engine\": [\"claude\"]}",
+      "state": "invalid",
+      "problem": "engine",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "two unknown keys: the first in order is named",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"zebra\": 1, \"apple\": 1}",
+      "state": "invalid",
+      "problem": "apple",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "the key of a later version",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"extensions\": []}",
+      "state": "invalid",
+      "problem": "extensions",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an unknown engine",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\", \"gemini\"]}",
+      "state": "invalid",
+      "problem": "engines",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an engine by a key that is not in the list",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"codex:api\"]}",
+      "state": "invalid",
+      "problem": "engines",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an engine as text",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": \"claude\"}",
+      "state": "invalid",
+      "problem": "engines",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an unknown mode",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": \"yolo\"}",
+      "state": "invalid",
+      "problem": "maxMode",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a mode that is null",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": null}",
+      "state": "invalid",
+      "problem": "maxMode",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an unknown network",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"network\": \"open\"}",
+      "state": "invalid",
+      "problem": "network",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "host commands as text",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"hostCommands\": \"false\"}",
+      "state": "invalid",
+      "problem": "hostCommands",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "remote turned on",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"remote\": \"on\"}",
+      "state": "invalid",
+      "problem": "remote",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "updates as a boolean",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"updates\": false}",
+      "state": "invalid",
+      "problem": "updates",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a log kept too short",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": {\"retentionDays\": 29}}",
+      "state": "invalid",
+      "problem": "audit.retentionDays",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a log kept too long",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": {\"retentionDays\": 1096}}",
+      "state": "invalid",
+      "problem": "audit.retentionDays",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a log kept part of a day",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": {\"retentionDays\": 30.5}}",
+      "state": "invalid",
+      "problem": "audit.retentionDays",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an unknown key of the log",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": {\"days\": 90}}",
+      "state": "invalid",
+      "problem": "audit",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "the log as a boolean",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"audit\": true}",
+      "state": "invalid",
+      "problem": "audit",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "servers as a list of names",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": [\"tool\"]}",
+      "state": "invalid",
+      "problem": "mcp",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a server with a name that is none",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"my tool\": {\"url\": \"https://a.example\"}}}",
+      "state": "invalid",
+      "problem": "mcp",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a server that is nothing",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {}}}",
+      "state": "invalid",
+      "problem": "mcp.tool",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a server that is two",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"command\": [\"/opt/tool\"], \"url\": \"https://a.example\"}}}",
+      "state": "invalid",
+      "problem": "mcp.tool",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an unknown key of a server",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"command\": [\"/opt/tool\"], \"headers\": {}}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.headers",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a program looked up in the PATH",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"command\": [\"npx\", \"tool\"]}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.command",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a program by a path that climbs",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"command\": [\"/opt/../tmp/tool\"]}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.command",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "no program",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"command\": []}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.command",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "an address that is no web address",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"url\": \"file:///etc/passwd\"}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.url",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a variable that is a number",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"command\": [\"/opt/tool\"], \"environment\": {\"LEVEL\": 1}}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.environment",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a variable for a remote server",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"mcp\": {\"tool\": {\"url\": \"https://a.example\", \"environment\": {\"A\": \"b\"}}}}",
+      "state": "invalid",
+      "problem": "mcp.tool.environment",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "full access without host commands",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": \"full\", \"hostCommands\": false}",
+      "state": "invalid",
+      "problem": "maxMode",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "no host command, with a free mode",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"hostCommands\": false}",
+      "state": "invalid",
+      "problem": "maxMode",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "full access on a restricted network",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"maxMode\": \"full\", \"network\": \"registries\", \"hostCommands\": false, \"mcp\": {}}",
+      "state": "invalid",
+      "problem": "maxMode",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a restricted network with a free mode",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"network\": \"none\", \"hostCommands\": false, \"mcp\": {}}",
+      "state": "invalid",
+      "problem": "maxMode",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a restricted network with host commands",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"maxMode\": \"auto\", \"network\": \"registries\", \"mcp\": {}}",
+      "state": "invalid",
+      "problem": "hostCommands",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a restricted network with free servers",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\"], \"maxMode\": \"auto\", \"network\": \"registries\", \"hostCommands\": false}",
+      "state": "invalid",
+      "problem": "mcp",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a restricted network with an ACP agent",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"engines\": [\"claude\", \"opencode\"], \"maxMode\": \"auto\", \"network\": \"registries\", \"hostCommands\": false, \"mcp\": {}}",
+      "state": "invalid",
+      "problem": "engines",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    },
+    {
+      "name": "a restricted network with any engine",
+      "file": "{\"schema\": 1, \"organization\": \"Example\", \"maxMode\": \"auto\", \"network\": \"none\", \"hostCommands\": false, \"mcp\": {}}",
+      "state": "invalid",
+      "problem": "engines",
+      "starts": [
+        {"engine": "claude", "connection": "account", "mode": "auto", "unconfined": null, "refused": "invalid"}
+      ]
+    }
+  ]
+}

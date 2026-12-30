@@ -25,7 +25,7 @@ impl Harness {
     pub(super) fn start_session_title(
         &self,
         task: &Task,
-        engine: &str,
+        (engine_id, engine): (&str, &str),
         mut started: Event,
         request: SessionTitleRequest,
     ) {
@@ -35,6 +35,13 @@ impl Harness {
         if prompt.trim().is_empty() {
             return;
         }
+        // A title is no reason to fail a turn: without its line in the log, none is asked for.
+        #[cfg(unix)]
+        if let Err(error) = self.audit_request(Some(&task.id), "title", engine_id) {
+            return self.title_failed(&task.id, task.turn, &error.to_string());
+        }
+        #[cfg(not(unix))]
+        let _ = engine_id;
         let id = task.id.clone();
         let engine = engine.to_owned();
         let turn = task.turn;

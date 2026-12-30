@@ -7,6 +7,9 @@
 //! - [`print`]: one turn without the interface (`-p`)
 #[macro_use]
 mod i18n;
+#[path = "../../../shared/audit.rs"]
+#[allow(dead_code, unused_imports)] // An engine writes the log: only its check is used here.
+mod audit;
 mod checkout;
 mod choices;
 mod client;
@@ -18,7 +21,11 @@ mod extensions;
 mod install;
 mod interrupt;
 mod mcp;
+#[path = "../../../shared/org_policy.rs"]
+#[allow(dead_code)] // An engine applies the rules: only their reading is used here.
+mod org_policy;
 mod plugin;
+mod policy;
 mod print;
 mod review;
 mod sessions;
@@ -74,6 +81,10 @@ orcli <command> [options]
   mcp logout <name>      Remove the OAuth credentials of an MCP server
                          auth, logout, test: [--source claude|codex|opencode|user], the declaration of a
                          name two agents declare differently (the source mcp list shows)
+  policy check [<json>]  Read the rules your organization imposes on this machine, or a draft of them,
+                         and name the key at fault
+  audit verify [<jsonl>] Check the audit log those rules ask for, by itself and against an export
+                         --data <folder>: the data folder of the engine that keeps it
   completions <shell>    Write a completion script (bash, zsh, fish, powershell)
   check-package <path>   Check the installed harness package or Bash binary (installers)
   upgrade harness        Update only the compatible harness (alias: harness update)
@@ -161,6 +172,10 @@ orcli <commande> [options]
   mcp logout <nom>       Supprime les identifiants OAuth d’un serveur MCP
                          auth, logout, test : [--source claude|codex|opencode|user], la déclaration d’un
                          nom que deux agents déclarent différemment (la source qu’affiche mcp list)
+  policy check [<json>]  Lit les règles que ton organisation impose à cette machine, ou leur brouillon,
+                         et nomme la clé en cause
+  audit verify [<jsonl>] Vérifie le journal d’audit que ces règles demandent, seul puis face à un export
+                         --data <dossier> : le dossier de données du moteur qui le tient
   completions <shell>    Écrit un script de complétion (bash, zsh, fish, powershell)
   check-package <chemin> Vérifie le paquet du harness ou le binaire Bash (installeurs)
   upgrade harness        Met à jour uniquement le harness compatible (alias : harness update)
@@ -1734,6 +1749,10 @@ fn main() -> ExitCode {
         ["mcp", "test", name] => mcp_test(&options, name),
         ["mcp", "auth", name] => mcp_auth(&options, name, false),
         ["mcp", "logout", name] => mcp_auth(&options, name, true),
+        ["policy", "check"] => policy::check(None).map(say),
+        ["policy", "check", file] => policy::check(Some(Path::new(file))).map(say),
+        ["audit", "verify"] => policy::verify(&options, None).map(say),
+        ["audit", "verify", export] => policy::verify(&options, Some(Path::new(export))).map(say),
         ["completions", shell] => completions::script(shell).map(say),
         ["check-package", folder] => {
             interrupt::catch();

@@ -14,6 +14,7 @@
 //! - [`kept_copies`]: the worktrees a deleted session leaves (Bash)
 //! - [`memory`]: the notes the user approved, given to the next sessions
 //! - [`extensions`]: packages of skills, commands and MCP servers the user installs
+//! - [`policy`]: the rules of an organization, and the audit log they may ask for
 //! - [`roots`]: a session in several folders, with rights folder by folder
 //! - the DTOs by domain: [`session`], [`files`], [`changes`], [`accounts`], [`programs`],
 //!   [`providers`], [`models`], [`activity`], [`usage`], [`modules`], [`mcp`], [`turn_history`],
@@ -37,6 +38,7 @@ pub mod methods;
 pub mod models;
 pub mod modules;
 pub mod native_import;
+pub mod policy;
 pub mod programs;
 pub mod providers;
 pub mod reset;

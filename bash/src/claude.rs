@@ -66,6 +66,46 @@ pub struct Claude {
     pub token: String,
 }
 
+/// How the reason of a turn that Claude Code did not even begin starts.
+pub(crate) const NOT_STARTED: &str = "Claude Code did not start. ";
+/// Where the administrator of a machine puts Claude Code's own managed MCP servers, by its
+/// documentation.
+const MANAGED_MCP: &str = if cfg!(target_os = "macos") {
+    "/Library/Application Support/ClaudeCode/managed-mcp.json"
+} else {
+    "/etc/claude-code/managed-mcp.json"
+};
+
+/// Why Claude Code quit before it began, when its administrator's own MCP `file` explains it:
+/// with that file, it exits as soon as it is given `--strict-mcp-config`, as every turn here is
+/// ([managed MCP](https://code.claude.com/docs/en/managed-mcp)). Its own words name no file.
+fn managed_mcp(stderr: &str, file: &Path) -> Option<String> {
+    (stderr.contains("enterprise MCP config") || file.exists()).then(|| {
+        format!(
+            "{NOT_STARTED}{} is on this machine: with that file, Claude Code refuses the MCP \
+             options orcharness starts it with, and quits. Only your administrator can remove it; \
+             the `mcp` key of the organization's rules replaces it for orcharness.",
+            file.display()
+        )
+    })
+}
+
+/// How Claude Code says it is paid, in its answer to `initialize`, before it has a message.
+/// Signed out, it is on its account as far as the rules go: it says so itself, and asks nothing.
+fn connection(account: &Value) -> crate::org_policy::Connection {
+    use crate::org_policy::Connection;
+    let said = |field: &str| {
+        let value = account[field].as_str().filter(|value| !value.is_empty());
+        value.filter(|value| *value != "none")
+    };
+    match said("apiProvider") {
+        _ if !account.is_object() => Connection::Other,
+        Some(provider) if provider != "firstParty" => Connection::Other,
+        _ if said("apiKeySource").is_some() => Connection::Api,
+        _ => Connection::Account,
+    }
+}
+
 /// The system prompt goes in a file: AGENTS.md and the skills index may
 /// exceed what one argument can hold (128 KiB on Linux).
 /// `session`: a kept session (`--session-id`), or with `true` its resume (`--resume`); `None`:
@@ -1375,6 +1415,12 @@ impl Claude {
                     if stop.is_none() {
                         let tail = s.stderr_tail();
                         h.write(json!({"role": "error", "error": "claude ended without a result", "stderr": tail}))?;
+                        let unbegun = !s.asked && !cfg.stopping();
+                        if let Some(why) =
+                            managed_mcp(&tail, Path::new(MANAGED_MCP)).filter(|_| unbegun)
+                        {
+                            return Err(why);
+                        }
                     }
                     break;
                 }
@@ -1406,6 +1452,12 @@ impl Claude {
                         h.write(json!({"role": "error", "error": "initialize refused", "detail": error}))?;
                         stop = Some("claude_error".into());
                         break;
+                    }
+                    // The last word on its login is its own, and it has no message yet. A token
+                    // given to the run is a subscription's (`TOKEN_VAR`).
+                    if self.token.is_empty() && cfg.org.rules().is_some() {
+                        let account = &msg["response"]["response"]["account"];
+                        cfg.org.check_engine("claude", connection(account))?;
                     }
                     let mut text = h.first_message(!h.cfg.resume || restarted)?;
                     if restarted {

@@ -379,6 +379,11 @@ impl Daemon {
             }
             child.save(&id)
         };
+        let created = crate::audit::Entry::new("session.created").session(&id);
+        if let Err(refusal) = self.org.write(created.project(&child.folder)) {
+            let _ = fs::remove_dir(&child.runs);
+            return Err(refusal.into());
+        }
         if save().is_err() {
             let _ = fs::remove_dir(&child.runs);
             return Err(WRONG.into());

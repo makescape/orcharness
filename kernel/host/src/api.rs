@@ -132,6 +132,9 @@ pub struct StatusView {
     /// Packages of skills, commands and MCP servers the user installs.
     #[serde(flatten)]
     pub extensions: orcharness_rpc::extensions::ExtensionCapabilities,
+    /// The rules of this machine's organization, and its audit log.
+    #[serde(flatten)]
+    pub policy: orcharness_rpc::policy::PolicyCapabilities,
     /// `harness_send` with `engine`: the open session switches engine between two turns
     /// (`orcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
     /// `engine` and sends on the session's engine.

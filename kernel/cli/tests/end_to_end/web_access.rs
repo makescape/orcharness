@@ -1,7 +1,7 @@
 use crate::support::{allow, cell, python, tempdir, Collect, Scripted};
 use orcharness_kernel::engine::{Engine, EngineError, EngineStep, ScriptedEngine, TokenUsage};
 use orcharness_kernel::flags::Flags;
-use orcharness_kernel::harness::{AgentDeadline, Budget, WebPage};
+use orcharness_kernel::harness::{AgentDeadline, Borrowable, Budget, WebPage};
 use orcharness_kernel::permissions::{Decision, PermissionMode, Scope, StaticApprover};
 use orcharness_kernel::{Harness, HarnessConfig};
 use serde_json::{json, Value};
@@ -22,7 +22,12 @@ fn fetch(url: &str, max: usize, _: &dyn Fn() -> bool) -> Result<WebPage, String>
     })
 }
 
-fn fallback(data: &Path, _: &Path, _: &AgentDeadline) -> Result<Box<dyn Engine>, EngineError> {
+fn fallback(
+    data: &Path,
+    _: &Path,
+    _: &AgentDeadline,
+    _: &Borrowable<'_>,
+) -> Result<Box<dyn Engine>, EngineError> {
     let response = std::fs::read_to_string(data.join("search-response"))
         .map_err(|_| EngineError("Claude et Codex : aucun compte connecté".into()))?;
     Ok(Box::new(ScriptedEngine::new(vec![

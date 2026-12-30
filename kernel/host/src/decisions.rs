@@ -103,6 +103,7 @@ impl HarnessHost {
         self.refuse_prepared(&call.task_id)?;
         if let Some(session) = sessions.get(&call.task_id).filter(|s| !s.stopped()) {
             self.refuse_during_update(session.view().engine)?;
+            self.admit_org_open(&session.view(), Some(mode))?;
             return session.decide_plan(call, mode);
         }
         self.decide_closed(

@@ -236,7 +236,13 @@ pub(crate) fn rpc(
                 .map_err(|e| e.to_string())?;
             let open = sessions.open(&session, fresh);
             let gateway = lock(&open.gateway);
-            Ok(json!({ "servers": gateway.servers(), "untrusted": gateway.untrusted() }))
+            let mut listed =
+                json!({ "servers": gateway.servers(), "untrusted": gateway.untrusted() });
+            // The rules that chose them: that harness takes no server chosen under others.
+            if let Some(digest) = ready.harness.org_policy().digest() {
+                listed["policyDigest"] = json!(digest);
+            }
+            Ok(listed)
         }
         Op::Tools {
             session,

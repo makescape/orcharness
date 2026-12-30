@@ -119,6 +119,10 @@ pub enum HarnessError {
     /// A project trust declaration or decision could not be processed.
     #[error("project trust: {0}")]
     Trust(String),
+    /// The rules of this machine's organization do not allow it, or cannot be used. The text
+    /// starts with `policy:{key}: `, which a client reads.
+    #[error("{0}")]
+    Policy(crate::org_policy::Refusal),
     /// A note was not kept, given or read.
     #[error(transparent)]
     Memory(#[from] super::memory::MemoryError),
@@ -271,6 +275,10 @@ pub struct HarnessConfig {
     pub web_search_fallback: Option<super::web::SearchFallback>,
     /// Removes secret-bearing native sessions from an engine's shared store.
     pub native_session_cleanup: Option<super::resume::NativeSessionCleanup>,
+    /// Where the rules of this machine's organization are read. Only a test says another place
+    /// than [`crate::org_policy::PATH`]; `None` reads none.
+    #[doc(hidden)]
+    pub org_policy: Option<crate::org_policy::Source>,
     /// Engines on standby, absent from this build, as `(id, name)`: a task that ran on
     /// one never reopens ([`super::Harness::refuse_standby`]). Empty: none.
     pub standby_engines: &'static [(&'static str, &'static str)],
@@ -330,6 +338,7 @@ impl HarnessError {
             Self::Budget(_) => Some("budget"),
             Self::MissingFinalMessage => Some("missing_final_message"),
             Self::StepLimit(..) => Some("tool_call_limit"),
+            Self::Policy(_) => Some("policy"),
             Self::Queued(_) | Self::Stopped(_) => Some("interrupted"),
             _ => None,
         }
@@ -415,6 +424,7 @@ impl HarnessConfig {
             proxy: None,
             web_search_fallback: None,
             native_session_cleanup: None,
+            org_policy: super::org::machine_rules(),
             standby_engines: &[],
         }
     }

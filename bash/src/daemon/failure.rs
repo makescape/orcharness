@@ -16,8 +16,20 @@ const CLAUDE_ERROR: &str =
     "Claude Code could not complete the turn. Check your account access and the service status.";
 const FAILED: &str = "Bash could not finish the turn. Check the session and the harness log.";
 
+/// A reason whose words are ours, and that its reader can act on: the thread shows it whole.
+fn stated(reason: &str) -> bool {
+    reason.starts_with("policy:") || reason.starts_with(crate::claude::NOT_STARTED)
+}
+
 pub(super) fn runner(stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
+    if let Some(reason) = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("error: "))
+        .find(|line| stated(line))
+    {
+        return reason.into();
+    }
     if let Some(reason) = stderr
         .lines()
         .filter_map(|line| line.strip_prefix("error: "))
@@ -57,6 +69,7 @@ pub(super) fn from_stop(stop: &str, journal: &Path) -> String {
 pub(super) fn entry(turn: usize, error: &str) -> Value {
     let text = match error {
         SEATBELT | BWRAP | ENGINE | CLAUDE_ERROR => error,
+        error if stated(error) => error,
         _ => FAILED,
     };
     notice("turn.failed", turn, &json!(text))

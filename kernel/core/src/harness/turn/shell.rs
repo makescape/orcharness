@@ -26,6 +26,9 @@ impl Harness {
         task: &mut Task,
         command: &str,
     ) -> Result<UserShellResult, HarnessError> {
+        // No model is asked, but a session left in YOLO by an earlier rule would leave the sandbox.
+        self.org_policy().ready()?;
+        self.org_mode(task.mode())?;
         let _reading = self.reading_worktree(task)?;
         super::folders_present(task)?;
         super::super::assembly_recovery::ensure_resolved(&self.journal.task_events(&task.id)?)?;

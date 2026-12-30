@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "stdio/history.rs"]
 mod history;
+#[path = "stdio/org_policy.rs"]
+mod org_policy;
 #[path = "stdio/task_files.rs"]
 mod task_files;
 
@@ -87,6 +89,10 @@ impl Trial {
     }
 
     fn start(&self) -> Daemon {
+        self.start_with(&[])
+    }
+
+    fn start_with(&self, variables: &[(&str, &Path)]) -> Daemon {
         let inherited = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
             std::iter::once(self.0.clone()).chain(std::env::split_paths(&inherited)),
@@ -103,6 +109,7 @@ impl Trial {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .envs(variables.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

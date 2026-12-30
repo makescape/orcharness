@@ -14,6 +14,7 @@ use orcharness_kernel_core::engine::{
 };
 use orcharness_kernel_core::harness::AgentDeadline;
 use orcharness_kernel_core::image::ToolImage;
+use orcharness_kernel_core::org_policy::Connection;
 use orcharness_kernel_core::permissions::PermissionMode;
 use orcharness_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
 use serde_json::{json, Map, Value};
@@ -1213,6 +1214,18 @@ impl PendingCall {
 }
 
 impl Engine for CodexEngine {
+    fn connection(&self) -> Connection {
+        if self.config.gateway.is_some() {
+            return Connection::Openrouter;
+        }
+        // What Codex itself says it is signed in with, a key of ours included.
+        match self.account.kind.as_deref() {
+            Some("chatgpt") if self.config.secret_env.is_empty() => Connection::Account,
+            Some("chatgpt" | "apiKey") => Connection::Api,
+            _ => Connection::Other,
+        }
+    }
+
     fn cli_version(&self) -> Option<&str> {
         self.version.as_deref()
     }
@@ -1988,6 +2001,7 @@ mod tests {
             data: &Path,
             worktree: &Path,
             deadline: &AgentDeadline,
+            _: &orcharness_kernel_core::harness::Borrowable<'_>,
         ) -> Result<Box<dyn Engine>, EngineError> {
             let mode = std::fs::read_to_string(data.join("fixture-mode")).map_err(err)?;
             let mut config = CodexConfig::isolated(data);

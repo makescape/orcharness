@@ -9,6 +9,10 @@
 //! A server of an extension (`ServerSpec::package`) is somebody else's: it works in the copy the
 //! user accepted, never in the task's folder, and gets [`BASE_VARIABLES`] and its own, not the
 //! daemon's environment.
+//!
+//! A server the rules of an organization describe (`ServerSpec::imposed`) is the administrator's:
+//! its program is the one they name, looked up nowhere, and its environment is theirs alone, `PATH`
+//! and `HOME` included. It works in the task's folder, as another one.
 /// For a daemon about to exit: the servers a stop left to end aside get their whole
 /// shutdown sequence first ([`EXIT_CLEANUP_LIMIT`]).
 pub use orcharness_kernel_mcp::finish_cleanups;
@@ -40,6 +44,15 @@ pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<
         .as_deref()
         .filter(|argv| !argv.is_empty())
         .ok_or_else(|| format!("MCP server {}: no stdio command", spec.name))?;
+    if spec.imposed {
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]).env_clear();
+        command.envs(spec.env.iter().map(|(name, value)| (name, value)));
+        if let Some(folder) = folder {
+            command.current_dir(folder);
+        }
+        return Ok(command);
+    }
     let found = orcharness_kernel_sandbox::find_program(argv[0].as_ref()).ok_or_else(|| {
         format!(
             "MCP server {}: command not found \"{}\"",
@@ -120,6 +133,22 @@ mod tests {
             std::env::var("PATH").unwrap()
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+
+    /// Not even `PATH`: what the administrator wrote is what runs.
+    #[test]
+    fn a_server_of_the_rules_gets_their_variables_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let mut spec = ServerSpec::stdio("probe", vec!["/usr/bin/env".into()])
+            .unwrap()
+            .with_env(vec![("LEVEL".into(), "1".into())])
+            .unwrap();
+        spec.imposed = true;
+        let mut command = stdio_server_command(&spec, Some(folder.as_path())).unwrap();
+        assert_eq!(command.get_current_dir(), Some(folder.as_path()));
+        let output = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "LEVEL=1\n");
     }
 
     #[test]
