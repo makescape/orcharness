@@ -413,7 +413,7 @@ and only if it is still allowed"
             _ => text,
         };
         let (body, filled) = match extension {
-            true => skill_arguments::fill(&body, args.trim()),
+            true => skill_arguments::fill(&body, args.trim(), CONTENT_LIMIT),
             false => (body, false),
         };
         let args = if filled { "" } else { args };

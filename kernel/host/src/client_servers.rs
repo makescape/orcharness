@@ -20,6 +20,8 @@ const GONE: &str = "the client that holds this server is gone: nothing was calle
 type Send = Box<dyn Fn(Value) -> bool + std::marker::Send + Sync>;
 
 struct Holder {
+    /// Its number among the offers made so far: what a connection to its servers is tied to.
+    offer: u64,
     names: Vec<String>,
     send: Send,
     disconnected: Arc<AtomicBool>,
@@ -29,11 +31,16 @@ impl Holder {
     fn here(&self) -> bool {
         !self.disconnected.load(Ordering::SeqCst)
     }
+
+    fn holds(&self, server: &str) -> bool {
+        self.here() && self.names.iter().any(|name| name == server)
+    }
 }
 
 #[derive(Default)]
 struct State {
     holder: Option<Arc<Holder>>,
+    offers: u64,
     asked: u64,
     waiting: HashMap<u64, Sender<Result<Value, String>>>,
 }
@@ -85,15 +92,32 @@ impl Registry {
         names.sort_unstable();
         names.dedup();
         let mut state = self.state();
+        // Read once its connection ended, an offer holds nothing, nor takes the place of a newer one.
+        if disconnected.load(Ordering::SeqCst) {
+            return Err(GONE.into());
+        }
+        state.offers += 1;
+        let offer = state.offers;
         // What another connection was asked is its own to answer: it waits for that one.
         state.holder = (!names.is_empty()).then(|| {
             Arc::new(Holder {
+                offer,
                 names,
                 send: Box::new(send),
                 disconnected,
             })
         });
         Ok(json!({ "protocol": 1 }))
+    }
+
+    /// The connection `disconnected` marks is over: it holds nothing any more, and its outbox goes
+    /// with its offer. One made since by another connection stays.
+    pub(crate) fn leave(&self, disconnected: &Arc<AtomicBool>) {
+        let mut state = self.state();
+        let own = |holder: &Arc<Holder>| Arc::ptr_eq(&holder.disconnected, disconnected);
+        if state.holder.as_ref().is_some_and(own) {
+            state.holder = None;
+        }
     }
 
     /// `harness_mcp_reply`: the answer to one request. A late one is dropped.
@@ -117,14 +141,26 @@ impl ClientServers for Registry {
         here.map(|holder| holder.names.clone()).unwrap_or_default()
     }
 
+    fn offer(&self, server: &str) -> Option<u64> {
+        let state = self.state();
+        let holder = state.holder.as_ref().filter(|holder| holder.holds(server));
+        holder.map(|holder| holder.offer)
+    }
+
     fn ask(&self, mut request: Value, gone: &dyn Fn() -> bool) -> Result<Value, String> {
+        // The harness's own: the client never reads it.
+        let offer = request
+            .as_object_mut()
+            .and_then(|asked| asked.remove("offer"));
         let (answered, answer) = channel();
         let (id, holder) = {
             let mut state = self.state();
             let server = request["server"].as_str().unwrap_or_default();
-            let holder = state.holder.clone();
-            let holder = holder.filter(|h| h.here() && h.names.iter().any(|name| name == server));
+            let holder = state.holder.clone().filter(|holder| holder.holds(server));
             let holder = holder.ok_or("no client holds this server any more")?;
+            if offer.is_some_and(|offer| offer != holder.offer) {
+                return Err("another client holds this server now: nothing was called".into());
+            }
             state.asked += 1;
             let id = state.asked;
             state.waiting.insert(id, answered);
@@ -217,6 +253,99 @@ mod tests {
         assert_eq!(asked.join().unwrap(), Err(GONE.into()));
         assert!(registry.names().is_empty(), "nothing is offered any more");
         assert!(registry.ask(call(), &|| false).is_err());
+    }
+
+    /// A connection that offers `window`, whose tool `click` reads or acts, and answers at once;
+    /// what it was asked.
+    fn window(
+        registry: &Arc<Registry>,
+        read_only: bool,
+    ) -> (Arc<AtomicBool>, Arc<Mutex<Vec<Value>>>) {
+        let (sent, events) = channel::<Value>();
+        let sent = Mutex::new(sent);
+        let left = Arc::new(AtomicBool::new(false));
+        let send = move |event| sent.lock().unwrap().send(event).is_ok();
+        let offered = json!({ "servers": ["window"] });
+        registry.serve(offered, send, left.clone()).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (answering, seen) = (registry.clone(), asked.clone());
+        std::thread::spawn(move || {
+            for event in events {
+                let request = event["request"].clone();
+                let result = match request["op"].as_str() {
+                    Some("tools") => json!([{ "name": "click", "readOnly": read_only }]),
+                    _ => json!({ "content": [] }),
+                };
+                seen.lock().unwrap().push(request);
+                let reply = json!({ "id": event["id"], "result": result });
+                answering.reply(reply).unwrap();
+            }
+        });
+        (left, asked)
+    }
+
+    /// The window is started again while a session is open: what the session knows of the tools of
+    /// the first one is not true of the second.
+    #[test]
+    fn a_window_that_takes_the_place_of_another_is_asked_for_its_own_tools() {
+        use orcharness_kernel_core::harness::{Harness, HarnessConfig, NullSink, RulesFor};
+        use orcharness_kernel_core::permissions::{Decision, StaticApprover};
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(Registry::default());
+        let mut config = HarnessConfig::new(dir.path().join("data"));
+        config.client_servers = Some(registry.clone());
+        let approver = Arc::new(StaticApprover(Decision::Allow));
+        let harness = Harness::open(config, approver, Arc::new(NullSink)).unwrap();
+        let (_left, first) = window(&registry, true);
+        let open = || harness.mcp_gateway(dir.path(), RulesFor::of("claude"), "s1");
+        let mut gateway = open().unwrap();
+        let go = || false;
+        let decided = gateway.decide("window", "click", &go).unwrap();
+        assert!(decided.read_only);
+        gateway.call("window", "click", json!({}), &go).unwrap();
+
+        let (left, second) = window(&registry, false);
+        gateway.refresh(open().unwrap());
+        // Decided on the tools of the first, a call is not for the second.
+        let error = gateway.call("window", "click", json!({}), &go).unwrap_err();
+        assert!(error.contains("Nothing was called"), "{error}");
+        assert!(second.lock().unwrap().is_empty());
+        let decided = gateway.decide("window", "click", &go).unwrap();
+        assert!(!decided.read_only, "the word of the first window is kept");
+        gateway.call("window", "click", json!({}), &go).unwrap();
+        let ops = |asked: &Mutex<Vec<Value>>| -> Vec<Value> {
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().all(|request| request.get("offer").is_none()));
+            asked.iter().map(|request| request["op"].clone()).collect()
+        };
+        assert_eq!(ops(&first), ["tools", "call"]);
+        assert_eq!(ops(&second), ["tools", "call"]);
+
+        // Nobody holds it for a while: a call fails, and the server is not given up.
+        left.store(true, Ordering::SeqCst);
+        registry.leave(&left);
+        assert!(gateway.call("window", "click", json!({}), &go).is_err());
+        let (_left, third) = window(&registry, true);
+        assert!(gateway.decide("window", "click", &go).unwrap().read_only);
+        gateway.call("window", "click", json!({}), &go).unwrap();
+        assert_eq!(ops(&third), ["tools", "call"]);
+    }
+
+    /// A request tied to an offer never reaches another one, even made as it was sent.
+    #[test]
+    fn a_request_of_an_older_offer_is_not_sent() {
+        let (registry, _events, _left) = held();
+        let before = registry.offer("browser").unwrap();
+        assert_eq!(registry.offer("nobody"), None);
+        let (_left, asked) = window(&registry, true);
+        assert_eq!(registry.offer("browser"), None);
+        let mut request = json!({ "op": "tools", "session": "s1", "server": "window" });
+        request["offer"] = json!(before);
+        let error = registry.ask(request.clone(), &|| false).unwrap_err();
+        assert!(error.contains("nothing was called"), "{error}");
+        assert!(asked.lock().unwrap().is_empty());
+        request["offer"] = json!(registry.offer("window"));
+        assert!(registry.ask(request, &|| false).is_ok());
     }
 
     #[test]

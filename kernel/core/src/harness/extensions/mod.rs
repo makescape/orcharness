@@ -482,7 +482,6 @@ impl Harness {
                 ))
             }
         };
-        index.publish(&package.id, digest, &snapshot)?;
         let now = now_ms();
         let services = package.services();
         let entry = index.put(Entry {
@@ -502,6 +501,8 @@ impl Harness {
             names: package.names(),
             services: services.clone(),
         });
+        index.room()?;
+        index.publish(&package.id, digest, &snapshot)?;
         index.write()?;
         let root = index.root.clone();
         drop(index);
@@ -529,6 +530,7 @@ impl Harness {
         if entry.revision != revision || entry.state == State::Removing {
             return Err(ExtensionError::Revision);
         }
+        let placed = scope.is_some();
         if let Some(scope) = scope {
             entry.scope = self.extension_scope(scope, Some(&entry.scope))?;
         }
@@ -544,6 +546,9 @@ impl Harness {
         }
         entry.updated = now_ms();
         let entry = index.put(entry);
+        if placed {
+            index.room()?;
+        }
         index.write()?;
         let root = index.root.clone();
         drop(index);

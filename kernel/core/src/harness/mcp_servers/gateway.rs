@@ -104,7 +104,7 @@ impl Harness {
 impl McpGateway {
     /// Takes the declarations of `fresh`, keeping the connections when its servers are the same.
     pub fn refresh(&mut self, fresh: McpGateway) {
-        if self.hub.servers() == fresh.hub.servers() {
+        if self.hub.serves(fresh.hub.servers()) {
             self.rules = fresh.rules;
             self.declared = fresh.declared;
             self.untrusted = fresh.untrusted;

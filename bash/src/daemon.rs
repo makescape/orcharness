@@ -1503,7 +1503,8 @@ impl Daemon {
             "harness_catalog" => {
                 let folder = params["folder"].as_str().filter(|dir| !dir.is_empty());
                 let engine = engine_name(params["engine"].as_str())?;
-                let mut skills: Vec<Value> = crate::skills::find(&engine)
+                let found = crate::skills::find(&engine);
+                let mut skills: Vec<Value> = found
                     .iter()
                     .map(|(name, dir)| {
                         let (title, description) = crate::context::describe(dir);
@@ -1517,7 +1518,9 @@ impl Daemon {
                     })
                     .collect();
                 let named = |skill: &Value| skill["name"].as_str().map(str::to_owned);
-                let taken: HashSet<String> = skills.iter().filter_map(named).collect();
+                // By its folder too, as a session finds it.
+                let own = skills.iter().filter_map(named);
+                let taken: HashSet<String> = own.chain(found.into_keys()).collect();
                 let foreign = self.listed_skills(folder.map(Path::new), &taken);
                 // One of a project the user trusts takes the name of theirs, as in a session.
                 skills.retain(|own| {

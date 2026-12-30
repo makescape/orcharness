@@ -10,8 +10,16 @@ pub trait ClientServers: Send + Sync + std::fmt::Debug {
     /// The names of the servers a client holds now, sorted.
     fn names(&self) -> Vec<String>;
 
+    /// Which offer `server` comes from now: another number once another client took its place, or
+    /// the same one offered it again, since its tools may be others. `None`: nobody holds it, or
+    /// it is always the same.
+    fn offer(&self, _server: &str) -> Option<u64> {
+        None
+    }
+
     /// Sends `request` (`op`, `session`, `server`…) to the client that holds `server` and
-    /// waits for its answer. Once `gone` says so the wait ends and the client is told.
+    /// waits for its answer. Once `gone` says so the wait ends and the client is told. With an
+    /// `offer` in it, no client but that one gets it.
     fn ask(&self, request: Value, gone: &dyn Fn() -> bool) -> Result<Value, String>;
 }
 
@@ -20,12 +28,17 @@ pub(crate) struct Held {
     pub(crate) clients: Arc<dyn ClientServers>,
     pub(crate) server: String,
     pub(crate) session: String,
+    /// The offer this connection was opened on: its tools are those of that one.
+    pub(crate) offer: Option<u64>,
 }
 
 impl Held {
     fn ask(&self, mut request: Value, wait: Wait) -> Result<Value, Failure> {
         request["server"] = json!(self.server);
         request["session"] = json!(self.session);
+        if let Some(offer) = self.offer {
+            request["offer"] = json!(offer);
+        }
         let asked = self.clients.ask(request, &|| wait.left().is_err());
         // The stop or the deadline ends the wait: say which, not what the client said of it.
         asked.map_err(|message| match wait.left() {
@@ -57,6 +70,12 @@ impl Held {
 }
 
 impl Transport for Held {
+    /// Gone and not replaced, it stays: its client may come back, and nothing is sent meanwhile.
+    fn replaced(&self) -> bool {
+        let now = self.clients.offer(&self.server);
+        now.is_some() && now != self.offer
+    }
+
     fn send(
         &mut self,
         message: &Value,

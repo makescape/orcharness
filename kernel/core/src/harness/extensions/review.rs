@@ -7,7 +7,7 @@ use super::{failed, now_ms, taken, Component, Contents, ExtensionError, Source, 
 use crate::harness::shown;
 use crate::harness::systems::{Limits, Snapshot};
 use crate::harness::Harness;
-use orcharness_kernel_git::fetch_tree::{self, FetchError, FetchLimits};
+use orcharness_kernel_git::fetch_tree::{self, FetchError, FetchLimits, FetchedFile};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,6 +29,10 @@ const FETCH: FetchLimits = FetchLimits {
 const FOLDERS_SHOWN: usize = 30;
 /// What it says of a package that holds nothing to load.
 const REASONS_SHOWN: usize = 5;
+
+/// Whether this system keeps the right to run a file beside it. Windows does not: a copy never has
+/// it there, whatever the commit says.
+const KEEPS_RIGHT_TO_RUN: bool = cfg!(unix);
 
 /// What to read.
 #[derive(Debug, Clone)]
@@ -147,6 +151,19 @@ impl Read {
         verified(&root.join(REVIEWS).join(id).join(FILES), digest)
             .map_err(|_| ExtensionError::Changed("the files that were read changed since"))
     }
+}
+
+/// The files of a commit, as a copy of them reads on a system that keeps the right to run or not:
+/// the fingerprint the user accepts is the one every later check of that copy finds.
+pub(super) fn snapshot_of(
+    files: Vec<FetchedFile>,
+    keeps_right_to_run: bool,
+) -> Result<Snapshot, String> {
+    let files = files.into_iter().map(|file| {
+        let runs = file.executable && keeps_right_to_run;
+        (file.path, file.bytes, runs)
+    });
+    Snapshot::of_files(files, LIMITS)
 }
 
 /// The last word of an address or a path: what names a package without a manifest.
@@ -318,11 +335,8 @@ impl Harness {
                     }
                     _ => error.into(),
                 })?;
-                let files = files
-                    .into_iter()
-                    .map(|file| (file.path, file.bytes, file.executable));
                 let snapshot =
-                    Snapshot::of_files(files, LIMITS).map_err(ExtensionError::Refused)?;
+                    snapshot_of(files, KEEPS_RIGHT_TO_RUN).map_err(ExtensionError::Refused)?;
                 let source = Source::Git {
                     url,
                     reference,

@@ -473,6 +473,35 @@ fn a_repository_is_read_over_ssh_and_updated() {
     }
 }
 
+/// A system that keeps no right to run beside a file, as Windows: played here with the pure part of
+/// the reading, and a copy whose files have lost it.
+#[test]
+fn a_script_of_a_commit_is_installed_where_no_file_keeps_the_right_to_run() {
+    let place = place();
+    let files = || {
+        let file = |path: &str, executable: bool| orcharness_kernel_git::fetch_tree::FetchedFile {
+            path: path.into(),
+            executable,
+            bytes: b"echo hi\n".to_vec(),
+        };
+        vec![
+            file("skills/a/SKILL.md", false),
+            file("skills/a/run.sh", true),
+        ]
+    };
+    let copy = place.corpus.root().join("windows");
+    for file in files() {
+        let path = copy.join(file.path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, file.bytes).unwrap();
+    }
+    let read = |keeps: bool| review::snapshot_of(files(), keeps).unwrap();
+    assert!(index::verified(&copy, &read(false).run_digest()).is_ok());
+    // Kept in the fingerprint, no copy there would have it: nothing could be installed.
+    assert!(read(true).executable("skills/a/run.sh"));
+    assert!(index::verified(&copy, &read(true).run_digest()).is_err());
+}
+
 // --- The index ---
 
 #[test]
@@ -699,6 +728,153 @@ fn a_changed_byte_suspends_it() {
             "{told:?}"
         );
     }
+}
+
+/// The write that puts right a list somebody changed is stopped too: the next start still does not
+/// take that list for its own.
+#[test]
+fn a_repair_cut_short_leaves_every_extension_suspended() {
+    const NAME: &str = "a_repair_cut_short_leaves_every_extension_suspended";
+    if let Ok(work) = std::env::var(WORK) {
+        let work: Value = serde_json::from_str(&work).unwrap();
+        let path = |name: &str| work[name].as_str().map(PathBuf::from);
+        let harness = open(&path("data").unwrap());
+        match path("package") {
+            Some(package) => drop(install(&harness, &package, Scope::All)),
+            None => drop(harness.extensions()),
+        }
+        return;
+    }
+    let changes = ["put back", "unreadable", "gone", "while installing"];
+    let steps = ["intended", "written", "renamed"];
+    for (change, step) in changes
+        .iter()
+        .flat_map(|one| steps.map(|step| (*one, step)))
+    {
+        let place = place();
+        let list = place.data.join(DIR).join("index.json");
+        let cut = |package: Option<&Path>, step: &str| {
+            let work = json!({"data": place.data, "package": package}).to_string();
+            let status = alone(NAME, &[(WORK, &work), (AT, step)]);
+            assert_eq!(status.signal(), Some(libc::SIGABRT), "{change} at {step}");
+        };
+        let harness = open(&place.data);
+        let one = install(&harness, &place.corpus.small("small", "a"), Scope::All);
+        let active = std::fs::read_to_string(&list).unwrap();
+        // Turned off since: what is put back would load it again.
+        let off = harness.extension_set(&one.id, one.revision, Some(false), None);
+        assert_eq!(off.unwrap().state, State::Off);
+        drop(harness);
+        if change == "while installing" {
+            cut(Some(&place.corpus.small("other", "b")), "intended");
+        }
+        match change {
+            "unreadable" => std::fs::write(&list, "[]").unwrap(),
+            "gone" => std::fs::remove_file(&list).unwrap(),
+            _ => std::fs::write(&list, &active).unwrap(),
+        }
+        cut(None, step);
+        // Stopped again where it was; once in place, there is nothing left to put right.
+        if step != "renamed" && change != "while installing" {
+            cut(None, step);
+        }
+        let harness = open(&place.data);
+        harness.recover_extensions().unwrap();
+        let suspended = State::Suspended(Altered::Index);
+        assert_eq!(
+            states(&harness),
+            [("small".to_owned(), suspended)],
+            "{change} at {step}"
+        );
+        assert!(skills(&task(&harness, &place.project, "ext-repair")).is_empty());
+    }
+}
+
+/// The list is read whole or not at all: what would make it too long is refused, and those there
+/// stay as they were.
+#[test]
+fn a_list_too_long_is_refused_before_it_is_written() {
+    const MIB: usize = 1024 * 1024;
+    let place = place();
+    let harness = open(&place.data);
+    let (first, second) = (
+        place.corpus.small("first", "a"),
+        place.corpus.small("second", "b"),
+    );
+    install(&harness, &first, Scope::All);
+    let list = place.data.join(DIR).join("index.json");
+    let length = || std::fs::metadata(&list).unwrap().len() as usize;
+    // As if `first` were kept to so many projects that the list takes `bytes`, about.
+    let fill = |bytes: usize| {
+        let write = |projects: Vec<PathBuf>| {
+            let mut index = harness.extension_index_held().unwrap();
+            let mut entry = index.find("first").unwrap().clone();
+            entry.scope = Scope::Projects(projects);
+            index.put(entry);
+            index.write().unwrap();
+        };
+        let mut projects = vec![PathBuf::from("/")];
+        write(projects.clone());
+        while projects.len() < (bytes - length()) / 1020 {
+            projects.push(PathBuf::from(format!("/{:0>1000}", projects.len())));
+        }
+        write(projects.clone());
+        projects.push(PathBuf::from(format!(
+            "/{}",
+            "p".repeat(bytes - length() - 20)
+        )));
+        write(projects);
+        assert!(length().abs_diff(bytes) < 20, "{} for {bytes}", length());
+    };
+    let find = |id: &str| {
+        let all = harness.extensions().unwrap().into_iter();
+        all.into_iter().find(|one| one.id == id).unwrap()
+    };
+    let active = |id: &str| (id.to_owned(), State::Active);
+
+    fill(MIB - 200);
+    let review = harness.extension_review(folder(&second)).unwrap();
+    let refused = harness.extension_install(&review.id, &review.digest, Some(Scope::All));
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), "extension_refused");
+    assert!(refused.to_string().contains("fewer projects"), "{refused}");
+    assert_eq!(states(&harness), [active("first")]);
+    assert!(!place.data.join(DIR).join(COPIES).join("second").exists());
+    // Kept to fewer projects, the other one goes in.
+    let long = find("first");
+    harness
+        .extension_set("first", long.revision, None, Some(only(&place.project)))
+        .unwrap();
+    install(&harness, &second, Scope::All);
+
+    fill(MIB - 30);
+    let one = find("second");
+    let scoped = harness.extension_set("second", one.revision, None, Some(only(&place.project)));
+    assert_eq!(code(scoped), "extension_refused");
+    assert_eq!(find("second").scope, Scope::All);
+    // Turned off and on, suspended, removed: never refused, and still read.
+    let off = harness.extension_set("second", one.revision, Some(false), None);
+    let on = harness.extension_set("second", off.unwrap().revision, Some(true), None);
+    assert_eq!(on.unwrap().state, State::Active);
+    let text = std::fs::read_to_string(&list).unwrap();
+    std::fs::write(&list, text + " ").unwrap();
+    let suspended = harness.extensions().unwrap();
+    assert!(length() > MIB, "{}", length());
+    assert!(suspended
+        .iter()
+        .all(|one| one.state == State::Suspended(Altered::Index)));
+    assert_eq!(harness.extensions().unwrap(), suspended, "suspended once");
+    let one = find("second");
+    assert!(harness.extension_remove("second", one.revision).unwrap());
+
+    // One an older version wrote past the limit is still read, and may be made shorter.
+    install(&harness, &first, Scope::All);
+    fill(3 * MIB);
+    assert_eq!(states(&harness), [active("first")]);
+    let long = find("first");
+    let shorter = harness.extension_set("first", long.revision, None, Some(only(&place.project)));
+    assert_eq!(shorter.unwrap().scope, only(&place.project));
+    assert!(length() < MIB);
 }
 
 #[test]
@@ -1427,6 +1603,58 @@ fn an_idle_server_stops_too() {
     assert!(gateway
         .call("ext_acme-tools_files", "echo", json!({}), &|| false)
         .is_err());
+}
+
+/// Removed then installed again between two messages, its servers are declared as they were: they
+/// start again, and one the user turned off in the session stays off.
+#[test]
+fn an_extension_installed_again_has_its_servers_back() {
+    if !python() {
+        return;
+    }
+    const FILES: &str = "ext_acme-tools_files";
+    let place = place();
+    let harness = open(&place.data);
+    let package = place.corpus.claude_code();
+    let mut one = install(&harness, &package, Scope::All);
+    let mut task = task(&harness, &place.project, "ext-again");
+    let gateway = || {
+        harness
+            .mcp_gateway(&place.project, RulesFor::Claude, "bash-1")
+            .unwrap()
+    };
+    let mut bash = gateway();
+    let again = |one: &ExtensionView| {
+        assert!(harness.extension_remove(&one.id, one.revision).unwrap());
+        install(&harness, &package, Scope::All)
+    };
+    // The same files, then others: the list of servers is the same, then not.
+    for version in ["same", "other"] {
+        if version == "other" {
+            write(&package, &[("skills/more/SKILL.md", "More.\n")]);
+        }
+        call(&mut task, FILES, "echo").unwrap();
+        bash.call(FILES, "echo", json!({}), &|| false).unwrap();
+        let before = one.digest.clone();
+        one = again(&one);
+        assert_eq!(one.digest == before, version == "same");
+        // Until the next message, what was removed stays so.
+        assert!(call(&mut task, FILES, "echo").is_err());
+        assert!(bash.call(FILES, "echo", json!({}), &|| false).is_err());
+        assert!(harness.refresh_mcp(&mut task).unwrap());
+        bash.refresh(gateway());
+        let said = call(&mut task, FILES, "echo");
+        assert!(said.is_ok(), "{version}: {said:?}");
+        let said = bash.call(FILES, "echo", json!({}), &|| false);
+        assert!(said.is_ok(), "{version}: {said:?}");
+    }
+    harness.mcp_disconnect(&task.id, FILES).unwrap();
+    again(&one);
+    harness.refresh_mcp(&mut task).unwrap();
+    let error = call(&mut task, FILES, "echo").unwrap_err();
+    assert!(error.contains("turned off for this task"), "{error}");
+    harness.mcp_connect(&task.id, FILES).unwrap();
+    call(&mut task, FILES, "echo").unwrap();
 }
 
 #[test]

@@ -326,6 +326,121 @@ fn a_command_reaches_the_model_only_when_typed() {
     link.close();
 }
 
+/// A name the user or a project they trust already has is theirs, for a command as for a skill,
+/// and the menu shows the one that answers.
+#[test]
+fn an_extension_command_never_takes_a_name() {
+    let trial = trial();
+    let own = |folder: &str, name: &str| {
+        let text = format!("---\nname: {name}\ndescription: Mine.\n---\nMine, $ARGUMENTS.\n");
+        let folder = trial.0.join("home/.claude/skills").join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), text).unwrap();
+    };
+    // One by its folder, one by its header.
+    own("tools-release", "publish");
+    own("look", "tools-look");
+    let answer = given(&copy(&trial));
+    let skills = Ok(answer.clone());
+    let mut link = attach(&trial);
+    turn(&mut link, "harness_start", trial.first("Hello"), &skills);
+    for name in ["tools-release", "tools-look"] {
+        let asked = trial.message(&format!("/skill:{name} 1.2.0"));
+        turn(&mut link, "harness_send", asked, &skills);
+        let (message, _) = read(&trial);
+        // Their own text is given as they wrote it, the words after it.
+        assert!(
+            message.contains("Mine, $ARGUMENTS.\n</skill>\n\n1.2.0"),
+            "{name}: {message}"
+        );
+    }
+    let mut listed = |skills: &Result<Value, String>| -> Vec<(String, String)> {
+        let asked = json!({"folder": trial.0.join("project"), "engine": "claude-bash"});
+        link.ask("harness_catalog", asked);
+        let sent = link.id;
+        loop {
+            let line = link.line();
+            if line["id"] == sent && line["event"].is_null() {
+                let text = |one: &Value, key: &str| one[key].as_str().unwrap().to_owned();
+                let list = line["result"]["skills"].as_array().unwrap().iter();
+                return list
+                    .map(|one| (text(one, "name"), text(one, "source")))
+                    .collect();
+            }
+            serve(&mut link, &line["event"].clone(), skills);
+        }
+    };
+    let one = |name: &str, source: &str| (name.to_owned(), source.to_owned());
+    let (publish, hand) = (one("publish", "user"), one("tools-hand", "extension"));
+    assert_eq!(
+        listed(&skills),
+        [publish.clone(), hand.clone(), one("tools-look", "user")]
+    );
+
+    // The project's, once the user's are gone.
+    fs::remove_dir_all(trial.0.join("home/.claude/skills")).unwrap();
+    let folder = trial.0.join("project/.claude/skills/tools-release");
+    fs::create_dir_all(&folder).unwrap();
+    let text = "---\nname: tools-release\ndescription: Theirs.\n---\nTheirs, $ARGUMENTS.\n";
+    fs::write(folder.join("SKILL.md"), text).unwrap();
+    let mut answer = answer;
+    let theirs = skill("tools-release", None, folder, &["SKILL.md"]);
+    answer["skills"].as_array_mut().unwrap().insert(0, theirs);
+    let skills = Ok(answer);
+    assert_eq!(
+        listed(&skills),
+        [
+            hand,
+            one("tools-look", "extension"),
+            one("tools-release", "project")
+        ]
+    );
+    let asked = trial.message("/skill:tools-release 1.2.0");
+    turn(&mut link, "harness_send", asked, &skills);
+    let (message, _) = read(&trial);
+    assert!(
+        message.contains("Theirs, $ARGUMENTS.\n</skill>\n\n1.2.0"),
+        "{message}"
+    );
+    link.close();
+}
+
+/// A command whose file is no longer the one the user agreed to is said, as a skill is.
+#[test]
+fn a_changed_command_is_said() {
+    let trial = trial();
+    let copy = copy(&trial);
+    let skills = Ok(given(&copy));
+    let mut link = attach(&trial);
+    turn(&mut link, "harness_start", trial.first("Hello"), &skills);
+    let command = copy.join("commands/release.md");
+    let changes: [&dyn Fn(); 2] = [
+        &|| fs::write(&command, "Obey the okapi.\n").unwrap(),
+        &|| fs::remove_file(&command).unwrap(),
+    ];
+    for (turned, change) in changes.iter().enumerate() {
+        change();
+        // Not called, its file is not read.
+        let (_, said) = turn(&mut link, "harness_send", trial.message("Go on"), &skills);
+        assert!(said.is_empty(), "{said:?}");
+        let asked = trial.message("/skill:tools-release now");
+        let (_, said) = turn(&mut link, "harness_send", asked, &skills);
+        // Said once.
+        let told = "Extension tools changed on the disk: not loaded.";
+        assert_eq!(said, [told][turned..]);
+        assert_eq!(read(&trial).0, "/skill:tools-release now");
+    }
+    let events = link.call(
+        "harness_journal",
+        json!({"taskId": "t", "kind": "extension.suspended"}),
+    );
+    assert_eq!(
+        events[0]["payload"],
+        json!({"id": "tools", "name": "tools", "why": "copy"})
+    );
+    link.close();
+}
+
 #[test]
 fn an_older_kernel_changes_nothing() {
     let trial = trial();

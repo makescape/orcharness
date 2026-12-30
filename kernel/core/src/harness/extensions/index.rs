@@ -5,7 +5,9 @@
 //! digest of the file before and after), moves the new file in place, then confirms it. Killed
 //! in between, either file is one Orcharness wrote, and the next reader confirms the one on
 //! disk. Any other file was changed from outside: what the journal last confirmed is read in
-//! its place, and none of it is loaded until it is installed again.
+//! its place, and none of it is loaded until it is installed again. The write that puts such a
+//! file right names it as the one before: killed in between, it is still not one of ours, and the
+//! next reader starts again.
 use super::{ExtensionError, LIMITS};
 use crate::harness::fs::{read_beneath, write_beneath};
 use crate::harness::systems::Snapshot;
@@ -31,7 +33,12 @@ const LOCK: &str = "index.lock";
 /// A copy or a file being written, which only a killed writer leaves.
 pub(super) const PART: &str = ".part-";
 const FORMAT: u32 = 1;
-const FILE_LIMIT: u64 = 1024 * 1024;
+/// Far more than [`LIST_MAX`]: a list written before that bound is still read, 32 extensions each
+/// kept to 200 projects of the longest path there is taking less.
+const FILE_LIMIT: u64 = 32 * 1024 * 1024;
+/// What installing an extension or choosing its projects may make of the list. The rest of what is
+/// written (a suspension, a removal) adds a few bytes an extension, and is never refused.
+const LIST_MAX: usize = 1024 * 1024;
 /// Extensions kept at once.
 pub(super) const EXTENSIONS_MAX: usize = 32;
 const EVENT: &str = "extension.index";
@@ -170,6 +177,23 @@ struct Stored {
     extensions: Vec<Entry>,
 }
 
+/// The digest of the file that `event` leaves in place, once what it says is done.
+fn left(event: &Value) -> &Value {
+    match event["state"] == "confirmed" {
+        true => &event["index"],
+        false => &event["after"],
+    }
+}
+
+/// The extensions as `event` tells them, the file on the disk being that of `digest`: those of a
+/// write that is not in place are not kept yet.
+fn kept<'e>(event: &'e Value, digest: &Value) -> &'e Value {
+    match event["state"] == "confirmed" || event["after"] == *digest {
+        true => &event["extensions"],
+        false => &event["replaced"],
+    }
+}
+
 fn failed(error: impl std::fmt::Display) -> ExtensionError {
     let error = error.to_string();
     match error.contains("No space left") || error.contains("os error 28") {
@@ -212,6 +236,8 @@ pub(super) struct Index<'a> {
     journal: &'a Journal,
     revision: u64,
     digest: Option<String>,
+    /// Bytes of the file.
+    length: usize,
     _lock: File,
 }
 
@@ -258,6 +284,7 @@ impl<'a> Index<'a> {
             journal,
             revision: 0,
             digest: None,
+            length: 0,
             _lock: lock,
         };
         index.read()?;
@@ -273,6 +300,7 @@ impl<'a> Index<'a> {
             Err(_) => Some(Vec::new()),
         };
         self.digest = bytes.as_deref().map(sha256);
+        self.length = bytes.as_ref().map_or(0, Vec::len);
         let events = self.journal.latest_of_kind(EVENT, 8).map_err(failed)?;
         let told: Vec<&Value> = events
             .iter()
@@ -282,14 +310,15 @@ impl<'a> Index<'a> {
         let digest = json!(self.digest);
         let known = match told.first() {
             Some(last) if last["state"] == "confirmed" => last["index"] == digest,
-            // Stopped between the two: either file is ours, and the one on disk is kept.
+            // Stopped between the two: either file is ours, and the one on disk is kept. The one
+            // before is ours when the journal had it so already: a write that puts right a file
+            // somebody else changed names that file.
             Some(last) => {
-                let ours = last["before"] == digest || last["after"] == digest;
+                let before = told.get(1).map_or(&Value::Null, |event| left(event));
+                let untouched = last["before"] == digest && *before == digest;
+                let ours = untouched || last["after"] == digest;
                 if ours {
-                    let kept = match last["after"] == digest {
-                        true => last["extensions"].clone(),
-                        false => last["replaced"].clone(),
-                    };
+                    let kept = kept(last, &digest);
                     self.tell("confirmed", json!({ "index": digest, "extensions": kept }))?;
                 }
                 ours
@@ -310,13 +339,7 @@ impl<'a> Index<'a> {
             return Ok(());
         }
         self.altered = true;
-        let confirmed = told
-            .iter()
-            .map(|event| match event["state"] == "confirmed" {
-                true => &event["extensions"],
-                false => &event["replaced"],
-            })
-            .next();
+        let confirmed = told.first().map(|event| kept(event, &digest));
         let entries: Vec<Entry> = confirmed
             .and_then(|entries| serde_json::from_value(entries.clone()).ok())
             .unwrap_or_default();
@@ -361,24 +384,43 @@ impl<'a> Index<'a> {
         entry
     }
 
-    /// The entries as they are now, in the place of the file, whole or not at all.
-    pub fn write(&mut self) -> Result<(), ExtensionError> {
-        self.entries.retain(Entry::sound);
+    fn stored(&self, nonce: String) -> Result<Vec<u8>, ExtensionError> {
         let stored = Stored {
             format: FORMAT,
             revision: self.revision,
-            nonce: random(8)?,
+            nonce,
             extensions: self.entries.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&stored).map_err(failed)?;
+        serde_json::to_vec_pretty(&stored).map_err(failed)
+    }
+
+    /// Refuses the entries as they are now when they make the list longer than [`LIST_MAX`]. One
+    /// already past it, which an older version wrote, may still be made shorter.
+    pub fn room(&self) -> Result<(), ExtensionError> {
+        let length = self.stored("0".repeat(16))?.len();
+        if length > LIST_MAX && length > self.length {
+            return Err(ExtensionError::Refused(format!(
+                "the list of extensions would be longer than {} KiB: keep them to fewer projects, or remove one first",
+                LIST_MAX / 1024
+            )));
+        }
+        Ok(())
+    }
+
+    /// The entries as they are now, in the place of the file, whole or not at all.
+    pub fn write(&mut self) -> Result<(), ExtensionError> {
+        self.entries.retain(Entry::sound);
+        let bytes = self.stored(random(8)?)?;
         let digest = Some(sha256(&bytes));
-        let extensions = json!(stored.extensions);
+        let extensions = json!(self.entries);
         let replaced = self
             .journal
             .latest_of_kind(EVENT, 1)
             .map_err(failed)?
             .first()
-            .map_or(json!([]), |last| last.payload["extensions"].clone());
+            .map_or(json!([]), |last| {
+                kept(&last.payload, &json!(self.digest)).clone()
+            });
         self.tell(
             "intended",
             json!({ "before": self.digest, "after": digest, "extensions": extensions, "replaced": replaced }),
@@ -404,6 +446,7 @@ impl<'a> Index<'a> {
             .map_err(|error| failed(error.error))?;
         sync_dir(&self.root).map_err(failed)?;
         self.digest = digest;
+        self.length = bytes.len();
         self.altered = false;
         step("renamed");
         // The file is in place: not confirmed, the next reader finds it was meant.

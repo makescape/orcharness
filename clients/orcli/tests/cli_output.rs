@@ -324,7 +324,9 @@ while IFS= read -r line; do
                 *) result='{"id":"team","name":"team","version":"2.0.0"}' ;;
             esac
             ;;
-        *'"method":"harness_project_trust"'*) if [ -f project ]; then result="{\"project\":\"$(cat project)\"}"; fi ;;
+        *'"method":"harness_project_trust"'*)
+            printf '%s\n' "$line" >> trust_calls.log
+            if [ -f project ]; then result="{\"project\":\"$(cat project)\"}"; fi ;;
         *'"method":"harness_mcp_add"'*) printf '%s\n' "$line" > mcp_add.json; result=null ;;
         *'"method":"harness_mcp_servers"'*)
             if [ -f mcp_fixture.json ]; then
@@ -1227,6 +1229,34 @@ fn add_shows_the_sheet_before_asking() {
             !said(cli_with_daemon(root.path()).args(wrong)).0,
             "{wrong:?}"
         );
+    }
+}
+
+/// `--cd` led to the folder already: it is not looked for again from there, where another one may
+/// have its name.
+#[test]
+fn add_takes_the_project_of_the_folder_cd_names() {
+    let root = fixture_dir();
+    let source = root.path().join("source");
+    let app = root.path().join("app");
+    std::fs::create_dir_all(app.join("app")).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    let review = r#"{"reviewId":"r1","digest":"ab12","contents":{"name":"team"}}"#;
+    for (file, text) in [
+        ("extensions.json", r#"{"extensions":[]}"#),
+        ("review.json", review),
+        ("project", "/work/app"),
+    ] {
+        std::fs::write(root.path().join(file), text).unwrap();
+    }
+    for cd in [Path::new("app"), &app] {
+        let mut command = cli_with_daemon(root.path());
+        let command = command.arg("--cd").arg(cd);
+        let (fine, _, why) = said(command.args(["plugin", "add", "--yes"]).arg(&source));
+        assert!(fine, "{why}");
+        let calls = std::fs::read_to_string(root.path().join("trust_calls.log")).unwrap();
+        let asked: Value = serde_json::from_str(calls.lines().last().unwrap()).unwrap();
+        assert_eq!(asked["params"]["folder"], json!(app), "{}", cd.display());
     }
 }
 

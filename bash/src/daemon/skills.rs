@@ -62,6 +62,8 @@ impl Daemon {
         let prompt = fs::read_to_string(&run.prompt_file).unwrap_or_default();
         let (called, words) = asked_skill(&prompt).unzip();
         let mut left: Vec<&Foreign> = Vec::new();
+        // Whether the skill called is one of an extension, whose text asks for the words itself.
+        let mut asks = false;
         for skill in &given {
             // Offline, the project's own skills are not the user's word.
             if offline && skill.extension.is_none() {
@@ -72,7 +74,12 @@ impl Daemon {
                 continue;
             }
             match staged::add(skill, &run.skills) {
-                Ok(true) => run.foreign.push(run.skills.join(&skill.name)),
+                Ok(true) => {
+                    run.foreign.push(run.skills.join(&skill.name));
+                    if called == Some(skill.name.as_str()) {
+                        asks = skill.extension.is_some();
+                    }
+                }
                 // The user's own of that name wins.
                 Ok(false) => {}
                 Err(_) => self.say_changed(id, turn, skill),
@@ -98,16 +105,25 @@ impl Daemon {
         let (Some(called), Some(words)) = (called, words) else {
             return;
         };
-        let opened = match left.iter().find(|skill| skill.command && skill.name == called) {
-            Some(command) => staged::command(command).map(|text| {
-                let (text, filled) = crate::skill_arguments::fill(&text, words);
+        // A command is called by its name as a skill is: one the user or the project has is theirs.
+        let free = |name: &str| staged::taken(name, &run.skills).is_ok_and(|own| own.is_none());
+        let command = left
+            .iter()
+            .find(|skill| skill.command && skill.name == called);
+        let command = command
+            .filter(|command| free(&command.name))
+            .map(|command| {
+                staged::command(command).inspect_err(|_| self.say_changed(id, turn, command))
+            });
+        let opened = match command {
+            Some(text) => text.ok().map(|text| {
+                let (text, filled) = crate::skill_arguments::fill(&text, words, TEXT_LIMIT);
                 let head = format!("<command name=\"{called}\">\nThe user runs this command.\n\n");
                 (format!("{head}{}\n</command>", cut(text.trim())), filled)
             }),
             None => staged::text(&run.skills, called).map(|(folder, text)| {
-                let own = given.iter().any(|skill| skill.name == called && skill.extension.is_some());
-                let (text, filled) = match own {
-                    true => crate::skill_arguments::fill(&text, words),
+                let (text, filled) = match asks {
+                    true => crate::skill_arguments::fill(&text, words, TEXT_LIMIT),
                     false => (text, false),
                 };
                 let path = folder.display();
@@ -134,7 +150,8 @@ impl Daemon {
         }
     }
 
-    /// The skills a session in `folder` would have beside the user's, for a menu.
+    /// The skills a session in `folder` would have beside the user's, whose names are `taken`, for a
+    /// menu.
     pub(super) fn listed_skills(
         &self,
         folder: Option<&Path>,
@@ -144,9 +161,12 @@ impl Daemon {
             self.ending.load(Ordering::Acquire)
         });
         let given = answered.as_ref().map(staged::given).unwrap_or_default();
-        let free = given
-            .into_iter()
-            .filter(|skill| skill.extension.is_none() || !taken.contains(&skill.name));
+        let project = given.iter().filter(|skill| skill.extension.is_none());
+        let project: HashSet<String> = project.map(|skill| skill.name.clone()).collect();
+        let free = given.into_iter().filter(|skill| {
+            skill.extension.is_none()
+                || !(taken.contains(&skill.name) || project.contains(&skill.name))
+        });
         free.map(|skill| {
             let mut listed = json!({"name": skill.name, "description": skill.description,
                 "source": if skill.extension.is_some() { "extension" } else { "project" }});

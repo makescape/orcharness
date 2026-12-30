@@ -19,7 +19,9 @@
 //! `mcp.status` event for the journal ([`HubEvent`]).
 //!
 //! A server whose package the user removes is cut ([`Controls::cut`]): a call it runs ends at
-//! once, its process stops even if nobody calls it again, and nothing turns it back on.
+//! once, its process stops even if nobody calls it again, and nothing turns it back on. That is
+//! not the client's own switch: its package installed again, the server starts in a new hub
+//! ([`crate::Hub::serves`]), off only if the client had turned it off.
 use crate::{Client, ServerSpec};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -307,7 +309,6 @@ impl Controls {
                 return;
             };
             health.cut.store(true, Ordering::SeqCst);
-            health.off = true;
             board.set(server, Status::Disabled, None);
             board.clients.upgrade()
         };
@@ -356,7 +357,14 @@ impl Controls {
         }
     }
 
-    /// The servers a client turned off, in the hub's order.
+    /// Whether a server of this hub was cut: it never starts again in it.
+    pub(crate) fn any_cut(&self) -> bool {
+        let board = self.board();
+        let mut each = board.health.values();
+        each.any(|health| health.cut.load(Ordering::SeqCst))
+    }
+
+    /// The servers a client turned off, in the hub's order; not those whose package was removed.
     pub fn turned_off(&self) -> Vec<String> {
         let board = self.board();
         board
@@ -457,11 +465,12 @@ impl Controls {
     }
 
     /// `server` connected: whether it is still on. A client that turned it off while it
-    /// connected wins: its status stays `disabled`, and the caller drops the connection.
+    /// connected wins, as a removal does: its status stays `disabled`, and the caller drops the
+    /// connection.
     pub(crate) fn connected(&self, server: &str) -> bool {
         let mut board = self.board();
         let health = board.health.entry(server.into()).or_default();
-        if health.off {
+        if health.off || health.cut.load(Ordering::SeqCst) {
             return false;
         }
         health.failures = 0;

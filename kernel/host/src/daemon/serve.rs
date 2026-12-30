@@ -246,6 +246,7 @@ impl Daemon {
             ready
                 .hub
                 .unsubscribe(std::ptr::from_ref(client.as_ref()) as usize);
+            ready.client_servers.leave(&disconnected);
         }
     }
 
@@ -478,6 +479,56 @@ mod shutdown_tests {
         .unwrap();
         assert_eq!(result, json!("cancelled"));
         assert!(!daemon.host.provider_busy("grok").unwrap());
+    }
+
+    /// It closes its side and reads until the end: the daemon keeps nothing of its connection.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_held_servers_reads_the_end_of_its_connection() {
+        use orcharness_kernel_core::mcp::ClientServers;
+
+        let root = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(root.path().join("data"));
+        let daemon = Daemon::new(host, "test".into(), root.path().join("test.sock"));
+        let offer = |server: &str| {
+            let (stream, mut window) = UnixStream::pair().unwrap();
+            let client = daemon.host.ready_ref().unwrap().reset.client().unwrap();
+            let serving = daemon.clone();
+            std::thread::spawn(move || serving.serve(stream, Arc::new(client)));
+            let params = json!({ "servers": [server] });
+            let request = json!({ "id": 1, "method": "harness_mcp_serve", "params": params });
+            writeln!(window, "{request}").unwrap();
+            window
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut answer = String::new();
+            let mut lines = BufReader::new(window.try_clone().unwrap());
+            lines.read_line(&mut answer).unwrap();
+            assert!(answer.contains("\"protocol\":1"), "{answer}");
+            window
+        };
+        let leave = |mut window: UnixStream| {
+            window.shutdown(Shutdown::Write).unwrap();
+            let mut rest = Vec::new();
+            let ended = window.read_to_end(&mut rest);
+            assert!(ended.is_ok(), "never the end: {ended:?}");
+        };
+        let held = || daemon.host.ready_ref().unwrap().client_servers.names();
+        leave(offer("window"));
+        assert!(held().is_empty());
+
+        // The first of two leaves: what the second offered since stays.
+        let (first, second) = (offer("window"), offer("browser"));
+        leave(first);
+        assert_eq!(held(), ["browser"]);
+        // An offer read once its connection ended takes nobody's place.
+        let ended = Arc::new(AtomicBool::new(true));
+        let servers = &daemon.host.ready_ref().unwrap().client_servers;
+        let late = servers.serve(json!({ "servers": ["late"] }), |_| true, ended);
+        assert!(late.is_err());
+        assert_eq!(held(), ["browser"]);
+        leave(second);
+        assert!(held().is_empty());
     }
 
     #[cfg(unix)]

@@ -96,10 +96,10 @@ fn scope_of(options: &Options, daemon: &Daemon) -> Result<Value, String> {
     if options.all {
         return Ok(json!({ "kind": "all" }));
     }
-    let here = match (&options.folder, &options.ssh) {
-        (Some(folder), _) => Some(folder.clone()),
-        (None, None) => std::env::current_dir().ok(),
-        (None, Some(_)) => None,
+    // Where `--cd` led already: its folder read again from there would be another one.
+    let here = match options.ssh {
+        None => std::env::current_dir().ok(),
+        Some(_) => None,
     };
     let folders: Vec<_> = match asked.projects.is_empty() {
         true => here.into_iter().collect(),

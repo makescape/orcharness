@@ -329,6 +329,11 @@ trait Transport: Send {
         wait: Wait,
         headers: &[(String, String)],
     ) -> Result<Option<Value>, Failure>;
+
+    /// Whether what answers now is another server than the one this connection was opened with.
+    fn replaced(&self) -> bool {
+        false
+    }
 }
 
 /// Runs one HTTP exchange on a thread of its own, the caller looking at `wait`: once
@@ -1191,6 +1196,13 @@ impl Hub {
         &self.servers
     }
 
+    /// Whether this hub is still the one for `servers`: the same declarations, none of them cut
+    /// since ([`Controls::cut`]). A package removed then installed again declares the same servers,
+    /// and they start in a new hub only.
+    pub fn serves(&self, servers: &[ServerSpec]) -> bool {
+        self.servers == servers && !self.controls.any_cut()
+    }
+
     /// The statuses and switches of this hub's servers, shared with the clients.
     pub fn controls(&self) -> Controls {
         self.controls.clone()
@@ -1239,19 +1251,29 @@ impl Hub {
         }
     }
 
-    /// Drops the connections of the servers a client turned off, or off then on again.
+    /// Drops the connections of the servers a client turned off, or off then on again, and of
+    /// those another client holds now: what they keep of its tools is no longer true.
     fn sweep(&mut self) {
         let mut clients = self.open_clients();
-        let off: Vec<String> = clients
-            .keys()
-            .filter(|name| !self.controls.live(name))
-            .cloned()
+        let over: Vec<String> = clients
+            .iter()
+            .filter(|(name, client)| !self.controls.live(name) || client.transport.replaced())
+            .map(|(name, _)| name.clone())
             .collect();
-        for name in off {
+        for name in over {
             if let Some(client) = clients.remove(&name) {
+                self.controls.interrupted(&name);
                 stop_aside(client);
             }
         }
+    }
+
+    /// Whether the open connection of `name` is to a client that another one replaced.
+    fn replaced(&self, name: &str) -> bool {
+        let clients = self.open_clients();
+        clients
+            .get(name)
+            .is_some_and(|client| client.transport.replaced())
     }
 
     fn open(
@@ -1318,6 +1340,7 @@ impl Hub {
                     Failure::Launch("no client of this session holds this server".into())
                 })?;
                 Box::new(held::Held {
+                    offer: clients.offer(&spec.name),
                     clients,
                     session,
                     server: spec.name.clone(),
@@ -1627,6 +1650,13 @@ impl Hub {
         arguments: Value,
         stop: Stop,
     ) -> Result<Value, String> {
+        // Decided on the tools of the client that left, this call is not one for the client that came.
+        if self.replaced(server) {
+            self.sweep();
+            return Err(format!(
+                "MCP server {server}: another client holds it now, with tools of its own. Nothing was called: list its tools again"
+            ));
+        }
         let mut params = json!({ "name": tool, "arguments": arguments });
         if let Some(session) = &self.session {
             params["_meta"] = json!({ SESSION_META_KEY: session });

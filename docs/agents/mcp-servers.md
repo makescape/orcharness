@@ -157,7 +157,8 @@ browser). `clientServersProtocol: 1` in `harness_status` says so. Its connection
 `tools`, `call` or `cancel`, `session`, `server`, `tool`, `arguments`) and is answered once by `harness_mcp_reply {id,
 result | error}`, the shape orcharness-bash uses for its own (`kernel/host/src/client_servers.rs`, `kernel/mcp/src/held.rs`).
 
-- One connection holds them, the last that offered some. When it leaves, what it was asked ends with an error and is never asked again.
+- One connection holds them, the last that offered some. When it leaves, what it was asked ends with an error and is never asked again, and nothing of the connection is kept.
+- What a session knows of the tools of a server is tied to the offer it was read from. Another client in its place, or the same one offering it again, is asked for its own; a call decided on the former tools is refused, not sent (`ClientServers::offer`).
 - Every session has them from its next turn, a session of orcharness-bash through `harness_mcp_gateway` included; a mission worker has none. A declared server of the same name wins (`mcp.servers` journals the other as `skipped`).
 - The user turned them on in the client: `decide` answers `allow`, so no card. The user's own rules still apply first.
 - Plan calls only the tools the client marks `readOnly`, here in the harness, whatever the model asks. For any other server, Plan is unchanged.

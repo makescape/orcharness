@@ -39,11 +39,16 @@ component the manifest puts elsewhere than in its default place, what asks for `
 `$ARGUMENTS[0]` or runs `` !`command` ``, a server whose path leaves the package.
 
 **Names.** `{extension}-{name}` for skills and commands, `ext_{extension}_{name}` for servers. What the user or a project they
-trust already names wins. While the flag is on, a project cannot declare a server whose name starts with `ext_`.
+trust already names wins, for a command as for a skill, in a session as in the list. While the flag is on, a project cannot
+declare a server whose name starts with `ext_`.
+
+**`$ARGUMENTS`** takes what the user typed after `/skill:name`. The text given to the model ends at 256 KiB, and is not made past
+them, however many times it asks for those words.
 
 ## The digest
 
-It covers every path, every byte and the right to run. It does **not** cover what a server fetches when it starts (`npx`,
+It covers every path, every byte and the right to run. Windows keeps no such right beside a file: there, no file of a commit has
+it, so that the copy is the one that was read. It does **not** cover what a server fetches when it starts (`npx`,
 `uvx`), a container image, a remote service, nor what it writes in its data folder: the sheet says so for each server
 (`unpinned`).
 
@@ -61,17 +66,23 @@ command; installing accepts it, and no other card is shown when it starts. The m
   `signedIn` of a server says whether one is kept on this machine; the service is not asked, so a sign-in it has since
   revoked still reads as kept until a call fails.
 - The copy is checked once more before a server starts.
+- A removal ends them for the sessions already open. Installed again, even from the same files, the extension has them back at the
+  next message; one the user turned off in a session stays off there.
 
 ## Files, and what a crash leaves
 
 `<data>/extensions/` holds `index.json`, its lock, `copies/` and `review/`. A write journals its intent (`extension.index`,
-`intended`), renames the new file in place, then confirms. Killed in between, either file is one the Kernel wrote.
+`intended`), renames the new file in place, then confirms. Killed in between, either file is one the Kernel wrote: the one before
+is taken only if the journal had it before that write, since the write that puts right a changed index names the changed one.
+
+The index is read up to 32 MiB. An installation or a choice of projects that would make it longer than 1 MiB is refused
+(`extension_refused`) before anything is written; one an older version wrote past that is still read, and may be made shorter.
 
 | Found at the next launch | What happens |
 |---|---|
 | A copy with no entry, a part of one | erased |
 | An entry `removing` | the removal goes on |
-| An index the journal does not know | the last confirmed one is read in its place, every extension suspended |
+| An index the journal does not know | the last confirmed one is read in its place, every extension suspended; stopped before that is written, it is done again |
 | A copy that differs from its digest | that extension is suspended; installing it again brings it back |
 
 A removal marks the entry, ends the servers (a call in progress fails), erases the sign-ins, the copies and the data, then the
@@ -85,7 +96,8 @@ while `extensions/` or `extension-data/` is there, since it does not know them.
 It keeps nothing and reads no index. Before each turn it asks the Kernel, through the client (`mcpRequest`, op `skills`), what
 the session may have; it copies each file itself once its digest is right, for the turn, then erases it. Servers come by the
 relay it already used for the user's ([mcp-servers.md](mcp-servers.md)). Without a Kernel, or with an older one, a session has
-the user's own skills. See [PRD 10](../../bash/docs/prd/10-skills-of-others.md).
+the user's own skills. A skill or a command whose file changed since the Kernel answered is not loaded, and the thread says so
+(`extension.suspended`). See [PRD 10](../../bash/docs/prd/10-skills-of-others.md).
 
 A Bash session gets a skill's folder alone. A skill that names another file of the extension is therefore the Kernel's only
 (`notWithBash` in the sheet).

@@ -173,20 +173,22 @@ fn read(skill: &Foreign, path: &str, digest: &str) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// The skill of the turn that has the name `name`, by its header or by its folder.
+pub fn taken(name: &str, staged: &Path) -> std::io::Result<Option<PathBuf>> {
+    let named = |entry: &fs::DirEntry| {
+        let own = crate::context::describe(&entry.path()).0;
+        own.as_deref() == Some(name) || entry.file_name() == *name
+    };
+    let found = fs::read_dir(staged)?.flatten().find(named);
+    Ok(found.map(|entry| entry.path()))
+}
+
 /// Copies `skill` under `to`, beside the user's own. `false`: one of theirs has its name, and an
 /// extension never takes it; a project they trust does, as with the Kernel. An error leaves
 /// nothing of it.
 pub fn add(skill: &Foreign, to: &Path) -> std::io::Result<bool> {
     let target = to.join(&skill.name);
-    let named = |entry: fs::DirEntry| {
-        let own = crate::context::describe(&entry.path()).0;
-        own.as_deref() == Some(skill.name.as_str()) || entry.file_name() == *skill.name
-    };
-    let mut taken = fs::read_dir(to)?.flatten().filter_map(|entry| {
-        let path = entry.path();
-        named(entry).then_some(path)
-    });
-    if let Some(taken) = taken.next() {
+    if let Some(taken) = taken(&skill.name, to)? {
         if skill.extension.is_some() {
             return Ok(false);
         }
@@ -267,11 +269,11 @@ fn body(text: &str) -> &str {
     text
 }
 
-/// The text of the command `skill`, once it is the one the user agreed to.
-pub fn command(skill: &Foreign) -> Option<String> {
-    let (path, digest, _) = skill.files.first()?;
-    let bytes = read(skill, path, digest).ok()?;
-    Some(body(&String::from_utf8(bytes).ok()?).to_owned())
+/// The text of the command `skill`; an error when it is not the one the user agreed to.
+pub fn command(skill: &Foreign) -> std::io::Result<String> {
+    let (path, digest, _) = &skill.files[0];
+    let bytes = read(skill, path, digest)?;
+    Ok(body(&String::from_utf8_lossy(&bytes)).to_owned())
 }
 
 /// The folder and the text of the skill `name` of the turn, by the name of its header or of its

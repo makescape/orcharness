@@ -1501,8 +1501,11 @@ impl Harness {
         task.mcp_rules = rules;
         task.mcp_declared = names;
         let servers: Vec<ServerSpec> = found.iter().map(|f| f.spec.clone()).collect();
-        let current = task.mcp.as_ref().map_or(&[][..], Hub::servers);
-        if current != servers.as_slice() {
+        let kept = task
+            .mcp
+            .as_ref()
+            .map_or(servers.is_empty(), |hub| hub.serves(&servers));
+        if !kept {
             let had = task.mcp.is_some();
             let folder = Some(task.worktree.path.clone());
             // The old hub's changes not journaled yet (a disconnect between two turns) are
