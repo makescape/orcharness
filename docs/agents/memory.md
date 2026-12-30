@@ -22,18 +22,38 @@ one): the Kernel passes `GROK_MEMORY=0`, Bash `--no-memory`.
 
 `<data>/memory/user.json` (every project, 2 KiB of text) and `<data>/memory/projects/<hash of the path>.json` (6 KiB), 0600
 in 0700 folders. The Kernel alone writes them, under `memory/memory.lock`. A note is one line of 1,024 bytes at most, no
-control or invisible character. Full, the memory refuses with its size: nothing is cut.
+control or invisible character. Full, the memory refuses with its size: nothing is cut. A file also holds 1,000 notes and
+1 MiB at most, those no longer given included: a change that would pass either is refused (`memory_full`), since the next
+reader would refuse the whole file. The last 64 KiB take no new note, so that there is always room to suspend the others.
 
 - **A project** is the repository whose `.git` its worktrees share, checked both ways, else the folder
   (`memory/project.rs`). A session without a project has the user's notes only.
 - **Its identity** is the folder's inode and birth date, not its volume number, which changes when a disk is plugged in
   again. Another folder at the same path does not inherit the notes. Without a birth date (Windows, some Linux file systems),
   they are to be confirmed at each launch of the harness. A project that moved: `harness_memory_resume`, then confirm.
-- **A write** journals its intent (`memory.intent`: digests, ids, versions), replaces the file, journals
-  `memory.confirmed`. A crash between two of them leaves the old or the new version, recognized at the next access by its
-  digest, and suspends nothing.
-- **A file changed by another hand** suspends its notes: each waits for the user, with a new version. An unreadable one
-  is reported and never overwritten; its project has no notes until it is repaired or removed.
+- **A write** is one change, in one file or several: a note that goes from the user's to a project's, a correction of a note
+  kept elsewhere. It makes its files ready beside the old ones (`.part-*`, synced), then commits to the journal, at once, a
+  `memory.intent` per file (digests before and after, ids, versions, the file made ready), the notes that leave
+  (`memory.forgotten`) and, for a proposal, `memory.proposed`. **That commit decides**: before it nothing happened, after it
+  the change is done. The files then take their place, and `memory.confirmed` closes the write.
+- **A crash**: whoever next takes the lock finishes the last write from its files made ready, in their order, where a note
+  goes before where it was. A file that something else changed since, or one whose replacement is lost, stops there: the
+  note may then be in both places, never in none. A call that failed after the commit is finished the same way.
+- **A file changed by another hand** suspends its notes: each waits for the user, with a version above any the journal
+  ever named for it, so that an earlier file put back does not pass for one already read. A suspension cut short vouches
+  for nothing: the file it was about to replace is still not ours. An unreadable file, or one too large to be suspended, is
+  reported and never overwritten; its project has no notes until it is repaired or removed.
+- **A write of an earlier version** names no file made ready (no `write`, no `part`). Cut short, it leaves the old file or
+  the new one, told apart by their digests when they are read.
+
+```
+ lock ─> finish the last write ─> read, suspend, follow the corrections
+                                    │
+                                    v
+          files made ready ─> journal commit ─> files moved ─> confirmed ─> unlock
+                 │                  │                │
+ killed here:    └ nothing changed  └────────────────┴ finished by the next holder of the lock
+```
 
 ## States
 
@@ -45,6 +65,13 @@ control or invisible character. Full, the memory refuses with its size: nothing 
 | `suspended` (`file`, `folder`, `launch`, `moved`) | no | confirmed or forgotten |
 
 A decision names the version the user read. Any other one is refused (`memory_version`) and saves nothing.
+
+A correction (`replaces`) shows the text it erases, the project's own note or the user's, and erases that one alone: a copy
+of it in another project stays. Its version also stands for that note: once the note changed, changed scope or went, the
+correction gets another version, and an approval that came from the earlier reading is refused. While the user's file
+cannot be read, a correction of one of its notes is refused too (`memory_unreadable`).
+
+A note that left, forgotten, refused or replaced, does not come back when its first request (`key`) is sent again.
 
 ## What a turn is given
 
@@ -60,8 +87,8 @@ Bash asks the Kernel through the client (gateway op `memory`), and journals the 
 ## Proposing
 
 `orcharness.remember(text, user=False, replaces=None)` calls `memory.propose`; in Bash, the command `remember`. No card, in
-any mode, Plan included: nothing changes for any model until the user decides. At most 3 per turn, and 10 waiting per
-scope. Refused:
+any mode, Plan included: nothing changes for any model until the user decides. At most 3 per turn, counted under the lock
+that keeps them, and 10 waiting per scope. Refused:
 
 - a text that holds a known form of token, a value of the project's `.env` files, of the vault or of the providers;
 - in the Kernel, any proposal of a session that read a secret ([taint.md](taint.md)): it may hold it under a form no filter

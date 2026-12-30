@@ -1,17 +1,19 @@
 //! The notes on disk: `memory/user.json`, and one file per project in `memory/projects/`,
 //! named after its path as a trust decision is. Private, written whole or not at all.
 //!
-//! A write says in the journal what it is about to do (`memory.intent`, with the digest of
-//! the file before and after), moves the new file in place, then confirms it
-//! (`memory.confirmed`). Killed in between, either file is one Orcharness wrote, and the next
-//! reader confirms the one on disk. Any other file was changed from outside: none of its
-//! notes is given until the user reads them again.
-use super::{check, MemoryError};
+//! A write makes its files ready beside those they replace, then says in the journal, in one
+//! commit, what it is about to do: `memory.intent` for each file, with its digest before and
+//! after, and what the change says besides, such as the notes that leave. From there on it is
+//! done: the files are moved in place, then confirmed (`memory.confirmed`), and the next holder
+//! of the lock finishes what a killed one had left. Any other file was changed from outside:
+//! none of its notes is given until the user reads them again.
+use super::{check, MemoryError, FORGOTTEN};
 use crate::harness::fs::read_beneath;
 use crate::harness::trust::sha256;
-use orcharness_kernel_store::journal::Journal;
+use orcharness_kernel_store::journal::{Event, Journal};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -23,11 +25,16 @@ const LOCK: &str = "memory.lock";
 /// A file being written, which only a killed writer leaves.
 const PART: &str = ".part-";
 const FORMAT: u32 = 1;
-/// Past it, a file is not one of ours: a full memory stays under a tenth of it.
+/// Past them, a file is not one of ours: no write goes there ([`Open::stage`]).
 const FILE_LIMIT: u64 = 1024 * 1024;
 const NOTES_MAX: usize = 1000;
+/// Bytes of a file that no new note takes: suspending all of them needs some.
+const SPARE: u64 = 64 * 1024;
 /// Versions stay exact in every client's numbers.
 const VERSION_MAX: u64 = 1 << 40;
+/// The writes a reading makes, of what it found: they add no note.
+const SUSPENDED: &str = "suspended";
+const FOLLOWED: &str = "followed";
 const INTENT: &str = "memory.intent";
 const CONFIRMED: &str = "memory.confirmed";
 
@@ -147,6 +154,19 @@ pub(super) struct Note {
     /// The note a proposal corrects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// That note as it was when this one got its version ([`Open::follow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<Replaced>,
+}
+
+/// The very note that approving a correction erases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Replaced {
+    /// It is the user's, not the project's.
+    pub user: bool,
+    /// 0 once it is gone.
+    pub version: u64,
 }
 
 impl std::fmt::Debug for Note {
@@ -202,8 +222,10 @@ pub(super) struct Book {
     revision: u64,
     /// The folder and the launch its file vouches for, kept while the folder is away.
     held: (Option<String>, Option<String>),
-    /// The digest of the file they were read from.
+    /// The digest and the size of the file they were read from, and the notes it holds.
     digest: Option<String>,
+    size: u64,
+    kept: BTreeSet<String>,
 }
 
 impl Book {
@@ -221,12 +243,28 @@ impl Book {
     }
 }
 
-/// One scope of [`Open::books`].
-pub(super) enum Read {
-    Book(Book),
-    /// A file that is not a memory of this version: neither given nor written over.
-    Unreadable(PathBuf),
+/// Every scope kept ([`Open::books`]).
+pub(super) struct Kept {
+    /// The user's first, unless it cannot be read, then the projects by path.
+    pub books: Vec<Book>,
+    /// Files that are not a memory of this version: neither given nor written over.
+    pub unreadable: Vec<PathBuf>,
 }
+
+/// The note `id` as a correction kept in `scope` erases it: the project's own, else the user's.
+pub(super) fn corrected<'b>(
+    books: &'b [Book],
+    scope: &Scope,
+    id: &str,
+) -> Option<(&'b Scope, &'b Note)> {
+    [scope, &Scope::User].into_iter().find_map(|scope| {
+        let book = books.iter().find(|book| book.scope == *scope)?;
+        Some((&book.scope, book.find(id)?))
+    })
+}
+
+/// An event a write journals with its files, as `Journal::append_batch` takes it.
+pub(super) type Said<'a> = (&'a str, Option<u32>, &'a str, Value);
 
 /// What tells a folder from another one put at its path: its inode and the moment it was
 /// made. Not the volume's number, which changes when disks are attached in another order.
@@ -313,6 +351,7 @@ impl<'a> Open<'a> {
             launch,
             _lock: lock,
         };
+        open.finish()?;
         open.sweep()?;
         Ok(Some(open))
     }
@@ -330,11 +369,53 @@ impl<'a> Open<'a> {
         Ok(())
     }
 
-    /// Every scope kept, the user's first, then the projects by path.
-    pub fn books(&self) -> Result<Vec<Read>, MemoryError> {
-        let mut read = vec![self.read_listed(&Scope::User)?];
+    /// Finishes the last write if its writer was killed after it said it: its files in their
+    /// order, up to one that something else changed since, or that was not ready any more. The
+    /// rest is told apart when it is read ([`Self::settle`]), as for a write of an earlier
+    /// version, which said nothing of the files it had made ready.
+    fn finish(&self) -> Result<(), MemoryError> {
+        let last = self.journal.latest_of_kind(INTENT, 1).map_err(failed)?;
+        let Some(last) = last.first() else {
+            return Ok(());
+        };
+        let Some(write) = last.payload["write"].as_str() else {
+            return Ok(());
+        };
+        let kinds = &[INTENT, CONFIRMED];
+        let said = self.journal.kinds_between(last.ts_ms, i64::MAX, kinds);
+        let mut said = said.map_err(failed)?;
+        said.retain(|event| event.payload["write"] == write);
+        if said.iter().any(|event| event.kind == CONFIRMED) {
+            return Ok(());
+        }
+        let digest = |name: &str| Ok(self.bytes(name)?.as_deref().map(sha256));
+        let mut done = Vec::new();
+        for intent in &said {
+            let [name, before, after, part] =
+                ["file", "before", "after", "part"].map(|field| intent.payload[field].as_str());
+            let name = name.unwrap_or_default();
+            let now = digest(name)?;
+            if now.as_deref() != after {
+                let ready = part.map(digest).transpose()?.flatten();
+                if now.as_deref() != before || ready.as_deref() != after {
+                    break;
+                }
+                self.place(name, part)?;
+            }
+            done.push((name.to_owned(), after.map(str::to_owned)));
+        }
+        self.confirm(&done, Some(write))
+    }
+
+    /// Every scope kept, each correction beside the note it erases as that one is now.
+    pub fn books(&self) -> Result<Kept, MemoryError> {
+        let mut kept = Kept {
+            books: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        self.read_into(&mut kept, &Scope::User)?;
         let mut projects = Vec::new();
-        let mut unreadable = Vec::new();
+        let mut foreign = Vec::new();
         for entry in std::fs::read_dir(self.root.join(PROJECTS)).map_err(failed)? {
             let name = entry.map_err(failed)?.file_name();
             let name = format!("{PROJECTS}/{}", name.to_string_lossy());
@@ -348,23 +429,72 @@ impl<'a> Open<'a> {
                 .filter(|project| Scope::Project(project.clone()).file() == name);
             match project {
                 Some(project) => projects.push(project),
-                None => unreadable.push(Read::Unreadable(Path::new(DIR).join(&name))),
+                None => foreign.push(Path::new(DIR).join(&name)),
             }
         }
         projects.sort();
         for project in projects {
-            read.push(self.read_listed(&Scope::Project(project))?);
+            self.read_into(&mut kept, &Scope::Project(project))?;
         }
-        read.extend(unreadable);
-        Ok(read)
+        kept.unreadable.extend(foreign);
+        self.follow(&mut kept)?;
+        Ok(kept)
     }
 
-    fn read_listed(&self, scope: &Scope) -> Result<Read, MemoryError> {
+    fn read_into(&self, kept: &mut Kept, scope: &Scope) -> Result<(), MemoryError> {
         match self.read(scope) {
-            Ok(book) => Ok(Read::Book(book)),
-            Err(MemoryError::Unreadable(file)) => Ok(Read::Unreadable(file)),
-            Err(error) => Err(error),
+            Ok(book) => kept.books.push(book),
+            Err(MemoryError::Unreadable(file)) => kept.unreadable.push(file),
+            Err(error) => return Err(error),
         }
+        Ok(())
+    }
+
+    /// Gives another version to each correction whose note changed, moved or went since it got
+    /// its own: approving it would no longer erase what the user read. Written at once, as in
+    /// [`Self::read`].
+    fn follow(&self, kept: &mut Kept) -> Result<(), MemoryError> {
+        let books = &mut kept.books;
+        let user_read = books.iter().any(|book| book.scope == Scope::User);
+        for at in (0..books.len()).rev() {
+            let mut changed = Vec::new();
+            for (place, note) in books[at].notes.iter().enumerate() {
+                let Some(old) = &note.replaces else {
+                    continue;
+                };
+                let now = match corrected(books, &books[at].scope, old) {
+                    Some((scope, old)) => Replaced {
+                        user: *scope == Scope::User,
+                        version: old.version,
+                    },
+                    None if user_read => Replaced {
+                        user: false,
+                        version: 0,
+                    },
+                    // It may be in the file that cannot be read.
+                    None => continue,
+                };
+                if note.replaced != Some(now) {
+                    changed.push((place, now));
+                }
+            }
+            if changed.is_empty() {
+                continue;
+            }
+            for (place, now) in changed {
+                let note = &mut books[at].notes[place];
+                (note.version, note.replaced) = (note.version + 1, Some(now));
+            }
+            match self.write(&mut [&mut books[at]], FOLLOWED, Vec::new()) {
+                // As in `read`: such a file is not one of ours.
+                Err(MemoryError::Crowded(_)) => {
+                    let file = Path::new(DIR).join(books.remove(at).scope.file());
+                    kept.unreadable.push(file);
+                }
+                done => drop(done?),
+            }
+        }
+        Ok(())
     }
 
     /// `None` without a file; an empty text for one that is not an ordinary, small file.
@@ -393,6 +523,8 @@ impl<'a> Open<'a> {
             revision: 0,
             held: Default::default(),
             digest: None,
+            size: 0,
+            kept: BTreeSet::new(),
         };
         let bytes = self.bytes(&name)?;
         book.digest = bytes.as_deref().map(sha256);
@@ -400,10 +532,13 @@ impl<'a> Open<'a> {
         let Some(bytes) = bytes else {
             return Ok(book);
         };
+        let unreadable = || MemoryError::Unreadable(Path::new(DIR).join(&name));
         let stored = parse(&bytes)
             .filter(|stored| stored.project.as_deref() == scope.project())
-            .ok_or_else(|| MemoryError::Unreadable(Path::new(DIR).join(&name)))?;
+            .ok_or_else(unreadable)?;
         (book.revision, book.notes) = (stored.revision, stored.notes);
+        book.size = bytes.len() as u64;
+        book.kept = book.notes.iter().map(|note| note.id.clone()).collect();
         book.held = (stored.identity.clone(), stored.launch.clone());
         let why = match scope {
             _ if !ours => Some(Why::File),
@@ -419,10 +554,11 @@ impl<'a> Open<'a> {
         };
         let mut op = None;
         if let Some(why) = why {
-            op = Some("suspended");
+            op = Some(SUSPENDED);
+            let versions = self.versions()?;
             for note in &mut book.notes {
                 // The text may be another one: what was read of it before is worth nothing.
-                note.version += 1;
+                note.version = versions.after(note);
                 if note.state != State::Proposed {
                     note.state = State::Suspended(why);
                 }
@@ -436,9 +572,27 @@ impl<'a> Open<'a> {
             op = op.or(Some("expired"));
         }
         if let Some(op) = op {
-            self.write(&mut book, op)?;
+            match self.write(&mut [&mut book], op, Vec::new()) {
+                // Only a file changed from outside leaves no room to say so.
+                Err(MemoryError::Crowded(_)) => return Err(unreadable()),
+                done => drop(done?),
+            }
         }
         Ok(book)
+    }
+
+    /// The last version journaled for each note, in whatever file.
+    pub fn versions(&self) -> Result<Versions, MemoryError> {
+        let mut versions = BTreeMap::new();
+        for intent in self.journal.task_kinds(&[""], &[INTENT]).map_err(failed)? {
+            for note in intent.payload["notes"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(version)) = (note["id"].as_str(), note["version"].as_u64()) {
+                    let last = versions.entry(id.to_owned()).or_insert(0);
+                    *last = version.max(*last);
+                }
+            }
+        }
+        Ok(Versions(versions))
     }
 
     /// Whether the file `digest` is one Orcharness wrote, the intent of a killed writer
@@ -454,90 +608,230 @@ impl<'a> Open<'a> {
         if last.kind == CONFIRMED {
             return Ok(last.payload["digest"].as_str() == digest);
         }
-        let known = ["before", "after"].map(|side| last.payload[side].as_str());
-        if !known.contains(&digest) {
-            return Ok(false);
+        let (before, after) = (
+            last.payload["before"].as_str(),
+            last.payload["after"].as_str(),
+        );
+        let ours = after == digest || (before == digest && self.knew(name, &last)?);
+        if ours {
+            let file = (name.to_owned(), digest.map(str::to_owned));
+            self.confirm(&[file], last.payload["write"].as_str())?;
         }
-        self.confirm(name, digest)?;
-        Ok(true)
+        Ok(ours)
     }
 
-    fn confirm(&self, name: &str, digest: Option<&str>) -> Result<(), MemoryError> {
-        let said = json!({ "file": name, "digest": digest });
-        self.journal
-            .append("", None, CONFIRMED, said)
-            .map(drop)
-            .map_err(failed)
+    /// Whether the file `intent` was about to replace was itself one of ours, and not one changed
+    /// from outside that it was to suspend.
+    fn knew(&self, name: &str, intent: &Event) -> Result<bool, MemoryError> {
+        let events = self.journal.task_kinds(&[""], &[INTENT, CONFIRMED]);
+        let events = events.map_err(failed)?;
+        let mut ours = vec![None];
+        for event in &events {
+            let said = &event.payload;
+            if event.seq >= intent.seq || said["file"] != name {
+                continue;
+            }
+            if event.kind == CONFIRMED {
+                ours = vec![said["digest"].as_str()];
+                continue;
+            }
+            ours.retain(|digest| *digest == said["before"].as_str());
+            ours.push(said["after"].as_str());
+        }
+        Ok(ours.contains(&intent.payload["before"].as_str()))
     }
 
-    /// Writes `book` whole, or removes its file once it holds nothing. `op`: what for.
-    pub fn write(&self, book: &mut Book, op: &str) -> Result<(), MemoryError> {
-        let name = book.scope.file();
-        let path = self.root.join(&name);
-        let folder = path.parent().unwrap_or(&self.root);
+    /// Says that these files are ours, and that nothing of `write` is left to finish.
+    fn confirm(
+        &self,
+        files: &[(String, Option<String>)],
+        write: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        let said = files.iter().map(|(name, digest)| {
+            let mut said = json!({ "file": name, "digest": digest });
+            if let Some(write) = write {
+                said["write"] = json!(write);
+            }
+            ("", None, CONFIRMED, said)
+        });
+        match files.is_empty() {
+            true => Ok(()),
+            false => self.journal.append_batch(said).map(drop).map_err(failed),
+        }
+    }
+
+    /// Makes ready beside its place the file `book` becomes, with its digest; none once it holds
+    /// nothing. Refuses one that no reader would take, and a note that would leave no room to
+    /// suspend the others.
+    fn stage(&self, book: &mut Book, op: &str) -> Result<Option<Ready>, MemoryError> {
         if book.present {
             let identity = book.scope.project().and_then(identity);
             let launch = identity.is_none().then(|| self.launch.to_owned());
             book.held = (identity, launch);
         }
-        let staged = match book.notes.is_empty() {
-            true => None,
-            false => {
-                let stored = Stored {
-                    format: FORMAT,
-                    revision: book.revision + 1,
-                    project: book.scope.project().map(Path::to_path_buf),
-                    identity: book.held.0.clone(),
-                    launch: book.held.1.clone(),
-                    nonce: random(16)?,
-                    notes: std::mem::take(&mut book.notes),
-                };
-                let bytes = serde_json::to_vec_pretty(&stored).map_err(failed);
-                book.notes = stored.notes;
-                let bytes = bytes?;
-                let mut file = tempfile::Builder::new()
-                    .prefix(PART)
-                    .tempfile_in(folder)
-                    .map_err(failed)?;
-                file.write_all(&bytes).map_err(failed)?;
-                file.as_file().sync_all().map_err(failed)?;
-                Some((file, sha256(&bytes)))
-            }
+        if book.notes.is_empty() {
+            book.size = 0;
+            return Ok(None);
+        }
+        if book.notes.len() > NOTES_MAX {
+            return Err(MemoryError::Crowded(
+                "1000 notes are kept here, the most there can be. Forget one, then try again",
+            ));
+        }
+        if !book.notes.iter().all(Note::sound) {
+            return Err(MemoryError::Crowded(
+                "this note changed too many times. Forget it, then write it again",
+            ));
+        }
+        let stored = Stored {
+            format: FORMAT,
+            revision: book.revision + 1,
+            project: book.scope.project().map(Path::to_path_buf),
+            identity: book.held.0.clone(),
+            launch: book.held.1.clone(),
+            nonce: random(16)?,
+            notes: std::mem::take(&mut book.notes),
         };
-        step("staged");
-        let after = staged.as_ref().map(|(_, digest)| digest.clone());
-        let notes: Vec<_> = book
-            .notes
-            .iter()
-            .map(|note| json!({ "id": note.id, "version": note.version }))
-            .collect();
-        let intent = json!({
-            "file": name, "before": book.digest, "after": after, "op": op, "notes": notes,
-        });
-        self.journal
-            .append("", None, INTENT, intent)
+        let bytes = serde_json::to_vec_pretty(&stored).map_err(failed);
+        book.notes = stored.notes;
+        let bytes = bytes?;
+        let size = bytes.len() as u64;
+        let most = match op {
+            SUSPENDED | FOLLOWED => FILE_LIMIT,
+            _ => FILE_LIMIT - SPARE,
+        };
+        if size > most && size > book.size {
+            return Err(MemoryError::Crowded(
+                "the file of these notes is full. Forget one you no longer need, then try again",
+            ));
+        }
+        book.size = size;
+        let path = self.root.join(book.scope.file());
+        let mut file = tempfile::Builder::new()
+            .prefix(PART)
+            .tempfile_in(path.parent().unwrap_or(&self.root))
             .map_err(failed)?;
-        step("intent");
-        match staged {
-            Some((file, _)) => {
-                file.persist(&path).map_err(|error| failed(error.error))?;
-            }
+        file.write_all(&bytes).map_err(failed)?;
+        file.as_file().sync_all().map_err(failed)?;
+        let digest = sha256(&bytes);
+        Ok(Some(Ready { file, digest }))
+    }
+
+    /// Moves the file made ready as `part` to its place, or removes the one that is there.
+    fn place(&self, name: &str, part: Option<&str>) -> Result<(), MemoryError> {
+        let path = self.root.join(name);
+        match part {
+            Some(part) => std::fs::rename(self.root.join(part), &path).map_err(failed)?,
             None => match std::fs::remove_file(&path) {
                 Err(error) if error.kind() != ErrorKind::NotFound => return Err(failed(error)),
                 _ => {}
             },
         }
-        step("moved");
+        self.sync(name)
+    }
+
+    /// Makes what happened to the names beside `name` survive a power cut.
+    fn sync(&self, name: &str) -> Result<(), MemoryError> {
         #[cfg(unix)]
-        File::open(folder)
+        File::open(self.root.join(name).parent().unwrap_or(&self.root))
             .and_then(|dir| dir.sync_all())
             .map_err(failed)?;
-        book.digest = after;
-        book.revision += 1;
-        // The intent already vouches for the file: the next reader confirms it if this fails.
-        let _ = self.confirm(&name, book.digest.as_deref());
-        step("confirmed");
+        #[cfg(not(unix))]
+        let _ = name;
         Ok(())
+    }
+
+    /// Writes each of `books` whole, or removes its file once it holds nothing: all of them, or
+    /// none. In that order: where a note goes comes before where it was. `op`: what for. `also`:
+    /// what the journal says in the same commit, answered as it was journaled. The notes that
+    /// leave are said there too, so that a late request does not bring one back.
+    pub fn write(
+        &self,
+        books: &mut [&mut Book],
+        op: &str,
+        also: Vec<Said<'_>>,
+    ) -> Result<Vec<Event>, MemoryError> {
+        let write = random(8)?;
+        let mut ready = Vec::new();
+        for book in books.iter_mut() {
+            ready.push(self.stage(book, op)?);
+        }
+        step("staged");
+        let mut said: Vec<Said<'_>> = Vec::new();
+        let mut files = Vec::new();
+        for (book, ready) in books.iter().zip(&ready) {
+            let name = book.scope.file();
+            let part = ready.as_ref().map(|ready| ready.name(&self.root));
+            let after = ready.as_ref().map(|ready| ready.digest.clone());
+            let notes = book.notes.iter();
+            let notes = notes.map(|note| json!({ "id": note.id, "version": note.version }));
+            let intent = json!({
+                "file": name, "before": book.digest, "after": after, "op": op,
+                "notes": notes.collect::<Vec<_>>(), "write": write, "part": part,
+            });
+            said.push(("", None, INTENT, intent));
+            if part.is_some() {
+                self.sync(&name)?;
+            }
+            files.push((name, after, part));
+        }
+        let held = |id: &String| books.iter().any(|book| book.find(id).is_some());
+        let left: BTreeSet<_> = books.iter().flat_map(|book| &book.kept).collect();
+        let left: Vec<_> = left.into_iter().filter(|id| !held(id)).collect();
+        if !left.is_empty() {
+            said.push(("", None, FORGOTTEN, json!({ "ids": left })));
+        }
+        let own = said.len();
+        said.extend(also);
+        let mut journaled = self.journal.append_batch(said).map_err(failed)?;
+        step("intent");
+        // Said, so done: from here on a failure leaves what `finish` needs.
+        for ready in ready.into_iter().flatten() {
+            ready.file.keep().map_err(|error| failed(error.error))?;
+        }
+        for (name, _, part) in &files {
+            self.place(name, part.as_deref())?;
+            step("moved");
+        }
+        let files: Vec<_> = files
+            .into_iter()
+            .map(|(name, after, _)| (name, after))
+            .collect();
+        for (book, (_, after)) in books.iter_mut().zip(&files) {
+            book.digest.clone_from(after);
+            book.kept = book.notes.iter().map(|note| note.id.clone()).collect();
+            book.revision += 1;
+        }
+        // The next holder of the memory confirms them if this fails.
+        let _ = self.confirm(&files, Some(&write));
+        step("confirmed");
+        Ok(journaled.split_off(own))
+    }
+}
+
+/// A file made ready, removed unless it is kept.
+struct Ready {
+    file: tempfile::NamedTempFile,
+    digest: String,
+}
+
+impl Ready {
+    /// As the journal names it, from `root`.
+    fn name(&self, root: &Path) -> String {
+        let name = self.file.path().strip_prefix(root);
+        let name = name.unwrap_or(self.file.path());
+        name.to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// [`Open::versions`].
+pub(super) struct Versions(BTreeMap<String, u64>);
+
+impl Versions {
+    /// A version of `note` that nobody read, even if its file is an earlier one put back.
+    pub fn after(&self, note: &Note) -> u64 {
+        let last = self.0.get(&note.id).copied().unwrap_or(0);
+        note.version.max(last) + 1
     }
 }
 

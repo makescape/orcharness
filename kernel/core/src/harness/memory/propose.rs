@@ -1,7 +1,7 @@
 //! A note an agent proposes (`orcharness.remember`, and `remember` of orcharness-bash): kept apart,
 //! in no model's context, until the user agrees to its exact text or refuses it. The turn does not
 //! wait for them.
-use super::store::{self, Note, Origin, Read, Scope, State};
+use super::store::{self, Note, Origin, Replaced, Scope, State};
 use super::{check, named_by, MemoryError, PROPOSED};
 use crate::harness::host::{Reply, TurnHandler};
 use crate::harness::{shown, Harness, HarnessError};
@@ -71,22 +71,7 @@ pub struct Proposed {
 impl Harness {
     /// Keeps a proposal of a session another harness runs here, and journals it.
     pub fn memory_propose(&self, proposal: Proposal<'_>) -> Result<Proposed, HarnessError> {
-        let events = self.journal.every_of(&[PROPOSED])?;
-        let made = events.iter().filter(|event| {
-            let said = &event.payload;
-            said["session"] == proposal.session
-                && said["harness"] == proposal.harness
-                && event.turn == Some(proposal.turn)
-        });
-        let made = made.count();
-        let (session, harness, turn) = (proposal.session, proposal.harness, proposal.turn);
-        let (proposed, mut said) = self.keep_proposal(&proposal, made, &[])?;
-        if proposed.new {
-            said["session"] = json!(session);
-            said["harness"] = json!(harness);
-            self.journal.append("", Some(turn), PROPOSED, said)?;
-        }
-        Ok(proposed)
+        self.keep_proposal(&proposal, "", &[])
     }
 
     /// What a session received from outside its project, those it comes from included.
@@ -108,18 +93,27 @@ impl Harness {
         Ok(events)
     }
 
-    /// Checks and keeps `proposal`, the `made`-th after those of its turn. What the journal says
-    /// of it: never its text.
+    /// The proposals of the same turn, journaled under `task`: exact while the memory is held.
+    fn made_this_turn(&self, proposal: &Proposal<'_>, task: &str) -> Result<usize, HarnessError> {
+        let events = self.journal.task_kinds(&[task], &[PROPOSED])?;
+        let made = events.iter().filter(|event| {
+            let (said, ours) = (&event.payload, !task.is_empty());
+            event.turn == Some(proposal.turn)
+                && (ours
+                    || said["session"] == proposal.session && said["harness"] == proposal.harness)
+        });
+        Ok(made.count())
+    }
+
+    /// Checks and keeps `proposal`, journaled in the same write under `task`, its session here, or
+    /// under none for one of another harness. The journal never has its text.
     fn keep_proposal(
         &self,
         proposal: &Proposal<'_>,
-        made: usize,
+        task: &str,
         known: &[Arc<SecretValues>],
-    ) -> Result<(Proposed, Value), HarnessError> {
+    ) -> Result<Proposed, HarnessError> {
         self.memory_on()?;
-        if made >= PER_TURN {
-            return Err(MemoryError::Refused("a turn proposes 3 notes at most").into());
-        }
         let place = proposal
             .folder
             .map(|folder| self.memory_project(folder))
@@ -139,33 +133,35 @@ impl Harness {
             }
         };
         let open = self.memory_held()?;
-        let mut book = open.read(&scope)?;
+        let mut books = open.books()?.books;
+        let replaced = proposal
+            .replaces
+            .and_then(|old| store::corrected(&books, &scope, old))
+            .filter(|(_, old)| old.state == State::Active)
+            .map(|(place, old)| Replaced {
+                user: *place == Scope::User,
+                version: old.version,
+            });
+        let mut book = match books.iter().position(|book| book.scope == scope) {
+            Some(at) => books.swap_remove(at),
+            None => open.read(&scope)?,
+        };
         // Said again, in this session or another one: nothing more to decide.
         let same =
             |note: &&Note| note.text == text && note.state != State::Suspended(store::Why::File);
         if let Some(note) = book.notes.iter().find(same) {
-            let proposed = Proposed {
+            return Ok(Proposed {
                 id: note.id.clone(),
                 version: note.version,
                 waits: note.state == State::Proposed,
                 new: false,
-            };
-            return Ok((proposed, Value::Null));
+            });
         }
-        if let Some(old) = proposal.replaces {
-            let mut held = open.books()?.into_iter().filter_map(|read| match read {
-                Read::Book(book) => Some(book),
-                Read::Unreadable(_) => None,
-            });
-            let given = held.any(|book| {
-                (book.scope == Scope::User || book.scope == scope)
-                    && book
-                        .find(old)
-                        .is_some_and(|note| note.state == State::Active)
-            });
-            if !given {
-                return Err(MemoryError::Refused("`replaces` names no note you were given").into());
-            }
+        if self.made_this_turn(proposal, task)? >= PER_TURN {
+            return Err(MemoryError::Refused("a turn proposes 3 notes at most").into());
+        }
+        if proposal.replaces.is_some() && replaced.is_none() {
+            return Err(MemoryError::Refused("`replaces` names no note you were given").into());
         }
         let waiting = book
             .notes
@@ -197,21 +193,35 @@ impl Harness {
             confirmed: None,
             key,
             replaces: proposal.replaces.map(str::to_owned),
+            replaced,
         };
         book.notes.push(note);
-        open.write(&mut book, "proposed")?;
-        let said = json!({
+        let mut said = json!({
             "id": id, "version": 1, "scope": scope.kind(), "replaces": proposal.replaces,
             "engine": proposal.engine, "sources": proposal.sources,
             "sourcesKnown": proposal.sources_known,
         });
-        let proposed = Proposed {
+        if task.is_empty() {
+            said["session"] = json!(proposal.session);
+            said["harness"] = json!(proposal.harness);
+        }
+        // As `Harness::record` does for an event of a session that has a write of its own.
+        if let Some(values) = self.secret_values(task) {
+            values.sanitize_value(&mut said);
+        }
+        let said = vec![(task, Some(proposal.turn), PROPOSED, said)];
+        let journaled = open.write(&mut [&mut book], "proposed", said)?;
+        drop(open);
+        for event in journaled.iter().filter(|event| !event.task_id.is_empty()) {
+            self.transcripts.append(&self.journal, event);
+            self.sink.publish(event);
+        }
+        Ok(Proposed {
             id,
             version: 1,
             waits: true,
             new: true,
-        };
-        Ok((proposed, said))
+        })
     }
 }
 
@@ -261,10 +271,6 @@ impl TurnHandler<'_> {
             .harness
             .lineage_events(&self.task_id)
             .map_err(|error| error.to_string())?;
-        let made = events.iter().filter(|event| {
-            let ours = event.task_id == self.task_id && event.turn == Some(self.turn);
-            ours && event.kind == PROPOSED
-        });
         let folder = self.copied_from.unwrap_or(&self.placement.repo);
         let proposal = Proposal {
             harness: "kernel",
@@ -279,13 +285,10 @@ impl TurnHandler<'_> {
             // What a conversation of the engine's own CLI had read before it came here is not told.
             sources_known: !events.iter().any(|event| event.kind == ADOPTED),
         };
-        let (proposed, said) = self
+        let proposed = self
             .harness
-            .keep_proposal(&proposal, made.count(), &known)
+            .keep_proposal(&proposal, &self.task_id, &known)
             .map_err(|error| error.to_string())?;
-        if proposed.new && !self.record(PROPOSED, said) {
-            return Err("journal unavailable: the proposal is not shown".into());
-        }
         Ok(json!({
             "id": proposed.id, "version": proposed.version,
             "state": if proposed.waits { "proposed" } else { "kept" },

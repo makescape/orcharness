@@ -30,18 +30,18 @@ use super::{Harness, HarnessError};
 use crate::flags::Flag;
 use crate::secret_values::SecretValues;
 use orcharness_kernel_store::journal::Journal;
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use store::{Book, Note, Open, Read, Scope, State};
+use store::{Book, Note, Open, Scope, State};
 
 /// What a conversation of the Kernel was given (task, turn).
 const GIVEN: &str = "memory.given";
 /// The notes a session of another harness asked for, which it may have given.
 const SERVED: &str = "memory.served";
 const PROPOSED: &str = "memory.proposed";
+/// The notes that left the memory, forgotten, refused or replaced: none comes back by itself.
 const FORGOTTEN: &str = "memory.forgotten";
 /// How long a user's action waits for the memory.
 const WAIT: Duration = Duration::from_secs(5);
@@ -78,6 +78,9 @@ pub enum MemoryError {
         /// Bytes of this note.
         needed: usize,
     },
+    /// As many notes, or as large a file, as can be read again.
+    #[error("memory_full: {0}.")]
+    Crowded(&'static str),
     /// The note is not the one that was read, or is gone.
     #[error("memory_version: this note changed since it was read. Read the notes again.")]
     Version,
@@ -316,20 +319,17 @@ impl Harness {
             view.scopes.extend(project.map(Scope::Project).map(empty));
             return Ok(view);
         };
-        for read in open.books()? {
-            match read {
-                Read::Unreadable(file) => {
-                    let file = self.config.data_dir.join(file);
-                    view.unreadable.push(file.display().to_string());
-                }
-                Read::Book(book) => {
-                    let asked = folder.is_none()
-                        || book.scope == Scope::User
-                        || book.scope.project() == project.as_deref();
-                    if asked {
-                        view.scopes.push(scope_view(&book, open.now));
-                    }
-                }
+        let kept = open.books()?;
+        for file in kept.unreadable {
+            let file = self.config.data_dir.join(file);
+            view.unreadable.push(file.display().to_string());
+        }
+        for book in &kept.books {
+            let asked = folder.is_none()
+                || book.scope == Scope::User
+                || book.scope.project() == project.as_deref();
+            if asked {
+                view.scopes.push(scope_view(book, &kept.books, open.now));
             }
         }
         if let Some(project) = project {
@@ -366,17 +366,15 @@ impl Harness {
             (false, None) => return Err(NEEDS_FOLDER.into()),
         };
         let open = self.memory_held()?;
-        for read in open.books()? {
-            if let Read::Book(book) = read {
-                if let Some(note) = book.notes.iter().find(|note| note.key == key) {
-                    return Ok(note_view(note, &book, open.now));
-                }
-                if book.find(&id).is_some() {
-                    return Err(MemoryError::Invalid("send this note with another key").into());
-                }
+        for book in open.books()?.books {
+            if let Some(note) = book.notes.iter().find(|note| note.key == key) {
+                return Ok(note_view(note, None, open.now));
+            }
+            if book.find(&id).is_some() {
+                return Err(MemoryError::Invalid("send this note with another key").into());
             }
         }
-        // Sent again after the user forgot it: it does not come back by itself.
+        // Sent again after it was forgotten, refused or replaced: it does not come back by itself.
         if self.memory_was_forgotten(&id)? {
             return Err(MemoryError::Version.into());
         }
@@ -396,9 +394,10 @@ impl Harness {
             confirmed: Some(open.now),
             key,
             replaces: None,
+            replaced: None,
         };
         book.notes.push(note);
-        open.write(&mut book, "added")?;
+        open.write(&mut [&mut book], "added", Vec::new())?;
         view_of(&book, &id, open.now)
     }
 
@@ -434,14 +433,7 @@ impl Harness {
             Verdict::Refuse => Vec::new(),
         };
         let open = self.memory_held()?;
-        let mut books: Vec<Book> = open
-            .books()?
-            .into_iter()
-            .filter_map(|read| match read {
-                Read::Book(book) => Some(book),
-                Read::Unreadable(_) => None,
-            })
-            .collect();
+        let mut books = open.books()?.books;
         let Some(at) = pick(&books, &call, asked.as_ref()) else {
             return match call.verdict {
                 Verdict::Refuse => Ok(None),
@@ -465,58 +457,74 @@ impl Harness {
                 return Err(MemoryError::Version.into());
             }
             books[at].notes.retain(|note| note.id != call.id);
-            open.write(&mut books[at], "refused")?;
+            open.write(&mut [&mut books[at]], "refused", Vec::new())?;
             return Ok(None);
         }
-        let target = match (call.user, &books[at].scope) {
+        let from = books[at].scope.clone();
+        let target = match (call.user, &from) {
             (Some(true), _) => Scope::User,
             (Some(false), Scope::User) => asked.ok_or(NEEDS_FOLDER)?,
             (_, scope) => scope.clone(),
         };
         let text = check::note(call.text.unwrap_or(&found.text), &known)?;
-        let moves = target != books[at].scope;
+        // What it corrects, where the user was shown it: a copy elsewhere is another note. In a
+        // file of the user that cannot be read, it would come back beside its correction.
+        let erased = match &found.replaces {
+            Some(old) => {
+                let shown = store::corrected(&books, &from, old);
+                if shown.is_none() && !books.iter().any(|book| book.scope == Scope::User) {
+                    open.read(&Scope::User)?;
+                }
+                shown.map(|(scope, old)| (scope.clone(), old.id.clone()))
+            }
+            None => None,
+        };
         let mut note = found.clone();
         if text != note.text {
             (note.text, note.version, note.updated) = (text, note.version + 1, open.now);
         }
-        let replaced = note.replaces.take();
+        (note.replaces, note.replaced) = (None, None);
         (note.state, note.confirmed) = (State::Active, Some(open.now));
-        // Where it goes first, then where it was: killed in between, it is in both, never lost.
-        let to = match books.iter().position(|book| book.scope == target) {
-            Some(to) => to,
-            None => {
-                books.push(open.read(&target)?);
-                books.len() - 1
-            }
+        let mut home = match books.iter().position(|book| book.scope == target) {
+            Some(to) => books.remove(to),
+            None => open.read(&target)?,
         };
-        let gone = |held: &Note| held.id == note.id || Some(&held.id) == replaced.as_ref();
-        let freed = books[to].find(replaced.as_deref().unwrap_or(&note.id));
-        let freed = freed.map(|note| note.id.clone());
-        room(&books[to], open.now, freed.as_deref(), &note.text)?;
-        let place = books[to].notes.iter().position(|held| held.id == note.id);
-        books[to].notes.retain(|held| !gone(held));
-        let place = place.unwrap_or(usize::MAX).min(books[to].notes.len());
-        books[to].notes.insert(place, note.clone());
-        open.write(&mut books[to], "approved")?;
-        for (other, book) in books
-            .iter_mut()
-            .enumerate()
-            .filter(|(other, _)| *other != to)
-        {
-            // The copy it was brought from, once it holds here; the place it left; what it
-            // corrects.
-            let left = book.notes.iter().any(|held| {
-                gone(held)
-                    && (held.id != note.id || !book.present || (moves && other == at) || {
-                        matches!(held.state, State::Suspended(Why::Folder))
-                    })
-            });
-            if left {
-                book.notes.retain(|held| !gone(held));
-                open.write(book, "moved")?;
+        let corrects = |scope: &Scope, held: &Note| {
+            let erased = erased.as_ref();
+            erased.is_some_and(|(place, old)| place == scope && *old == held.id)
+        };
+        let freed = home.notes.iter().find(|held| corrects(&target, held));
+        let freed = freed.map_or(note.id.clone(), |old| old.id.clone());
+        room(&home, open.now, Some(&freed), &note.text)?;
+        let place = home.notes.iter().position(|held| held.id == note.id);
+        home.notes
+            .retain(|held| held.id != note.id && !corrects(&target, held));
+        let place = place.unwrap_or(usize::MAX).min(home.notes.len());
+        home.notes.insert(place, note.clone());
+        // Where it goes, then where it was: one write.
+        let mut changed = vec![&mut home];
+        for book in &mut books {
+            let (scope, present) = (&book.scope, book.present);
+            // The copy it was brought from, once it holds here; the place it left, even by a
+            // move that an earlier version left half done.
+            let leaves = |held: &Note| {
+                held.id == note.id
+                    && (!present
+                        || *scope == from
+                        || held.state == State::Suspended(Why::Folder)
+                        || (call.user == Some(false)
+                            && *scope == Scope::User
+                            && held.version == call.version))
+            };
+            let before = book.notes.len();
+            book.notes
+                .retain(|held| !leaves(held) && !corrects(scope, held));
+            if book.notes.len() != before {
+                changed.push(book);
             }
         }
-        view_of(&books[to], call.id, open.now).map(Some)
+        open.write(&mut changed, "approved", Vec::new())?;
+        view_of(&home, call.id, open.now).map(Some)
     }
 
     /// The project whose secrets a note is compared with: that of its file, or of the session
@@ -525,11 +533,10 @@ impl Harness {
         let Some(open) = self.memory_open(WAIT, false)? else {
             return Ok(None);
         };
-        Ok(open.books()?.into_iter().find_map(|read| match read {
-            Read::Book(book) if book.find(id).is_some() => {
-                book.scope.project().map(Path::to_path_buf)
-            }
-            _ => None,
+        let mut books = open.books()?.books.into_iter();
+        Ok(books.find_map(|book| {
+            book.find(id)?;
+            book.scope.project().map(Path::to_path_buf)
         }))
     }
 
@@ -542,14 +549,10 @@ impl Harness {
         let mut gone = std::collections::BTreeSet::new();
         let mut unreadable = 0;
         if let Some(open) = self.memory_open(WAIT, false)? {
-            for read in open.books()? {
-                let mut book = match read {
-                    Read::Book(book) => book,
-                    Read::Unreadable(_) => {
-                        unreadable += 1;
-                        continue;
-                    }
-                };
+            let mut kept = open.books()?;
+            unreadable = kept.unreadable.len();
+            let mut changed = Vec::new();
+            for book in &mut kept.books {
                 let before = book.notes.len();
                 book.notes.retain(|note| {
                     let forgotten = ids.contains(&note.id);
@@ -559,13 +562,12 @@ impl Harness {
                     !forgotten
                 });
                 if book.notes.len() != before {
-                    open.write(&mut book, "forgotten")?;
+                    changed.push(book);
                 }
             }
-        }
-        if !gone.is_empty() {
-            let said = json!({ "ids": gone });
-            self.journal.append("", None, FORGOTTEN, said)?;
+            if !changed.is_empty() {
+                open.write(&mut changed, "forgotten", Vec::new())?;
+            }
         }
         Ok(Forgotten {
             forgotten: gone.len(),
@@ -617,24 +619,28 @@ impl Harness {
             note.state != State::Proposed
                 && (!source.present || note.state == State::Suspended(Why::Folder))
         };
+        let versions = open.versions()?;
         let moved: Vec<Note> = source
             .notes
             .iter()
             .filter(away)
             .filter(|note| book.find(&note.id).is_none())
             .map(|note| Note {
-                version: note.version + 1,
+                version: versions.after(note),
                 state: State::Suspended(Why::Moved),
                 ..note.clone()
             })
             .collect();
         if !moved.is_empty() {
             book.notes.extend(moved);
-            open.write(&mut book, "resumed")?;
+            open.write(&mut [&mut book], "resumed", Vec::new())?;
         } else if !source.notes.iter().any(|note| away(&note)) {
             return Err(MemoryError::Invalid("no note waits at that path").into());
         }
-        Ok(scope_view(&book, open.now))
+        // Beside the others: a correction that waits there can be of a user's note.
+        let books = open.books()?.books;
+        let there = books.iter().find(|there| there.scope == target);
+        Ok(scope_view(there.unwrap_or(&book), &books, open.now))
     }
 
     /// Moves the memory's clock, for a test.
@@ -699,30 +705,29 @@ fn empty(scope: Scope) -> ScopeView {
     }
 }
 
-fn scope_view(book: &Book, now: i64) -> ScopeView {
+fn scope_view(book: &Book, books: &[Book], now: i64) -> ScopeView {
+    let view = |note: &Note| {
+        let old = note.replaces.as_deref();
+        let old = old.and_then(|old| store::corrected(books, &book.scope, old));
+        note_view(note, old.map(|(_, old)| old), now)
+    };
     ScopeView {
         project: book.scope.project().map(Path::to_path_buf),
         present: book.present,
         used: book.used(now, None),
         limit: book.scope.limit(),
-        notes: book
-            .notes
-            .iter()
-            .map(|note| note_view(note, book, now))
-            .collect(),
+        notes: book.notes.iter().map(view).collect(),
     }
 }
 
 fn view_of(book: &Book, id: &str, now: i64) -> Result<NoteView, HarnessError> {
     let note = book.find(id).ok_or(MemoryError::Version)?;
-    Ok(note_view(note, book, now))
+    Ok(note_view(note, None, now))
 }
 
-fn note_view(note: &Note, book: &Book, now: i64) -> NoteView {
-    let corrected = |id: &String| {
-        let text = book.find(id).map(|old| store::shown(&old.text));
-        (id.clone(), text)
-    };
+/// `old`: the note it corrects, if it is still there.
+fn note_view(note: &Note, old: Option<&Note>, now: i64) -> NoteView {
+    let old = old.map(|old| store::shown(&old.text));
     NoteView {
         id: note.id.clone(),
         version: note.version,
@@ -740,6 +745,6 @@ fn note_view(note: &Note, book: &Book, now: i64) -> NoteView {
             State::Proposed => note.created + store::WAITS_MS,
             _ => note.confirmed.unwrap_or(note.updated) + store::KEPT_MS,
         },
-        replaces: note.replaces.as_ref().map(corrected),
+        replaces: note.replaces.clone().map(|id| (id, old)),
     }
 }

@@ -3,7 +3,7 @@ use crate::engine::{Engine, EngineError, EngineStep, ToolResult};
 use crate::flags::Flags;
 use crate::harness::{HarnessConfig, NullSink, Task};
 use crate::permissions::{Decision as Card, StaticApprover};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -144,6 +144,16 @@ fn a_writer_to_kill() {
     match work["what"].as_str().unwrap() {
         "add" => drop(add(&harness, Some(&project), "the second note")),
         "forget" => drop(harness.memory_forget(&[work["id"].as_str().unwrap().into()])),
+        "read" => drop(harness.memory(None)),
+        "propose" => drop(harness.memory_propose(bash_proposal(&project, "x", None))),
+        "move" => {
+            drop(harness.memory_decide(into_project(work["id"].as_str().unwrap(), 1, &project)))
+        }
+        "approve" => {
+            let id = work["id"].as_str().unwrap();
+            let read = notes(&harness, None);
+            approve(&harness, read.iter().find(|note| note.id == id).unwrap()).unwrap();
+        }
         "correct" => {
             let note = notes(&harness, None).remove(0);
             decide(
@@ -158,10 +168,25 @@ fn a_writer_to_kill() {
     }
 }
 
+/// Does `what` ([`a_writer_to_kill`]) in a process that dies at `step`.
+#[cfg(unix)]
+fn kill(place: &Place, what: &str, id: &str, step: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let work = json!({ "what": what, "data": place.data, "project": place.project, "id": id });
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "harness::memory::tests::a_writer_to_kill"])
+        .env("ORCHARNESS_TEST_MEMORY_WORK", work.to_string())
+        .env(DIE_AT, step)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "{what} at {step}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_kill_at_each_step_keeps_the_old_or_the_new_file() {
-    use std::os::unix::process::ExitStatusExt;
     const FIRST: &str = "the first note";
     let active = |texts: &[&str]| -> Vec<(String, NoteState)> {
         let texts = texts.iter();
@@ -177,7 +202,7 @@ fn a_kill_at_each_step_keeps_the_old_or_the_new_file() {
     ] {
         for (step, new) in [
             ("staged", false),
-            ("intent", false),
+            ("intent", true),
             ("moved", true),
             ("confirmed", true),
         ] {
@@ -185,18 +210,7 @@ fn a_kill_at_each_step_keeps_the_old_or_the_new_file() {
             let harness = open(&place.data);
             let first = add(&harness, Some(&place.project), FIRST);
             drop(harness);
-            let work = json!({
-                "what": what, "data": place.data, "project": place.project, "id": first.id,
-            });
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "harness::memory::tests::a_writer_to_kill"])
-                .env("ORCHARNESS_TEST_MEMORY_WORK", work.to_string())
-                .env(DIE_AT, step)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert_eq!(status.signal(), Some(libc::SIGABRT), "{what} at {step}");
+            kill(&place, what, &first.id, step);
 
             let harness = open(&place.data);
             let expected = if new { done.clone() } else { active(&[FIRST]) };
@@ -1673,12 +1687,16 @@ fn the_fourth_of_a_turn_is_refused() {
 }
 
 fn proposal<'a>(place: &'a Place, text: &'a str, replaces: Option<&'a str>) -> Proposal<'a> {
+    bash_proposal(&place.project, text, replaces)
+}
+
+fn bash_proposal<'a>(folder: &'a Path, text: &'a str, replaces: Option<&'a str>) -> Proposal<'a> {
     Proposal {
         harness: "bash",
         session: "bash-1",
         engine: "codex",
         turn: 1,
-        folder: Some(&place.project),
+        folder: Some(folder),
         text,
         user: false,
         replaces,
@@ -1972,5 +1990,567 @@ fn a_day_is_the_one_of_the_calendar() {
         (1_798_588_800_000, "2026-12-30"),
     ] {
         assert_eq!(block::day(ms), day);
+    }
+}
+
+// --- One change, whole or not at all ---
+
+/// A user's note that becomes the project's.
+fn into_project<'a>(id: &'a str, version: u64, project: &'a Path) -> Decision<'a> {
+    Decision {
+        id,
+        version,
+        verdict: Verdict::Approve,
+        text: None,
+        user: Some(false),
+        folder: Some(project),
+    }
+}
+
+/// The notes of the user, then those of the project.
+fn by_scope(harness: &Harness, project: &Path) -> (Vec<String>, Vec<String>) {
+    let mut user = Vec::new();
+    let mut own = Vec::new();
+    for scope in harness.memory(None).unwrap().scopes {
+        let texts = scope.notes.into_iter().map(|note| note.text);
+        match scope.project {
+            None => user.extend(texts),
+            Some(of) if of == project => own.extend(texts),
+            Some(_) => {}
+        }
+    }
+    (user, own)
+}
+
+/// Puts `bytes` in a file of `memory/` as a version of Orcharness that wrote it would.
+fn written_by_orcharness(harness: &Harness, file: &Path, bytes: &[u8]) {
+    std::fs::write(file, bytes).unwrap();
+    let name = file.strip_prefix(harness.config.data_dir.join("memory"));
+    let said = json!({
+        "file": name.unwrap().to_str(), "digest": crate::harness::trust::sha256(bytes),
+    });
+    let journal = harness.journal();
+    journal.append("", None, "memory.confirmed", said).unwrap();
+}
+
+fn read_json(file: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+/// Loses what a killed writer had made ready.
+#[cfg(unix)]
+fn lose_parts(data: &Path) -> usize {
+    let parts = files(data).into_iter().map(|(path, _)| path);
+    let parts = parts.filter(|path| path.to_string_lossy().contains(".part-"));
+    parts
+        .map(|part| std::fs::remove_file(part).unwrap())
+        .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_that_changes_scope_is_never_left_in_both() {
+    const TEXT: &str = "tests need Docker";
+    for (step, new) in [
+        ("staged", false),
+        ("intent", true),
+        ("moved", true),
+        ("moved#2", true),
+        ("confirmed", true),
+    ] {
+        let place = place();
+        let harness = open(&place.data);
+        let note = add(&harness, None, TEXT);
+        drop(harness);
+        kill(&place, "move", &note.id, step);
+        let harness = open(&place.data);
+        let one = vec![TEXT.to_owned()];
+        let expected = match new {
+            true => (Vec::new(), one.clone()),
+            false => (one.clone(), Vec::new()),
+        };
+        assert_eq!(by_scope(&harness, &place.project), expected, "{step}");
+        // The answer was lost: asked again, it is there once.
+        let again = harness.memory_decide(into_project(&note.id, 1, &place.project));
+        assert_eq!(again.unwrap().unwrap().state, NoteState::Active);
+        assert_eq!(
+            by_scope(&harness, &place.project),
+            (Vec::new(), one),
+            "{step}, again"
+        );
+    }
+}
+
+/// The file it goes to is not ready any more: it stays where it was, and not nowhere.
+#[cfg(unix)]
+#[test]
+fn a_note_whose_new_place_is_lost_stays_at_the_old_one() {
+    let place = place();
+    let harness = open(&place.data);
+    let note = add(&harness, None, "tests need Docker");
+    drop(harness);
+    kill(&place, "move", &note.id, "intent");
+    assert_eq!(lose_parts(&place.data), 1);
+    let harness = open(&place.data);
+    let one = vec!["tests need Docker".to_owned()];
+    let there = by_scope(&harness, &place.project);
+    assert_eq!(there, (one.clone(), Vec::new()));
+    assert_eq!(texts(&harness)[0].1, NoteState::Active);
+    let asked = into_project(&note.id, 1, &place.project);
+    harness.memory_decide(asked).unwrap();
+    assert_eq!(by_scope(&harness, &place.project), (Vec::new(), one));
+}
+
+/// Two files an earlier version left: it wrote them one after the other.
+#[test]
+fn a_move_an_earlier_version_left_half_done_ends_when_asked_again() {
+    let place = place();
+    let harness = open(&place.data);
+    let note = add(&harness, None, "tests need Docker");
+    let user = place.data.join("memory/user.json");
+    let before = std::fs::read(&user).unwrap();
+    let asked = into_project(&note.id, 1, &place.project);
+    harness.memory_decide(asked).unwrap();
+    written_by_orcharness(&harness, &user, &before);
+    assert_eq!(notes(&harness, None).len(), 2);
+    harness.memory_decide(asked).unwrap();
+    let here = vec!["tests need Docker".to_owned()];
+    assert_eq!(by_scope(&harness, &place.project), (Vec::new(), here));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupted_repair_never_vouches_for_the_changed_file() {
+    // What the repair made ready is there, or lost: as an earlier version always left it.
+    for (step, lost) in [("intent", false), ("intent", true), ("moved", false)] {
+        let place = place();
+        let harness = open(&place.data);
+        add(&harness, Some(&place.project), "the port is 4000");
+        drop(harness);
+        let file = project_file(&place.data);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("4000", "6666")).unwrap();
+        kill(&place, "read", "", step);
+        if lost {
+            assert_eq!(lose_parts(&place.data), 1);
+        }
+        let harness = open(&place.data);
+        let current = harness.memory_current(Some(&place.project)).unwrap();
+        assert!(current.is_empty(), "{step}, {lost}: given without a word");
+        let suspended = NoteState::Suspended(Why::File);
+        assert_eq!(
+            texts(&harness),
+            [("the port is 6666".to_owned(), suspended)],
+            "{step}, {lost}"
+        );
+    }
+}
+
+/// An earlier version named no file it had made ready, and lost it: its journal still says that
+/// the file it was about to replace is one of ours.
+#[cfg(unix)]
+#[test]
+fn a_write_that_lost_its_file_leaves_the_notes_as_they_were() {
+    let place = place();
+    let harness = open(&place.data);
+    let first = add(&harness, Some(&place.project), "the first note");
+    drop(harness);
+    for what in ["add", "correct"] {
+        kill(&place, what, &first.id, "intent");
+        assert_eq!(lose_parts(&place.data), 1);
+        let harness = open(&place.data);
+        let kept = [("the first note".to_owned(), NoteState::Active)];
+        assert_eq!(texts(&harness), kept, "{what}");
+    }
+    let harness = open(&place.data);
+    add(&harness, Some(&place.project), "the second note");
+    assert_eq!(texts(&harness).len(), 2);
+}
+
+/// A journal of an earlier version, killed between what it was about to do and its confirmation.
+#[test]
+fn a_write_an_earlier_version_left_open_is_told_by_its_digests() {
+    let active = NoteState::Active;
+    for (left, text, state) in [
+        ("4000", "4000", active),
+        ("4001", "4001", active),
+        ("6666", "6666", NoteState::Suspended(Why::File)),
+    ] {
+        let place = place();
+        let harness = open(&place.data);
+        let note = add(&harness, Some(&place.project), "the port is 4000");
+        let file = project_file(&place.data);
+        let before = std::fs::read_to_string(&file).unwrap();
+        let after = before.replace("4000", "4001");
+        let digest = |text: &str| crate::harness::trust::sha256(text.as_bytes());
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let intent = json!({
+            "file": format!("projects/{name}"), "before": digest(&before), "after": digest(&after),
+            "op": "approved", "notes": [{ "id": note.id, "version": 1 }],
+        });
+        let journal = harness.journal();
+        journal.append("", None, "memory.intent", intent).unwrap();
+        std::fs::write(&file, before.replace("4000", left)).unwrap();
+        for _ in 0..2 {
+            let there = [(format!("the port is {text}"), state)];
+            assert_eq!(texts(&harness), there, "{left}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_that_left_does_not_come_back_with_its_key() {
+    let again = |harness: &Harness, place: &Place, text: &str| {
+        code(harness.memory_add(&key(text), false, Some(&place.project), text))
+    };
+    // Forgotten by a process that died before it could answer.
+    for step in ["intent", "moved", "confirmed"] {
+        let place = place();
+        let harness = open(&place.data);
+        let note = add(&harness, Some(&place.project), "the port is 4000");
+        drop(harness);
+        kill(&place, "forget", &note.id, step);
+        let harness = open(&place.data);
+        assert_eq!(
+            again(&harness, &place, "the port is 4000"),
+            "memory_version",
+            "{step}"
+        );
+        assert!(texts(&harness).is_empty(), "{step}");
+    }
+    // Replaced by a correction.
+    let place = place();
+    let harness = open(&place.data);
+    let old = add(&harness, Some(&place.project), "the port is 4000");
+    let correction = proposal(&place, "the port is 4001", Some(&old.id));
+    let made = harness.memory_propose(correction).unwrap();
+    let read = notes(&harness, None);
+    approve(&harness, read.iter().find(|n| n.id == made.id).unwrap()).unwrap();
+    assert_eq!(
+        again(&harness, &place, "the port is 4000"),
+        "memory_version"
+    );
+    assert_eq!(texts(&harness).len(), 1);
+    // Refused once a changed file had suspended it.
+    add(&harness, Some(&place.project), "tests need Docker");
+    let file = project_file(&place.data);
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("4001", "4002")).unwrap();
+    let read = notes(&harness, None);
+    let docker = read.iter().find(|n| n.text.contains("Docker")).unwrap();
+    decide(&harness, docker, Verdict::Refuse, None).unwrap();
+    assert_eq!(
+        again(&harness, &place, "tests need Docker"),
+        "memory_version"
+    );
+    assert_eq!(texts(&harness).len(), 1);
+}
+
+#[test]
+fn an_earlier_file_put_back_gets_a_version_nobody_read() {
+    let place = place();
+    let harness = open(&place.data);
+    let first = add(&harness, Some(&place.project), "the port is 4000");
+    let file = project_file(&place.data);
+    let earlier = std::fs::read(&file).unwrap();
+    let second = decide(&harness, &first, Verdict::Approve, Some("the port is 4001"));
+    let second = second.unwrap().unwrap();
+    assert_eq!(second.version, 2);
+    std::fs::write(&file, earlier).unwrap();
+    let restored = notes(&harness, None).remove(0);
+    assert_eq!(restored.text, "the port is 4000");
+    assert!(restored.version > second.version, "{restored:?}");
+    // The one read as `the port is 4001` does not approve the other text.
+    assert_eq!(code(approve(&harness, &second)), "memory_suspended");
+    let kept = approve(&harness, &restored).unwrap().unwrap();
+    assert_eq!(kept.version, restored.version);
+    // Put back after its only note was forgotten: it waits too, and is not removed again.
+    let earlier = std::fs::read(&file).unwrap();
+    harness.memory_forget(&[kept.id]).unwrap();
+    std::fs::write(&file, earlier).unwrap();
+    let suspended = NoteState::Suspended(Why::File);
+    let waits = [("the port is 4000".to_owned(), suspended)];
+    assert_eq!(texts(&harness), waits);
+    assert_eq!(texts(&harness), waits);
+}
+
+#[test]
+fn a_correction_read_before_its_note_changed_is_refused() {
+    let place = place();
+    let harness = open(&place.data);
+    let waiting = |id: &str| {
+        let mut read = notes(&harness, None).into_iter();
+        read.find(|note| note.id == id).unwrap()
+    };
+    for (name, user) in [("of the project", false), ("of the user", true)] {
+        let folder = Some(place.project.as_path());
+        let old = harness.memory_add(&key(name), user, folder, "the port is 4000");
+        let old = old.unwrap();
+        let correction = proposal(&place, "the port is 4001", Some(&old.id));
+        let made = harness.memory_propose(correction).unwrap();
+        let read = waiting(&made.id);
+        assert_eq!(waiting(&made.id), read, "read again, it is the same");
+        // Corrected elsewhere meanwhile.
+        decide(&harness, &old, Verdict::Approve, Some("the port is 5000")).unwrap();
+        assert_eq!(code(approve(&harness, &read)), "memory_version");
+        let edited = decide(&harness, &read, Verdict::Approve, Some("the port is 6"));
+        assert_eq!(code(edited), "memory_version");
+        let now = waiting(&made.id);
+        assert_eq!(
+            now.replaces,
+            Some((old.id.clone(), Some("the port is 5000".to_owned())))
+        );
+        assert_eq!(waiting(&made.id).version, now.version);
+        approve(&harness, &now).unwrap();
+        let kept = [("the port is 4001".to_owned(), NoteState::Active)];
+        assert_eq!(texts(&harness), kept);
+        harness.memory_forget(&[made.id]).unwrap();
+    }
+    // It holds for one project only since it was read: approving no longer does the same.
+    let old = harness
+        .memory_add(&key("moves"), true, None, "answer in French")
+        .unwrap();
+    let correction = proposal(&place, "answer in English", Some(&old.id));
+    let made = harness.memory_propose(correction).unwrap();
+    let read = waiting(&made.id);
+    harness
+        .memory_decide(into_project(&old.id, 1, &place.project))
+        .unwrap();
+    assert_eq!(code(approve(&harness, &read)), "memory_version");
+    // Forgotten: nothing is left to replace, and the user reads it so.
+    let read = waiting(&made.id);
+    harness
+        .memory_forget(std::slice::from_ref(&old.id))
+        .unwrap();
+    assert_eq!(code(approve(&harness, &read)), "memory_version");
+    let now = waiting(&made.id);
+    assert_eq!(now.replaces, Some((old.id, None)));
+    assert_eq!(waiting(&made.id), now);
+    approve(&harness, &now).unwrap();
+    assert_eq!(texts(&harness).len(), 1);
+}
+
+/// What an earlier version kept of a correction: only the name of the note it replaces.
+#[test]
+fn a_correction_of_an_earlier_version_is_read_once_more() {
+    let place = place();
+    let harness = open(&place.data);
+    let old = add(&harness, Some(&place.project), "the port is 4000");
+    let correction = proposal(&place, "the port is 4001", Some(&old.id));
+    let made = harness.memory_propose(correction).unwrap();
+    let file = project_file(&place.data);
+    let mut kept = read_json(&file);
+    let note = kept["notes"][1].as_object_mut().unwrap();
+    assert_eq!(note["id"], made.id.as_str());
+    note.remove("replaced");
+    written_by_orcharness(&harness, &file, kept.to_string().as_bytes());
+    let read = |harness: &Harness| notes(harness, None).remove(1);
+    let now = read(&harness);
+    assert_eq!((now.state, now.version), (NoteState::Proposed, 2));
+    assert_eq!(read(&harness), now);
+    assert_eq!(texts(&harness)[0].1, NoteState::Active);
+    approve(&harness, &now).unwrap();
+    assert_eq!(texts(&harness).len(), 1);
+}
+
+#[test]
+fn a_project_s_correction_shows_the_user_s_note_it_erases() {
+    let place = place();
+    let harness = open(&place.data);
+    let old = add(&harness, None, "answer in French");
+    let correction = proposal(&place, "answer in English", Some(&old.id));
+    let made = harness.memory_propose(correction).unwrap();
+    for folder in [None, Some(place.project.as_path())] {
+        let read = notes(&harness, folder);
+        let waiting = read.iter().find(|note| note.id == made.id).unwrap();
+        assert_eq!(
+            waiting.replaces,
+            Some((old.id.clone(), Some("answer in French".to_owned())))
+        );
+    }
+    // A user's file that cannot be read may still hold it: approving would keep both.
+    let user = place.data.join("memory/user.json");
+    let kept = std::fs::read(&user).unwrap();
+    std::fs::write(&user, "{").unwrap();
+    let waiting = notes(&harness, None).remove(0);
+    assert_eq!(code(approve(&harness, &waiting)), "memory_unreadable");
+    std::fs::write(&user, kept).unwrap();
+    let waiting = notes(&harness, None).remove(1);
+    approve(&harness, &waiting).unwrap();
+    let here = vec!["answer in English".to_owned()];
+    assert_eq!(by_scope(&harness, &place.project), (Vec::new(), here));
+}
+
+#[test]
+fn a_correction_erases_only_the_note_it_shows() {
+    let place = place();
+    let harness = open(&place.data);
+    let note = add(&harness, Some(&place.project), "the port is 4000");
+    // Brought to another path, then the first project comes back: each has its own.
+    let other = place.project.with_file_name("other");
+    std::fs::rename(&place.project, &other).unwrap();
+    harness.memory_resume(&place.project, &other).unwrap();
+    std::fs::rename(&other, &place.project).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let there = notes(&harness, Some(&other)).remove(0);
+    harness
+        .memory_decide(Decision {
+            id: &note.id,
+            version: there.version,
+            verdict: Verdict::Approve,
+            text: None,
+            user: None,
+            folder: Some(&other),
+        })
+        .unwrap();
+    let given = |folder: &Path| {
+        let notes = harness.memory_current(Some(folder)).unwrap();
+        notes.into_iter().map(|note| note.text).collect::<Vec<_>>()
+    };
+    assert_eq!(given(&place.project), ["the port is 4000"]);
+    let correction = bash_proposal(&other, "the port is 4001", Some(&note.id));
+    let made = harness.memory_propose(correction).unwrap();
+    let read = notes(&harness, Some(&other));
+    approve(&harness, read.iter().find(|n| n.id == made.id).unwrap()).unwrap();
+    assert_eq!(given(&other), ["the port is 4001"]);
+    assert_eq!(given(&place.project), ["the port is 4000"]);
+}
+
+/// The file of `first`'s project, its note repeated `count` times beside `filler` bytes.
+fn crowd(file: &Path, count: usize, filler: usize) -> Value {
+    let mut kept = read_json(file);
+    let note = kept["notes"][0].clone();
+    let notes = (0..count).map(|at| {
+        let mut note = note.clone();
+        note["id"] = json!(format!("m{at:08x}"));
+        note["key"] = json!(format!("{at:032x}"));
+        note["origin"]["sources"] = json!(["x".repeat(filler / count)]);
+        note
+    });
+    kept["notes"] = notes.collect();
+    kept
+}
+
+#[test]
+fn what_could_not_be_read_again_is_not_written() {
+    let place = place();
+    let harness = open(&place.data);
+    add(&harness, Some(&place.project), "a");
+    add(&harness, None, "answer in French");
+    let file = project_file(&place.data);
+    let project = Some(place.project.as_path());
+    let limit = 1024 * 1024;
+    // As many notes as the reader takes, then as many bytes.
+    let full = crowd(&file, 1000, 0);
+    std::fs::write(&file, serde_json::to_vec_pretty(&full).unwrap()).unwrap();
+    assert_eq!(notes(&harness, project).len(), 1001);
+    let refused = harness.memory_add(&key("more"), false, project, "more");
+    let said = refused.unwrap_err().to_string();
+    assert!(said.starts_with("memory_full: "), "{said}");
+    let refused = harness.memory_propose(proposal(&place, "more", None));
+    assert_eq!(code(refused), "memory_full");
+    assert_eq!(notes(&harness, project).len(), 1001, "still there");
+    harness.memory_forget(&["m00000007".to_owned()]).unwrap();
+    add(&harness, project, "more");
+
+    let mut filler = 900_000;
+    for _ in 0..2 {
+        let heavy = crowd(&file, 100, filler);
+        std::fs::write(&file, serde_json::to_vec_pretty(&heavy).unwrap()).unwrap();
+        assert_eq!(notes(&harness, project).len(), 101);
+        let size = std::fs::metadata(&file).unwrap().len() as usize;
+        assert!(size <= limit, "{size}");
+        filler += (limit - 500).saturating_sub(size);
+    }
+    let refused = harness.memory_add(&key("last"), false, project, &"z".repeat(900));
+    assert_eq!(code(refused), "memory_full");
+    assert_eq!(notes(&harness, project).len(), 101);
+    // Forgetting makes room, one note at a time.
+    for at in 0..10 {
+        harness.memory_forget(&[format!("m{at:08x}")]).unwrap();
+    }
+    add(&harness, project, &"z".repeat(900));
+
+    // A changed file that would not fit once suspended is unreadable, alone.
+    let bare = serde_json::to_vec(&crowd(&file, 1000, 0)).unwrap().len();
+    let heavy = crowd(&file, 1000, limit - bare);
+    let bytes = serde_json::to_vec(&heavy).unwrap();
+    assert!(bytes.len() <= limit && serde_json::to_vec_pretty(&heavy).unwrap().len() > limit);
+    std::fs::write(&file, &bytes).unwrap();
+    let view = harness.memory(None).unwrap();
+    assert_eq!(view.unreadable, [file.display().to_string()]);
+    assert_eq!(view.scopes[0].notes.len(), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn proposals_made_at_once_share_the_three_of_their_turn() {
+    let place = place();
+    let harness = open(&place.data);
+    add(&harness, None, "kept");
+    // All of them wait for the memory together.
+    let held = std::fs::File::open(place.data.join("memory/memory.lock")).unwrap();
+    held.lock().unwrap();
+    let accepted = std::thread::scope(|scope| {
+        let asked: Vec<_> = (0..6)
+            .map(|at| {
+                let (harness, place) = (&harness, &place);
+                scope.spawn(move || {
+                    let text = format!("fact {at}");
+                    code(harness.memory_propose(proposal(place, &text, None)))
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+        let said = asked.into_iter().map(|asked| asked.join().unwrap());
+        let said: Vec<_> = said.collect();
+        assert!(
+            said.iter()
+                .all(|code| code == "accepted" || code == "memory_refused"),
+            "{said:?}"
+        );
+        said.iter().filter(|code| *code == "accepted").count()
+    });
+    assert_eq!(accepted, 3);
+    assert_eq!(notes(&harness, None).len(), 4);
+}
+
+/// The note, its place among the three of its turn and the session that wrote it are one write.
+#[cfg(unix)]
+#[test]
+fn a_proposal_is_counted_as_soon_as_it_is_kept() {
+    for (step, kept) in [("staged", 0), ("intent", 1), ("moved", 1)] {
+        let place = place();
+        drop(open(&place.data));
+        kill(&place, "propose", "", step);
+        let harness = open(&place.data);
+        let said = harness.journal().every_of(&[PROPOSED]).unwrap();
+        let read = notes(&harness, None);
+        assert_eq!((said.len(), read.len()), (kept, kept), "{step}");
+        for note in read {
+            assert_eq!(said[0].payload["id"], note.id.as_str());
+            let forgotten = harness.memory_forget(&[note.id]).unwrap();
+            assert_eq!(forgotten.sessions.len(), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_correction_of_the_user_s_note_is_whole_after_a_kill() {
+    for step in ["intent", "moved", "moved#2"] {
+        let place = place();
+        let harness = open(&place.data);
+        let old = add(&harness, None, "answer in French");
+        let correction = proposal(&place, "answer in English", Some(&old.id));
+        let made = harness.memory_propose(correction).unwrap();
+        drop(harness);
+        kill(&place, "approve", &made.id, step);
+        let harness = open(&place.data);
+        let here = vec!["answer in English".to_owned()];
+        let expected = (Vec::new(), here);
+        assert_eq!(by_scope(&harness, &place.project), expected, "{step}");
     }
 }
