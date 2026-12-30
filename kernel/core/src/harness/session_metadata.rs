@@ -23,16 +23,16 @@ impl SessionMetadata {
     pub fn read(events: &[Event]) -> Self {
         let title = explicit_title(events)
             .or_else(|| worker_title(events))
+            .map(str::to_owned)
             .or_else(|| {
                 let edits = TurnEdits::read(events);
                 events
                     .iter()
                     .filter(|e| e.kind == "turn.started" && edits.keeps(e))
-                    .filter_map(|e| e.payload["consigne"].as_str())
-                    .find_map(|prompt| prompt.lines().map(str::trim).find(|line| !line.is_empty()))
+                    .find_map(first_instruction)
             });
         Self {
-            title: title.map(str::to_owned),
+            title,
             archived: events
                 .iter()
                 .rev()
@@ -40,6 +40,27 @@ impl SessionMetadata {
                 .is_some_and(|e| e.payload["archived"] == true),
         }
     }
+}
+
+/// The first line the user wrote, or the names of the files sent without a word: the sentence
+/// that lists them is written for the model, not by the user.
+fn first_instruction(turn: &Event) -> Option<String> {
+    let files: Vec<&str> = turn.payload["editorAttachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file["name"].as_str())
+        .collect();
+    let written = turn.payload["editorPrompt"].as_str();
+    if !files.is_empty() && written.is_some_and(|text| text.trim().is_empty()) {
+        return Some(files.join(", "));
+    }
+    turn.payload["consigne"]
+        .as_str()?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 /// A worker keeps its own creation event when its coordinator is deleted.
@@ -180,6 +201,40 @@ mod tests {
                 Some("Modify a synthetic file")
             );
         }
+    }
+
+    #[test]
+    fn dev_ins_309_files_sent_without_a_word_give_their_names_as_title() {
+        let title = |payload| {
+            SessionMetadata::read(&[Event {
+                seq: 1,
+                ts_ms: 0,
+                task_id: "desk-synthetic".into(),
+                turn: Some(1),
+                kind: "turn.started".into(),
+                payload,
+            }])
+            .title
+        };
+        let listed = "Look at the files attached by the user, in the task folder:\n- a/voice.wav";
+        let files = json!([{"name": "voice.wav"}, {"name": "plan.png"}]);
+        assert_eq!(
+            title(json!({"consigne": listed, "editorPrompt": " ", "editorAttachments": files}))
+                .as_deref(),
+            Some("voice.wav, plan.png")
+        );
+        assert_eq!(
+            title(json!({
+                "consigne": "Fix the button\n\nFiles attached by the user, in the task folder:\n- a/plan.png",
+                "editorPrompt": "Fix the button", "editorAttachments": files,
+            }))
+            .as_deref(),
+            Some("Fix the button")
+        );
+        assert_eq!(
+            title(json!({"consigne": "\n  Run the tests\nthen stop"})).as_deref(),
+            Some("Run the tests")
+        );
     }
 
     struct TitleFixture {
