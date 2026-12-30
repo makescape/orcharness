@@ -177,6 +177,10 @@ struct Wire {
 /// Who waits for the answer to a request made beside the turn's loop (`codex_steer`), by its id.
 type Replies = Arc<Mutex<HashMap<String, mpsc::Sender<Value>>>>;
 
+/// Whether a request is still wanted, or why it is not.
+type Going<'a> = &'a dyn Fn() -> Result<(), String>;
+const ALWAYS: fn() -> Result<(), String> = || Ok(());
+
 /// The engine's input, shared with the lanes of its sub-agents.
 type Input = Arc<Mutex<ChildStdin>>;
 
@@ -245,17 +249,30 @@ impl Wire {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_while(method, params, &ALWAYS)
+    }
+
+    /// [`Self::call`], given up as soon as `going` is an error: before the request leaves, or
+    /// while its answer is awaited.
+    fn call_while(&mut self, method: &str, params: Value, going: Going) -> Result<Value, String> {
+        going()?;
         let id = self.start_call(method, params)?;
         let until = Instant::now() + STARTUP;
-        while let Ok(message) = self
-            .output
-            .recv_timeout(until.saturating_duration_since(Instant::now()))
-        {
-            if message["id"] == id {
-                return message
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| format!("Codex refused {method}"));
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self
+                .output
+                .recv_timeout(left.min(Duration::from_millis(100)))
+            {
+                Ok(message) if message["id"] == id => {
+                    return message
+                        .get("result")
+                        .cloned()
+                        .ok_or_else(|| format!("Codex refused {method}"));
+                }
+                Err(RecvTimeoutError::Timeout) if left.is_zero() => break,
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => going()?,
             }
         }
         Err(format!("Codex did not answer {method}"))
@@ -323,6 +340,15 @@ impl CodexHome {
 }
 
 fn codex(home: Option<&CodexHome>, catalog: Option<&Path>, native: Native) -> Result<Wire, String> {
+    codex_while(home, catalog, native, &ALWAYS)
+}
+
+fn codex_while(
+    home: Option<&CodexHome>,
+    catalog: Option<&Path>,
+    native: Native,
+    going: Going,
+) -> Result<Wire, String> {
     let mut program = command("codex");
     program.args([
         "app-server",
@@ -378,17 +404,18 @@ fn codex(home: Option<&CodexHome>, catalog: Option<&Path>, native: Native) -> Re
         program.args(["-c", &format!("model_catalog_json={}", json!(catalog))]);
     }
     let mut wire = Wire::start(&mut program)?;
-    wire.call(
+    wire.call_while(
         "initialize",
         json!({"clientInfo": {"name": "orcharness-bash", "version": env!("CARGO_PKG_VERSION")},
         "capabilities": {"experimentalApi": true}}),
+        going,
     )?;
     wire.send(json!({"method": "initialized"}))?;
     Ok(wire)
 }
 
-fn active_mcp(wire: &mut Wire) -> Result<Vec<String>, String> {
-    let config = wire.call("config/read", json!({"includeLayers": false}))?;
+fn active_mcp(wire: &mut Wire, going: Going) -> Result<Vec<String>, String> {
+    let config = wire.call_while("config/read", json!({"includeLayers": false}), going)?;
     Ok(config["config"]["mcp_servers"]
         .as_object()
         .into_iter()
@@ -425,7 +452,7 @@ pub fn codex_owner(account: Option<&Path>) -> Option<crate::conversation::Owner>
 }
 
 /// One answer of Codex to `prompt` under `instructions`, in a thread it never saves and which
-/// offers no tool.
+/// offers no tool. Codex starts within `limit` too: past it, `prompt` never leaves.
 pub fn codex_text(
     account: Option<&Path>,
     model: Option<&str>,
@@ -436,6 +463,15 @@ pub fn codex_text(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let until = Instant::now() + limit;
+    let going = || {
+        if cancelled() {
+            return Err("The text request was stopped".to_owned());
+        }
+        if Instant::now() >= until {
+            return Err("The text request timed out".to_owned());
+        }
+        Ok(())
+    };
     let nowhere = tempfile::tempdir().map_err(|error| error.to_string())?;
     let own = nowhere.path().join("codex");
     let cwd = nowhere.path().join("workspace");
@@ -446,8 +482,8 @@ pub fn codex_text(
         Some(home) => CodexHome::account(home, Some(own)),
         None => cli_home(own)?,
     };
-    let mut wire = codex(Some(&home), None, Native::default())?;
-    if !active_mcp(&mut wire)?.is_empty() {
+    let mut wire = codex_while(Some(&home), None, Native::default(), &going)?;
+    if !active_mcp(&mut wire, &going)?.is_empty() {
         return Err("Codex could not disable the native MCP servers".into());
     }
     let mut args = json!({"cwd": cwd, "ephemeral": true, "approvalPolicy": "never",
@@ -456,20 +492,16 @@ pub fn codex_text(
     if let Some(model) = model {
         args["model"] = json!(model);
     }
-    let thread = wire.call("thread/start", args)?;
+    let thread = wire.call_while("thread/start", args, &going)?;
     let id = &thread["thread"]["id"];
-    wire.call(
+    wire.call_while(
         "turn/start",
         json!({"threadId": id, "effort": effort, "input": [{"type": "text", "text": prompt}]}),
+        &going,
     )?;
     let mut answer = None;
     loop {
-        if cancelled() {
-            return Err("The text request was stopped".into());
-        }
-        if Instant::now() >= until {
-            return Err("The text request timed out".into());
-        }
+        going()?;
         let frame = match wire.output.recv_timeout(Duration::from_millis(100)) {
             Ok(frame) => frame,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -964,7 +996,7 @@ impl Backend for Codex {
         let cwd = own.join("workspace");
         std::fs::create_dir_all(&cwd).map_err(|error| error.to_string())?;
         let mut wire = codex(Some(&home), Some(&catalog), native)?;
-        if !active_mcp(&mut wire)?.is_empty() {
+        if !active_mcp(&mut wire, &ALWAYS)?.is_empty() {
             return Err("Codex could not disable the native MCP servers".into());
         }
         if !codex_connected(&mut wire)? {
@@ -1430,6 +1462,63 @@ fn grok_schema(cfg: &Config) -> (&'static str, Value) {
             .push(json!("agents"));
     }
     (field, schema)
+}
+
+/// A Codex that takes its time to start is one more reason not to ask it: past the time of the
+/// text, or once the daemon ends, the prompt stays here.
+#[test]
+fn a_text_whose_time_is_over_while_codex_starts_never_leaves() {
+    // Codex is found by the variables of the process: those of another one.
+    let Some(home) = std::env::var_os("ORCHARNESS_BASH_SLOW_CODEX").map(PathBuf::from) else {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        for dir in [&bin, &home.path().join(".codex")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(home.path().join(".codex/auth.json"), "{}").unwrap();
+        // Each request has the number of its line. The three before the prompt take 0.3 s each.
+        let script = r#"#!/bin/sh
+n=0
+while read -r line; do
+  case "$line" in *'"initialized"'*) continue ;; esac
+  echo "$line" >> 'HOME/asked'
+  n=$((n + 1))
+  [ $n -lt 4 ] && sleep 0.3
+  echo '{"id":'$n',"result":{"thread":{"id":"t"}}}'
+  [ $n -lt 4 ] && continue
+  echo '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"Hello"}}}'
+  echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+done
+"#;
+        let script = script.replace("HOME", &home.path().display().to_string());
+        let codex = bin.join("codex");
+        std::fs::write(&codex, script).unwrap();
+        let made = Command::new("chmod").arg("700").arg(&codex).status();
+        assert!(made.unwrap().success());
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("ORCHARNESS_BASH_SLOW_CODEX", home.path())
+            .env("HOME", home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let ask = |limit: u64, stopped: u64| {
+        let _ = std::fs::remove_file(home.join("asked"));
+        let started = Instant::now();
+        let limit = Duration::from_millis(limit);
+        let cancelled = || started.elapsed() >= Duration::from_millis(stopped);
+        let said = codex_text(None, None, "low", "Correct it.", "Helo", limit, &cancelled);
+        let asked = std::fs::read_to_string(home.join("asked")).unwrap_or_default();
+        (said, asked.contains("turn/start"))
+    };
+    let over = |why: &str| (Err(why.to_owned()), false);
+    assert_eq!(ask(500, 60_000), over("The text request timed out"));
+    assert_eq!(ask(60_000, 500), over("The text request was stopped"));
+    // With the time for it, Codex is asked.
+    assert_eq!(ask(60_000, 60_000), (Ok("Hello".to_owned()), true));
 }
 
 #[test]

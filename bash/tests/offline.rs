@@ -227,6 +227,13 @@ fn an_offline_start_that_could_not_hold_makes_nothing() {
         ("permissionMode", json!("full"), "stays in Plan mode"),
         ("placement", json!("worktree"), "in the folder it reads"),
         ("engine", json!("opencode"), "Codex or Claude Code only"),
+        ("system", json!("review"), "with no system"),
+        ("systemDigest", json!("0".repeat(64)), "with no system"),
+        (
+            "worktreeReader",
+            json!({"taskId": "desk-1", "created": 1, "generation": 1, "identity": "x"}),
+            "with no system",
+        ),
         ("offline", json!("yes"), "must be a boolean"),
     ] {
         let mut call = start(&trial, true);

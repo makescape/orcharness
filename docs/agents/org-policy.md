@@ -101,6 +101,8 @@ With `audit`, each engine writes `{data}/audit/YYYY-MM-DD.jsonl` (UTC), readable
 ```
 
 `machine` is a number drawn at random with the first line, `user` the name of the system account. `actor` is `user`, `device`, `mcp` or `schedule`, as the client said it.
+What a session goes through for a message, before its turn (created, opened again, another mode or engine), has the actor of that
+message.
 
 | Event | `detail` |
 |---|---|
@@ -121,6 +123,8 @@ address or token has a way in, and a name with other characters than one is writ
   with `policy:audit`, and no other starts until it can. Refusals and ends are written as well as they can be.
 - The log closes at 1 GiB, and `harness_policy` says `nearlyFull` from 80 %.
 - A day past `retentionDays` is purged whole. The purge keeps the hash of the last line it took, so the chain still holds.
+- An engine that opens looks for the turns the log tells the start of and not the end, in its last 4 MiB, whatever the days they
+  cover. Each one no process runs gets a `recovery` with the reason `turn_interrupted`.
 - A factory reset is refused while the rules ask for the log, or cannot be read.
 - `orcharness-bash run` by hand has no data folder: it needs `--audit <dir>`, and is refused without it.
 
@@ -135,7 +139,8 @@ log by itself, then byte for byte against the export, without an engine, and nam
   `available` stays true under rules that cannot be used.
 - `harness_policy`: the state, the organization, the rules, the problem and the state of the log. A server's variables are told
   by name alone.
-- `harness_audit` `{beforeSeq?, limit?}`: at most 500 lines, as text, from the oldest.
+- `harness_audit` `{beforeSeq?, limit?}`: at most 500 lines, as text, from the oldest. A page reads its own lines and little more,
+  however long the log is.
 - `harness_audit_note` `{event, detail?: {version?, lines?}, actor?}`: what a client is about to do by itself, before it does.
   `event` is one of `updateChecked`, `updateInstalled`, `accessOpened`, `accessClosed`, `accessInvited`, `accessRevoked`,
   `linkShared`, `logExported`; any other name or field is refused. A version keeps its number alone, without what follows a `+`;

@@ -431,6 +431,8 @@ mod writer {
     const PATIENCE: Duration = Duration::from_secs(5);
     /// How far back a start looks for a turn that never ended.
     const LOOK_BACK: u64 = 4 * 1024 * 1024;
+    /// More than a line and the number of the next one.
+    const PROBE: u64 = 4096;
 
     /// One writer at a time in the folder, as many readers as there are between two writes.
     pub struct Lock(#[allow(dead_code)] File);
@@ -533,6 +535,83 @@ mod writer {
         mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// The bytes of the log this thread read for its pages.
+        pub(super) static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// `most` bytes of `file` from `from`, or what there is of them.
+    fn piece(mut file: &File, from: u64, most: u64) -> std::io::Result<Vec<u8>> {
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(most).read_to_end(&mut bytes)?;
+        #[cfg(test)]
+        READ.set(READ.get() + bytes.len() as u64);
+        Ok(bytes)
+    }
+
+    /// The number `line` starts with. The rest of it may be missing.
+    fn number(line: &[u8]) -> Option<u64> {
+        let digits = line.strip_prefix(b"{\"seq\":")?;
+        let end = digits.iter().position(|byte| *byte == b',')?;
+        std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+    }
+
+    /// How much of `file`, which holds `size` bytes, to read for the lines before number `before`:
+    /// what follows is newer. Close to it only: some of what precedes may be newer too.
+    fn reach(file: &File, size: u64, before: u64) -> std::io::Result<u64> {
+        let (mut from, mut to) = (0, size);
+        while to - from > TAIL {
+            let middle = from + (to - from) / 2;
+            let text = piece(file, middle, PROBE)?;
+            let next = text.iter().position(|byte| *byte == b'\n');
+            // No line of this log there: the rest is read as it is.
+            let Some((next, seq)) = next.and_then(|at| Some((at + 1, number(&text[at + 1..])?)))
+            else {
+                break;
+            };
+            let next = middle + next as u64;
+            match seq < before {
+                true => from = next,
+                false => to = next,
+            }
+        }
+        Ok(to)
+    }
+
+    /// Gives `each` the whole lines of the first `size` bytes of `file`, from the last one and a
+    /// block at a time, until it answers `false`.
+    fn backward(
+        file: &File,
+        size: u64,
+        mut each: impl FnMut(&[u8]) -> bool,
+    ) -> std::io::Result<()> {
+        // `cut`: the end of a line whose start is not read yet. What follows the last end of line
+        // is still being written, or was cut: no line yet.
+        let (mut at, mut cut, mut whole) = (size, Vec::new(), false);
+        while at > 0 {
+            let from = at.saturating_sub(TAIL);
+            let mut text = piece(file, from, at - from)?;
+            text.append(&mut cut);
+            while let Some(end) = text.iter().rposition(|byte| *byte == b'\n') {
+                if whole && !each(&text[end + 1..]) {
+                    return Ok(());
+                }
+                whole = true;
+                text.truncate(end);
+            }
+            if text.len() as u64 > TAIL {
+                return Err(std::io::Error::other("a line of it never ends"));
+            }
+            (at, cut) = (from, text);
+        }
+        if whole {
+            each(&cut);
+        }
+        Ok(())
     }
 
     impl Audit {
@@ -777,19 +856,24 @@ mod writer {
         }
 
         /// The turns the last lines tell the start of and not the end: those a stop cut, once no
-        /// engine runs them.
+        /// engine runs them. The day a turn started may be over: the files before the newest are
+        /// read too, for as long as [`LOOK_BACK`] is not spent.
         pub fn unfinished(&self) -> std::io::Result<Vec<(String, u64)>> {
             let _reading = Lock::shared(&self.dir).map_err(std::io::Error::other)?;
-            let Some(name) = files(&self.dir)?.pop() else {
-                return Ok(Vec::new());
-            };
-            let mut file = File::open(self.dir.join(name))?;
-            let from = file.metadata()?.len().saturating_sub(LOOK_BACK);
-            file.seek(SeekFrom::Start(from))?;
-            let mut text = Vec::new();
-            file.read_to_end(&mut text)?;
+            let (mut left, mut ends) = (LOOK_BACK, Vec::new());
+            for name in files(&self.dir)?.iter().rev() {
+                let file = File::open(self.dir.join(name))?;
+                let from = file.metadata()?.len().saturating_sub(left);
+                let end = piece(&file, from, left)?;
+                left -= end.len() as u64;
+                ends.push(end);
+                if left == 0 {
+                    break;
+                }
+            }
+            ends.reverse();
             let mut open: Vec<(String, u64)> = Vec::new();
-            for line in String::from_utf8_lossy(&text).lines() {
+            for line in String::from_utf8_lossy(&ends.join(&b'\n')).lines() {
                 let Ok(line) = parsed(line) else { continue };
                 let turn = (line.value["session"].as_str(), line.value["turn"].as_u64());
                 let (Some(session), Some(turn)) = turn else {
@@ -805,37 +889,39 @@ mod writer {
             Ok(open)
         }
 
-        /// The `limit` lines before number `before`, or the last ones.
+        /// The `limit` lines before number `before`, or the last ones. What is newer is found
+        /// without being read, and what is older is not read.
         pub fn page(&self, before: Option<u64>, limit: usize) -> std::io::Result<Page> {
             let _reading = Lock::shared(&self.dir).map_err(std::io::Error::other)?;
-            let before = before.unwrap_or(u64::MAX);
-            let mut found: Vec<String> = Vec::new();
+            let newer = |line: &[u8]| {
+                let seq = number(line);
+                before.is_some_and(|before| seq.is_some_and(|seq| seq >= before))
+            };
+            let (mut lines, mut more) = (Vec::new(), false);
             for name in files(&self.dir)?.iter().rev() {
-                let text = std::fs::read(self.dir.join(name))?;
-                let whole = text.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
-                for line in String::from_utf8_lossy(&text[..whole]).lines().rev() {
-                    let seq = line.strip_prefix("{\"seq\":").and_then(|rest| {
-                        let end = rest.find(',')?;
-                        rest[..end].parse::<u64>().ok()
-                    });
-                    if seq.is_some_and(|seq| seq >= before) {
+                let file = File::open(self.dir.join(name))?;
+                let mut size = file.metadata()?.len();
+                if let Some(before) = before {
+                    if newer(&piece(&file, 0, 64)?) {
                         continue;
                     }
-                    if found.len() == limit {
-                        found.reverse();
-                        return Ok(Page {
-                            lines: found,
-                            more: true,
-                        });
+                    size = reach(&file, size, before)?;
+                }
+                backward(&file, size, |line| {
+                    if !newer(line) {
+                        more = lines.len() == limit;
+                        if !more {
+                            lines.push(String::from_utf8_lossy(line).into_owned());
+                        }
                     }
-                    found.push(line.to_owned());
+                    !more
+                })?;
+                if more {
+                    break;
                 }
             }
-            found.reverse();
-            Ok(Page {
-                lines: found,
-                more: false,
-            })
+            lines.reverse();
+            Ok(Page { lines, more })
         }
 
         /// Where it stands, for `harness_policy`.
@@ -868,6 +954,7 @@ mod writer {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::writer::READ;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1020,6 +1107,33 @@ mod tests {
         assert_eq!(log.unfinished().unwrap(), [("s-1".to_owned(), 1)]);
     }
 
+    /// Each start writes its `rules` first, in the file of its own day.
+    #[test]
+    fn a_turn_cut_on_an_earlier_day_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |clock| log(dir.path()).with(u64::MAX, clock);
+        let write = |log: &Audit, event, turn| {
+            let entry = Entry::new(event).session("s-1").turn(turn);
+            log.write(entry).unwrap();
+        };
+        let first = on(|| TODAY - 2 * DAY);
+        for turn in 1..=3 {
+            write(&first, "turn.started", turn);
+        }
+        write(&first, "turn.finished", 1);
+        // Ended past midnight.
+        let second = on(|| TODAY - DAY);
+        write(&second, "turn.finished", 2);
+        let third = on(|| TODAY);
+        third.write(Entry::new("rules")).unwrap();
+        assert_eq!(files(&dir.path().join(DIR)).unwrap().len(), 3);
+        assert_eq!(third.unfinished().unwrap(), [("s-1".to_owned(), 3)]);
+        write(&third, "recovery", 3);
+        let fourth = on(|| TODAY + DAY);
+        fourth.write(Entry::new("rules")).unwrap();
+        assert!(fourth.unfinished().unwrap().is_empty());
+    }
+
     /// The lock is between open files: two logs of one folder stand for two processes, which
     /// `bash/tests` plays with real ones.
     #[test]
@@ -1127,6 +1241,78 @@ mod tests {
         assert_eq!((first.more, second.more, third.more), (true, true, false));
         let none = self::log(&dir.path().join("empty")).page(None, 5).unwrap();
         assert!(none.lines.is_empty());
+    }
+
+    /// The files of three days, the second one a busy day, written at once.
+    fn days(folder: &Path, count: [usize; 3]) -> Vec<String> {
+        let one = whole(&{
+            let log = log(folder);
+            fill(&log, 1);
+            log
+        });
+        let all = chained_again(&vec![one[0].clone(); count.iter().sum()]);
+        let lines: Vec<String> = all.lines().map(str::to_owned).collect();
+        std::fs::remove_file(only_file(&folder.join(DIR))).unwrap();
+        let mut from = 0;
+        for (day, count) in count.into_iter().enumerate() {
+            let name = format!("2026-12-{}.jsonl", 28 + day);
+            let text = lines[from..from + count].join("\n") + "\n";
+            std::fs::write(folder.join(DIR).join(name), text).unwrap();
+            from += count;
+        }
+        lines
+    }
+
+    #[test]
+    fn a_page_reads_its_own_lines_and_little_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = days(dir.path(), [900, 9000, 900]);
+        let log = log(dir.path());
+        let size = log.status().bytes;
+        let (mut before, mut read, mut pages) = (None, Vec::new(), 0);
+        loop {
+            READ.set(0);
+            let page = log.page(before, 500).unwrap();
+            // Its lines, and a few blocks: never a file.
+            let own: usize = page.lines.iter().map(|line| line.len() + 1).sum();
+            let most = own as u64 + 4 * TAIL;
+            assert!((own as u64..most).contains(&READ.get()), "{}", READ.get());
+            assert!(most < size / 5, "{most} of {size}");
+            pages += 1;
+            before = Some(parsed(&page.lines[0]).unwrap().seq);
+            read.splice(..0, page.lines);
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(pages, 22);
+        assert_eq!(read, lines);
+    }
+
+    /// Wherever the number falls: on a file's first or last line, on a block's edge, past the end.
+    #[test]
+    fn a_page_is_the_lines_before_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = days(dir.path(), [300, 700, 200]);
+        let log = log(dir.path());
+        let folder = dir.path().join(DIR);
+        // A write that never ended, and a day made and never written.
+        let newest = only_file(&folder);
+        let kept = std::fs::read_to_string(&newest).unwrap();
+        std::fs::write(&newest, kept + "{\"seq\":1201,\"tsMs\":1").unwrap();
+        std::fs::write(folder.join("2026-12-31.jsonl"), "").unwrap();
+        for limit in [1, 7, 500] {
+            for before in (0..=1203).map(Some).chain([None]) {
+                let end = before.map_or(1200, |before: u64| before.saturating_sub(1).min(1200));
+                let from = (end as usize).saturating_sub(limit);
+                let page = log.page(before, limit).unwrap();
+                assert_eq!(page.lines, lines[from..end as usize], "{before:?}, {limit}");
+                assert_eq!(page.more, from > 0, "{before:?}, {limit}");
+            }
+        }
+        // What is no line of this log is not taken into memory whole.
+        std::fs::write(&newest, "x".repeat(1024 * 1024)).unwrap();
+        assert!(log.page(None, 1).is_err());
     }
 
     /// A client chooses among names, and what it says of them is a version and a number.

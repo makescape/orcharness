@@ -232,7 +232,12 @@ mod ruled {
             lines.retain(|line| line["event"] == event);
             lines
         };
-        for event in ["turn.requested", "turn.started", "turn.finished"] {
+        for event in [
+            "turn.requested",
+            "session.created",
+            "turn.started",
+            "turn.finished",
+        ] {
             let lines = of(event);
             assert_eq!(lines.len(), 1, "{event}");
             assert_eq!(lines[0]["actor"], "schedule", "{event}");

@@ -10,6 +10,16 @@ use serde_json::{Value, json};
 /// The engines whose own web search and sub-agents this harness turns off itself.
 pub(super) const ENGINES: [&str; 2] = [ENGINE, "codex"];
 
+/// What no offline session has, on the Kernel either. This harness ignores some of them in an
+/// ordinary start: here, the client would be told that it got what it asked for.
+const UNSUPPORTED: [&str; 5] = [
+    "system",
+    "systemDigest",
+    "goal",
+    "nativeImport",
+    "worktreeReader",
+];
+
 /// Whether `harness_start` asks for an offline session, and may.
 pub(super) fn asked(params: &Value, mode: &str, engine: Option<&str>) -> Answer {
     let fields = serde_json::from_value::<OfflineFields>(json!({"offline": params["offline"]}))
@@ -20,12 +30,11 @@ pub(super) fn asked(params: &Value, mode: &str, engine: Option<&str>) -> Answer 
     if params["placement"]
         .as_str()
         .is_some_and(|place| place != "folder")
-        || !params["nativeImport"].is_null()
-        || !params["goal"].is_null()
+        || UNSUPPORTED.iter().any(|field| !params[field].is_null())
     {
         return Err(
-            "An offline session needs Plan mode in the folder it reads, with no goal or \
-                    imported conversation"
+            "An offline session needs Plan mode in the folder it reads, with no system, goal or \
+             imported conversation"
                 .into(),
         );
     }

@@ -89,13 +89,15 @@ impl HarnessHost {
 
     /// Admits the start of `view`'s task, durably, before any effect. Called with the
     /// sessions locked, once every check passed. `new_task`: nothing of the task may exist
-    /// yet, so that what its journal says later is this start's.
+    /// yet, so that what its journal says later is this start's. `offline`: the session is, and
+    /// each answer under the key says so.
     pub(crate) fn admit_start(
         &self,
         sessions: &HashMap<String, Session>,
         identity: &RequestIdentity,
         view: &TaskView,
         new_task: bool,
+        offline: bool,
     ) -> Result<Admission, String> {
         let journal = self.ready_ref()?.harness.journal();
         let task = &view.task_id;
@@ -107,7 +109,10 @@ impl HarnessHost {
         {
             return Err("this task already exists: a keyed start needs a new one".into());
         }
-        let response = serde_json::to_value(view).map_err(|e| e.to_string())?;
+        let mut response = serde_json::to_value(view).map_err(|e| e.to_string())?;
+        if offline {
+            response["offline"] = Value::Bool(true);
+        }
         let (row, new) = journal
             .admit_start(
                 &identity.key_digest,
@@ -640,7 +645,8 @@ mod tests {
                     error: None,
                 };
                 let sessions = host.sessions().unwrap();
-                let admitted = host.admit_start(&sessions, &identity(task, "request"), &view, true);
+                let once = identity(task, "request");
+                let admitted = host.admit_start(&sessions, &once, &view, true, false);
                 assert!(matches!(admitted, Ok(Admission::New(_))));
             }
             let harness = &host.ready_ref().unwrap().harness;
@@ -1205,7 +1211,7 @@ mod tests {
                 state: TaskState::Starting,
                 error: None,
             };
-            let admitted = host.admit_start(&host.sessions().unwrap(), &once, &view, true);
+            let admitted = host.admit_start(&host.sessions().unwrap(), &once, &view, true, false);
             assert!(matches!(admitted, Ok(Admission::New(_))));
             let h = &host.ready_ref().unwrap().harness;
             let mut session = h.create_task_in_folder(&setup.folder, task).unwrap();

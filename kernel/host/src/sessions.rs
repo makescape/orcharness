@@ -997,7 +997,8 @@ impl HarnessHost {
                 // Every check passed, and nothing of the task exists yet.
                 let admitted = match identity {
                     Some(identity) => {
-                        match self.admit_start(&sessions, identity, &spec.first_view(), true)? {
+                        let view = spec.first_view();
+                        match self.admit_start(&sessions, identity, &view, true, offline)? {
                             Admission::New(answer) => Some(answer),
                             Admission::Repeated(answer) => return Ok(Started::Admitted(answer)),
                         }
@@ -1055,7 +1056,8 @@ impl HarnessHost {
                         if view.state == TaskState::Idle {
                             view.state = TaskState::Running;
                         }
-                        match self.admit_start(&sessions, identity, &view, false)? {
+                        // An offline start takes no prepared session (above).
+                        match self.admit_start(&sessions, identity, &view, false, false)? {
                             Admission::New(answer) => Some(answer),
                             Admission::Repeated(answer) => return Ok(Started::Admitted(answer)),
                         }

@@ -228,6 +228,32 @@ fn a_daemon_killed_during_the_first_turn_never_sends_its_message_again() {
     assert_eq!(setup.turns_asked(), 1);
 }
 
+/// Without `offline` in the answer, the client stops the session: a lost answer must not cost it.
+#[test]
+fn an_offline_start_says_so_each_time_its_key_is_sent() {
+    let Some(setup) = Setup::new() else { return };
+    let mut start = setup.start();
+    start["permissionMode"] = json!("plan");
+    start["offline"] = json!(true);
+    let daemon = Daemon::open(&setup);
+    let status = daemon.call("harness_status", json!({})).unwrap();
+    if status["offlineSessionProtocol"] != 1 {
+        return skip("this machine cannot cut the network of a session");
+    }
+    let first = daemon.call("harness_start", start.clone()).unwrap();
+    assert_eq!(first["offline"], true);
+    setup.until_turns(1);
+    assert_eq!(
+        daemon.call("harness_start", start.clone()).unwrap(),
+        first,
+        "the answer of the first request"
+    );
+    drop(daemon);
+    let daemon = Daemon::open(&setup);
+    assert_eq!(daemon.call("harness_start", start).unwrap(), first);
+    assert_eq!(setup.turns_asked(), 1);
+}
+
 #[test]
 fn a_bounded_start_never_replays_after_the_daemon_dies_before_or_during_its_first_turn() {
     for during in [false, true] {

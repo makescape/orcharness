@@ -621,17 +621,22 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 import,
             )?;
             let mut answer = match started {
-                crate::start_admission::Started::Fresh(view) => json(view)?,
+                crate::start_admission::Started::Fresh(view) => {
+                    let mut answer = json(view)?;
+                    // A host that does not know the field ignores it: the client goes on only
+                    // with this echo.
+                    if offline {
+                        answer["offline"] = Value::Bool(true);
+                    }
+                    answer
+                }
+                // The echo is kept with the key: what this request asks for proves nothing of a
+                // session that an older host may have started.
                 crate::start_admission::Started::Admitted(answer) => answer,
                 crate::start_admission::Started::Refused(refused) => {
                     return json(crate::native_import::start_refused(refused))
                 }
             };
-            // A host that does not know the field ignores it: the client goes on only with
-            // this echo. A repeated key was admitted for the same `offline`.
-            if offline {
-                answer["offline"] = Value::Bool(true);
-            }
             // Said at once: the session is not in the journal yet.
             if asked {
                 answer["roots"] = json(crate::roots::kept(&repo, &directories)?)?;
@@ -2976,11 +2981,35 @@ mod tests {
             let error = dispatch(&host, "harness_start", denied).unwrap_err();
             assert!(error.contains(why), "{field}: {error}");
         }
-        let mut unclear = input;
+        let mut unclear = input.clone();
         unclear["offline"] = json!("yes");
         assert!(dispatch(&host, "harness_start", unclear).is_err());
         let journal = host.ready_ref().unwrap().harness.journal();
         assert!(journal.task_events("desk-offline").unwrap().is_empty());
+
+        // Admitted without its echo, as a host that did not know the field did: read again, and
+        // nothing is promised of that session.
+        let mut earlier = input;
+        earlier["idempotencyKey"] = json!("earlier");
+        let once = request_identity("harness_start", &earlier)
+            .unwrap()
+            .unwrap();
+        let kept = json!({"taskId": "desk-offline", "state": "starting"});
+        journal
+            .admit_start(
+                &once.key_digest,
+                &once.request_digest,
+                "desk-offline",
+                kept.clone(),
+            )
+            .unwrap();
+        for kind in ["task.created", "turn.started"] {
+            let turn = (kind == "turn.started").then_some(1);
+            journal
+                .append("desk-offline", turn, kind, json!({}))
+                .unwrap();
+        }
+        assert_eq!(dispatch(&host, "harness_start", earlier).unwrap(), kept);
     }
 
     #[test]

@@ -11,10 +11,12 @@ marked read-only, and sub-agents that search with their provider's own tool.
 
 - `permissionMode: "plan"`, `placement: "folder"`, engine Codex or Claude Code. Anything else is refused before the session
   exists: another engine has tools of its own that nobody proved to be off.
-- No `workers`, `system`, `goal`, `nativeImport` or `worktreeReader`. `extraDirectories` with `rootAttribution: 1` work as usual,
-  read only.
+- No `workers`, `system`, `systemDigest`, `goal`, `nativeImport` or `worktreeReader`: refused, on Bash too, which ignores some of
+  them in an ordinary start. `extraDirectories` with `rootAttribution: 1` work as usual, read only.
 - The answer repeats `offline: true`. **A client that does not find it there must stop the session**: an older host ignores the
-  field, and starts an ordinary one.
+  field, and starts an ordinary one. Under an `idempotencyKey` ([start-admissions.md](start-admissions.md)), the Kernel keeps
+  that word with the key and gives it again with each repeat, after a restart too. A key admitted without it, by an older host,
+  is answered without it.
 - Only `harness_start` takes it. `harness_prepare`, `harness_send`, `harness_resume` and `harness_fork_task` refuse the field.
 
 ## What is cut
@@ -46,5 +48,5 @@ protocol, and refuses to reopen such a session.
 
 A build older than this one does not know the field. Reopening the session with it opens an ordinary Plan session.
 
-Tests: `kernel/cli/tests/end_to_end/offline.rs`, `bash/tests/offline.rs`, and
-`rpc::tests::an_offline_session_is_asked_for_at_its_start_in_plan_or_refused` in the host.
+Tests: `kernel/cli/tests/end_to_end/offline.rs`, `bash/tests/offline.rs`, and in the host
+`rpc::tests::an_offline_session_is_asked_for_at_its_start_in_plan_or_refused` and `kernel/host/tests/start_admission.rs`.

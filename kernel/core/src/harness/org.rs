@@ -83,6 +83,16 @@ impl Org {
             .get(task_id)
             .map_or(AuditActor::User, |(_, current)| *current)
     }
+
+    /// Who is behind what a session goes through before its next turn: whoever asked for that
+    /// turn, else who ran the last one.
+    fn requester(&self, task_id: &str) -> AuditActor {
+        held(&self.actors)
+            .get(task_id)
+            .map_or(AuditActor::User, |(asked, current)| {
+                asked.unwrap_or(*current)
+            })
+    }
 }
 
 fn policy_mode(mode: PermissionMode) -> PolicyMode {
@@ -538,26 +548,28 @@ mod audited {
             }
             let word = |field: &str| payload[field].as_str().unwrap_or("none");
             let about = |event| self.about(task_id, turn, event);
+            // Done for a request whose turn has not started yet.
+            let asked = |event| about(event).by(self.org.requester(task_id));
             let allowed = payload["decision"] == "allow";
             let (entry, before) = match kind {
                 "task.created" => {
-                    let entry = about("session.created");
+                    let entry = asked("session.created");
                     let entry = match payload["repo"].as_str() {
                         Some(repo) => entry.project(Path::new(repo)),
                         None => entry,
                     };
                     (entry.word("mode", word("permissionMode")), true)
                 }
-                "task.reopened" => (about("session.reopened"), true),
+                "task.reopened" => (asked("session.reopened"), true),
                 "task.closed" => (about("session.closed"), false),
                 "task.mode_changed" => {
-                    let entry = about("mode.changed");
+                    let entry = asked("mode.changed");
                     (
                         entry.word("from", word("from")).word("to", word("to")),
                         true,
                     )
                 }
-                "task.engine_changed" => (about("engine.changed").word("engine", word("to")), true),
+                "task.engine_changed" => (asked("engine.changed").word("engine", word("to")), true),
                 "turn.finished" => (about("turn.finished").word("outcome", "finished"), false),
                 "turn.failed" => {
                     let entry = about("turn.finished").word("outcome", "failed");

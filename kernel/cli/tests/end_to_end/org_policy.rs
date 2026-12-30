@@ -1208,6 +1208,45 @@ fn an_exit_the_log_cannot_take_does_not_happen() {
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// A session is created, opened again or given another mode and another engine for a message, and
+/// before its turn: who sent that message is told, not who ran the turn before.
+#[test]
+fn what_comes_before_a_turn_is_told_of_who_asked_for_it() {
+    let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
+    let Some(bench) = Bench::new(text) else {
+        return;
+    };
+    let actors = |event: &str| -> Vec<Value> {
+        let told = bench.told(event).into_iter();
+        told.map(|line| line["actor"].clone()).collect()
+    };
+    let harness = &bench.harness;
+    let ask = |actor: &str| {
+        let actor = serde_json::from_value(json!(actor)).unwrap();
+        harness.asked_by("desk-1", actor);
+    };
+    ask("device");
+    let mut task = bench.task("desk-1", PermissionMode::Auto);
+    assert_eq!(actors("session.created"), ["device"]);
+    bench.cells(&mut task, &["1"]);
+    // Nobody asked for anything since: who ran the last turn.
+    harness.set_mode(&mut task, PermissionMode::Plan).unwrap();
+    ask("mcp");
+    harness.set_mode(&mut task, PermissionMode::Auto).unwrap();
+    harness
+        .record_engine_change("desk-1", "codex", "other", "codex", |_, _| None)
+        .unwrap();
+    assert_eq!(actors("mode.changed"), ["device", "mcp"]);
+    assert_eq!(actors("engine.changed"), ["mcp"]);
+    bench.cells(&mut task, &["1"]);
+    harness.close_task(task).unwrap();
+    ask("schedule");
+    harness.reopen_task("desk-1").unwrap();
+    assert_eq!(actors("session.reopened"), ["schedule"]);
+    assert_eq!(actors("turn.started"), ["device", "mcp"]);
+    assert_eq!(actors("turn.finished"), ["device", "mcp"]);
+}
+
 /// Killed under a turn, the harness says so when it opens again.
 #[test]
 fn a_turn_cut_by_a_stop_is_told_at_the_next_opening() {
