@@ -1445,6 +1445,44 @@ fn a_message_carries_files_the_fast_tier_and_an_account_that_a_restart_remembers
     assert!(gone["error"].as_str().unwrap().contains("gone"), "{gone}");
 }
 
+/// A sound joined to a message goes to a Codex model that listens. Another one, which would take it
+/// without a word and not hear it, gets the text that names the file.
+#[test]
+fn a_joined_sound_reaches_only_a_codex_model_that_listens() {
+    let trial = Trial::new(json!({}));
+    trial.install("codex", "fake_codex.py");
+    fs::create_dir_all(trial.0.join("home/.codex")).unwrap();
+    fs::write(trial.0.join("home/.codex/auth.json"), "{}").unwrap();
+    fs::write(trial.0.join("scenario.json"), r#"[{"answer": "Done"}]"#).unwrap();
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    let url = "data:audio/wav;base64,UklGRgQAAABXQVZF";
+    let mut input = |task: &str| -> Vec<Value> {
+        daemon.call(
+            "harness_start",
+            json!({"taskId": task, "repo": trial.project(), "engine": "codex",
+            "placement": "folder", "permissionMode": "plan", "consigne": "Listen", "attachments": [
+                {"name": "recording.wav", "content": url},
+                {"name": "false.wav", "content": "data:audio/wav;base64,YWJj"}]}),
+        );
+        let (status, _) = daemon.finish_turn(task);
+        assert!(status["error"].is_null(), "{status}");
+        let log = fs::read_to_string(trial.0.join("codex.log")).unwrap();
+        let rows = log.lines().map(|row| serde_json::from_str(row).unwrap());
+        let mut sent = rows.filter(|row: &Value| row.get("input").is_some());
+        let last = sent.next_back();
+        last.unwrap()["input"].as_array().unwrap().clone()
+    };
+    let deaf = input("deaf");
+    assert_eq!(deaf.len(), 1, "{deaf:?}");
+    assert!(deaf[0]["text"].as_str().unwrap().contains("/recording.wav"));
+
+    fs::write(trial.0.join("hears"), "").unwrap();
+    let heard = input("hears");
+    assert_eq!(heard[0]["type"], "text");
+    assert_eq!(heard[1..], [json!({"type": "audio", "url": url})]);
+}
+
 /// Codex runs on an account of the client in that account's home, where it reads and renews the
 /// login itself; all it keeps of the session elsewhere is the session's own. The CLI's login is
 /// reached by a link. A deleted session leaves nothing in the account, and no other's goes.

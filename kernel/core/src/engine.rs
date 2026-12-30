@@ -3,6 +3,7 @@
 //! scripted engine so that a full turn runs without a network or an account.
 use crate::image::ToolImage;
 use crate::permissions::PermissionMode;
+use crate::sound::Sound;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -928,6 +929,10 @@ pub struct ModelInfo {
     /// Optional controls, omitted entirely for engines without them.
     #[serde(flatten)]
     pub context_options: ContextOptions,
+    /// What a message may carry to this model, in the engine's words (`text`, `image`, `audio`).
+    /// Omitted when the catalog does not say: nothing is to be assumed then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
     /// Effort levels, lowest first; empty when the model has none.
     pub efforts: Vec<String>,
     /// Reasoning effort the catalog uses when no override is selected.
@@ -1340,6 +1345,10 @@ pub trait Engine: Send {
             ))
         }
     }
+    /// The sounds among the files the user joined to the next prompt, on the terms of
+    /// [`Engine::attach_images`]. The prompt names every file anyway: an engine whose model does
+    /// not listen leaves them there, so nothing is lost and nothing is refused.
+    fn attach_sounds(&mut self, _sounds: Vec<Sound>) {}
     /// Constrain this harness turn, including provider continuations, to the caller's schema.
     fn set_output_schema(
         &mut self,

@@ -67,6 +67,12 @@ fn listed_models(catalog: &Value) -> Vec<ModelInfo> {
                 id: text("slug")?,
                 name: text("display_name")?,
                 description: text("description").unwrap_or_default(),
+                input_modalities: model["input_modalities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|kind| kind.as_str().map(str::to_owned))
+                    .collect(),
                 efforts: efforts
                     .filter_map(|level| level["effort"].as_str())
                     .filter(|effort| *effort != DELEGATING_EFFORT)
@@ -143,6 +149,19 @@ impl CodexConfig {
         let window = selected.or(model.context_window)?;
         let percent = model.context_options.effective_context_window_percent;
         Some(percent.map_or(window, |pct| window.saturating_mul(u64::from(pct)) / 100))
+    }
+
+    /// Whether `model` listens, by the catalog given to the app-server. Another one takes a sound
+    /// without a word and answers as if it was not there.
+    pub(crate) fn hears(&self, model: &str) -> bool {
+        std::fs::read(self.codex_home.join(MODEL_CATALOG_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|catalog| {
+                listed_models(&catalog)
+                    .iter()
+                    .any(|m| m.id == model && m.input_modalities.iter().any(|kind| kind == "audio"))
+            })
     }
 
     /// The models Codex lists to a user, in its order.

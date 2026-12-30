@@ -536,7 +536,7 @@ fn login_opens_the_browser_flow_and_waits_for_completion_in_an_isolated_codex_ho
     );
     let catalog: Value = serde_json::from_slice(&std::fs::read(&catalog_path).unwrap()).unwrap();
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 2);
+    assert_eq!(models.len(), 3);
     for model in models {
         assert_eq!(model["multi_agent_version"], "disabled", "{model}");
         assert!(model.get("multi_agent_reasoning_effort").is_none());
@@ -2147,6 +2147,63 @@ fn a_user_image_reaches_turn_start_and_the_journal_keeps_only_its_hash() {
     harness.run_turn(&mut task, "Again", &mut engine).unwrap();
     let turns = sent(&fake, "turn/start");
     assert_eq!(turns[1]["params"]["input"].as_array().unwrap().len(), 1);
+}
+
+/// A sound goes as an `audio` input to a model that listens, once. Another model takes it without
+/// a word and does not hear it: it gets the text alone, which names the file.
+#[test]
+fn a_joined_sound_reaches_only_a_model_that_listens() {
+    use orcharness_kernel_core::engine::{Engine, ModelChoice};
+    use orcharness_kernel_core::sound::Sound;
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if orcharness_kernel_sandbox::testing::backend_or_skip().is_none() {
+        return;
+    }
+    let Some(fake) = Fake::new(&[("FAKE_SIGNED_IN", "1"), ("FAKE_TURN", "tool")]) else {
+        return;
+    };
+    let listed = fake.config.models().unwrap();
+    let hears = listed.iter().find(|model| model.id == "gpt-hears").unwrap();
+    assert_eq!(hears.input_modalities, ["text", "image", "audio"]);
+    let told = serde_json::to_value(&listed).unwrap();
+    let test = told.as_array().unwrap().iter();
+    let test = test
+        .clone()
+        .find(|model| model["id"] == "gpt-test")
+        .unwrap();
+    assert!(test.get("inputModalities").is_none(), "{test}");
+
+    let repo = repo(fake.dir.path());
+    let harness = harness_allowing(&fake, 64);
+    let mut task = harness.create_task(&repo, "codex-sound", "HEAD").unwrap();
+    let mut engine = CodexEngine::connect(fake.config.clone(), Duration::from_secs(20)).unwrap();
+    engine.set_cwd(task.worktree.path.clone());
+    let sound = Sound::of("recording.wav", b"RIFF\x04\0\0\0WAVE").unwrap();
+    for (model, joined) in [
+        ("gpt-hears", true),
+        ("gpt-test", true),
+        ("gpt-hears", false),
+    ] {
+        let choice = ModelChoice {
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        engine.set_model(&choice).unwrap();
+        engine.attach_sounds(joined.then(|| sound.clone()).into_iter().collect());
+        harness.run_turn(&mut task, "Listen", &mut engine).unwrap();
+    }
+    let input = |turn: &serde_json::Value| turn["params"]["input"].clone();
+    let sent: Vec<_> = sent(&fake, "turn/start").iter().map(input).collect();
+    let text = serde_json::json!({ "type": "text", "text": "Listen" });
+    let audio = serde_json::json!({ "type": "audio", "url": sound.data_url() });
+    assert_eq!(
+        sent,
+        [
+            serde_json::json!([text, audio]),
+            serde_json::json!([text]),
+            serde_json::json!([text]),
+        ]
+    );
 }
 
 #[test]

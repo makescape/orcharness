@@ -9,8 +9,8 @@ use crate::os;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::{Error, ErrorKind, Result as IoResult, Write};
-use std::path::Path;
+use std::io::{Error, ErrorKind, Read, Result as IoResult, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const DIR: &str = ".orcharness-attachments";
@@ -88,6 +88,35 @@ pub fn join(
         })
         .collect();
     Ok((prompt, manifest))
+}
+
+/// The files a model that listens takes as they are, for `--sound` of the run.
+pub fn sounds(files: &[Attachment], manifest: &[Value]) -> Vec<String> {
+    let kept = files.iter().zip(manifest);
+    kept.filter(|(file, _)| crate::sound::media_type(&file.name, &file.bytes).is_some())
+        .filter_map(|(file, kept)| Some(format!("{}:{}", file.sha256, kept["path"].as_str()?)))
+        .collect()
+}
+
+/// `data:audio/wav;base64,…` of one of them. A command may write in the work folder: only the
+/// bytes the user sent go to the model.
+pub fn sound(folder: &Path, (sha256, path): &(String, PathBuf)) -> Result<String, String> {
+    let name = path.to_string_lossy();
+    let changed = || format!("The recording {name} changed before it was sent. Send it again.");
+    let mut options = OpenOptions::new();
+    let mut bytes = Vec::new();
+    os::nofollow(options.read(true))
+        .open(folder.join(path))
+        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("The recording {name} cannot be read: {error}"))?;
+    if format!("{:x}", Sha256::digest(&bytes)) != *sha256 {
+        return Err(changed());
+    }
+    let media = crate::sound::media_type(&name, &bytes).ok_or_else(changed)?;
+    Ok(format!(
+        "data:{media};base64,{}",
+        crate::proxy::base64(&bytes)
+    ))
 }
 
 fn render(text: &str, paths: &[String]) -> String {
@@ -224,6 +253,35 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    /// A command, or another session of the folder, may replace the file before the turn sends it.
+    #[test]
+    fn a_sound_goes_as_the_user_sent_it_or_not_at_all() {
+        let dir = folder("sound");
+        let url = "data:audio/wav;base64,UklGRgQAAABXQVZF";
+        let sent = json!([{"name": "a.wav", "content": url}, {"name": "b.txt", "content": url}]);
+        let files = decode(&sent).unwrap();
+        let (_, manifest) = join(&dir, "", &files).unwrap();
+        let named = sounds(&files, &manifest);
+        assert_eq!(named.len(), 1, "{named:?}");
+        let (sha256, path) = named[0].split_once(':').unwrap();
+        let kept = (sha256.to_owned(), PathBuf::from(path));
+        assert_eq!(sound(&dir, &kept).unwrap(), url);
+
+        let file = dir.join(path);
+        fs::write(&file, b"RIFF\x04\0\0\0WAVE another").unwrap();
+        let changed = sound(&dir, &kept).unwrap_err();
+        assert!(changed.contains("changed before it was sent"), "{changed}");
+        fs::remove_file(&file).unwrap();
+        #[cfg(unix)]
+        {
+            // Even to the same bytes: a link is not the file the user sent.
+            fs::write(dir.join("secret"), b"RIFF\x04\0\0\0WAVE").unwrap();
+            std::os::unix::fs::symlink(dir.join("secret"), &file).unwrap();
+            assert!(sound(&dir, &kept).unwrap_err().contains("cannot be read"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

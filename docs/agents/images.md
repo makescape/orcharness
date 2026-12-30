@@ -44,3 +44,22 @@ the API engines) refuses a turn with images ("this engine does not take an image
 by `sha256`, `mimeType`, size and `label`, never its bytes, through `ToolImage`'s serialization and `strip_images`),
 which the transcript shows as "Images attached: capture.png.". Not verified without a real turn: that either provider
 shows the image to the model.
+
+## A sound joined to a message
+
+A recording is an attachment like another: a file of the task folder, named in the text. When the model listens, it also gets
+the sound itself.
+
+- **Which models listen.** `harness_models` gives `inputModalities` for Codex, on the Kernel and on Bash (`text`, `image`,
+  `audio`), as Codex's catalog says. The field is absent when an engine does not say: nothing is to be assumed then.
+- **What counts as a sound** (`shared/sound.rs`): `.wav`, `.mp3`, `.m4a`, `.ogg` and `.webm`, whose first bytes are those of that
+  format. Any other file stays a file, since a provider would refuse the whole message for it.
+- **Codex** gets an `audio` `UserInput` item with a `url` data URL, after the text and the images, in `turn/start`. The engine
+  looks at the model of the turn first: one that does not listen takes the item without an error and answers as if nothing was
+  there. It gets the text alone.
+- **The bytes are those the user sent.** The Kernel keeps them from the request (`Engine::attach_sounds`). The run of Bash reads
+  the file again (`--sound <sha256>:<path>`), never through a link, and fails the turn when its sha256 is another one.
+- Every other engine reads the file, or not. A message added to a running turn (`turn/steer`) carries no attachment.
+
+Checked with Codex 0.180.0 on a real account: `gpt-6.3-astra` wrote down a spoken sentence word for word in the five formats;
+`gpt-6.2-astra` took the same item without an error and heard nothing.

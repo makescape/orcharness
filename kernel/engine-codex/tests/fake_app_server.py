@@ -486,6 +486,8 @@ def debug_models():
         {"slug": "gpt-test", "display_name": "Test", "visibility": "list",
          "context_window": 272000, "max_context_window": 872000, "effective_context_window_percent": 95,
          "multi_agent_version": "v2", "multi_agent_reasoning_effort": "xhigh"},
+        {"slug": "gpt-hears", "display_name": "Hears", "visibility": "list",
+         "input_modalities": ["text", "image", "audio"]},
         {"slug": "gpt-mini", "multi_agent_version": "v1"},
     ]}))
 

@@ -511,7 +511,8 @@ pub fn codex_models() -> Result<Vec<Value>, String> {
         .filter_map(|model| {
             Some(
                 json!({"id": model["id"].as_str()?, "name": model["displayName"],
-            "isDefault": model["isDefault"], "efforts": model["supportedReasoningEfforts"].as_array()
+            "isDefault": model["isDefault"], "inputModalities": model["inputModalities"],
+            "efforts": model["supportedReasoningEfforts"].as_array()
                 .into_iter().flatten().filter_map(|value| value["reasoningEffort"].as_str()).collect::<Vec<_>>() }),
             )
         })
@@ -663,11 +664,23 @@ fn thread_folder(rollout: &Path) -> Option<PathBuf> {
 
 /// The catalog with only our tool modes, and the size of each model's own base
 /// instructions, which Codex sends around the harness's prompt.
+/// The models Codex gets for a run.
+struct BashCatalog {
+    path: PathBuf,
+    /// The size of each model's own instructions.
+    instructions: Value,
+    /// Those that may have sub-agents.
+    parents: Vec<String>,
+    /// Those that listen: another one takes a sound without a word, and answers as if it was not
+    /// there.
+    listeners: Vec<String>,
+}
+
 fn codex_bash_catalog(
     home: &CodexHome,
     own: &Path,
     subagents: bool,
-) -> Result<(std::path::PathBuf, Value, Vec<String>), String> {
+) -> Result<BashCatalog, String> {
     let mut models = command("codex");
     models.args(["debug", "models"]);
     home.set(&mut models);
@@ -678,8 +691,12 @@ fn codex_bash_catalog(
         .as_array_mut()
         .ok_or("Codex native model catalog is empty")?;
     let mut instructions = serde_json::Map::new();
-    let mut parents = Vec::new();
+    let (mut parents, mut listeners) = (Vec::new(), Vec::new());
     for model in models {
+        let modalities = model["input_modalities"].as_array();
+        if modalities.is_some_and(|kinds| kinds.iter().any(|kind| kind == "audio")) {
+            listeners.extend(model["slug"].as_str().map(str::to_owned));
+        }
         if let (Some(slug), Some(text)) =
             (model["slug"].as_str(), model["base_instructions"].as_str())
         {
@@ -700,7 +717,12 @@ fn codex_bash_catalog(
     }
     let path = own.join("orcharness-bash-models.json");
     std::fs::write(&path, catalog.to_string()).map_err(|error| error.to_string())?;
-    Ok((path, Value::Object(instructions), parents))
+    Ok(BashCatalog {
+        path,
+        instructions: Value::Object(instructions),
+        parents,
+        listeners,
+    })
 }
 
 fn codex_tools(cfg: &Config) -> Value {
@@ -931,7 +953,12 @@ impl Backend for Codex {
             subagents: h.cfg.subagents && codex_has_children(&home),
             web_search: h.cfg.web_search,
         };
-        let (catalog, instructions, parents) = codex_bash_catalog(&home, own, native.subagents)?;
+        let BashCatalog {
+            path: catalog,
+            instructions,
+            parents,
+            listeners,
+        } = codex_bash_catalog(&home, own, native.subagents)?;
         // The default model is Codex's choice, among its recent ones.
         native.subagents &= h.cfg.model.is_empty() || parents.contains(&h.cfg.model);
         let cwd = own.join("workspace");
@@ -1022,7 +1049,14 @@ impl Backend for Codex {
                 "engine_instructions_bytes": model.as_str().map(|m| instructions[m].clone())}),
             &agent::tools(h.cfg),
         )?;
-        let mut params = json!({"threadId": id, "input": [{"type": "text", "text": text}]});
+        let mut input = vec![json!({"type": "text", "text": text})];
+        if listeners.iter().any(|listener| model == listener.as_str()) {
+            for sound in &h.cfg.sounds {
+                let url = crate::attachments::sound(&h.cfg.workdir, sound)?;
+                input.push(json!({"type": "audio", "url": url}));
+            }
+        }
+        let mut params = json!({"threadId": id, "input": input});
         if let Some(effort) = &h.cfg.effort {
             params["effort"] = json!(effort);
         }

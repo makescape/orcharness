@@ -86,6 +86,9 @@ pub struct Config {
     /// Where the runs of a session keep the copies of its repository that its sub-agents write
     /// in (`copies`).
     pub copies: Option<PathBuf>,
+    /// The sounds joined to the message, for a model that listens: the sha256 of what the user
+    /// sent, and the file in the work folder. The task names them too, for any other model.
+    pub sounds: Vec<(String, PathBuf)>,
     /// For a sub-agent in such a copy, the run's own folder: closed to its engine as the copy is.
     pub project: Option<PathBuf>,
     /// Where the runs of a session keep what its task made (`guards.rs`).
@@ -1420,6 +1423,7 @@ pub mod tests {
             control_socket: None,
             admitted: false,
             copies: None,
+            sounds: Vec::new(),
             project: None,
             created: None,
             package_cache: None,

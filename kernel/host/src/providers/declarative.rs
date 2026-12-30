@@ -358,6 +358,7 @@ fn info(declared: &Declared, model: &DeclaredModel) -> ModelInfo {
         None => format!("Via {}", declared.name),
     };
     ModelInfo {
+        input_modalities: Vec::new(),
         resolved_id: None,
         release_date: model.release_date.clone(),
         context_options: Default::default(),

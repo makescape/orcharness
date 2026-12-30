@@ -18,6 +18,7 @@ harness makes and, on `turn/start`, plays the steps of `scenario.json` next to i
   {"answer": "<text>"}  the final message, then `turn/completed`.
 `account` of `options.json` is what `account/read` says besides, `refuse_items` refuses
 `thread/inject_items`; a thread is `thr_fake`, the items it is given are logged ({"items": ..}).
+With a file `hears` next to it, its model takes `audio` too.
 With a file `setup-hangs` next to it, `debug models` writes its pid to `setup-pid`, then hangs.
 With `keep` in `options.json`, a thread leaves its files in `CODEX_HOME`.
 `features list` names the feature that hands our tools to a sub-agent.
@@ -44,7 +45,9 @@ if args[:2] == ["debug", "models"]:
         time.sleep(60)
     print(json.dumps({"models": [{"slug": "gpt-fake", "base_instructions": "B" * 1234,
                                   "tool_mode": "native", "apply_patch_tool_type": "freeform",
-                                  "multi_agent_version": "v2"}]}))
+                                  "multi_agent_version": "v2",
+                                  "input_modalities": ["text", "image"]
+                                  + (["audio"] if (here / "hears").exists() else [])}]}))
     sys.exit(0)
 if args[:2] == ["features", "list"]:
     print("multi_agent_v2_dynamic_tools   under development  false")

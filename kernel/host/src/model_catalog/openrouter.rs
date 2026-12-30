@@ -15,6 +15,7 @@ pub struct Model {
 impl Model {
     pub fn info(&self) -> ModelInfo {
         ModelInfo {
+            input_modalities: Vec::new(),
             resolved_id: None,
             release_date: None,
             context_options: Default::default(),

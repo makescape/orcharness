@@ -119,6 +119,7 @@ impl orcharness_kernel::harness::AgentSource for Agents {
     fn models(&self, engine: &str) -> Result<Vec<ModelInfo>, String> {
         match engine {
             "codex" => Ok(vec![ModelInfo {
+                input_modalities: Vec::new(),
                 resolved_id: None,
                 release_date: None,
                 context_options: Default::default(),

@@ -313,6 +313,7 @@ impl<'a> Harness<'a> {
                 subagents: false,
                 delegates: Vec::new(),
                 copies: None,
+                sounds: Vec::new(),
                 project: copy.as_ref().map(|_| run.workdir.clone()),
                 workdir: copy
                     .as_ref()

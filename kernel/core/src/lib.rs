@@ -45,6 +45,7 @@ pub mod questions;
 pub mod refusal;
 pub mod secret_values;
 pub mod semver;
+pub mod sound;
 pub mod taint;
 pub mod usage;
 

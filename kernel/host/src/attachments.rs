@@ -7,6 +7,7 @@ use orcharness_kernel_core::engine::ModelChoice;
 use orcharness_kernel_core::harness::{write_attachment, write_attachment_new, EditorAttachment};
 use orcharness_kernel_core::output_schema::{OutputSchema, MAX_OUTPUT_SCHEMA_BYTES};
 use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::sound::Sound;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io;
@@ -327,6 +328,12 @@ impl Turn {
         self.runtime = runtime;
         self
     }
+    /// The joined files a model that listens takes as they are.
+    pub(crate) fn sounds(&self) -> Vec<Sound> {
+        let sound = |file: &Attachment| Sound::of(&file.name, &file.bytes);
+        self.attachments.iter().filter_map(sound).collect()
+    }
+
     /// Writes the files and returns the text sent to the engine.
     pub fn into_prompt(self, worktree: &Path) -> Result<String, String> {
         self.prepare_prompt(worktree).map(|(prompt, _)| prompt)

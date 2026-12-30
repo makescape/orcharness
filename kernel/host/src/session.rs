@@ -2225,11 +2225,13 @@ pub(crate) fn run_with_images(
     let images = std::mem::take(&mut turn.images);
     let output_schema = turn.output_schema.take().map(|schema| *schema);
     let limits = turn.limits;
+    let sounds = turn.sounds();
     let editor_prompt = (!turn.attachments.is_empty()).then(|| turn.consigne.clone());
     let (prompt, files) = turn
         .prepare_prompt(&task.worktree.path)
         .map_err(EngineError)?;
     engine.attach_images(images)?;
+    engine.attach_sounds(sounds);
     engine.set_output_schema(output_schema)?;
     let ran = if automatic {
         harness.run_automatic_turn(task, &prompt, engine)
@@ -2253,6 +2255,7 @@ pub(crate) fn run_with_images(
     engine.set_output_schema(None)?;
     if ran.is_err() {
         let _ = engine.attach_images(Vec::new());
+        engine.attach_sounds(Vec::new());
     }
     ran
 }

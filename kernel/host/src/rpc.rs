@@ -2501,6 +2501,7 @@ mod tests {
     #[test]
     fn model_catalog_only_exposes_public_claude_aliases() {
         let model = |alias: &str, resolved: &str| orcharness_kernel_core::engine::ModelInfo {
+            input_modalities: Vec::new(),
             id: alias.into(),
             resolved_id: Some(resolved.into()),
             name: alias.into(),

@@ -16,6 +16,7 @@ use orcharness_kernel_core::harness::AgentDeadline;
 use orcharness_kernel_core::image::ToolImage;
 use orcharness_kernel_core::org_policy::Connection;
 use orcharness_kernel_core::permissions::PermissionMode;
+use orcharness_kernel_core::sound::Sound;
 use orcharness_kernel_core::usage::{self, TokenUsage, FAST_SUFFIX};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -273,6 +274,8 @@ pub struct CodexEngine {
     queued: Option<EngineStep>,
     /// Joined by the user to the next prompt ([`Engine::attach_images`]).
     images: Vec<ToolImage>,
+    /// Likewise ([`Engine::attach_sounds`]).
+    sounds: Vec<Sound>,
     output_schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
     structured_reply: Option<String>,
     /// The conversation of the Codex CLI that every thread of this engine starts with.
@@ -400,6 +403,7 @@ impl CodexEngine {
             last_request_tokens: None,
             queued: None,
             images: Vec::new(),
+            sounds: Vec::new(),
             output_schema: None,
             structured_reply: None,
             cwd: None,
@@ -1104,7 +1108,7 @@ fn delta(kind: DeltaKind, params: &Value) -> Option<EngineStep> {
 }
 
 /// A user message as app-server's `UserInput` items: its text, then each image the user
-/// joined to it as an `image` with a base64 `data:` URL.
+/// joined to it as an `image` with a base64 `data:` URL, then each sound as an `audio`.
 fn checklist(params: &Value) -> Option<EngineStep> {
     let todos = params["plan"]
         .as_array()?
@@ -1126,18 +1130,23 @@ fn checklist(params: &Value) -> Option<EngineStep> {
     })
 }
 
-fn user_input(text: &str, images: &[ToolImage]) -> Value {
+fn user_input(text: &str, images: &[ToolImage], sounds: &[Sound]) -> Value {
     let mut input = vec![json!({ "type": "text", "text": text })];
     input.extend(
         images
             .iter()
             .map(|image| json!({ "type": "image", "url": image.data_url() })),
     );
+    input.extend(
+        sounds
+            .iter()
+            .map(|sound| json!({ "type": "audio", "url": sound.data_url() })),
+    );
     Value::Array(input)
 }
 
 fn steer_params(thread: &str, turn: &str, text: &str) -> Value {
-    json!({ "threadId": thread, "expectedTurnId": turn, "input": user_input(text, &[]) })
+    json!({ "threadId": thread, "expectedTurnId": turn, "input": user_input(text, &[], &[]) })
 }
 
 fn steer_reply(turn: &str, reply: Result<Value, super::client::ClientError>) -> SteeringResult {
@@ -1454,6 +1463,10 @@ impl Engine for CodexEngine {
         Ok(())
     }
 
+    fn attach_sounds(&mut self, sounds: Vec<Sound>) {
+        self.sounds = sounds;
+    }
+
     fn set_output_schema(
         &mut self,
         schema: Option<orcharness_kernel_core::output_schema::OutputSchema>,
@@ -1495,11 +1508,20 @@ impl Engine for CodexEngine {
         self.refusal = None;
         self.structured_reply = None;
         let images = std::mem::take(&mut self.images);
+        let mut sounds = std::mem::take(&mut self.sounds);
         let thread = self.ensure_thread()?;
         self.check_history_fits()?;
+        if !sounds.is_empty() {
+            let model = self.turn_model.model.as_ref();
+            let model = model.or(self.thread_model.as_ref());
+            if !model.is_some_and(|model| self.config.hears(model)) {
+                sounds.clear();
+            }
+        }
         let noted = self.first_message(consigne);
         let consigne = noted.as_deref().unwrap_or(consigne);
-        let mut params = json!({ "threadId": thread, "input": user_input(consigne, &images) });
+        let mut params =
+            json!({ "threadId": thread, "input": user_input(consigne, &images, &sounds) });
         if self
             .web_search
             .as_ref()

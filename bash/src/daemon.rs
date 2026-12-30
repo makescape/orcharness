@@ -2223,6 +2223,11 @@ impl Daemon {
             session.history_on_send(params, first, switching, !files.is_empty())?;
         let recap = session.history.pending.then(|| session.recap());
         let (joined, manifest) = crate::attachments::join(&session.folder, text, &files)?;
+        // Any other engine reads them as files.
+        let sounds = match engine == "codex" {
+            true => crate::attachments::sounds(&files, &manifest),
+            false => Vec::new(),
+        };
         drop(files);
         let prompt = joined.as_str();
         let (handoff, native_id) = if let Some(native_id) = fresh_id {
@@ -2276,6 +2281,9 @@ impl Daemon {
                 searches: self.org.web(),
             },
         )?;
+        for sound in sounds {
+            run.command.arg("--sound").arg(sound);
+        }
         if engine == ENGINE && next_history.protected() {
             run.command.env(crate::claude::EXPLICIT_RULES, "1");
         }

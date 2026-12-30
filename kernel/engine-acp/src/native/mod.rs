@@ -143,6 +143,7 @@ pub fn models(config: &AcpConfig) -> Result<Vec<ModelInfo>, String> {
         .map_err(|e| e.to_string())?;
     let (_, models) = session_models(&answer);
     let info = |id: String, name: String, description: String| ModelInfo {
+        input_modalities: Vec::new(),
         resolved_id: None,
         release_date: None,
         context_options: Default::default(),

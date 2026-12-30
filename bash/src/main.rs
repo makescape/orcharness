@@ -61,6 +61,8 @@ mod secret_names;
 #[path = "../../shared/skill_arguments.rs"]
 mod skill_arguments;
 mod skills;
+#[path = "../../shared/sound.rs"]
+mod sound;
 mod tools;
 #[path = "../../shared/write_preview.rs"]
 mod write_preview;
@@ -340,6 +342,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         control_socket: None,
         admitted: false,
         copies: None,
+        sounds: Vec::new(),
         project: None,
         created: None,
         package_cache: None,
@@ -591,6 +594,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--taken-ports" => cfg.taken_ports = Some(sandbox::ports(value)?),
             "--mcp-socket" => cfg.mcp_socket = Some(PathBuf::from(value)),
             "--control-socket" => cfg.control_socket = Some(PathBuf::from(value)),
+            "--sound" => {
+                let (sha256, path) = value
+                    .split_once(':')
+                    .ok_or("--sound: expected <sha256>:<path>")?;
+                cfg.sounds.push((sha256.to_owned(), PathBuf::from(path)));
+            }
             "--copies" => cfg.copies = Some(PathBuf::from(value)),
             "--created" => cfg.created = Some(PathBuf::from(value)),
             "--cache" => cfg.package_cache = Some(PathBuf::from(value)),
