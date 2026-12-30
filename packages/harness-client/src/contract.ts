@@ -1001,6 +1001,29 @@ export type CodeModeCapabilities = {
 codeModeProtocol?: number, };
 
 /**
+ * A session with no way out but its model, asked for only on a fresh `harness_start`.
+ */
+export type OfflineFields = {
+/**
+ * `true`, under `offlineSessionProtocol: 1`, with `permissionMode: "plan"` and
+ * `placement: "folder"`: no page, no search, no connection of a command, no sub-agent and
+ * no MCP server, for the life of the session. What the project declares (skills, MCP
+ * servers, agents, hooks) is neither loaded nor asked about; its rules still are. The
+ * answer repeats `offline: true`: without it, a host ignored the field.
+ */
+offline?: boolean, };
+
+/**
+ * Offline sessions in `harness_status`. Absent from older hosts, which ignore `offline`.
+ */
+export type OfflineCapabilities = {
+/**
+ * Version 1 accepts `offline` at start, with Codex or Claude Code, and keeps it when the
+ * session is reopened. Absent where the machine cannot cut a command's network.
+ */
+offlineSessionProtocol?: number, };
+
+/**
  * `harness_prepare`: a session about to start, set up before its first message. The
  * fields of `harness_start` that make the task, without a message; `harness_start` on the
  * same `taskId` then finds the task and its engine ready. A host announces it by

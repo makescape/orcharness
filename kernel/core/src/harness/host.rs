@@ -74,6 +74,8 @@ pub(super) struct TurnHandler<'a> {
     /// ([`CellSecrets::name`]); never for a command of the user's.
     pub naming: bool,
     pub host_command: bool,
+    /// The session has no way out but its model ([`super::offline`]).
+    pub offline: bool,
     /// The engine's own classifier judged this cell, in a session someone answers
     /// ([`crate::engine::Engine::judges_cells`], [`super::Task::set_attended`]).
     pub judged: bool,
@@ -1019,6 +1021,15 @@ impl TurnHandler<'_> {
         // never by its code.
         if [super::CONNECTION, super::mcp_servers::MCP_START].contains(&method) {
             return Err(format!("unknown host method: {method}"));
+        }
+        // Whatever the kernel's code calls, with or without the helper it was not given.
+        if self.offline && !super::offline::allows(method) {
+            let error = super::offline::refusal(method);
+            let refused = json!({ "method": method, "ok": false, "error": error });
+            if !self.record("host.result", refused) {
+                return Err("journal unavailable: call refused".into());
+            }
+            return Err(error);
         }
         // Whatever stops the cell stops its wait on an MCP server too, as for the web.
         let control = self.turn_control;

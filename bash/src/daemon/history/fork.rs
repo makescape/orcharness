@@ -285,6 +285,8 @@ impl Daemon {
             || !history.matches(session, source)
             || !session.copies_clear()
             || !session.original_shared_folder()
+            // Its copy would have a way out.
+            || session.offline
             || session.runs.parent() != Some(&self.data)
             || validate_project(&session.folder, &self.data).is_err()
             || session
@@ -362,6 +364,7 @@ impl Daemon {
             import: None,
             // A right given to one session, never inherited (the Kernel's forks too).
             roots: Vec::new(),
+            offline: false,
         };
         let proof = origin.proof(&child, &id);
         reserve(&self.data, &origin.key, &proof).map_err(|_| WRONG)?;

@@ -580,6 +580,7 @@ With Codex and Claude Code, a session may start sub-agents (`--subagents`, `suba
 some on any other (`--delegate`): the transcript tells each one in `agent` blocks (`started`, `message`, `cell`, `output`, `finished`) under a `delegate` call, as the Kernel does.
 Each has the session's rights, in a sandbox of its own (and [a copy of the repository](#sub-agents-that-write-in-copies-of-the-repository) when asked), and asks its cards in the session; all of them end with the turn, on its Stop too, and
 their requests and commands count in it. The provider's web search needs no card, unlike a host reached by a command, and works in every mode, Plan included.
+A session started with `offline: true` (`offlineSessionProtocol` 1) has neither, no `delegate`, no MCP server and no skill of the project: see [offline sessions](../docs/agents/offline-sessions.md).
 Its commands read the repository that the worktree belongs to, so `git status`, `diff` and `log` work there. That
 repository stays read-only, as `.git` is in folder mode, and is opened only if it names the worktree back.
 `harness_delete` (`deleteProtocol`) stops a session's turn, then removes its record, the folder or worktree made for

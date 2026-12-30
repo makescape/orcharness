@@ -180,6 +180,8 @@ pub struct Spec {
     pub extra_directories: Vec<orcharness_kernel_python::DirectoryGrant>,
     /// Only for a fresh worktree reader. Reopening derives it from the journal.
     pub worktree_reader: Option<orcharness_kernel_core::harness::WorktreeReader>,
+    /// No way out but the model ([`orcharness_kernel_core::harness::offline`]).
+    pub offline: bool,
     /// Only for a new task that goes on in a conversation of its engine's CLI, already its own.
     pub(crate) import: Option<crate::native_import::Import>,
 }
@@ -1345,6 +1347,14 @@ fn run(
                 spec.worktree_reader.take().unwrap(),
             )
             .map(|task| (task, None)),
+        Origin::New if spec.offline => harness
+            .create_offline_task(
+                &spec.repo,
+                &spec.task_id,
+                identity,
+                std::mem::take(&mut spec.extra_directories),
+            )
+            .map(|task| (task, None)),
         Origin::New if spec.copy.is_some() => harness
             .create_task_in_copy(
                 &spec.repo,
@@ -1441,8 +1451,9 @@ fn run(
     *shared.interrupter.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.interrupter());
     // A sub-agent's kernel is read-only, which an SSH host left without sandbox (`host`)
     // cannot enforce: no `delegate` there. With Landlock, as in the Linux app.
-    let delegates =
-        !task.is_worktree_reader() && orcharness_kernel_sandbox::host_reason().is_none();
+    let delegates = !task.is_worktree_reader()
+        && !task.is_offline()
+        && orcharness_kernel_sandbox::host_reason().is_none();
     // The instance's secret values, read once for the sub-agents and masked from the
     // opening on; its engine reads them again at each start (`Launch`).
     let identity = spec

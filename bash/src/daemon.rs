@@ -19,6 +19,7 @@ mod import;
 mod kept;
 mod making;
 mod managed;
+mod offline;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod resume_after_turn_tests;
 mod roots;
@@ -163,6 +164,8 @@ impl Output {
 struct Session {
     // Chosen again on resume. The session file format stays unchanged.
     code_mode: bool,
+    /// No way out but its model, from its start to its end ([`offline`]).
+    offline: bool,
     folder: PathBuf,
     /// Captured once, never inferred on a later send or on reload.
     folder_identity: Option<String>,
@@ -486,6 +489,9 @@ impl Session {
         if !self.roots.is_empty() {
             let roots: Vec<Value> = self.roots.iter().map(roots::Root::record).collect();
             record["roots"] = json!(roots);
+        }
+        if self.offline {
+            record["offline"] = json!(true);
         }
         record
     }
@@ -1059,6 +1065,8 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
             import: Some(record["nativeImport"].clone()).filter(Value::is_object),
             roots: roots::Root::recorded(&record),
+            // Anything there but a plain `false` keeps the session closed to the outside.
+            offline: !matches!(record["offline"], Value::Null | Value::Bool(false)),
         };
         session.history = history::History::open(&session, &record);
         session.load_usage(&record["usage"]);
@@ -1311,6 +1319,9 @@ impl Daemon {
         {
             return Err("Additional folders are chosen when a session starts, once".into());
         }
+        if method != "harness_start" && !params["offline"].is_null() {
+            return Err("A session is offline from its start: harness_start alone takes it".into());
+        }
         let _access = self.copy_access(method, params)?;
         let checkout = self.managed_for_read(method, params)?;
         let result = match method {
@@ -1379,6 +1390,7 @@ impl Daemon {
                 }
                 if ready {
                     status["codeModeProtocol"] = json!(1);
+                    status["offlineSessionProtocol"] = json!(1);
                     if os::preview::SUPPORTED {
                         // Additional folders, with rights folder by folder and no other way.
                         status["extraDirectoriesProtocol"] = json!(1);
@@ -1781,6 +1793,15 @@ impl Daemon {
             {
                 ack["roots"] = json!(session.root_views());
             }
+            // A daemon that does not know the field ignores it: the client goes on only with this.
+            if first
+                && state
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|session| session.offline)
+            {
+                ack["offline"] = json!(true);
+            }
             if managed && state.sessions.get(&id).is_some_and(managed::marked) {
                 ack["managedWorktree"] = json!(true);
             }
@@ -1845,6 +1866,7 @@ impl Daemon {
             Some(mode @ ("plan" | "auto" | "full")) => mode,
             _ => return Err("Bash supports Plan, Auto and YOLO (full)".into()),
         };
+        offline::asked(params, mode, requested_engine.as_deref())?;
         if params["placement"]
             .as_str()
             .is_some_and(|place| !matches!(place, "folder" | "worktree"))
@@ -2026,6 +2048,7 @@ impl Daemon {
                     taken_ports: None,
                     import: import.map(|import| import.record),
                     roots: made.roots,
+                    offline: params["offline"] == true,
                 },
             );
         }
@@ -2054,6 +2077,9 @@ impl Daemon {
             session.taken_ports = crate::sandbox::taken_ports().ok();
         }
         let engine = requested_engine.unwrap_or_else(|| session.engine.clone());
+        if session.offline {
+            offline::holds(mode, &engine)?;
+        }
         // A first turn's were read before its session was kept; a later one's before anything
         // of its message is written.
         if !first {
@@ -2321,6 +2347,10 @@ impl Daemon {
     /// Opens the turn's socket for what its commands ask of this daemon: the MCP servers of the
     /// session, which it names, and `put` in its additional folders. None without either.
     fn offer_mcp(&self, id: &str, run: &mut Turn, stopping: &AtomicBool) -> Option<UnixListener> {
+        // Not even the socket: a command could ask it by hand for a server nobody named.
+        if self.state.lock().unwrap().sessions[id].offline {
+            return None;
+        }
         let servers = self.mcp_servers(id, stopping).unwrap_or_default();
         let folders = {
             let state = self.state.lock().unwrap();
@@ -3692,6 +3722,7 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         taken_ports: None,
         import: None,
         roots: Vec::new(),
+        offline: false,
     };
     (session, cleanup)
 }
@@ -4225,7 +4256,9 @@ impl Turn {
         let stop_file = turn_stop_file(&session.runs, turn);
         let control = steer::socket(&session.runs, turn);
         let skills = session.runs.join("skills");
-        let project = (!session.origin.as_os_str().is_empty()).then_some(session.folder.as_path());
+        // Offline, the project's own skills are not the user's word: nobody was asked about them.
+        let project = (!session.origin.as_os_str().is_empty() && !session.offline)
+            .then_some(session.folder.as_path());
         crate::skills::stage(project, engine.name, &skills)
             .map_err(|error| format!("Bash could not read the skills: {error}"))?;
         let copies = session.runs.join(COPIES);
@@ -4285,8 +4318,12 @@ impl Turn {
             command.arg("--code-mode");
         }
         // Work is handed from any engine to any other of the machine.
-        command.arg("--delegate");
+        if !session.offline {
+            command.arg("--delegate");
+        }
         match engine.name {
+            // Nothing leaves but what the engine says to its provider: no search, no sub-agent.
+            "codex" | ENGINE if session.offline => {}
             // The provider searches, not this machine: Plan keeps it, as its own CLIs do, and its
             // commands still have no network.
             "codex" | ENGINE => {

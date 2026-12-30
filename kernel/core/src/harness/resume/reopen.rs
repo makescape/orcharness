@@ -130,6 +130,10 @@ impl Harness {
                 "invalid worktree reader placement".into(),
             ));
         }
+        let offline = crate::harness::offline::journaled(p)?;
+        if offline {
+            self.check_offline(mode)?;
+        }
         let _reading = reader
             .as_ref()
             .map(|r| r.acquire(self, task_id, &folder, mode))
@@ -203,6 +207,7 @@ impl Harness {
         };
         held.extra = extra;
         held.reader = reader;
+        held.offline = offline;
         self.hold_extra_directories(&worktree.repo, mode, &mut held, false)?;
         held.refuse(kernel_confined(mode))?;
         self.recover_rlm_jobs(task_id, events)?;

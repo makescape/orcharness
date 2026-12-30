@@ -123,6 +123,9 @@ pub struct StatusView {
     /// Programmatic diagnostics in Kernel jobs. Absent without job support.
     #[serde(flatten)]
     pub code_mode: orcharness_rpc::session::CodeModeCapabilities,
+    /// Sessions with no way out but their model. Absent where a command's network is not cut.
+    #[serde(flatten)]
+    pub offline: orcharness_rpc::session::OfflineCapabilities,
     /// `harness_send` with `engine`: the open session switches engine between two turns
     /// (`orcharness_rpc::session::SendEngine`). Absent from an older host, which ignores
     /// `engine` and sends on the session's engine.

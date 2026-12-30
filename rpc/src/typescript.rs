@@ -169,6 +169,8 @@ fn contract() -> String {
     out.push_str("export type TranscriptChanged = { type: \"transcriptChanged\", taskId: string, seq: number, turn: number, reverted: boolean };\n\n");
     declare::<session::CodeModeFields>(&cfg, &mut out);
     declare::<session::CodeModeCapabilities>(&cfg, &mut out);
+    declare::<session::OfflineFields>(&cfg, &mut out);
+    declare::<session::OfflineCapabilities>(&cfg, &mut out);
     declare::<session::Prepare>(&cfg, &mut out);
     declare::<session::WakeSet>(&cfg, &mut out);
     declare::<session::StartGoal>(&cfg, &mut out);

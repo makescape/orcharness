@@ -58,7 +58,8 @@ raise a card (a contaminated task, or what that sub-agent read itself) the harne
 sub-agent starts without its provider's search. One that meets a secret later loses that search before its model sees the
 secret: another session without it takes over ([web access](docs/agents/web-access.md#permissions-and-scope)). So **in Plan and
 Auto, a sub-agent can send what it read of the project, apart from a secret the harness noticed, in a URL or a query**, as the
-task's own cells can. `web.access` off removes it. A mode lifts a card of the host policy, never one of its refusals.
+task's own cells can. `web.access` off removes it, and so does a session started
+[offline](docs/agents/offline-sessions.md), for itself alone. A mode lifts a card of the host policy, never one of its refusals.
 
 Per platform, for the kernel:
 

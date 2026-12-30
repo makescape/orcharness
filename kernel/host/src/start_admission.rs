@@ -335,6 +335,7 @@ mod tests {
             (&[], false),
             None,
             false,
+            false,
             Some(identity),
         )?;
         match started {
@@ -907,6 +908,7 @@ mod tests {
                 (&[], false),
                 None,
                 false,
+                false,
                 Some(once),
             )
             .unwrap();
@@ -1123,6 +1125,7 @@ mod tests {
                     false,
                     (&[], false),
                     None,
+                    false,
                     false,
                     Some(&once),
                 )

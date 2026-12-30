@@ -5,6 +5,7 @@ mod extra;
 mod linked_git;
 #[cfg(all(test, unix))]
 mod nested_git_tests;
+pub mod offline;
 pub(super) mod reader;
 pub(super) mod repository;
 use super::agents::AgentSource;
@@ -291,6 +292,8 @@ pub(super) struct Start {
 pub(super) struct Held {
     /// The only mount a Plan side chat may read in place of its private folder.
     pub reader: Option<reader::WorktreeReader>,
+    /// No way out but the model ([`super::offline`]). Never of a fork or a worker.
+    pub offline: bool,
     /// Independent, explicitly selected directories. Absent for every fork or worker.
     pub extra: Vec<kernel::DirectoryGrant>,
     /// Write-denied to a confined kernel there, refused to its host writes in every mode.
@@ -542,6 +545,8 @@ pub(super) enum ModelSelection {
 /// A live task with its checkout, permission mode, runtime and kernel state.
 pub struct Task {
     pub(super) reader: Option<reader::WorktreeReader>,
+    /// No way out but the model, for the life of the session ([`super::offline`]).
+    pub(super) offline: bool,
     pub(super) runtime: super::RuntimeOptions,
     pub(super) auto_title: bool,
     /// Someone can answer this turn's cards: a client said so with its message
@@ -1079,7 +1084,7 @@ impl Task {
 
     /// The task can delegate from now on. The engine must announce `delegate` too.
     pub fn set_agents(&mut self, source: Arc<dyn AgentSource>) {
-        if !self.is_worktree_reader() {
+        if !self.is_worktree_reader() && !self.offline {
             self.agents = Some(source);
         }
     }
@@ -1166,7 +1171,7 @@ impl Task {
     /// copy of, and is no worker itself (depth 1). Without git, a worker would need a
     /// repository orcharness never creates.
     pub fn can_run_workers(&self) -> bool {
-        self.coordinator.is_none() && self.worktree.repo != self.worktree.path
+        self.coordinator.is_none() && !self.offline && self.worktree.repo != self.worktree.path
     }
 
     /// The task can start workers from now on, when [`Self::can_run_workers`]; the
@@ -1436,6 +1441,7 @@ impl Harness {
         start.held = Held {
             extra: start.held.extra,
             reader: start.held.reader,
+            offline: start.held.offline,
             ..held
         };
         self.start_task(
@@ -1725,6 +1731,9 @@ impl Harness {
         if let Some(reader) = &held.reader {
             created["worktreeReader"] = json!(reader);
         }
+        if held.offline {
+            created["offline"] = json!(true);
+        }
         if !held.extra.is_empty() {
             created["extraDirectories"] = json!(held
                 .extra
@@ -1800,6 +1809,9 @@ impl Harness {
             return Err(HarnessError::Plan(
                 "a side chat can only read its owner's checkout in Plan mode".into(),
             ));
+        }
+        if task.offline && mode != PermissionMode::Plan {
+            return Err(HarnessError::Plan(super::offline::PLAN_ONLY.into()));
         }
         self.check_task_system(task)?;
         let mode = self.system_mode(task, mode)?;
@@ -2035,6 +2047,7 @@ impl Harness {
         // confined kernel, whatever its mode now (`set_mode` keeps them), and refused to
         // its host writes in every mode.
         let reader = held.reader;
+        let offline = held.offline;
         let held = held.paths;
         let held_relative = held
             .iter()
@@ -2052,19 +2065,24 @@ impl Harness {
             shared: env.dir.clone(),
             own: scratch.join("python-env"),
         });
-        let mut helpers = self.kernel_helpers();
+        let mut helpers = if offline {
+            Vec::new()
+        } else {
+            self.kernel_helpers()
+        };
         // A command of the host writes with the account's rights, in any folder and unseen.
         let rooted = extra_directories
             .iter()
             .any(kernel::DirectoryGrant::is_asked);
         if cfg!(unix)
             && !rooted
+            && !offline
             && self.approver.interactive_commands()
             && Confinement::current() == Some(Confinement::Sandbox)
         {
             helpers.push("host_command".into());
         }
-        if self.config.flags.on(crate::flags::Flag::WebAccess) {
+        if !offline && self.config.flags.on(crate::flags::Flag::WebAccess) {
             helpers.push("web".into());
         }
         if self.explicit_messages_enabled() {
@@ -2074,7 +2092,7 @@ impl Harness {
         if reader.is_none() && self.jobs_enabled() {
             helpers.push("rlm_jobs".into());
         }
-        if self.goal_enabled() {
+        if !offline && self.goal_enabled() {
             helpers.push("goal".into());
         }
         // Off by default: its placeholders are real files of the worktree (linux.md). Its
@@ -2091,7 +2109,11 @@ impl Harness {
                     .join(".sandbox-placeholders")
             });
         let turn_control = TurnControl::default();
-        let (network, proxy) = self.kernel_network(task_id, turn, &turn_control);
+        // Not even its own local servers: what listens on this machine may have a way out.
+        let (network, proxy) = match offline {
+            true => (None, None),
+            false => self.kernel_network(task_id, turn, &turn_control),
+        };
         let reading = reader
             .as_ref()
             .map(|r| r.acquire(self, task_id, &worktree.path, mode))
@@ -2157,7 +2179,7 @@ impl Harness {
             })
             .cloned()
             .collect();
-        let mcp = (!servers.is_empty()).then(|| {
+        let mcp = (!offline && !servers.is_empty()).then(|| {
             let folder = Some(worktree.path.clone());
             self.hub(servers, folder, Some(task_id))
         });
@@ -2168,6 +2190,7 @@ impl Harness {
         }
         let mut task = Task {
             reader,
+            offline,
             runtime: super::RuntimeOptions::from_flags(&self.config.flags),
             attended: false,
             auto_title: self.config.flags.on(Flag::SessionAutoTitle),

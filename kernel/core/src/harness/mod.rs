@@ -68,6 +68,7 @@ mod messages;
 mod network;
 pub(crate) use network::CONNECTION;
 pub use network::{Allowed, Lease, ProxyGate, RunningProxy, StartProxy};
+pub use task::offline;
 #[cfg(feature = "orchestration")]
 mod mission;
 #[cfg(feature = "orchestration")]

@@ -108,6 +108,11 @@ impl Harness {
             read,
             copy,
         } = origin;
+        if crate::harness::offline::journaled(p)? {
+            return Err(HarnessError::Fork(
+                "an offline session cannot be copied: its copy would have a way out".into(),
+            ));
+        }
         let account = journaled_account(events);
         let mut system = self.reopen_system(source, p)?;
         if let (Some(system), Some(coordinator)) = (

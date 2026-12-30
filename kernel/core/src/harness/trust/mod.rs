@@ -163,6 +163,11 @@ impl Harness {
     pub fn settle_trust(&self, task: &mut Task) -> Result<Settled, HarnessError> {
         self.check_task_system(task)?;
         task.system_ready = false;
+        // Nothing of the project is loaded there, so nothing is asked about it.
+        if task.offline {
+            task.trust = TaskTrust::Declined;
+            return settle_declined(task);
+        }
         if self.declined(task)? {
             task.trust = TaskTrust::Declined;
             return settle_declined(task);
@@ -378,6 +383,7 @@ impl Harness {
     /// Whether the user said « not now » in this session, a reopened one included.
     fn declined(&self, task: &Task) -> Result<bool, HarnessError> {
         Ok(match task.trust {
+            _ if task.offline => true,
             TaskTrust::Declined => true,
             TaskTrust::Open => false,
             TaskTrust::Unread => self

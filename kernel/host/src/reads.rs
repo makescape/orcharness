@@ -175,6 +175,10 @@ impl HarnessHost {
                     goal_identity_protocol: ready.harness.goal_enabled().then_some(1),
                     start_goal_protocol: ready.harness.goal_enabled().then_some(1),
                     prepare_protocol: Some(1),
+                    offline: orcharness_rpc::session::OfflineCapabilities {
+                        offline_session_protocol:
+                            orcharness_kernel_core::harness::offline::available().then_some(1),
+                    },
                     code_mode: orcharness_rpc::session::CodeModeCapabilities {
                         code_mode_protocol: ready.harness.jobs_enabled().then_some(1),
                     },
@@ -258,6 +262,7 @@ impl HarnessHost {
                 start_goal_protocol: None,
                 prepare_protocol: None,
                 code_mode: Default::default(),
+                offline: Default::default(),
                 engine_switch_protocol: None,
                 fresh_context_protocol: None,
                 scheduled_turn_protocol: None,

@@ -100,6 +100,7 @@ impl Bench {
                 (&[self.client.clone(), self.docs.clone()], true),
                 None,
                 false,
+                false,
                 None,
             )
             .map(drop)

@@ -20,6 +20,7 @@ mod live_deltas;
 mod modes_agents;
 #[cfg(target_os = "macos")]
 mod network;
+mod offline;
 mod own_files;
 mod permissions;
 #[cfg(feature = "orchestration")]

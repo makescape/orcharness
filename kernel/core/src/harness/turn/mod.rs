@@ -364,6 +364,7 @@ impl Harness {
                 "a worktree reader needs the read-only kernel".into(),
             ));
         }
+        self.check_offline_turn(task, engine)?;
         let _reading = self.reading_worktree(task)?;
         #[cfg(feature = "orchestration")]
         {

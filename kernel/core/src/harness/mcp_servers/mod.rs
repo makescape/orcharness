@@ -1358,6 +1358,10 @@ impl Harness {
     }
 
     fn sync_mcp(&self, task: &mut Task, started: bool) -> Result<bool, HarnessError> {
+        // Declared by anyone or held by the client, a server is a way out.
+        if task.offline {
+            return Ok(false);
+        }
         if !self.config.declared_mcp && !task.system_ready {
             self.rules_alone(task)?;
             return Ok(task.mcp.is_some());

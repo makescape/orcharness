@@ -514,6 +514,8 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 #[serde(flatten)]
                 options: orcharness_rpc::session::CodeModeFields,
                 #[serde(flatten)]
+                offline: orcharness_rpc::session::OfflineFields,
+                #[serde(flatten)]
                 directories: orcharness_rpc::session::StartDirectories,
                 #[serde(flatten)]
                 import: orcharness_rpc::native_import::StartNativeImport,
@@ -561,6 +563,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                 .map(|path| folder(path))
                 .collect::<Result<Vec<_>, _>>()?;
             let asked = crate::roots::asked(call.directories.root_attribution, &directories)?;
+            let offline = call.offline.offline.unwrap_or_default();
             let repo = folder(&call.repo)?;
             let mcp_disabled = call
                 .mcp_disabled
@@ -613,6 +616,7 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                     }
                 }),
                 call.options.code_mode.unwrap_or_default(),
+                offline,
                 identity.as_ref(),
                 import,
             )?;
@@ -623,6 +627,11 @@ fn sessions(host: &HarnessHost, method: &str, params: &Value) -> Result<Value, S
                     return json(crate::native_import::start_refused(refused))
                 }
             };
+            // A host that does not know the field ignores it: the client goes on only with
+            // this echo. A repeated key was admitted for the same `offline`.
+            if offline {
+                answer["offline"] = Value::Bool(true);
+            }
             // Said at once: the session is not in the journal yet.
             if asked {
                 answer["roots"] = json(crate::roots::kept(&repo, &directories)?)?;
@@ -2110,6 +2119,9 @@ fn route(
     {
         return Err("Additional directories can only be granted at session start".into());
     }
+    if params.get("offline").is_some() && method != "harness_start" {
+        return Err("A session is offline from its start: harness_start alone takes it".into());
+    }
     if matches!(
         method,
         "harness_resume"
@@ -2894,6 +2906,51 @@ mod tests {
             .task_events("desk-reader")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn an_offline_session_is_asked_for_at_its_start_in_plan_or_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().join("data"));
+        if !orcharness_kernel_core::harness::offline::available() {
+            return;
+        }
+        let status = dispatch(&host, "harness_status", json!({})).unwrap();
+        assert_eq!(status["offlineSessionProtocol"], 1);
+        let input = json!({
+            "taskId":"desk-offline", "repo":dir.path(), "engine":"claude",
+            "placement":"folder","permissionMode":"plan", "consigne":"Read","attachments":[],
+            "offline": true
+        });
+        for method in [
+            "harness_prepare",
+            "harness_send",
+            "harness_resume",
+            "harness_fork_task",
+        ] {
+            let error = dispatch(&host, method, input.clone()).unwrap_err();
+            assert!(
+                error.contains("offline from its start"),
+                "{method}: {error}"
+            );
+        }
+        for (field, value, why) in [
+            ("permissionMode", json!("auto"), "needs Plan mode"),
+            ("permissionMode", json!("full"), "needs Plan mode"),
+            ("placement", json!("worktree"), "needs Plan mode"),
+            ("workers", json!(true), "needs Plan mode"),
+            ("engine", json!("opencode"), "Codex or Claude Code only"),
+        ] {
+            let mut denied = input.clone();
+            denied[field] = value;
+            let error = dispatch(&host, "harness_start", denied).unwrap_err();
+            assert!(error.contains(why), "{field}: {error}");
+        }
+        let mut unclear = input;
+        unclear["offline"] = json!("yes");
+        assert!(dispatch(&host, "harness_start", unclear).is_err());
+        let journal = host.ready_ref().unwrap().harness.journal();
+        assert!(journal.task_events("desk-offline").unwrap().is_empty());
     }
 
     #[test]

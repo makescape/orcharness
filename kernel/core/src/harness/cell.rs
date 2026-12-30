@@ -114,6 +114,7 @@ impl Harness {
             view,
             naming: user_turn.is_none(),
             host_command,
+            offline: task.offline,
             judged,
             extra_directories: task.kernel.config.extra_directories.clone(),
             write_denied: task.kernel.config.write_denied.clone(),

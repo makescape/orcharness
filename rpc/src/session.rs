@@ -980,6 +980,33 @@ pub struct DirectoryCapabilities {
     pub root_attribution_protocol: Option<u32>,
 }
 
+/// A session with no way out but its model, asked for only on a fresh `harness_start`.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineFields {
+    /// `true`, under `offlineSessionProtocol: 1`, with `permissionMode: "plan"` and
+    /// `placement: "folder"`: no page, no search, no connection of a command, no sub-agent and
+    /// no MCP server, for the life of the session. What the project declares (skills, MCP
+    /// servers, agents, hooks) is neither loaded nor asked about; its rules still are. The
+    /// answer repeats `offline: true`: without it, a host ignored the field.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub offline: Option<bool>,
+}
+
+/// Offline sessions in `harness_status`. Absent from older hosts, which ignore `offline`.
+#[derive(Debug, Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineCapabilities {
+    /// Version 1 accepts `offline` at start, with Codex or Claude Code, and keeps it when the
+    /// session is reopened. Absent where the machine cannot cut a command's network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub offline_session_protocol: Option<u32>,
+}
+
 /// Opaque proof returned by the Bash folder probe for a managed worktree.
 /// Send both values back unchanged with the specialized start method.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

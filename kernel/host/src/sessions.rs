@@ -791,6 +791,7 @@ impl HarnessHost {
             (directories, false),
             None,
             code_mode,
+            false,
             None,
         )?;
         match started {
@@ -823,6 +824,7 @@ impl HarnessHost {
         directories: (&[PathBuf], bool),
         reader: Option<orcharness_kernel_core::harness::WorktreeReader>,
         code_mode: bool,
+        offline: bool,
         identity: Option<&crate::attachments::RequestIdentity>,
     ) -> Result<Started, String> {
         self.start_importing(
@@ -843,6 +845,7 @@ impl HarnessHost {
             directories,
             reader,
             code_mode,
+            offline,
             identity,
             None,
         )
@@ -870,6 +873,7 @@ impl HarnessHost {
         (directories, asked): (&[PathBuf], bool),
         reader: Option<orcharness_kernel_core::harness::WorktreeReader>,
         code_mode: bool,
+        offline: bool,
         identity: Option<&crate::attachments::RequestIdentity>,
         import: Option<crate::native_import::Import>,
     ) -> Result<Started, String> {
@@ -897,6 +901,24 @@ impl HarnessHost {
                 .harness
                 .check_worktree_reader(repo, &task_id, receipt)
                 .map_err(|e| e.to_string())?;
+        }
+        if offline {
+            if permission_mode != PermissionMode::Plan
+                || expected != workspace::Placement::Folder
+                || reader.is_some()
+                || workers
+                || system.is_some()
+                || system_digest.is_some()
+                || goal.is_some()
+                || import.is_some()
+            {
+                return Err("An offline session needs Plan mode in the folder it reads, with no worker, system, goal or imported conversation".into());
+            }
+            check_offline_engine(engine)?;
+            ready
+                .harness
+                .check_offline(permission_mode)
+                .map_err(|error| error.to_string())?;
         }
         if import.is_some() && (identity.is_none() || goal.is_some() || workers || system.is_some())
         {
@@ -946,7 +968,7 @@ impl HarnessHost {
                 }
             }
             let prepared = ready.prepared.get(&task_id);
-            if ((ephemeral || reader.is_some()) && prepared.is_some())
+            if ((ephemeral || reader.is_some() || offline) && prepared.is_some())
                 || (prepared.is_none() && sessions.contains_key(&task_id))
             {
                 return Err(format!("task {task_id} already exists"));
@@ -957,6 +979,7 @@ impl HarnessHost {
                 spec.mcp_disabled = mcp_disabled.to_vec();
                 spec.extra_directories = directories;
                 spec.worktree_reader = reader;
+                spec.offline = offline;
                 if ephemeral {
                     ready
                         .harness
@@ -1140,6 +1163,7 @@ impl HarnessHost {
             mcp_disabled: Vec::new(),
             extra_directories: Vec::new(),
             worktree_reader: None,
+            offline: false,
             import: None,
         };
         Ok((spec, print))
@@ -1756,6 +1780,7 @@ impl HarnessHost {
             mcp_disabled: Vec::new(),
             extra_directories: Vec::new(),
             worktree_reader: None,
+            offline: false,
             import: None,
         };
         let (harness, hub) = (Arc::clone(&ready.harness), Arc::clone(&ready.hub));
@@ -2927,6 +2952,19 @@ fn pending_resume_work(events: &[Event]) -> bool {
         .is_some_and(|e| e.kind == "user.shell_requested")
 }
 
+/// Only an engine whose own tools are known to be off keeps an offline session's promise.
+fn check_offline_engine(engine: EngineChoice) -> Result<(), String> {
+    match !engine.is_native()
+        && orcharness_kernel_core::harness::offline::ENGINES.contains(&engine.id())
+    {
+        true => Ok(()),
+        false => Err(format!(
+            "An offline session runs on Codex or Claude Code only, not on {}",
+            engine.name()
+        )),
+    }
+}
+
 /// Inherit the journal's identity only on its own engine. A newly forked task
 /// already has an instance, but no engine has run yet. Its owner identifies the
 /// account's scope without inventing a previous turn or an engine handoff.
@@ -2938,6 +2976,10 @@ fn resume_target(
     account: Option<AccountId>,
     instance: Option<InstanceId>,
 ) -> Result<ResumeTarget, String> {
+    let offline = host.ready_ref()?.harness.task_offline(task_id);
+    if offline.map_err(|error| error.to_string())? {
+        check_offline_engine(engine)?;
+    }
     let explicit = instance.is_some() || account.is_some();
     let mut target = ResumeTarget {
         instance,

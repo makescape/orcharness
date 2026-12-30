@@ -131,6 +131,7 @@ impl WorkerSource for HostWorkers {
                 mcp_disabled: Vec::new(),
                 extra_directories: Vec::new(),
                 worktree_reader: None,
+                offline: false,
                 import: None,
             },
             first,
