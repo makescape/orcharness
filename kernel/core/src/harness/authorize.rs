@@ -227,7 +227,7 @@ impl Harness {
                 "policy",
             );
         }
-        if let Err(refusal) = self.org_call(&request.name) {
+        if let Err(refusal) = self.org_call(&request.name, &request.input) {
             return (super::org::refused(&refusal), "organization");
         }
         let guarded = crate::taint::guard(true, self.config.policy.evaluate(request), taint);
@@ -622,16 +622,18 @@ impl Harness {
                 let answered = self.approver.decide_answered(&card, payload, gone);
                 // Withdrawn with the command that asked, expired, or refused by a client with
                 // nobody there: nobody refused it.
+                let mut late = None;
                 let (answer, by) = match answered {
                     // Whatever it said, it serves no one: refused here, for this card only,
-                    // before any scope or grant is drawn from it.
-                    Ok(_) if gone.is_some_and(|gone| gone()) => (
-                        Decision::Deny {
-                            reason: "what asked for it ended first".into(),
-                        }
-                        .into(),
-                        "harness",
-                    ),
+                    // before any scope or grant is drawn from it. It was said all the same.
+                    Ok(said) if gone.is_some_and(|gone| gone()) => {
+                        late = Some(match said.decision {
+                            Decision::Allow => "allow",
+                            Decision::Deny { .. } => "deny",
+                        });
+                        let reason = "what asked for it ended first".into();
+                        (Decision::Deny { reason }.into(), "harness")
+                    }
                     Ok(answer) => (answer, "human"),
                     Err(unanswered) => (
                         Decision::Deny {
@@ -676,6 +678,9 @@ impl Harness {
                 };
                 let mut receipt =
                     json!({ "cardId": card.id, "by": by, "decision": decision, "scope": scope });
+                if let Some(said) = late {
+                    receipt["late"] = json!(said);
+                }
                 if let Some(reason) = ambiguous {
                     receipt["ambiguous"] = json!(reason);
                 }
@@ -1057,6 +1062,74 @@ mod tests {
         assert_eq!(cards[0].payload["toolId"], "c1");
         assert_eq!(cards[0].payload["requestSeq"], requested.seq);
         assert!(cards[0].payload["input"].get("code").is_none());
+    }
+
+    /// A person answers once what had asked is over: nothing leaves, and the log has the answer as
+    /// it was given, with who gave it, then the refusal.
+    #[cfg(unix)]
+    #[test]
+    fn a_late_answer_is_told_as_it_was_given_and_opens_nothing() {
+        use crate::harness::{HarnessConfig, NullSink};
+        use crate::permissions::StaticApprover;
+        use orcharness_rpc::policy::AuditActor;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::Arc;
+
+        let refusal = || Decision::Deny {
+            reason: "no".into(),
+        };
+        for (answer, said) in [(Decision::Allow, "allow"), (refusal(), "deny")] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().canonicalize().unwrap().join("rules");
+            let path = folder.join("policy.json");
+            std::fs::create_dir(&folder).unwrap();
+            let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
+            std::fs::write(&path, text).unwrap();
+            for (at, mode) in [(&folder, 0o700), (&path, 0o600)] {
+                std::fs::set_permissions(at, PermissionsExt::from_mode(mode)).unwrap();
+            }
+            let owner = std::fs::metadata(&path).unwrap().uid();
+            let mut config = HarnessConfig::new(dir.path().join("data"));
+            config.org_policy = Some(crate::org_policy::Source::at(path, folder, owner));
+            let approver = Arc::new(StaticApprover(answer));
+            let harness = Harness::open(config, approver, Arc::new(NullSink)).unwrap();
+            let request = PermissionRequest {
+                kind: RequestKind::HostCall,
+                name: DOCKER_COMMAND.into(),
+                input: json!({ "argv": ["docker", "ps"], "reason": "look" }),
+            };
+            harness.answered_by("card-1", AuditActor::Device);
+            let decided = harness
+                .authorize_command(
+                    "late",
+                    1,
+                    PermissionMode::Auto,
+                    &[],
+                    request,
+                    None,
+                    false,
+                    &|| true,
+                )
+                .unwrap();
+            let reason = "what asked for it ended first".to_owned();
+            assert_eq!(decided, Decision::Deny { reason });
+            let page = harness.audit_page(&Default::default()).unwrap();
+            let lines = page.lines.iter();
+            let lines: Vec<Value> = lines
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let told = |event: &str| {
+                let mut found = lines.iter().filter(|line| line["event"] == event);
+                let line = found.next().unwrap();
+                assert!(found.next().is_none(), "{event}");
+                (line["actor"].clone(), line["detail"].clone())
+            };
+            let detail = |decision: &str, by: &str| json!({ "kind": DOCKER_COMMAND, "program": "docker", "decision": decision, "by": by });
+            let mut card = detail(said, "human");
+            card["scope"] = json!("once");
+            assert_eq!(told("card.decided"), (json!("device"), card));
+            assert_eq!(told("exit"), (json!("user"), detail("deny", "harness")));
+        }
     }
 
     /// An entry names a declared agent, an engine, or neither: each one is counted.

@@ -22,6 +22,11 @@ fn rules(setup: &Setup, text: &str) -> PathBuf {
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.canonicalize().unwrap().join("policy.json");
     std::fs::write(&path, text).unwrap();
+    // Rules somebody else may write are no rules, and the umask of a group gives them that right.
+    for (at, mode) in [(&folder, 0o700), (&path, 0o600)] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(at, mode).unwrap();
+    }
     path
 }
 
@@ -112,6 +117,57 @@ mod ruled {
         daemon.until("turn.finished", 1);
         assert_eq!(admitted(&daemon), true);
         assert_eq!(setup.turns().len(), 1);
+    }
+
+    /// Neither its account nor its models are asked of an engine the rules leave out: its program
+    /// does not start. One they allow is asked.
+    #[test]
+    fn a_forbidden_engine_is_not_started_to_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (text, allowed) in [(CLAUDE, false), (CODEX, true)] {
+            let Some(setup) = Setup::new() else { return };
+            let (codex, real) = (
+                setup.dir.path().join("codex"),
+                setup.dir.path().join("codex-real"),
+            );
+            let starts = setup.dir.path().join("starts");
+            std::fs::rename(&codex, &real).unwrap();
+            // Every start but the reading of its version, which a daemon does as it opens.
+            let marked = format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] || echo \"$*\" >>'{}'\nexec '{}' \"$@\"\n",
+                starts.display(),
+                real.display()
+            );
+            std::fs::write(&codex, marked).unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let daemon = open(&setup, text);
+            let account = daemon.call("harness_account", json!({ "provider": "chatgpt" }));
+            let models = daemon.call("harness_models", json!({ "engine": "codex" }));
+            settle();
+            assert_eq!(starts.exists(), allowed, "{account:?} {models:?}");
+            if !allowed {
+                refused(account, "engines", "codex");
+                refused(models, "engines", "codex");
+                continue;
+            }
+            // Left out while the daemon runs, then rules nobody can read: those it opened with no
+            // longer say anything.
+            std::fs::remove_file(&starts).unwrap();
+            for text in [CLAUDE, "{"] {
+                rules(&setup, text);
+                let account = daemon.call("harness_account", json!({ "provider": "chatgpt" }));
+                refused(account, "changed", "Restart");
+                let models = daemon.call("harness_models", json!({ "engine": "codex" }));
+                refused(models, "changed", "Restart");
+            }
+            settle();
+            assert!(!starts.exists(), "it was started under other rules");
+        }
+        // Read when it opens, and of no use: no engine is asked.
+        let Some(setup) = Setup::new() else { return };
+        let daemon = open(&setup, "{");
+        let account = daemon.call("harness_account", json!({ "provider": "chatgpt" }));
+        refused(account, "invalid", "administrator");
     }
 
     /// Before a worktree exists, a refusal is in the log with who asked.

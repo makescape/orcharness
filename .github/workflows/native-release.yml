@@ -152,7 +152,7 @@ jobs:
         # A test that cannot run here (no Python 3, no Landlock) fails instead of being skipped.
         env:
           ORCHARNESS_KERNEL_CONTRACT_REQUIRED: '1'
-        run: cargo test --locked -p orcharness-kernel-host --features server --test orcharness_kernel_server
+        run: cargo test --locked -p orcharness-kernel-host --features server,policy-fixture --test orcharness_kernel_server
 
   assemble:
     needs: [native, server]

@@ -146,6 +146,18 @@ pub enum Connection {
     Other,
 }
 
+impl Connection {
+    /// As the audit log writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Api => "api",
+            Self::Openrouter => "openrouter",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// What a turn would really run with.
 #[derive(Debug, Clone, Copy)]
 pub struct Start<'a> {

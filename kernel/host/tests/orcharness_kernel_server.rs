@@ -409,6 +409,11 @@ fn the_host_backend_is_refused_by_policy() {
     std::fs::create_dir(rules.parent().unwrap()).unwrap();
     let auto = r#"{"schema": 1, "organization": "Example", "maxMode": "auto"}"#;
     std::fs::write(&rules, auto).unwrap();
+    // Rules somebody else may write are no rules, and the umask of a group gives them that right.
+    for (path, mode) in [(rules.parent().unwrap(), 0o700), (&rules, 0o600)] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    }
     let variable = ("ORCHARNESS_POLICY_FIXTURE", rules.to_str().unwrap());
     let server = spawn_with(&home, &agent, Some("host"), &[variable]);
     let window = connect(&server);

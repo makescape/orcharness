@@ -16,7 +16,16 @@ fn rules(trial: &Trial, text: &str) -> PathBuf {
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join("policy.json");
     fs::write(&path, text).unwrap();
+    alone(&[(&folder, 0o700), (&path, 0o600)]);
     path
+}
+
+/// Rules somebody else may write are no rules, and the umask of a group gives them that right.
+fn alone(paths: &[(&PathBuf, u32)]) {
+    use std::os::unix::fs::PermissionsExt;
+    for (path, mode) in paths {
+        fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+    }
 }
 
 /// A program a user could download reads no place but the administrator's.
@@ -29,6 +38,34 @@ fn a_build_for_the_user_ignores_the_variable() {
     let view = daemon.call("harness_policy", Value::Null);
     // This machine may have real rules: those of the test are not them.
     assert_ne!(view["organization"], "Example");
+}
+
+/// Whether every program of cargo on the line `line` of a workflow is a test: a test may be built
+/// with the fixture, on a line of its own, and nothing else is.
+fn tests_alone(line: &str) -> bool {
+    let mut programs = line.split("cargo ").skip(1).peekable();
+    programs.peek().is_some() && programs.all(|program| program.starts_with("test "))
+}
+
+/// By its name, or with all the others.
+fn asks_for_it(line: &str) -> bool {
+    line.contains("policy-fixture") || line.contains("all-features")
+}
+
+#[test]
+fn a_build_beside_a_test_is_a_build() {
+    let test = "cargo test --locked -p orcharness-bash --features api,policy-fixture";
+    assert!(tests_alone(test));
+    assert!(tests_alone(&format!("run: {test} && {test}")));
+    for line in [
+        format!("{test} && cargo build --release --features policy-fixture"),
+        format!("cargo build --release --features policy-fixture && {test}"),
+        "cargo build --release --features policy-fixture".into(),
+        "  --features policy-fixture".into(),
+        "cargo build --release --all-features".into(),
+    ] {
+        assert!(asks_for_it(&line) && !tests_alone(&line), "{line}");
+    }
 }
 
 /// A package has it in none of its programs.
@@ -45,8 +82,9 @@ fn no_package_is_built_with_the_fixture() {
     let workflows = root.join(".github/workflows");
     for file in fs::read_dir(workflows).into_iter().flatten().flatten() {
         let text = fs::read_to_string(file.path()).unwrap();
-        for line in text.lines().filter(|line| line.contains("cargo build")) {
-            assert!(!line.contains("policy-fixture"), "{line}");
+        for line in text.lines().filter(|line| asks_for_it(line)) {
+            assert!(!line.contains("cargo build"), "{line}");
+            assert!(tests_alone(line), "{line}");
         }
         read += 1;
     }
@@ -379,6 +417,120 @@ mod ruled {
             let elsewhere = ["--backend", "api", "--base-url", "https://api.example"];
             run_refused(&trial.run(named, &elsewhere, &key), "engines", "claude");
         }
+    }
+
+    /// The title is written for the message somebody sent: the log says who, as of its turn.
+    #[test]
+    fn a_title_is_told_as_asked_by_who_sent_the_message() {
+        let mut script = done();
+        script["title"] = json!("ok");
+        let trial = Trial::new(script);
+        let mut daemon = trial.ruled(AUDITED);
+        let mut asked = start(&trial, "titled", "claude-bash", "auto");
+        asked["attended"] = json!(true);
+        asked["actor"] = json!("device");
+        daemon.call("harness_start", asked);
+        play(&mut daemon, |_| None);
+        let request = told(&mut daemon, "request").remove(0);
+        assert_eq!(request["detail"]["kind"], "title");
+        assert_eq!(request["actor"], "device");
+        assert_eq!(told(&mut daemon, "turn.started")[0]["actor"], "device");
+    }
+
+    /// Asked for, refused, started: each line says how the engine is paid, as the Kernel's do.
+    #[test]
+    fn a_turn_is_told_with_the_connection_of_its_engine() {
+        let trial = Trial::new(done());
+        let rules =
+            r#"{"schema": 1, "organization": "Example", "engines": ["claude"], "audit": {}}"#;
+        let mut daemon = trial.ruled(rules);
+        refused(
+            &daemon.reply("harness_start", start(&trial, "no", "codex", "auto")),
+            "engines",
+        );
+        daemon.call("harness_start", start(&trial, "yes", "claude-bash", "auto"));
+        play(&mut daemon, |_| None);
+        for (event, engine) in [
+            ("turn.refused", "codex"),
+            ("turn.requested", "claude"),
+            ("turn.started", "claude"),
+        ] {
+            let detail = told(&mut daemon, event)[0]["detail"].clone();
+            let read = (&detail["engine"], &detail["connection"], &detail["mode"]);
+            assert_eq!(
+                read,
+                (&json!(engine), &json!("account"), &json!("auto")),
+                "{event}"
+            );
+        }
+        // A run by hand tells its own.
+        let folder = trial.0.join("by-hand");
+        let out = trial.run(rules, &["--audit", folder.to_str().unwrap()], &[]);
+        assert!(out.status.success(), "{out:?}");
+        let file = fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path());
+        let mut files = file.filter(|path| path.extension().is_some_and(|end| end == "jsonl"));
+        let text = fs::read_to_string(files.next().unwrap()).unwrap();
+        let mut lines = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let started = lines.find(|line| line["event"] == "turn.started").unwrap();
+        assert_eq!(started["detail"]["connection"], "account");
+    }
+
+    /// Neither its account nor its models are asked of an engine the rules leave out: its program
+    /// does not start. The one they allow is asked.
+    #[test]
+    fn a_forbidden_engine_is_not_started_to_be_read() {
+        for (allowed, forbidden) in [("claude", "codex"), ("codex", "claude")] {
+            let trial = Trial::new(done());
+            trial.codex(json!([]));
+            for name in ["claude", "codex"] {
+                let (program, real) = (trial.0.join(name), trial.0.join(format!("{name}-real")));
+                fs::copy(&program, &real).unwrap();
+                let starts = trial.0.join(format!("{name}-starts"));
+                let marked = format!(
+                    "#!/bin/sh\necho \"$*\" >>'{}'\nexec '{}' \"$@\"\n",
+                    starts.display(),
+                    real.display()
+                );
+                fs::write(&program, marked).unwrap();
+            }
+            let started = |name: &str| trial.0.join(format!("{name}-starts")).exists();
+            let mut daemon = trial.ruled(&CLAUDE_IN_AUTO.replace("claude", allowed));
+            let before = started(forbidden);
+            for (method, key) in [
+                ("harness_account", "provider"),
+                ("harness_models", "engine"),
+            ] {
+                refused(&daemon.reply(method, json!({ key: forbidden })), "engines");
+                // What it answers is its own affair: it was asked.
+                daemon.reply(method, json!({ key: allowed }));
+            }
+            assert!(!before && !started(forbidden), "{forbidden} was started");
+            assert!(started(allowed), "{allowed} was not asked");
+            // Left out while the daemon runs, then rules nobody can read: those it opened with no
+            // longer say anything.
+            let starts = trial.0.join(format!("{allowed}-starts"));
+            fs::remove_file(&starts).unwrap();
+            for text in [&CLAUDE_IN_AUTO.replace("claude", forbidden), "{"] {
+                rules(&trial, text);
+                for (method, key) in [
+                    ("harness_account", "provider"),
+                    ("harness_models", "engine"),
+                ] {
+                    refused(&daemon.reply(method, json!({ key: allowed })), "changed");
+                }
+            }
+            assert!(!starts.exists(), "{allowed} was started under other rules");
+        }
+        // Read when it opens, and of no use: no engine is asked.
+        let trial = Trial::new(done());
+        let mut daemon = trial.ruled("{");
+        let account = daemon.reply("harness_account", json!({ "provider": "claude" }));
+        refused(&account, "invalid");
     }
 
     /// A session on another engine gets none, and one on Claude is told to the log.

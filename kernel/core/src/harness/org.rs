@@ -300,6 +300,14 @@ impl Harness {
         }
     }
 
+    /// Before the program of `engine` is started to read its account or its models: refused when
+    /// none of its connections is allowed, since no turn could use what it would answer, and while
+    /// the rules changed or cannot be used, since no turn starts then.
+    pub fn org_may_ask(&self, engine: &str) -> Result<(), Refusal> {
+        self.org.guard.ready()?;
+        self.org_agent(engine, None)
+    }
+
     /// Outside a turn, on an engine by its name: what [`Self::org_agent`] says, once the rules
     /// are known to be the file's and the sandbox whole.
     pub(super) fn org_apart(&self, engine: &str) -> Result<(), HarnessError> {
@@ -327,11 +335,16 @@ impl Harness {
     }
 
     /// Whether a call of a kernel, or of a sub-agent's, may even be asked for: what goes to the
-    /// web, and what runs outside the sandbox.
-    pub(super) fn org_call(&self, method: &str) -> Result<(), Refusal> {
+    /// web, what runs outside the sandbox, and what names an MCP server. A task has none the rules
+    /// leave out: let through here, a call to one would be told as an exit, and reach nothing.
+    pub(super) fn org_call(&self, method: &str, params: &Value) -> Result<(), Refusal> {
         let Some(rules) = self.org.guard.rules() else {
             return Ok(());
         };
+        if method.starts_with("mcp.") {
+            let named = params["server"].as_str().map(super::shown::identifier);
+            return named.map_or(Ok(()), |server| rules.server(&server).map(drop));
+        }
         if super::is_web_method(method) || method == super::secret_broker::METHOD {
             return rules.check_web(method);
         }
@@ -422,18 +435,8 @@ fn asked_start(
 ) -> Entry {
     let entry = Entry::new(event).by(actor).session(task_id);
     let entry = entry.word("engine", engine);
-    let entry = entry.word("connection", connection_name(connection));
+    let entry = entry.word("connection", connection.name());
     entry.word("mode", policy_mode(mode).name())
-}
-
-#[cfg(unix)]
-fn connection_name(connection: Connection) -> &'static str {
-    match connection {
-        Connection::Account => "account",
-        Connection::Api => "api",
-        Connection::Openrouter => "openrouter",
-        Connection::Other => "other",
-    }
 }
 
 #[cfg(unix)]
@@ -507,15 +510,26 @@ mod audited {
                 .turn(u64::from(turn))
                 .project(&task.worktree.repo)
                 .word("engine", engine.id())
-                .word("connection", connection_name(engine.connection()))
+                .word("connection", engine.connection().name())
                 .word("mode", policy_mode(task.mode()).name());
             self.audit(entry)
         }
 
         /// A call the rules refuse, before anyone was asked.
-        pub(in crate::harness) fn audit_refused(&self, task_id: &str, turn: u32, kind: &str) {
-            let entry = self.about(task_id, Some(turn), "exit");
-            let entry = entry.word("kind", kind).word("decision", "deny");
+        pub(in crate::harness) fn audit_refused(
+            &self,
+            task_id: &str,
+            turn: u32,
+            kind: &str,
+            params: &Value,
+        ) {
+            let mut entry = self.about(task_id, Some(turn), "exit").word("kind", kind);
+            for field in ["server", "tool"] {
+                if let (true, Some(name)) = (kind.starts_with("mcp."), params[field].as_str()) {
+                    entry = entry.word(field, name);
+                }
+            }
+            let entry = entry.word("decision", "deny");
             let _ = self.audit(entry.word("by", "organization"));
         }
 
@@ -606,10 +620,13 @@ mod audited {
                         .word("kind", super::super::CONNECTION)
                         .host(word("host"));
                     let entry = entry.word("decision", word("decision"));
-                    (entry.word("by", word("by")), allowed)
+                    (entry.word("by", by), allowed)
                 }
                 _ => return Ok(()),
+                // Let out, then lost on its way: what was decided of it is told already.
+                "kernel.connection" if payload["error"].is_string() => return Ok(()),
             };
+                    let by = payload["answeredBy"].as_str().unwrap_or(word("by"));
             match self.audit(entry) {
                 Err(error) if before => Err(error),
                 _ => Ok(()),
@@ -629,8 +646,9 @@ mod audited {
             let name = request.name.as_str();
             let hosted = request.kind == RequestKind::HostCall;
             let card = receipt["cardId"].as_str();
-            // A connection without a card is told as such (`kernel.connection`), and what stays in
-            // the sandbox is no exit: neither is written twice, nor at all.
+            // Each connection is told as it leaves or is refused (`kernel.connection`), with who
+            // decided: only the answer to its card is told here. That answer may serve others, or
+            // come once the command that asked has ended. What stays in the sandbox is no exit.
             let exit = hosted
                 && (super::super::is_web_method(name)
                     || crate::permissions::is_host_command(name)
@@ -646,15 +664,13 @@ mod audited {
             };
             let input = &request.input;
             let text = |field: &str| input[field].as_str().unwrap_or("none");
-            let mut entry = self.about(task_id, Some(turn), event);
             // The name of the way out, as every other line of the two harnesses says it.
             let kind = if hosted {
                 name.to_owned()
             } else {
                 request.key()
             };
-            entry = entry.word("kind", &kind);
-            entry = match name {
+            let named = |entry: Entry| match name {
                 super::super::CONNECTION if hosted => entry.host(text("host")),
                 "web.fetch" if hosted => match host_of(&input["url"]) {
                     Some(host) => entry.host(&host),
@@ -671,10 +687,29 @@ mod audited {
                 }
                 _ => entry,
             };
-            let allowed = receipt["decision"] == json!(Decision::Allow);
-            entry = entry.word("decision", if allowed { "allow" } else { "deny" });
+            let line = |event| {
+                let entry = self.about(task_id, Some(turn), event);
+                named(entry.word("kind", &kind))
+            };
             let by = receipt["by"].as_str().unwrap_or("none");
-            entry = entry.word("by", by);
+            // Answered once what had asked was over: the answer is told as it was given, then that
+            // nothing left on it, which `kernel.connection` tells of a connection.
+            if let Some(said) = receipt["late"].as_str() {
+                let entry = line("card.decided").word("decision", said);
+                let entry = entry.word("by", "human").word("scope", "once");
+                let who = card.and_then(|card| held(&self.org.answers).remove(card));
+                let _ = self.audit(match who {
+                    Some(who) => entry.by(who),
+                    None => entry,
+                });
+                if exit && name != super::super::CONNECTION {
+                    let _ = self.audit(line("exit").word("decision", "deny").word("by", by));
+                }
+                return Ok(());
+            }
+            let allowed = receipt["decision"] == json!(Decision::Allow);
+            let decision = if allowed { "allow" } else { "deny" };
+            let mut entry = line(event).word("decision", decision).word("by", by);
             if let Some(scope) = receipt["scope"].as_str() {
                 entry = entry.word("scope", scope);
             }

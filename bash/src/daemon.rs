@@ -1460,9 +1460,11 @@ impl Daemon {
             "harness_policy" => Ok(self.org.view()),
             "harness_audit" => self.org.page(params),
             "harness_audit_note" => self.org.note(params),
+            // The rules first: a program they refuse is not started to say what no turn may use.
             "harness_models" => {
-                let engine = engine(&engine_name(params["engine"].as_str())?)?;
-                Ok(json!(engine.models()?))
+                let name = engine_name(params["engine"].as_str())?;
+                self.may_ask(&name)?;
+                Ok(json!(engine(&name)?.models()?))
             }
             "harness_rewrite_text" => {
                 let mut call: orcharness_rpc::session::RewriteTextCall =
@@ -1480,7 +1482,11 @@ impl Daemon {
                 let answer = crate::rewrite::text(&call, login.home.as_deref(), &self.ending)?;
                 Ok(json!(answer))
             }
-            "harness_account" => account(&engine_name(params["provider"].as_str())?),
+            "harness_account" => {
+                let name = engine_name(params["provider"].as_str())?;
+                self.may_ask(&name)?;
+                account(&name)
+            }
             "harness_provider_instances" | "harness_mcp_servers" => Ok(json!([])),
             "harness_folder_kind"
                 if params["managedWorktree"] == true && os::preview::SUPPORTED =>
@@ -2072,7 +2078,9 @@ impl Daemon {
         let engine = provider(&engine);
         let entry = |event| {
             let entry = Entry::new(event).by(actor).session(id);
-            entry.word("engine", engine).word("mode", mode)
+            let entry = entry.word("engine", engine);
+            let entry = entry.word("connection", crate::org::login(engine).name());
+            entry.word("mode", mode)
         };
         if let Err(refusal) = self.org.check(engine, mode) {
             let _ = self
@@ -2081,6 +2089,14 @@ impl Daemon {
             return Err(refusal.into());
         }
         Ok(self.org.write(entry("turn.requested"))?)
+    }
+
+    /// The rules, before the program of `engine` starts for anything but a turn: those of the file
+    /// as it is now. One that changed, or that cannot be used, starts nothing.
+    fn may_ask(&self, engine: &str) -> Result<(), String> {
+        self.org.ready()?;
+        let engine = provider(engine);
+        Ok(self.org.check_engine(engine, crate::org::login(engine))?)
     }
 
     /// What of the turn `turn` the log must hold before it is written anywhere else.
@@ -2106,7 +2122,9 @@ impl Daemon {
             let changed = entry("mode.changed").word("from", from).word("to", mode);
             self.org.write(changed)?;
         }
-        let started = entry("turn.started").word("engine", provider(engine));
+        let engine = provider(engine);
+        let started = entry("turn.started").word("engine", engine);
+        let started = started.word("connection", crate::org::login(engine).name());
         Ok(self.org.write(started.word("mode", mode))?)
     }
 
@@ -2301,10 +2319,11 @@ impl Daemon {
         if mode == "full" && params["npmRegistry"] == true && self.org.npm() {
             run.command.arg("--npm-registry");
         }
+        let actor = AuditActor::of(params)?;
         let whose = Whose {
             task: id.to_owned(),
             turn: turn as u64,
-            actor: AuditActor::of(params)?,
+            actor,
         };
         self.tell_turn(session, &whose, (&engine, mode, first))?;
         run.command.args(self.org.arguments(&self.data, whose));
@@ -2427,7 +2446,7 @@ impl Daemon {
         emit(state, status(id, "running", None));
         // Claude writes it: asked of the rules apart from the turn's own engine.
         let titled = || {
-            let request = Org::entry("request", id, turn, AuditActor::Schedule);
+            let request = Org::entry("request", id, turn, actor);
             let request = request.word("kind", "title").word("engine", "claude");
             let claude = self.org.check_engine("claude", crate::org::login("claude"));
             claude.and_then(|()| self.org.write(request)).is_ok()

@@ -325,6 +325,7 @@ impl Org {
         let entry = |event| {
             Entry::new(event)
                 .word("engine", engine_of(cfg))
+                .word("connection", cfg.connection.name())
                 .word("mode", mode.name())
         };
         match &checked {

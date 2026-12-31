@@ -406,10 +406,14 @@ impl TaskProxy {
             generation,
             turn,
         };
-        let record = |decision: &str, by: &str, reason: Option<&str>| {
+        let told = |decision: &str, by: &str, who: Option<&str>, reason: Option<&str>| {
             let mut payload = json!({
                 "kernel": kernel, "host": host, "port": port, "decision": decision, "by": by,
             });
+            // Who answered this very connection: a person, the engine's judgement, nobody.
+            if let Some(who) = who {
+                payload["answeredBy"] = json!(who);
+            }
             if let Some(reason) = reason {
                 payload["reason"] = json!(reason);
             }
@@ -418,7 +422,8 @@ impl TaskProxy {
                 .map(drop)
                 .map_err(|_| "it could not be journaled".to_owned())
         };
-        let refuse = |by: &str, reason: String| {
+        let record = |decision: &str, by: &str, reason| told(decision, by, None, reason);
+        let refused = |by: &str, who: Option<&str>, reason: String| {
             // Told to the cell or command it came from while it runs, never to the one
             // after it.
             let mut runs = self.runs();
@@ -427,9 +432,10 @@ impl TaskProxy {
                 run.note(format!("Connection to {host}:{port} refused: {reason}."));
             }
             drop(runs);
-            record("deny", by, Some(&reason))?;
+            told("deny", by, who, Some(&reason))?;
             Err(reason)
         };
+        let refuse = |by: &str, reason: String| refused(by, None, reason);
         if port != HTTPS {
             return refuse("proxy", "only HTTPS, port 443, leaves the sandbox".into());
         }
@@ -565,6 +571,12 @@ impl TaskProxy {
         if let Some(run) = runs.open.get_mut(credential) {
             run.resume();
         }
+        let who = match (&over, &decision) {
+            // Whatever was answered, it came for nobody.
+            (Some(_), _) => Some("harness"),
+            (None, Ok((_, _, by))) => *by,
+            (None, Err(_)) => None,
+        };
         let answer = match (decision, over) {
             (Err(_), _) => Err("it could not be journaled".to_owned()),
             (Ok(_), Some(reason)) => Err(reason.to_owned()),
@@ -590,8 +602,8 @@ impl TaskProxy {
         drop(runs);
         self.changed.notify_all();
         match answer {
-            Ok(lease) => record("allow", "permission", None).map(|()| allowed(lease)),
-            Err(reason) => refuse("permission", reason),
+            Ok(lease) => told("allow", "permission", who, None).map(|()| allowed(lease)),
+            Err(reason) => refused("permission", who, reason),
         }
     }
 }

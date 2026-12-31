@@ -1036,9 +1036,9 @@ impl TurnHandler<'_> {
         }
         // Before a card, a grant or a judgement of the engine, which would all be about a call
         // nobody here may allow.
-        if let Err(refusal) = self.harness.org_call(method) {
+        if let Err(refusal) = self.harness.org_call(method, params) {
             #[cfg(unix)]
-            (self.harness).audit_refused(&self.task_id, self.turn, method);
+            (self.harness).audit_refused(&self.task_id, self.turn, method, params);
             if !self.record("host.result", super::org::refused_call(method, &refusal)) {
                 return Err("journal unavailable: call refused".into());
             }

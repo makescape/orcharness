@@ -16,8 +16,15 @@ fn host(dir: &Path, text: Option<&str>) -> HarnessHost {
     std::fs::create_dir_all(&folder).unwrap();
     let folder = folder.canonicalize().unwrap();
     let path = folder.join("policy.json");
+    // Rules somebody else may write are no rules, and the umask of a group gives them that right.
+    let alone = |at: &Path, mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(at, mode).unwrap();
+    };
+    alone(&folder, 0o700);
     if let Some(text) = text {
         std::fs::write(&path, text).unwrap();
+        alone(&path, 0o600);
     }
     let owner = std::fs::metadata(&folder).unwrap().uid();
     let source = Source::at(path, folder, owner);

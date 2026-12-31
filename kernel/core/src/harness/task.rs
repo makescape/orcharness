@@ -2095,7 +2095,7 @@ impl Harness {
             && !rooted
             && !offline
             && self.approver.interactive_commands()
-            && self.org_call("command.once").is_ok()
+            && self.org_call("command.once", &Value::Null).is_ok()
             && Confinement::current() == Some(Confinement::Sandbox)
         {
             helpers.push("host_command".into());

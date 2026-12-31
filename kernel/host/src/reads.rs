@@ -521,6 +521,7 @@ impl HarnessHost {
         engine: EngineChoice,
         account: &crate::engines::AccountId,
     ) -> Result<Vec<ModelInfo>, String> {
+        self.may_ask(engine)?;
         let identity = engines::EngineIdentity::account(account.clone());
         engines::models(engine, &identity, &self.ready_ref()?.data_dir)
     }

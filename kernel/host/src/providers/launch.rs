@@ -259,6 +259,7 @@ impl HarnessHost {
         engine: EngineChoice,
         instance: &InstanceId,
     ) -> Result<Vec<orcharness_kernel_core::engine::ModelInfo>, String> {
+        self.may_ask(engine)?;
         let data_dir = self.ready_ref()?.data_dir.clone();
         let bound = self.bind_instance(engine, Some(instance), &AccountId::default())?;
         let (identity, _resolved) = bound.identity(&data_dir)?;

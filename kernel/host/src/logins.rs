@@ -101,6 +101,9 @@ impl HarnessHost {
         account: &AccountId,
     ) -> Result<accounts::AccountView, String> {
         let ready = self.ready_ref()?;
+        if let Some(engine) = EngineChoice::of_provider(provider) {
+            self.may_ask(engine)?;
+        }
         orcharness_kernel_sandbox::require().map_err(|e| e.to_string())?;
         // An ACP agent is its own provider: its program and its providers' connections.
         if let Some(engine) = EngineChoice::of_provider(provider) {
@@ -118,6 +121,13 @@ impl HarnessHost {
             self.remember_read(engine, account, &view);
         }
         Ok(view)
+    }
+
+    /// The rules of the organization, read before the program of `engine` starts for anything
+    /// but a turn.
+    pub(crate) fn may_ask(&self, engine: EngineChoice) -> Result<(), String> {
+        let harness = &self.ready_ref()?.harness;
+        harness.org_may_ask(engine.id()).map_err(|e| e.to_string())
     }
 
     /// What a read says the account is signed in as, kept for the listing of duplicates

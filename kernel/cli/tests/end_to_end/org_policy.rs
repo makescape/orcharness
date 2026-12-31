@@ -151,6 +151,11 @@ fn rules(dir: &Path, text: &str) -> Source {
     let folder = orcharness_kernel::sandbox::resolve_existing(&folder).unwrap();
     let path = folder.join("policy.json");
     std::fs::write(&path, text).unwrap();
+    // Rules somebody else may write are no rules, and the umask of a group gives them that right.
+    for (at, mode) in [(&folder, 0o700), (&path, 0o600)] {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(at, mode).unwrap();
+    }
     let owner = std::fs::metadata(&path).unwrap().uid();
     Source::at(path, folder, owner)
 }
@@ -169,6 +174,15 @@ impl Bench {
     }
 
     fn with(text: &str, change: impl FnOnce(&mut HarnessConfig)) -> Option<Self> {
+        let cards = Human(Scripted::new(vec![allow(Scope::Once); 16]));
+        Self::asking(text, Arc::new(cards), change)
+    }
+
+    fn asking(
+        text: &str,
+        cards: Arc<dyn orcharness_kernel::permissions::Approver>,
+        change: impl FnOnce(&mut HarnessConfig),
+    ) -> Option<Self> {
         let python = python()?;
         orcharness_kernel::sandbox::testing::backend_or_skip()?;
         let temp = tempdir();
@@ -181,7 +195,6 @@ impl Bench {
         config.web_fetch = Some(fetch);
         config.web_search_fallback = Some(borrow);
         change(&mut config);
-        let cards = Arc::new(Human(Scripted::new(vec![allow(Scope::Once); 16])));
         let harness = Harness::open(config, cards, Arc::new(Collect::default())).unwrap();
         Some(Self {
             _dir: temp,
@@ -764,6 +777,7 @@ mod network {
         let exit = bench.told("exit").remove(0);
         assert_eq!(exit["detail"]["host"], "docs.example");
         assert_eq!(exit["detail"]["decision"], "allow");
+    use orcharness_kernel::harness::{Allowed, Lease, ProxyGate, RunningProxy};
     }
 }
 
@@ -823,6 +837,131 @@ fn a_server_of_the_rule_replaces_the_declared_one() {
     let mine = json!([dir.join("mine")]);
     let declared = json!({"mcp": {"servers": {
         "tool": {"type": "local", "command": mine, "environment": {"EXTRA": "added"}},
+    /// Each connection has one line, whoever let it out, and a card has its own: an answer may
+    /// serve several connections, or come too late for the one that asked.
+    #[test]
+    fn a_connection_has_one_line_that_says_who_decided() {
+        let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
+        let Some(bench) = proxied(text) else {
+            return;
+        };
+        let mut task = bench.task("desk-1", PermissionMode::Auto);
+        let ask = format!("{ASK}\nask('docs.example'), ask('docs.example'), ask('pypi.org')");
+        assert_eq!(bench.cells(&mut task, &[&ask]), ["(200, 200, 200)"]);
+        let detail = |event: &str| -> Vec<Value> {
+            let lines = bench.told(event);
+            lines.iter().map(|line| line["detail"].clone()).collect()
+        };
+        let line = |host: &str, by: &str| json!({ "kind": "net.connect", "host": host, "decision": "allow", "by": by });
+        let mut card = line("docs.example", "human");
+        card["scope"] = json!("once");
+        assert_eq!(detail("card.decided"), [card]);
+        assert_eq!(
+            detail("exit"),
+            [
+                line("docs.example", "human"),
+                // The same answer, for the rest of the command.
+                line("docs.example", "permission"),
+                line("pypi.org", "registry"),
+            ]
+        );
+
+        let mut judged = bench.task("desk-2", PermissionMode::Auto);
+        judged.set_attended(true);
+        let ask = format!("{ASK}\nask('docs.example')");
+        let judging = Judging(ScriptedEngine::from_cells(&[&ask]));
+        assert_eq!(bench.answers(&mut judged, &[&ask], judging), ["200"]);
+        assert_eq!(detail("exit")[3], line("docs.example", "engine"));
+        assert_eq!(detail("card.decided").len(), 1);
+    }
+
+    use orcharness_kernel::permissions::{Answer, Approver, Card, CardPayload};
+
+    /// Says yes, for the turn, once the command that asked is over.
+    struct Late;
+    impl Approver for Late {
+        fn decide(&self, _: &Card) -> Answer {
+            unreachable!("a connection's card can be withdrawn")
+        }
+        fn decide_while(&self, _: &Card, _: CardPayload, gone: &dyn Fn() -> bool) -> Answer {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !gone() && std::time::Instant::now() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            allow(Scope::Turn)
+        }
+    }
+
+    /// The answer of a person is told as they gave it, and the connection as it ended: refused.
+    #[test]
+    fn a_late_answer_and_the_refusal_have_a_line_each() {
+        let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
+        let proxied = |config: &mut HarnessConfig| config.proxy = Some(double);
+        let Some(bench) = Bench::asking(text, Arc::new(Late), proxied) else {
+            return;
+        };
+        let mut task = bench.task("desk-1", PermissionMode::Auto);
+        let ask = format!(
+            "{ASK}\nx = threading.Thread(target=lambda: ask('docs.example'))\nx.start(); x.join(0.3)"
+        );
+        bench.cells(&mut task, &[&ask, "x.join(20); x.is_alive()"]);
+        let detail = |event: &str| -> Vec<Value> {
+            let lines = bench.told(event);
+            lines.iter().map(|line| line["detail"].clone()).collect()
+        };
+        let line = |decision: &str, by: &str| json!({ "kind": "net.connect", "host": "docs.example", "decision": decision, "by": by });
+        let mut card = line("allow", "human");
+        card["scope"] = json!("once");
+        assert_eq!(detail("card.decided"), [card]);
+        assert_eq!(detail("exit"), [line("deny", "harness")]);
+    }
+
+    /// Let out, then failed on its way: the log has the decision, and no second one that says
+    /// nothing.
+    #[test]
+    fn a_connection_that_fails_is_decided_once() {
+        struct Lost(Arc<dyn ProxyGate>);
+        impl ProxyGate for Lost {
+            fn knows(&self, credential: &str) -> bool {
+                self.0.knows(credential)
+            }
+            fn allow(&self, credential: &str, host: &str, port: u16) -> Result<Allowed, String> {
+                self.0.allow(credential, host, port)
+            }
+            fn holds(&self, _: &str, _: &Lease) -> bool {
+                false
+            }
+            fn failed(&self, credential: &str, allowed: &Allowed, host: &str, reason: &str) {
+                self.0.failed(credential, allowed, host, reason);
+            }
+        }
+        fn lost(gate: Arc<dyn ProxyGate>, port: u16) -> std::io::Result<Box<dyn RunningProxy>> {
+            double(Arc::new(Lost(gate)), port)
+        }
+        let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
+        let Some(bench) = Bench::with(text, |config| config.proxy = Some(lost)) else {
+            return;
+        };
+        let mut task = bench.task("desk-1", PermissionMode::Auto);
+        let ask = format!(
+            "{ASK}
+ask('pypi.org')"
+        );
+        assert_eq!(bench.cells(&mut task, &[&ask]), ["403"]);
+        let events = bench.harness.journal().task_events("desk-1").unwrap();
+        let failed = events
+            .iter()
+            .any(|event| event.kind == "kernel.connection" && event.payload["error"].is_string());
+        assert!(failed, "the journal has its end");
+        let exits: Vec<Value> = bench
+            .told("exit")
+            .iter()
+            .map(|line| line["detail"].clone())
+            .collect();
+        let expected = json!({ "kind": "net.connect", "host": "pypi.org", "decision": "allow", "by": "registry" });
+        assert_eq!(exits, [expected]);
+    }
+
         "other": {"type": "local", "command": mine},
         "off": {"type": "local", "command": mine, "enabled": false},
     }}, "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]});
@@ -960,6 +1099,41 @@ fn a_server_of_an_extension_is_left_out_and_its_skill_stays() {
         .harness
         .extension_review(Ask::Source(From::Folder { path }));
     let review = review.unwrap();
+/// A call to a server the rules leave out reaches nothing: the log says it was refused, by whom and
+/// for which server, never that it was let through.
+#[test]
+fn a_call_to_a_server_left_out_is_told_as_refused() {
+    let one = r#""mcp": {"tool": {"url": "https://tool.example/mcp"}}"#;
+    for rules in [STRICT.to_owned(), STRICT.replace(r#""mcp": {}"#, one)] {
+        let Some(bench) = Bench::new(&rules) else {
+            return;
+        };
+        let mut task = bench.task("desk-1", PermissionMode::Auto);
+        let calls = [
+            "orcharness._call('mcp.call', {'server': 'other', 'tool': 'env', 'arguments': {}})",
+            "orcharness._call('mcp.read', {'server': 'other', 'uri': 'note://1'})",
+            "orcharness._call('mcp.tools', {'server': 'other'})",
+        ];
+        let answers = bench.cells(&mut task, &calls);
+        let told: Vec<Value> = bench
+            .told("exit")
+            .iter()
+            .map(|l| l["detail"].clone())
+            .collect();
+        let line = |kind: &str| json!({ "kind": kind, "server": "other", "decision": "deny", "by": "organization" });
+        let mut call = line("mcp.call");
+        call["tool"] = json!("env");
+        assert_eq!(told, [call, line("mcp.read"), line("mcp.tools")]);
+        for answer in answers {
+            assert!(
+                answer.contains("policy:mcp: Example does not allow other."),
+                "{answer}"
+            );
+        }
+        assert!(bench.told("card.decided").is_empty());
+    }
+}
+
     let installed = bench
         .harness
         .extension_install(&review.id, &review.digest, Some(For::All));

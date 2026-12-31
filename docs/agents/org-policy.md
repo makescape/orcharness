@@ -57,6 +57,9 @@ with.
 
 - **Before a message is kept.** The host (`kernel/host/src/org.rs`) and the Bash daemon (`Daemon::admit`) check first. A refusal
   writes no turn and leaves the `idempotencyKey` free.
+- **Before an engine is asked about itself.** `harness_account` and `harness_models` start the program of an engine to read them.
+  They refuse first for one the rules leave out, on every connection it has, and for all of them while the rules have changed
+  since the opening or cannot be used: no process starts.
 - **On what really runs.** The Kernel checks again at the head of `run_turn_inner`, on its connected engine
   (`Engine::connection`), whoever started the turn: client, command line, goal, wake. The process of a Bash turn checks its own
   command line (`Org::check_run`), so `orcharness-bash run` by hand is held too, and refuses to run under other rules than its
@@ -108,13 +111,23 @@ message.
 |---|---|
 | `rules` | `state`, once at each opening |
 | `session.created`, `session.reopened`, `session.closed`, `session.deleted` | |
-| `turn.requested`, `turn.refused`, `turn.started`, `turn.finished` | `engine`, `connection`, `mode`; `key` of a refusal; `outcome` of an end |
+| `turn.requested`, `turn.refused`, `turn.started` | `engine`, `connection` (`account`, `api`, `openrouter`, `other`), `mode`; `key` of a refusal |
+| `turn.finished` | `outcome`; `reason` of one that failed |
 | `mode.changed`, `engine.changed` | `from`, `to`; `engine` |
 | `card.decided` | `kind`, then `host`, `server`, `tool` or `program`; `decision`, `by`, `scope` |
-| `exit` | The same, for a way out no card decided |
+| `exit` | The same, for a way out as it is taken or refused. `by` is who decided: a person (`human`), the judgement of the engine (`engine`), these rules (`organization`), what is always open (`registry`), what was set or answered before (`policy`, `grant`, `permission`…), or no one in time (`nobody`, `timeout`, `client`, `harness`) |
 | `agent.started`, `request` | `engine`; `kind` of a request that is no turn (title, side question, rewrite, review, compaction, search) |
 | `update.checked`, `update.installed`, `access.opened`, `access.closed`, `access.invited`, `access.revoked`, `link.shared`, `log.exported` | `version`, `lines`. What a client did by itself, as it said it |
 | `recovery`, `purge` | `reason`; `files`, `until`, `hash` |
+
+**A card and the way out it opens are two facts.** `card.decided` is the answer of a person, `exit` what left or was refused. Each
+connection has its own `exit`, after its card when it had one: one answer may serve several connections, or come once the command
+that asked has ended. So it is of everything a Bash session does. In the Kernel, a page, a command or an MCP call that a card
+decided has `card.decided` alone, unless the answer came too late: then `card.decided` has what the person said, and `exit` the
+refusal, by the `harness`. Such an answer opens nothing, then or later.
+
+`connection` of a Bash turn is the login its engine is started on. Under `engines`, the process of the turn then checks the one the
+engine says it uses, and refuses another.
 
 A line takes names, numbers and yes or no, by its type (`shared/audit.rs`): no message, title, argument, output, whole path,
 address or token has a way in, and a name with other characters than one is written `other`. `project` is the last folder's name.
