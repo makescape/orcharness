@@ -21,8 +21,9 @@ const NOT_REREAD: &str = "Memory not reread for this message.";
 
 impl Daemon {
     /// Asks for the notes of the turn about to run, and says whether the Kernel keeps any for
-    /// this session. A memory that does not answer never stops a turn: the thread says so when
-    /// the conversation holds notes that may be out of date.
+    /// this session. A memory that does not answer never stops a turn. The thread says so at each
+    /// message when the conversation holds notes that may be out of date, else once, when a Kernel
+    /// that has a memory could not read it.
     pub(super) fn offer_memory(
         &self,
         id: &str,
@@ -30,18 +31,20 @@ impl Daemon {
         run: &mut super::Turn,
         stopping: &AtomicBool,
     ) -> bool {
-        let (request, holds, whole) = {
+        let (request, holds, whole, told) = {
             let state = self.state.lock().unwrap();
             let session = &state.sessions[id];
             let (held, whole) = session.held_notes();
             let holds = !held.is_empty();
+            let mut events = session.turn_events.iter();
+            let told = events.any(|event| event["kind"] == UNREAD);
             let mut request = json!({"op": "memory", "session": id, "engine": session.wire_engine(),
                 "held": held, "whole": whole});
             // A session without a project has the user's notes only.
             if !session.origin.as_os_str().is_empty() {
                 request["folder"] = json!(session.origin);
             }
-            (request, holds, whole)
+            (request, holds, whole, told)
         };
         let deadline = Instant::now() + WAIT;
         let late = || Instant::now() > deadline;
@@ -51,16 +54,17 @@ impl Daemon {
                 Ok(()) => return served["enabled"] == true,
                 Err(_) => "memory_failed",
             },
-            // A Kernel that has no memory: nothing was ever given.
-            Err(error) if error.contains("unknown variant") => return false,
+            // A Kernel that has no memory. A conversation that got notes from another one still
+            // holds them.
+            Err(error) if error.contains("unknown variant") && !holds => return false,
             Err(_) if stopping.load(Ordering::Acquire) => return false,
             Err(error) => match error.split_once(':') {
                 Some((code, _)) if code.starts_with("memory_") => code,
                 _ => "no_answer",
             },
         };
-        if holds {
-            self.say_unread(id, turn, why);
+        if holds || (why.starts_with("memory_") && !told) {
+            self.say_unread(id, turn, why, holds);
         }
         false
     }
@@ -137,8 +141,8 @@ impl Daemon {
         Ok(())
     }
 
-    fn say_unread(&self, id: &str, turn: usize, why: &str) {
-        let said = json!({"reason": why, "holds": true});
+    fn say_unread(&self, id: &str, turn: usize, why: &str, holds: bool) {
+        let said = json!({"reason": why, "holds": holds});
         self.tell(id, turn, UNREAD, said, NOT_REREAD);
     }
 

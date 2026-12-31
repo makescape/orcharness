@@ -465,7 +465,16 @@ impl Options {
 
     pub fn flags(&self) -> Result<Flags, String> {
         let env = std::env::var(flags::FLAGS_ENV).ok();
-        Flags::load(&self.data_dir(), env.as_deref(), &self.flags).map_err(|e| e.to_string())
+        let flags = Flags::load(&self.data_dir(), env.as_deref(), &self.flags)
+            .map_err(|e| e.to_string())?;
+        // A default a benchmark does not follow: how to propose a note would lengthen the
+        // prompt its scores were measured with, in a data folder that holds none.
+        let notes = flags::Flag::MemoryNotes;
+        let chosen = flags.source(notes) != flags::Source::Default;
+        Ok(match self.benchmark() && !chosen {
+            true => flags.without(notes),
+            false => flags,
+        })
     }
 
     /// Claude Code's refusal fallback as the engine gets it and the bench reports it:
@@ -838,6 +847,26 @@ mod tests {
 
     /// A1, C9: `bench` and `usecase` keep the kernel of their scores; an ordinary run does
     /// not (outside the bench's container).
+    /// Its prompt is the one its scores were measured with, unless the measure is about them.
+    #[test]
+    fn a_benchmark_leaves_the_notes_off_unless_it_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |command: &str, flag: Option<&str>| {
+            let options = Options {
+                positional: vec![command.to_owned()],
+                data: Some(dir.path().to_path_buf()),
+                flags: flag.into_iter().map(str::to_owned).collect(),
+                ..Options::default()
+            };
+            options.flags().unwrap().on(flags::Flag::MemoryNotes)
+        };
+        if orcharness_kernel::sandbox::backend() != Some(orcharness_kernel::sandbox::CONTAINER) {
+            assert!(on("run", None) && !on("run", Some("memory.notes=off")));
+        }
+        assert!(!on("bench", None) && !on("usecase", None));
+        assert!(on("bench", Some("memory.notes=on")));
+    }
+
     #[test]
     fn a_benchmark_command_runs_on_the_baseline() {
         let options = |words: &[&str]| Options {

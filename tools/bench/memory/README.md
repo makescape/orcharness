@@ -55,6 +55,9 @@ Written on 30/12/2026, before any run; the numbers are in `protocol.json` (`rule
 5. **`AGENTS.md`.** Over the four cases, `notes` passes at least 3 runs of 20 fewer than `rules`: the verdict is
    `stop`, the file does it better. Otherwise it is `go`, and the report says how the two compare.
 
+Played on 31/12/2026 with Codex and with Claude: `go` twice, and the notes are on by default since. The figures are in
+[memory.md](../../../docs/agents/memory.md#the-gate). Every arm still sets the flag itself.
+
 ## Limits
 
 - Five runs separate a large effect only: a verdict of `stop` says that no large gain was seen, not that there is none.

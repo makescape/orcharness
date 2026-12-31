@@ -17,7 +17,8 @@ it is committed, shared, and says nothing of the user's other projects.
   model no tool.
 - An agent proposes a note with `remember`, a fourth command in `bash`: no typed tool. The user decides later, in the
   client. Nothing waits, and no card is shown.
-- Without a Kernel that keeps notes (none runs, an older one, its flag `memory.notes` off, as by default), there is neither
+- The Kernel's flag `memory.notes`, on by default since 31/12/2026, is the only one: this harness has no default of its own.
+- Without a Kernel that keeps notes (none runs, an older one, its flag turned off), there is neither
   the command, nor its section of the prompt, nor any other trace. The bench measures `bash` alone, as before.
 
 ## Requirements
@@ -27,7 +28,8 @@ it is committed, shared, and says nothing of the user's other projects.
 - FR-002: the journal of the session keeps the ids and versions given (`memory.given`), never a text. A conversation that
   was compacted, restarted, or whose turn failed before its end is given the whole list again (`memory.reset`).
 - FR-003: a Kernel that does not answer never stops a turn. When the conversation holds notes, the thread says that they
-  were not read again (`memory.unread`); otherwise there is nothing to say.
+  were not read again (`memory.unread`), a Kernel from before the notes included. Otherwise it says so once, when the Kernel
+  answers that it cannot read the memory; of a Kernel that is absent, late or from before the notes there is nothing to say.
 - FR-004: `remember [--user] [--replaces <id>] '<text>'` proposes one line, 1024 bytes at most (op `memoryPropose`). The
   Kernel refuses a secret it recognizes, a fourth proposal of a turn, and an eleventh that waits. The command prints the
   id or the refusal, whose words never repeat the text.
@@ -55,7 +57,8 @@ elsewhere. The prompt grows by one section of about 170 tokens when notes are ke
 ## Measure
 
 `tools/bench/memory` compares sessions without notes, with one, and with the same words in `AGENTS.md`; its rule was fixed
-before any run. It has not been played yet. Its verdict decides whether the flag may be turned on, for both harnesses.
+before any run. Played in the Kernel on 31/12/2026 with Codex and with Claude, it said `go` twice
+([figures](../../../docs/agents/memory.md#the-gate)), which turned the flag on for both harnesses. This one was not measured.
 
 ## Checks
 

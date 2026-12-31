@@ -287,7 +287,8 @@ fn a_stopped_kernel_says_not_reread() {
         Some(Ok(served(&[("m0000000a", 1)], None)))
     });
     assert_eq!(asked[0]["held"], json!([{"id": "m0000000a", "version": 1}]));
-    // A Kernel from before the notes refuses the question: no notice, it never gave any.
+    // A Kernel from before the notes, put back, refuses the question: what this conversation holds
+    // may be out of date all the same.
     let old = |_: &Value| {
         let kinds = "`servers`, `tools`, `decide`, `call`, `cancel`, `close`";
         Some(Err(format!(
@@ -295,7 +296,66 @@ fn a_stopped_kernel_says_not_reread() {
         )))
     };
     let (_, entries) = turn(&mut link, "harness_send", trial.message("Seven"), &old);
+    assert_eq!(unread(&entries), ["Memory not reread for this message."]);
+    let last = journal(&mut link, "memory.unread").pop().unwrap();
+    assert_eq!(
+        last["payload"],
+        json!({"reason": "no_answer", "holds": true})
+    );
+    // One that never got any is told nothing.
+    let fresh = self::trial();
+    let mut link = attach(&fresh);
+    let (_, entries) = turn(&mut link, "harness_start", fresh.first("One"), &old);
     assert!(unread(&entries).is_empty());
+}
+
+/// The Kernel answers that it cannot read the memory, to a conversation that holds nothing: its
+/// user may have notes all the same. Said once, and each message leaves.
+#[test]
+fn a_memory_the_kernel_cannot_read_is_said_once() {
+    let trial = trial();
+    let mut link = attach(&trial);
+    let shut = |_: &Value| Some(Err("memory_failed: Permission denied".to_owned()));
+    turn(&mut link, "harness_start", trial.first("One"), &shut);
+    turn(&mut link, "harness_send", trial.message("Two"), &shut);
+    assert_eq!(prompts(&trial).pop().unwrap(), "Two");
+    let said = journal(&mut link, "memory.unread");
+    assert_eq!(said.len(), 1);
+    assert_eq!(
+        said[0]["payload"],
+        json!({"reason": "memory_failed", "holds": false})
+    );
+}
+
+/// The default of the Kernel, in a profile that keeps no note: the message is the one of a
+/// session without a memory, and only the instructions say how to propose a note.
+#[test]
+fn an_empty_memory_adds_nothing_to_a_message() {
+    let read = |enabled: bool| {
+        let trial = trial();
+        let mut link = attach(&trial);
+        let answer = |_: &Value| match enabled {
+            true => Some(Ok(served(&[], None))),
+            false => Some(Ok(json!({"enabled": false}))),
+        };
+        turn(&mut link, "harness_start", trial.first("One"), &answer);
+        for kind in ["memory.given", "memory.unread"] {
+            assert!(journal(&mut link, kind).is_empty(), "{kind}");
+        }
+        // But for the folders of each trial.
+        let message = prompts(&trial).remove(0);
+        let lines = message
+            .lines()
+            .filter(|line| !line.contains(" directory: "));
+        let message: Vec<_> = lines.filter(|line| !line.starts_with("cwd: ")).collect();
+        let rows = log(&trial, "log.jsonl");
+        let system = rows.iter().find_map(|row| row["system"].as_str()).unwrap();
+        let shows = system.contains("# Notes between sessions");
+        (message.join("\n"), shows)
+    };
+    let (on, off) = (read(true), read(false));
+    assert_eq!(on.0, off.0);
+    assert_eq!((on.1, off.1), (true, false));
 }
 
 #[test]

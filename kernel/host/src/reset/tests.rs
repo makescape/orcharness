@@ -821,6 +821,34 @@ fn a_reset_accepts_memory() {
     assert!(!data.exists());
 }
 
+/// A setting changed, by this version or by one that was killed as it wrote: nothing of it refuses
+/// the reset, by this version or by the one before, which knows no other name than these.
+#[test]
+fn a_reset_accepts_what_a_changed_flag_leaves() {
+    use orcharness_kernel_core::flags::{write_file, Flag};
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    write_file(&data, Flag::MemoryNotes, Some(false)).unwrap();
+    let names = std::fs::read_dir(&data).unwrap();
+    let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["flags.json", "plan-locks"]);
+    std::fs::write(data.join("plan-locks/flags.part"), "{").unwrap();
+    std::fs::write(data.join("flags.4242.tmp"), "{").unwrap();
+    write_file(&data, Flag::WebAccess, Some(false)).unwrap();
+    assert!(!data.join("plan-locks/flags.part").exists());
+    let host = HarnessHost::open(data.clone());
+    // Another name, or a folder, is nobody's.
+    for foreign in ["flags.mine.tmp", "flags.7.tmp"] {
+        std::fs::create_dir(data.join(foreign)).unwrap();
+        assert!(host.reset_with(request(&data), &Fake::default()).is_err());
+        std::fs::remove_dir(data.join(foreign)).unwrap();
+    }
+    host.reset_with(request(&data), &Fake::default()).unwrap();
+    assert!(!data.exists());
+}
+
 /// A profile with an extension, whose copy is read-only, and what its servers kept.
 #[test]
 fn a_reset_accepts_the_two_folders() {

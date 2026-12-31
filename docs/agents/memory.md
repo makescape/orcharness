@@ -1,8 +1,10 @@
 # Notes the user approved
 
 Facts that help the next sessions of a project, whatever their engine, and that the user has read: written by them, or
-proposed by an agent and approved word for word. Flag `memory.notes`, experimental, **off by default**: the measure that
-decides is written and not played ([below](#the-gate)).
+proposed by an agent and approved word for word. Flag `memory.notes`, **on by default** since 31/12/2026: the measure that
+decides passed with Claude and with Codex ([below](#the-gate)). Who turned it off keeps it off. Both harnesses follow this one
+flag, the Kernel's: Bash asks it and has none of its own. A benchmark leaves it off unless it names it, for the prompt its
+scores were measured with.
 
 The engines' own memories stay off. Claude Code's: the bridge passes `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
 (`kernel/claude-sdk/src/main.ts`), the account is isolated ([engine-accounts.md](engine-accounts.md)). Codex's: both
@@ -79,7 +81,16 @@ Ahead of the user's message, never in the instructions: a header that says these
 line per note with its id, scope and date, its text quoted as JSON. The whole list at first, then what changed. A
 conversation that was compacted, taken back, restarted or replaced gets the whole list again. Read again at every message:
 a note forgotten elsewhere is withdrawn at the next one. The journal holds `memory.given` with ids and versions. A memory
-that cannot be read never stops a turn: the thread says so when the conversation holds notes (`memory.unread`).
+that cannot be read, its folder included, never stops a turn: the thread says so (`memory.unread`) at each message when the
+conversation holds notes, else once.
+
+Two programs that set a flag at once do it one after the other, so a memory turned off stays off. An Orcharness from before that
+lock does not wait for it: setting another flag at the very same moment, it may put back the file it had read. A limit accepted
+as it is.
+
+Without a note, a message leaves as written and no folder is made. The instructions alone are longer, by how to propose a note:
+529 characters in the Kernel, 239 beside the short instructions, 684 in Bash. A session opened before the notes were on is told
+once that it may propose some, when it is reopened.
 
 Bash asks the Kernel through the client (gateway op `memory`), and journals the same events
 ([PRD 09](../../bash/docs/prd/09-notes-between-sessions.md)).
@@ -125,7 +136,19 @@ The note leaves the file at once, and the answer names the sessions that were gi
 ## The gate
 
 [`tools/bench/memory`](../../tools/bench/memory/README.md): four cases in two sessions, without notes, with one, and with the
-same words in `AGENTS.md`, five times each. The rule was fixed before the first run. Without a gain, the flag stays off.
+same words in `AGENTS.md`, five times each. The rule was fixed before the first run: without a gain, the flag stayed off.
+Played on 31/12/2026 in the Kernel at `d473aed`, 60 runs per provider, none discarded. Verdict: `go` twice.
+
+| | Codex, `gpt-6.1-sol`, medium | Claude, `claude-opus-5-5`, medium |
+|---|---|---|
+| Two facts in no file: without, note, `AGENTS.md` | 0/10, 10/10, 10/10 | 0/10, 10/10, 10/10 |
+| Two facts one can find: without, note, `AGENTS.md` | 10/10, 10/10, 10/10 | 10/10, 10/10, 10/10 |
+| Tokens of those (median): without, note, `AGENTS.md` | 63,537, 52,940 (17 % fewer), 52,788 | 32,641, 24,812 (24 % fewer), 24,697 |
+| Actions of those (median): without, note, `AGENTS.md` | 4.5, 3.5, 3.5 | 3, 2, 2 |
+| Tokens of the campaign | 3.3 M | 1.8 M |
+
+A note does as well as the same words in `AGENTS.md`, not better: it serves what is not in the repository. Not measured: Bash,
+which is given the same block, and a memory full of notes that have nothing to do with the task.
 
 ## Code
 

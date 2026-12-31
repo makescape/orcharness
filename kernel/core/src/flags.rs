@@ -9,11 +9,21 @@
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// File read from the harness data directory for persisted flag overrides.
 pub const FLAGS_FILE: &str = "flags.json";
+/// Where the file is changed: its lock, held from its reading to its replacement, and what is about
+/// to replace it. A folder every version knows when it erases the data, so that nothing left there
+/// refuses it.
+const LOCKS: &str = "plan-locks";
+const LOCK_FILE: &str = "flags.lock";
+const PART_FILE: &str = "flags.part";
+/// How long a change waits for another one.
+const WAIT: Duration = Duration::from_secs(5);
 /// Environment variable containing comma-separated flag overrides.
 pub const FLAGS_ENV: &str = "ORCHARNESS_KERNEL_FLAGS";
 
@@ -389,11 +399,15 @@ pub const FLAGS: &[FlagSpec] = &[
         stage: Stage::Experimental, block: "Workers and plans",
         summary: "Imports and uses declarative orchestration systems.",
     },
+    // On since 31/12/2026: the gate fixed before any run passed with Claude and with Codex
+    // (docs/agents/memory.md#the-gate). Bash has no default of its own: it asks the Kernel beside
+    // it. A benchmark keeps the prompt its scores were measured with, and leaves it off
+    // (`Options::flags` of the CLI).
     FlagSpec {
         flag: Flag::MemoryNotes,
         name: "memory.notes",
-        default: false,
-        stage: Stage::Experimental,
+        default: true,
+        stage: Stage::Beta,
         block: "Project and changes",
         summary: "Notes the user wrote or approved, for a project or for all, given as facts to \
                   every new session, whatever its engine. No note is kept without the user's \
@@ -728,9 +742,41 @@ fn read_file(path: &Path) -> Result<FileValues, FlagError> {
     Ok((values, retired))
 }
 
-/// Sets (`Some`) or removes (`None`) a flag in `<data>/flags.json`, atomically.
+/// The file alone, for this change: no other thread or program reads it to change it meanwhile.
+fn hold(data_dir: &Path) -> std::io::Result<File> {
+    let locks = data_dir.join(LOCKS);
+    if std::fs::symlink_metadata(&locks).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::other("its lock folder is a link"));
+    }
+    orcharness_kernel_platform::private_dir(&locks)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let lock = orcharness_kernel_platform::private_file(&mut options);
+    let lock = lock.open(locks.join(LOCK_FILE))?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(std::io::Error::other(
+                    "another program is changing it: try again",
+                ))
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Sets (`Some`) or removes (`None`) a flag in `<data>/flags.json`, atomically. Two at once are one
+/// after the other: neither loses what the other set.
 pub fn write_file(data_dir: &Path, flag: Flag, on: Option<bool>) -> Result<(), FlagError> {
     let path = data_dir.join(FLAGS_FILE);
+    let io = |e: std::io::Error| FlagError::File(path.clone(), e.to_string());
+    std::fs::create_dir_all(data_dir).map_err(io)?;
+    let _alone = hold(data_dir).map_err(io)?;
     let mut values: BTreeMap<&'static str, bool> = read_file(&path)?
         .0
         .into_iter()
@@ -740,14 +786,10 @@ pub fn write_file(data_dir: &Path, flag: Flag, on: Option<bool>) -> Result<(), F
         Some(on) => values.insert(flag.name(), on),
         None => values.remove(flag.name()),
     };
-    let io = |e: std::io::Error| FlagError::File(path.clone(), e.to_string());
-    std::fs::create_dir_all(data_dir).map_err(io)?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    // Alone here: one left by a program that was killed is written over.
+    let tmp = data_dir.join(LOCKS).join(PART_FILE);
     let mut file = orcharness_kernel_platform::private_file(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true),
+        OpenOptions::new().write(true).create(true).truncate(true),
     )
     .open(&tmp)
     .map_err(io)?;
@@ -810,6 +852,7 @@ mod tests {
                 "secrets.broker": { "on": false, "source": "default" },
                 "providers.declarative": { "on": false, "source": "default" },
                 "changes.rebase": { "on": false, "source": "default" },
+                "memory.notes": { "on": true, "source": "default" },
                 "web.access": { "on": true, "source": "default" },
                 "changes.publish": { "on": false, "source": "default" },
             })
@@ -893,6 +936,67 @@ mod tests {
             snapshot
         };
         assert_eq!(others(&machine), others(&app));
+    }
+
+    /// Who never chose gets the default; who turned them off keeps them off, whatever version
+    /// wrote the file and whatever else is set since.
+    #[test]
+    fn approved_notes_are_on_unless_somebody_turned_them_off() {
+        let flag = Flag::MemoryNotes;
+        let dir = tempfile::tempdir().unwrap();
+        let load = |env: Option<&str>| Flags::load(dir.path(), env, &[]).unwrap();
+        let never = load(None);
+        assert_eq!(
+            (never.on(flag), never.source(flag)),
+            (true, Source::Default)
+        );
+        assert!(never.attended().on(flag) && never.attended().unattended().on(flag));
+        assert_eq!(
+            never.snapshot()["memory.notes"],
+            json!({ "on": true, "source": "default" })
+        );
+        assert!(!load(Some("memory.notes=off")).on(flag));
+        // As a version where the default was off wrote it.
+        std::fs::write(dir.path().join(FLAGS_FILE), r#"{ "memory.notes": false }"#).unwrap();
+        write_file(dir.path(), Flag::WebAccess, Some(true)).unwrap();
+        let off = load(None);
+        assert_eq!((off.on(flag), off.source(flag)), (false, Source::File));
+        assert!(!off.attended().on(flag) && !off.unattended().on(flag));
+        write_file(dir.path(), flag, None).unwrap();
+        assert!(load(None).on(flag), "back to the default");
+    }
+
+    /// Two programs change the file at once: the second starts from what the first wrote. Else a
+    /// switch turned off comes back on by its default, and nobody asked for it.
+    #[test]
+    fn a_flag_turned_off_survives_another_set_at_the_same_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FLAGS_FILE);
+        std::fs::write(&file, "{}").unwrap();
+        let first = hold(dir.path()).unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| write_file(dir.path(), Flag::WebAccess, Some(false)));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!second.is_finished(), "it read what was being replaced");
+            std::fs::write(&file, r#"{ "memory.notes": false }"#).unwrap();
+            drop(first);
+            second.join().unwrap().unwrap();
+        });
+        let flags = Flags::load(dir.path(), None, &[]).unwrap();
+        for flag in [Flag::MemoryNotes, Flag::WebAccess] {
+            assert_eq!((flags.on(flag), flags.source(flag)), (false, Source::File));
+        }
+        // As many at once as there are flags, each its own.
+        let all: Vec<Flag> = FLAGS.iter().map(|spec| spec.flag).collect();
+        std::thread::scope(|scope| {
+            for flag in &all {
+                scope.spawn(|| write_file(dir.path(), *flag, Some(false)).unwrap());
+            }
+        });
+        let flags = Flags::load(dir.path(), None, &[]).unwrap();
+        for flag in all {
+            assert_eq!((flags.on(flag), flags.source(flag)), (false, Source::File));
+        }
     }
 
     /// Written without a Windows machine: off, experimental, and absent from what a task

@@ -85,14 +85,25 @@ const ENTRIES: &[&str] = &[
     "server.lock",
 ];
 
+/// What a version that wrote `flags.json` beside it left when it was killed: `flags.<pid>.tmp`.
+fn is_flags_part(name: &str) -> bool {
+    let pid = name
+        .strip_prefix("flags.")
+        .and_then(|n| n.strip_suffix(".tmp"));
+    pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn inspect(data: &Path) -> Result<Vec<std::ffi::OsString>, String> {
     fs::protect(data)?;
     fs::plain_dir(data)?;
     let mut unknown = Vec::new();
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(data).map_err(|e| e.to_string())? {
-        let name = entry.map_err(|e| e.to_string())?.file_name();
-        if !name.to_str().is_some_and(|name| ENTRIES.contains(&name)) {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let plain = || entry.file_type().is_ok_and(|kind| kind.is_file());
+        let known = |name: &str| ENTRIES.contains(&name) || (is_flags_part(name) && plain());
+        if !name.to_str().is_some_and(known) {
             unknown.push(name.to_string_lossy().into_owned());
         }
         entries.push(name);

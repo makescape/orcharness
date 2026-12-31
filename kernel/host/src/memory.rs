@@ -272,6 +272,64 @@ mod tests {
         );
     }
 
+    /// Nobody chose: on, for this harness and for Bash, which asks here. Turned off in a window,
+    /// off for both once the harness opens again, and it stays so.
+    #[test]
+    fn the_notes_are_on_by_default_for_both_harnesses_and_a_choice_is_kept() {
+        let place = place();
+        let bash = |host: &HarnessHost| {
+            let asked = json!({
+                "op": "memory", "session": "s", "engine": "codex", "folder": place.project,
+                "whole": true,
+            });
+            dispatch(host, "harness_mcp_gateway", asked).unwrap()
+        };
+        let flag = |views: Value| {
+            let views = views.as_array().unwrap().clone();
+            let of = |view: &Value| view["name"] == "memory.notes";
+            let view = views.into_iter().find(of).unwrap();
+            assert_eq!(view["settable"], true);
+            (
+                view["on"].clone(),
+                view["next"].clone(),
+                view["source"].clone(),
+            )
+        };
+        let host = HarnessHost::open(place.data.clone());
+        assert_eq!(
+            serde_json::to_value(host.status()).unwrap()["memoryNotes"],
+            true
+        );
+        assert_eq!(
+            dispatch(&host, "harness_memory", Value::Null).unwrap()["enabled"],
+            true
+        );
+        let shown = flag(dispatch(&host, "harness_flags", Value::Null).unwrap());
+        assert_eq!(shown, (json!(true), json!(true), json!("default")));
+        let served = bash(&host);
+        assert_eq!(
+            (&served["enabled"], &served["block"]),
+            (&json!(true), &Value::Null)
+        );
+        // Asked, and still without a note: nothing is made for it.
+        assert!(!place.data.join("memory").exists());
+
+        let off = json!({ "name": "memory.notes", "on": false });
+        let shown = flag(dispatch(&host, "harness_flag_set", off).unwrap());
+        assert_eq!(shown, (json!(true), json!(false), json!("default")));
+        drop(host);
+        for _ in 0..2 {
+            let host = HarnessHost::open(place.data.clone());
+            assert_eq!(
+                serde_json::to_value(host.status()).unwrap()["memoryNotes"],
+                false
+            );
+            let shown = flag(dispatch(&host, "harness_flags", Value::Null).unwrap());
+            assert_eq!(shown, (json!(false), json!(false), json!("file")));
+            assert_eq!(bash(&host), json!({ "enabled": false }));
+        }
+    }
+
     #[test]
     fn a_refusal_gives_its_code_and_never_the_text() {
         let place = place();

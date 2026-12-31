@@ -234,7 +234,8 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
     // commands nor web access, so no paragraph about `orcharness.run` (`kernel.jobs`) or about
     // `orcharness.fetch` and `orcharness.web_search` (`web.access`), nor about the git
     // commands a writable kernel would expect to work, nor about `orcharness.report`, which
-    // a sub-agent puts in its report instead.
+    // a sub-agent puts in its report instead, nor about `orcharness.remember` (`memory.notes`):
+    // it proposes no note.
     let jobs = context
         .split("\n\n")
         .find(|paragraph| paragraph.starts_with("Run builds, test suites"));
@@ -281,6 +282,12 @@ fn skills_are_listed_for_every_engine_loaded_in_the_kernel_and_never_written() {
         .expect("the task's own kernel may report a problem")
         .to_owned();
     let shown = shown.replacen(&format!("{report}\n\n"), "", 1);
+    let remember = shown
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("`orcharness.remember(text)`"))
+        .expect("the task's own kernel may propose a note")
+        .to_owned();
+    let shown = shown.replacen(&format!("{remember}\n\n"), "", 1);
     assert_ne!(shown, context);
     assert_eq!(
         heard,

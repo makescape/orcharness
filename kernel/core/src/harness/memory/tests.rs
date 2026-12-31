@@ -14,7 +14,7 @@ const TOKEN: &str = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
 
 fn config(data: &Path, on: bool) -> HarnessConfig {
     let mut config = HarnessConfig::new(data);
-    let flags = on.then_some("memory.notes");
+    let flags = (!on).then_some("memory.notes=off");
     config.flags = Flags::load(data, flags, &[]).unwrap();
     config
 }
@@ -1157,6 +1157,84 @@ fn an_unreadable_memory_lets_the_turn_go_on_and_says_so() {
     harness.close_task(other).unwrap();
 }
 
+/// On by default, the memory of most profiles is empty: their messages leave as written, and
+/// nothing is made on the disk.
+#[test]
+fn a_profile_without_a_note_gets_nothing_ahead_of_its_messages() {
+    if !runnable() {
+        return;
+    }
+    let place = place();
+    let mut config = HarnessConfig::new(&place.data);
+    config.flags = Flags::load(&place.data, None, &[]).unwrap();
+    let harness = open_with(config);
+    assert!(harness.memory(None).unwrap().enabled);
+    let mut task = session(&harness, &place, "notes-none");
+    let mut engine = Reader::new("reader", Some("s1"));
+    for text in ["One", "Two"] {
+        harness.run_turn(&mut task, text, &mut engine).unwrap();
+        assert_eq!(engine.last(), text);
+    }
+    let events = harness.journal().task_events("notes-none").unwrap();
+    assert!(!events.iter().any(|event| event.kind.starts_with("memory.")));
+    assert!(!place.data.join(store::DIR).exists());
+    harness.close_task(task).unwrap();
+}
+
+/// Not a folder, or one this account may not open: the message leaves, and the thread says once
+/// that the memory was not read.
+#[cfg(unix)]
+#[test]
+fn a_memory_folder_that_does_not_open_stops_no_message() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !runnable() {
+        return;
+    }
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for closed in [false, true] {
+        let place = place();
+        let harness = open(&place.data);
+        let memory = place.data.join(store::DIR);
+        match closed {
+            false => std::fs::write(&memory, "").unwrap(),
+            true => {
+                std::fs::create_dir(&memory).unwrap();
+                mode(&memory, 0o000);
+                // An administrator opens it all the same.
+                if std::fs::read_dir(&memory).is_ok() {
+                    continue;
+                }
+            }
+        }
+        let mut task = session(&harness, &place, "notes-shut");
+        let mut engine = Reader::new("reader", Some("s1"));
+        for text in ["One", "Two"] {
+            harness.run_turn(&mut task, text, &mut engine).unwrap();
+            assert_eq!(engine.last(), text);
+        }
+        let kinds = ["memory.unread", "memory.given"];
+        let said = harness
+            .journal()
+            .task_kinds(&["notes-shut"], &kinds)
+            .unwrap();
+        let said: Vec<_> = said
+            .iter()
+            .map(|e| (&*e.kind, e.turn, &e.payload["holds"]))
+            .collect();
+        assert_eq!(
+            said,
+            [("memory.unread", Some(1), &json!(false))],
+            "closed: {closed}"
+        );
+        harness.close_task(task).unwrap();
+        if closed {
+            mode(&memory, 0o700);
+        }
+    }
+}
+
 #[test]
 fn a_file_changed_from_outside_takes_its_notes_back_from_an_open_session() {
     if !runnable() {
@@ -1505,7 +1583,7 @@ fn the_page_read_is_named() {
     let place = place();
     let harness = open_for(&place.data, |config| {
         config.web_fetch = Some(page);
-        let flags = Some("memory.notes,web.access");
+        let flags = Some("web.access");
         config.flags = Flags::load(&config.data_dir, flags, &[]).unwrap();
     });
     let mut task = session(&harness, &place, "notes-24");
