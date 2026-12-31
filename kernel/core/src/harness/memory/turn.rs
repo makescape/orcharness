@@ -62,12 +62,12 @@ impl Harness {
         let scopes = project.map(|project| store::Scope::Project(project.to_path_buf()));
         for scope in scopes.into_iter().chain([store::Scope::User]) {
             let book = open.read(&scope)?;
-            let notes = book.notes.into_iter().filter(|note| note.given(open.now));
+            let now = book.now(open.now);
+            let notes = book.notes.into_iter().filter(|note| note.given(now));
             given.extend(notes.map(|note| Given {
                 id: note.id,
                 version: note.version,
                 scope: scope.clone(),
-                date: block::day(note.confirmed.unwrap_or(note.updated)),
                 text: note.text,
             }));
         }

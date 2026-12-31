@@ -2,7 +2,7 @@
 //! in no model's context, until the user agrees to its exact text or refuses it. The turn does not
 //! wait for them.
 use super::store::{self, Note, Origin, Replaced, Scope, State};
-use super::{check, named_by, MemoryError, PROPOSED};
+use super::{block, check, named_by, MemoryError, PROPOSED};
 use crate::harness::host::{Reply, TurnHandler};
 use crate::harness::{shown, Harness, HarnessError};
 use crate::secret_values::SecretValues;
@@ -174,6 +174,16 @@ impl Harness {
             .into());
         }
         let (id, key) = named_by(&store::random(16)?)?;
+        // Escaped, it would fit in no memory of this scope: said now, not once approved.
+        let (needed, limit) = (block::cost(&id, &text), scope.limit());
+        if needed > limit {
+            return Err(MemoryError::Full {
+                used: 0,
+                limit,
+                needed,
+            }
+            .into());
+        }
         let note = Note {
             id: id.clone(),
             version: 1,
@@ -194,6 +204,7 @@ impl Harness {
             key,
             replaces: proposal.replaces.map(str::to_owned),
             replaced,
+            moved: false,
         };
         book.notes.push(note);
         let mut said = json!({

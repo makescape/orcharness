@@ -3,9 +3,9 @@
 //! engine. An agent only proposes one, and no model reads it before the user agrees.
 //!
 //! A refusal starts with its code: `memory_off`, `memory_secret`, `memory_text`, `memory_full`,
-//! `memory_version` and `memory_suspended` (read the notes again), `memory_busy` (try again),
-//! `memory_unreadable`, `memory_invalid`, `memory_refused`, `memory_failed`. It never repeats a
-//! note's text.
+//! `memory_copy` (another project keeps the note too), `memory_version` and `memory_suspended`
+//! (read the notes again), `memory_busy` (try again), `memory_unreadable`, `memory_invalid`,
+//! `memory_refused`, `memory_failed`. It never repeats a note's text.
 use serde::{Deserialize, Serialize};
 
 /// The notes in `harness_status`. Absent from an older host.

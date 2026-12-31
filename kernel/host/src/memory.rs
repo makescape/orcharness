@@ -345,12 +345,20 @@ mod tests {
             assert!(said.starts_with(&format!("{code}: ")), "{said}");
             assert!(!said.contains("zebra"), "{said}");
         }
-        for text in ["a", "b", "c", "d", "e", "f"] {
+        // Each takes its text and the sixteen bytes a session reads around it.
+        for (text, bytes) in [
+            ("a", 1024),
+            ("b", 1024),
+            ("c", 1024),
+            ("d", 1024),
+            ("e", 1024),
+            ("f", 928),
+        ] {
             add(
                 &host,
                 &format!("client-key-{text}"),
                 &place.project,
-                &text.repeat(1024),
+                &text.repeat(bytes),
             )
             .unwrap();
         }

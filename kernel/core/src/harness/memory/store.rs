@@ -7,7 +7,7 @@
 //! done: the files are moved in place, then confirmed (`memory.confirmed`), and the next holder
 //! of the lock finishes what a killed one had left. Any other file was changed from outside:
 //! none of its notes is given until the user reads them again.
-use super::{check, MemoryError, FORGOTTEN};
+use super::{block, check, MemoryError, FORGOTTEN};
 use crate::harness::fs::read_beneath;
 use crate::harness::trust::sha256;
 use orcharness_kernel_store::journal::{Event, Journal};
@@ -67,7 +67,8 @@ impl Scope {
         }
     }
 
-    /// UTF-8 bytes of the notes given at once.
+    /// UTF-8 bytes of the notes given at once, as the model reads them ([`block::cost`]): counted
+    /// on their texts alone, many short notes would cost a session twice as much as a few long ones.
     pub fn limit(&self) -> usize {
         match self {
             Self::User => 2 * 1024,
@@ -157,6 +158,9 @@ pub(super) struct Note {
     /// That note as it was when this one got its version ([`Open::follow`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<Replaced>,
+    /// Its version changed with its place alone: the text is that of the version before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
 }
 
 /// The very note that approving a correction erases.
@@ -229,12 +233,23 @@ pub(super) struct Book {
 }
 
 impl Book {
+    /// The time its notes are read at: `clock`, or the last approval it holds when the clock was
+    /// set back since. The notes that were too old then do not come back beside those that took
+    /// their room.
+    pub fn now(&self, clock: i64) -> i64 {
+        let active = self.notes.iter().filter(|note| note.state == State::Active);
+        active
+            .filter_map(|note| note.confirmed)
+            .fold(clock, i64::max)
+    }
+
     /// Bytes given at once, `but` apart.
-    pub fn used(&self, now: i64, but: Option<&str>) -> usize {
+    pub fn used(&self, clock: i64, but: Option<&str>) -> usize {
+        let now = self.now(clock);
         self.notes
             .iter()
             .filter(|note| note.given(now) && Some(note.id.as_str()) != but)
-            .map(|note| note.text.len())
+            .map(|note| block::cost(&note.id, &note.text))
             .sum()
     }
 
@@ -484,6 +499,7 @@ impl<'a> Open<'a> {
             for (place, now) in changed {
                 let note = &mut books[at].notes[place];
                 (note.version, note.replaced) = (note.version + 1, Some(now));
+                note.moved = false;
             }
             match self.write(&mut [&mut books[at]], FOLLOWED, Vec::new()) {
                 // As in `read`: such a file is not one of ours.
@@ -559,6 +575,7 @@ impl<'a> Open<'a> {
             for note in &mut book.notes {
                 // The text may be another one: what was read of it before is worth nothing.
                 note.version = versions.after(note);
+                note.moved = false;
                 if note.state != State::Proposed {
                     note.state = State::Suspended(why);
                 }

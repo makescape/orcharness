@@ -395,12 +395,15 @@ pub struct JournalEventView {
     /// Discriminator for the event payload.
     pub kind: String,
     /// Journal payload, abbreviated when its JSON exceeds the display limit. A proposed plan
-    /// stays whole.
+    /// and the notes given to a conversation stay whole.
     pub payload: serde_json::Value,
 }
 
 /// Longest payload sent to the window, in characters of JSON.
 const MAX_PAYLOAD: usize = 4 * 1024;
+/// What is never cut, bounded where it is written: a proposed plan is decided on its exact text,
+/// and the notes a conversation was given are identifiers alone, all of them or a wrong list.
+const NEVER_CUT: [&str; 2] = ["plan.proposed", "memory.given"];
 /// What a cut payload still says: which admission it is, what it decided and in which mode. A
 /// decision carries the text of its plan.
 const KEPT_WHEN_CUT: [&str; 3] = ["admissionId", "decision", "permissionMode"];
@@ -468,8 +471,7 @@ fn keep_creation_paths(payload: &serde_json::Value, cut: &mut serde_json::Value)
 impl From<orcharness_kernel_store::journal::Event> for JournalEventView {
     fn from(event: orcharness_kernel_store::journal::Event) -> Self {
         let text = event.payload.to_string();
-        // A proposed plan is decided on its exact text, which the kernel bounds.
-        let whole = event.kind == "plan.proposed" || text.chars().count() <= MAX_PAYLOAD;
+        let whole = NEVER_CUT.contains(&event.kind.as_str()) || text.chars().count() <= MAX_PAYLOAD;
         let payload = if whole {
             event.payload
         } else {
@@ -743,6 +745,9 @@ mod tests {
         assert_eq!(cut["admissionId"], "aa");
         assert_eq!(cut["permissionMode"], "auto");
         assert!(cut["truncated"].is_string() && cut.get("consigne").is_none());
+        let ids: Vec<String> = (0..300).map(|n| format!("m{n:016x}")).collect();
+        let given = serde_json::json!({"added": ids, "withdrawn": []});
+        assert_eq!(view("memory.given", given.clone()), given);
         let other = view("tool.output", serde_json::json!({"text": long}));
         assert_eq!(other.as_object().unwrap().len(), 1);
     }

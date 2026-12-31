@@ -10,8 +10,8 @@ use std::path::Path;
 use std::time::Duration;
 
 const NOTE: &str = "tests need Docker, says the zebra";
-const BLOCK: &str = "# Notes approved by the user\n- m0000000a (project, 2026-12-30): \"tests need \
-                     Docker, says the zebra\"";
+const BLOCK: &str = "# Notes approved by the user\n## This project\n- m0000000a: \"tests need Docker, says \
+                     the zebra\"";
 
 /// A turn, then a fake Codex beside the fake Claude for the session that switches.
 fn trial() -> Trial {

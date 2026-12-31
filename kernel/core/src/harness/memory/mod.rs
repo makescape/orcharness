@@ -78,6 +78,9 @@ pub enum MemoryError {
         /// Bytes of this note.
         needed: usize,
     },
+    /// Kept in several projects, it would be given twice under one identifier.
+    #[error("memory_copy: another project keeps this note too. Forget it, then write it again for all your projects.")]
+    Copied,
     /// As many notes, or as large a file, as can be read again.
     #[error("memory_full: {0}.")]
     Crowded(&'static str),
@@ -159,7 +162,7 @@ pub enum NoteState {
 pub struct NoteView {
     /// Drawn at random.
     pub id: String,
-    /// Changes with the text: an approval holds for one version.
+    /// Changes with the text and with the place: an approval holds for one version.
     pub version: u64,
     /// Word for word, unless a changed file put hidden characters in it, then escaped.
     pub text: String,
@@ -368,7 +371,7 @@ impl Harness {
         let open = self.memory_held()?;
         for book in open.books()?.books {
             if let Some(note) = book.notes.iter().find(|note| note.key == key) {
-                return Ok(note_view(note, None, open.now));
+                return Ok(note_view(note, None, book.now(open.now)));
             }
             if book.find(&id).is_some() {
                 return Err(MemoryError::Invalid("send this note with another key").into());
@@ -379,7 +382,7 @@ impl Harness {
             return Err(MemoryError::Version.into());
         }
         let mut book = open.read(&scope)?;
-        room(&book, open.now, None, &text)?;
+        room(&book, open.now, None, &id, &text)?;
         let note = Note {
             id: id.clone(),
             version: 1,
@@ -391,10 +394,11 @@ impl Harness {
             },
             created: open.now,
             updated: open.now,
-            confirmed: Some(open.now),
+            confirmed: Some(book.now(open.now)),
             key,
             replaces: None,
             replaced: None,
+            moved: false,
         };
         book.notes.push(note);
         open.write(&mut [&mut book], "added", Vec::new())?;
@@ -441,10 +445,22 @@ impl Harness {
             };
         };
         let found = books[at].find(call.id).expect("picked by its id").clone();
+        // Said again, it left the note as it is: that text, in the place it asked for.
+        let same_text = match call.text {
+            Some(text) => text.trim() == found.text,
+            None => found.moved,
+        };
+        let same_place = match (call.user, &books[at].scope) {
+            (None, _) => !found.moved,
+            (Some(true), scope) => *scope == Scope::User,
+            (Some(false), Scope::User) => false,
+            (Some(false), scope) => asked.as_ref().is_none_or(|asked| asked == scope),
+        };
         let replayed = call.verdict == Verdict::Approve
             && found.state == State::Active
             && found.version == call.version.saturating_add(1)
-            && call.text.map(str::trim) == Some(&found.text);
+            && same_text
+            && same_place;
         if found.version != call.version && !replayed {
             return Err(match found.state {
                 State::Suspended(_) => MemoryError::Suspended,
@@ -479,29 +495,36 @@ impl Harness {
             }
             None => None,
         };
-        let mut note = found.clone();
-        if text != note.text {
-            (note.text, note.version, note.updated) = (text, note.version + 1, open.now);
-        }
-        (note.replaces, note.replaced) = (None, None);
-        (note.state, note.confirmed) = (State::Active, Some(open.now));
         let mut home = match books.iter().position(|book| book.scope == target) {
             Some(to) => books.remove(to),
             None => open.read(&target)?,
         };
+        let now = home.now(open.now);
+        let mut note = found.clone();
+        // Another text or another place is another version: an open session is told of it, and an
+        // earlier decision no longer names it.
+        if text != note.text || target != from {
+            let there = home.find(&note.id).map_or(0, |held| held.version);
+            note.moved = text == note.text;
+            (note.text, note.updated) = (text, now);
+            note.version = note.version.max(there) + 1;
+        }
+        (note.replaces, note.replaced) = (None, None);
+        (note.state, note.confirmed) = (State::Active, Some(now));
         let corrects = |scope: &Scope, held: &Note| {
             let erased = erased.as_ref();
             erased.is_some_and(|(place, old)| place == scope && *old == held.id)
         };
         let freed = home.notes.iter().find(|held| corrects(&target, held));
         let freed = freed.map_or(note.id.clone(), |old| old.id.clone());
-        room(&home, open.now, Some(&freed), &note.text)?;
+        room(&home, open.now, Some(&freed), &note.id, &note.text)?;
         let place = home.notes.iter().position(|held| held.id == note.id);
         home.notes
             .retain(|held| held.id != note.id && !corrects(&target, held));
         let place = place.unwrap_or(usize::MAX).min(home.notes.len());
         home.notes.insert(place, note.clone());
         // Where it goes, then where it was: one write.
+        let widened = target == Scope::User && from != Scope::User;
         let mut changed = vec![&mut home];
         for book in &mut books {
             let (scope, present) = (&book.scope, book.present);
@@ -519,6 +542,9 @@ impl Harness {
             let before = book.notes.len();
             book.notes
                 .retain(|held| !leaves(held) && !corrects(scope, held));
+            if widened && book.find(&note.id).is_some() {
+                return Err(MemoryError::Copied.into());
+            }
             if book.notes.len() != before {
                 changed.push(book);
             }
@@ -628,6 +654,7 @@ impl Harness {
             .map(|note| Note {
                 version: versions.after(note),
                 state: State::Suspended(Why::Moved),
+                moved: false,
                 ..note.clone()
             })
             .collect();
@@ -682,14 +709,30 @@ fn pick(books: &[Book], call: &Decision<'_>, asked: Option<&Scope>) -> Option<us
         })
 }
 
-/// Refuses a text that does not fit beside the notes given, `but` apart.
-fn room(book: &Book, now: i64, but: Option<&str>, text: &str) -> Result<(), MemoryError> {
-    let (used, limit) = (book.used(now, but), book.scope.limit());
-    match used + text.len() > limit {
+/// Refuses a note that does not fit beside those given, `but` apart. A memory already past its
+/// limit, kept when only the texts were counted, is still given whole: it takes no other note,
+/// and one it gives already may be approved again or shortened.
+fn room(
+    book: &Book,
+    clock: i64,
+    but: Option<&str>,
+    id: &str,
+    text: &str,
+) -> Result<(), MemoryError> {
+    let (used, limit) = (book.used(clock, but), book.scope.limit());
+    let needed = block::cost(id, text);
+    let held = book
+        .find(id)
+        .is_some_and(|note| note.given(book.now(clock)));
+    let most = match held {
+        true => limit.max(book.used(clock, None)),
+        false => limit,
+    };
+    match used + needed > most {
         true => Err(MemoryError::Full {
             used,
             limit,
-            needed: text.len(),
+            needed,
         }),
         false => Ok(()),
     }
@@ -705,7 +748,8 @@ fn empty(scope: Scope) -> ScopeView {
     }
 }
 
-fn scope_view(book: &Book, books: &[Book], now: i64) -> ScopeView {
+fn scope_view(book: &Book, books: &[Book], clock: i64) -> ScopeView {
+    let now = book.now(clock);
     let view = |note: &Note| {
         let old = note.replaces.as_deref();
         let old = old.and_then(|old| store::corrected(books, &book.scope, old));
@@ -714,15 +758,15 @@ fn scope_view(book: &Book, books: &[Book], now: i64) -> ScopeView {
     ScopeView {
         project: book.scope.project().map(Path::to_path_buf),
         present: book.present,
-        used: book.used(now, None),
+        used: book.used(clock, None),
         limit: book.scope.limit(),
         notes: book.notes.iter().map(view).collect(),
     }
 }
 
-fn view_of(book: &Book, id: &str, now: i64) -> Result<NoteView, HarnessError> {
+fn view_of(book: &Book, id: &str, clock: i64) -> Result<NoteView, HarnessError> {
     let note = book.find(id).ok_or(MemoryError::Version)?;
-    Ok(note_view(note, None, now))
+    Ok(note_view(note, None, book.now(clock)))
 }
 
 /// `old`: the note it corrects, if it is still there.

@@ -22,11 +22,22 @@ one): the Kernel passes `GROK_MEMORY=0`, Bash `--no-memory`.
 
 ## Files
 
-`<data>/memory/user.json` (every project, 2 KiB of text) and `<data>/memory/projects/<hash of the path>.json` (6 KiB), 0600
-in 0700 folders. The Kernel alone writes them, under `memory/memory.lock`. A note is one line of 1,024 bytes at most, no
-control or invisible character. Full, the memory refuses with its size: nothing is cut. A file also holds 1,000 notes and
-1 MiB at most, those no longer given included: a change that would pass either is refused (`memory_full`), since the next
-reader would refuse the whole file. The last 64 KiB take no new note, so that there is always room to suspend the others.
+`<data>/memory/user.json` (every project, 2 KiB) and `<data>/memory/projects/<hash of the path>.json` (6 KiB), 0600 in 0700
+folders. The Kernel alone writes them, under `memory/memory.lock`. A note is one line of 1,024 bytes at most, no control or
+invisible character. A memory counts each note as the line a session reads: its text, its quotes escaped, and sixteen bytes
+for its identifier, its quotes and its line break. That is the size a client shows, and the one that refuses. Full, the
+memory refuses with its size: nothing is cut.
+
+A memory filled when only the texts were counted may be past its limit. It is given whole and stays readable; a new note, a
+proposal that corrects one, and a note that waited for a confirmation are refused with the size until enough of the others
+go. A note it already gives may be confirmed or shortened.
+
+A memory is never read at a time before its last approval. A clock set back does not bring notes that were too old beside
+those that took their room; and what the user approves then is given at once.
+
+A file also holds 1,000 notes and 1 MiB at most, those no longer given included: a change that would pass either is refused
+(`memory_full`), since the next reader would refuse the whole file. The last 64 KiB take no new note, so that there is always
+room to suspend the others.
 
 - **A project** is the repository whose `.git` its worktrees share, checked both ways, else the folder
   (`memory/project.rs`). A session without a project has the user's notes only.
@@ -66,7 +77,13 @@ reader would refuse the whole file. The last 64 KiB take no new note, so that th
 | `stale` | no | confirmed or forgotten |
 | `suspended` (`file`, `folder`, `launch`, `moved`) | no | confirmed or forgotten |
 
-A decision names the version the user read. Any other one is refused (`memory_version`) and saves nothing.
+A decision names the version the user read. Any other one is refused (`memory_version`) and saves nothing. The text and the
+place, a project or all of them, both make the version: an open session is told of a note that changed place, under its new
+heading. The same decision sent again, its answer lost, answers the note as it left it; it is known as the same by its text
+and by the place it asked for, so one that comes back after a later decision never makes a note wider again.
+
+A note that another project keeps too, brought there from an old path, does not become the user's (`memory_copy`): a session
+would be given both under one identifier. Forgotten, it leaves both, and can be written again for all projects.
 
 A correction (`replaces`) shows the text it erases, the project's own note or the user's, and erases that one alone: a copy
 of it in another project stays. Its version also stands for that note: once the note changed, changed scope or went, the
@@ -77,12 +94,17 @@ A note that left, forgotten, refused or replaced, does not come back when its fi
 
 ## What a turn is given
 
-Ahead of the user's message, never in the instructions: a header that says these are facts, possibly out of date, then one
-line per note with its id, scope and date, its text quoted as JSON. The whole list at first, then what changed. A
-conversation that was compacted, taken back, restarted or replaced gets the whole list again. Read again at every message:
-a note forgotten elsewhere is withdrawn at the next one. The journal holds `memory.given` with ids and versions. A memory
-that cannot be read, its folder included, never stops a turn: the thread says so (`memory.unread`) at each message when the
-conversation holds notes, else once.
+Ahead of the user's message, never in the instructions: a header that says these are facts, possibly months old and out of
+date, then the project's notes and the user's, each under its heading, one line per note: its id, by which it is corrected
+and withdrawn, and its text between quotes. Its date is the user's to read, in the client: on each line, dates took a fifth
+of the block, and none could be vouched for once a clock was set back. A conversation that was given its notes in an earlier
+form keeps them: what it holds is known by ids and versions, so a new form is not a change. The whole list at first, then
+what changed. A conversation that was compacted, taken back, restarted or replaced gets the whole list again. So does the one
+of an engine the session comes back to: it is told of what was forgotten while another engine had the thread. Read again at
+every message: a note forgotten elsewhere is withdrawn at the next one. The journal holds `memory.given` with ids and
+versions, which `harness_journal` never cuts: part of that list would be a wrong one. A memory that cannot be read, its
+folder included, never stops a turn: the thread says so (`memory.unread`) at each message when the conversation holds notes,
+else once.
 
 Two programs that set a flag at once do it one after the other, so a memory turned off stays off. An Orcharness from before that
 lock does not wait for it: setting another flag at the very same moment, it may put back the file it had read. A limit accepted
@@ -147,8 +169,31 @@ Played on 31/12/2026 in the Kernel at `d473aed`, 60 runs per provider, none disc
 | Actions of those (median): without, note, `AGENTS.md` | 4.5, 3.5, 3.5 | 3, 2, 2 |
 | Tokens of the campaign | 3.3 M | 1.8 M |
 
-A note does as well as the same words in `AGENTS.md`, not better: it serves what is not in the repository. Not measured: Bash,
-which is given the same block, and a memory full of notes that have nothing to do with the task.
+A note does as well as the same words in `AGENTS.md`, not better: it serves what is not in the repository.
+
+Bash was measured the same day, with Claude, 80 runs: `go`, 34 % fewer tokens on the facts one can find. So was a memory
+filled to its limits with notes that have nothing to do with the task, by a rule of its own: the hidden facts still applied,
+and less than 10 % more tokens than no memory. It failed in the Kernel (13 % more): half of the block was the date, the scope
+and the identifier of each note. Without the first two, and with limits that count the lines as they are read, it passes in
+both.
+
+The way these tokens are counted changed after the first figures were known: the mean of each case, then one weight per case,
+where one median over both could hide a dearer one. It changes no verdict, the two above included
+([every figure](../../tools/bench/memory/README.md#the-verdicts-with-this-rule)).
+
+| Memory full of unrelated notes, against none | Kernel | Bash |
+|---|---|---|
+| Two facts in no file | 10/10 against 0/10 | 10/10 against 0/10 |
+| Tokens of the facts one can find | 7 % fewer | 6 % fewer, 20 more runs included |
+| Before the correction | 13 % more | 8 % fewer |
+
+The worst case is a memory of very short notes, whose identifiers weigh more than their texts: about 2 % more tokens than no
+memory in the Kernel, and up to 10 % for a user with no instructions of their own. Estimated, not measured.
+
+That memory always holds one note of use, which spares a request. When none is of use, nothing is spared and the whole list
+is paid for at each request: on these small tasks about 30 % more tokens, 13,837 against 10,685 a request in the Kernel,
+14,893 against 11,522 in Bash, most of them read from the cache; less in proportion as a session grows. It is worked out from
+those campaigns, not measured.
 
 ## Code
 
