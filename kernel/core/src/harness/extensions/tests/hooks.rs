@@ -6,6 +6,8 @@ use crate::harness::hooks::ToolSite;
 use crate::harness::HarnessError;
 use crate::permissions::{PermissionRequest, RequestKind};
 
+mod elsewhere;
+
 /// Keeps what it reads under the name of its first argument.
 const NOTE: &str = "#!/bin/sh\ncat > \"$PLUGIN_DATA/$1\"\n";
 const EVENTS: [&str; 4] = [
@@ -446,7 +448,7 @@ fn a_narrower_scope_stops_what_has_not_started() {
     );
     let one = decide(&harness, "near", "PreToolUse", true);
     let allowed = harness
-        .allowed_hooks(&place.project)
+        .allowed_hooks(Some(&place.project))
         .unwrap()
         .each
         .remove(0);
@@ -496,7 +498,7 @@ fn a_hook_does_not_start_once_its_time_is_over() {
     install(&harness, &package(&place, "late", events), Scope::All);
     decide(&harness, "late", "PreToolUse", true);
     let one = harness
-        .allowed_hooks(&place.project)
+        .allowed_hooks(Some(&place.project))
         .unwrap()
         .each
         .remove(0);
@@ -548,7 +550,7 @@ fn a_hook_that_has_not_ended_is_never_said_to_be_stopped() {
     let events = json!({ "PreToolUse": [hook("exit 0")] });
     install(&harness, &package(&place, "stuck", events), Scope::All);
     let one = decide(&harness, "stuck", "PreToolUse", true);
-    let mut allowed = harness.allowed_hooks(&place.project).unwrap();
+    let mut allowed = harness.allowed_hooks(Some(&place.project)).unwrap();
     let hook = allowed.each.remove(0);
     let data = place.data.join(DATA).join("stuck");
     std::fs::create_dir_all(&data).unwrap();

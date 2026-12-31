@@ -35,8 +35,10 @@ pub(super) const FILE: &str = "hooks/hooks.json";
 const HOOKS_MAX: usize = 32;
 /// The tools a hook is told of (`harness::hooks`).
 const TOOLS: [&str; 2] = ["Bash", "run_code"];
-/// Why a session of Bash runs none.
-const NOT_WITH_BASH: &str = "a session of Bash has no point where a hook is called";
+/// The tool of a session of Bash: it has no cell.
+pub(super) const BASH: &str = "Bash";
+/// Why a session of Bash never runs one that waits for a cell.
+const NOT_WITH_BASH: &str = "it waits for a run_code cell, and a session of Bash has none";
 /// Why one that comes after the time of its event does not start.
 const LATE: &str = "no time was left to start it";
 /// How long a hook that is stopped has to end: its two signals, and a margin.
@@ -56,6 +58,18 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Whether it comes before the message of `turn`.
+    pub(in crate::harness) fn before_message(self, turn: u32) -> bool {
+        match self {
+            Self::SessionStart => turn == 1,
+            event => event == Self::UserPromptSubmit,
+        }
+    }
+
+    pub(super) fn of_a_tool(self) -> bool {
+        matches!(self, Self::PreToolUse | Self::PostToolUse)
+    }
+
     const ALL: [Self; 4] = [
         Self::SessionStart,
         Self::UserPromptSubmit,
@@ -138,7 +152,7 @@ pub struct HookView {
     /// Why the fingerprint does not cover all it runs.
     pub unpinned: Vec<Unpinned>,
     /// Why no session of Bash runs it.
-    pub kernel_only: &'static str,
+    pub kernel_only: Option<&'static str>,
 }
 
 /// What a hooks file holds: those that may run, then `(which one, why, the reason)` of the others.
@@ -418,6 +432,11 @@ impl Hook {
         }
     }
 
+    /// Whether its event may come in a session of Bash.
+    pub(super) fn with_bash(&self) -> bool {
+        !self.event.of_a_tool() || self.takes(BASH)
+    }
+
     /// What its author wrote of it.
     fn said(&self) -> String {
         let said = json!([
@@ -461,7 +480,7 @@ impl Hook {
         found
     }
 
-    fn stands(&self, copy: &str, decided: &[HookDecision]) -> (HookState, Option<bool>) {
+    pub(super) fn stands(&self, copy: &str, decided: &[HookDecision]) -> (HookState, Option<bool>) {
         let digest = self.digest(copy);
         if let Some(one) = decided.iter().find(|one| one.digest == digest) {
             return match one.allowed {
@@ -494,7 +513,7 @@ impl Hook {
             before,
             blocked: None,
             unpinned: self.unpinned(),
-            kernel_only: NOT_WITH_BASH,
+            kernel_only: (!self.with_bash()).then_some(NOT_WITH_BASH),
         }
     }
 
@@ -752,9 +771,13 @@ impl Harness {
         Ok(self.extension_view(&root, entry))
     }
 
-    /// The hooks the user allowed that a session of `folder`, the one they opened, may run now:
-    /// each copy is read whole and checked. An extension without an allowed hook costs nothing.
-    pub(in crate::harness) fn allowed_hooks(&self, folder: &Path) -> Result<Hooks, ExtensionError> {
+    /// The hooks the user allowed that a session of `folder`, the one they opened (none without a
+    /// project), may run now: each copy is read whole and checked. An extension without an allowed
+    /// hook costs nothing.
+    pub(in crate::harness) fn allowed_hooks(
+        &self,
+        folder: Option<&Path>,
+    ) -> Result<Hooks, ExtensionError> {
         let mut hooks = Hooks::default();
         // A program of an extension starts only where its servers do: not for the command line's
         // single turns, nor for the bench.
@@ -773,7 +796,7 @@ impl Harness {
         if entries.is_empty() {
             return Ok(hooks);
         }
-        let project = self.memory_project(folder).ok().flatten();
+        let project = folder.and_then(|folder| self.memory_project(folder).ok().flatten());
         for entry in entries {
             if !entry.scope.holds(project.as_deref()) {
                 continue;

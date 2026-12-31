@@ -15,6 +15,7 @@
 //! - [`remove`]: servers stopped, sign-ins, copies and data erased
 #[cfg(test)]
 pub(in crate::harness) mod corpus;
+mod elsewhere;
 mod format;
 mod hooks;
 mod index;
@@ -25,6 +26,7 @@ mod servers;
 #[cfg(test)]
 mod tests;
 
+pub use elsewhere::{Ended, EventElsewhere, HooksElsewhere, HooksThere, Moment, RefusedBy};
 pub use format::{Format, Ignored, Kind, Notice, Warning, Why};
 pub(in crate::harness) use hooks::{Allowed, Hooks};
 pub use hooks::{HookEvent, HookState, HookView};
@@ -41,7 +43,7 @@ use crate::flags::Flag;
 use format::Package;
 use hooks::HookDecision;
 use index::{Entry, Index};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -206,6 +208,24 @@ pub(super) struct Runtime {
     reviews: Mutex<HashMap<String, review::Read>>,
     /// The hooks that run now.
     started: hooks::Started,
+    /// What the sessions of another harness were told, by session.
+    elsewhere: Mutex<HashMap<String, elsewhere::Told>>,
+    /// The hooks that ran around a call since the session was last told of its own, by session: one
+    /// allowed during a turn is known nowhere else.
+    ran: Mutex<HashMap<String, BTreeSet<(String, String)>>>,
+}
+
+impl Runtime {
+    pub(in crate::harness) fn note_ran(&self, session: &str, one: &hooks::Allowed) {
+        let mut ran = self.ran.lock().unwrap_or_else(|p| p.into_inner());
+        let ran = ran.entry(session.to_owned()).or_default();
+        ran.insert((one.id.clone(), one.digest.clone()));
+    }
+
+    fn take_ran(&self, session: &str) -> BTreeSet<(String, String)> {
+        let mut ran = self.ran.lock().unwrap_or_else(|p| p.into_inner());
+        ran.remove(session).unwrap_or_default()
+    }
 }
 
 /// Whether the address `url` may be repeated: one that is read, which holds nobody's password.

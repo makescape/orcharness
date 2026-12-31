@@ -90,6 +90,7 @@ reason of up to 1 KiB. The event also includes `by: "hook"` and the hook entry's
 
 Observers run after a dispatched tool returns. The input adds `status` with `completed` or `failed`. For
 `Bash`, exit code zero counts as completed. For `run_code`, successful execution counts as completed.
+A hook of an extension may also read `background`, in a session of Bash ([extensions.md](extensions.md#hooks-in-a-session-of-bash)).
 The observer receives no code, arguments, or tool result. Its output and exit status have no effect on
 the result or any later permission decision.
 

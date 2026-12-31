@@ -264,7 +264,33 @@ fn one_folder_goes_back_alone_once_and_never_over_the_users_work() {
     );
 
     // The next message tells the model, and the thread shows it as the user wrote it.
-    link.call("harness_send", message(&trial, "Go on."));
+    // So do the hooks of the extensions: what the model alone is told is not the user's.
+    link.call("harness_mcp_serve", Value::Null);
+    link.ask("harness_send", message(&trial, "Go on."));
+    loop {
+        let line = link.line();
+        let event = &line["event"];
+        let result = match event["request"]["op"].as_str() {
+            None => continue,
+            Some("hooks") => {
+                json!({"allowed": 1, "due": true, "commands": false, "events": []})
+            }
+            Some("hooksRun") => {
+                let given = &event["request"]["event"];
+                assert_eq!(*given, json!({"kind": "message", "prompt": "Go on."}));
+                json!({"context": null, "refused": null, "stopped": false, "events": []})
+            }
+            Some(_) => json!({"servers": [], "skills": [], "enabled": false}),
+        };
+        link.ask(
+            "harness_mcp_reply",
+            json!({"id": event["id"], "result": result}),
+        );
+        if event["request"]["op"] == "hooksRun" {
+            break;
+        }
+    }
+    while link.line()["id"] != link.id {}
     link.idle();
     let log = text(&trial, "log.jsonl");
     assert!(
@@ -542,6 +568,7 @@ fn what_moves_during_an_mcp_call_is_told_under_its_folder() {
                     "servers" => json!({"servers": [{"name": "files"}]}),
                     "memory" => json!({"enabled": false}),
                     "skills" => json!({"skills": []}),
+                    "hooks" => json!({"allowed": 0}),
                     "decide" => json!({"rule": "allow", "readOnly": true}),
                     "call" => {
                         fs::write(trial.0.join("client/a.txt"), "the server's\n").unwrap();

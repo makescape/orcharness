@@ -1,0 +1,16 @@
+{
+  "hooks": { "op": "hooks", "session": "t", "turn": 1, "closed": false, "heard": null, "folder": "$PROJECT" },
+  "message": {
+    "op": "hooksRun", "session": "t", "call": "$CALL", "turn": 1, "closed": false, "folder": "$PROJECT", "cwd": "$PROJECT",
+    "event": { "kind": "message", "prompt": "Hello" }
+  },
+  "before": {
+    "op": "hooksRun", "session": "t", "call": "$CALL", "turn": 1, "closed": false, "folder": "$PROJECT", "cwd": "$PROJECT",
+    "event": { "kind": "before", "id": "bash-1-1", "command": "touch ran", "description": "step" }
+  },
+  "after": {
+    "op": "hooksRun", "session": "t", "call": "$CALL", "turn": 1, "closed": false, "folder": "$PROJECT", "cwd": "$PROJECT",
+    "event": { "kind": "after", "id": "bash-1-1", "ended": "completed" }
+  },
+  "hooksCancel": { "op": "hooksCancel", "session": "t", "call": "$CALL" }
+}

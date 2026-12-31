@@ -27,7 +27,8 @@ pub struct ExtensionCapabilities {
     #[cfg_attr(test, ts(optional))]
     pub extensions_protocol: Option<u32>,
     /// Version 1 serves `harness_extension_hook`, and tells the hooks of each extension
-    /// ([`ExtensionContents::hooks`]). Absent from a Kernel that runs none, and from Bash.
+    /// ([`ExtensionContents::hooks`]). Absent from a Kernel that runs none. For Bash: its sessions
+    /// run those of the Kernel beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub extension_hooks_protocol: Option<u32>,
@@ -492,8 +493,11 @@ pub struct ExtensionHook {
     pub blocked: Option<String>,
     /// Empty when the fingerprint covers all it runs.
     pub unpinned: Vec<ExtensionUnpinned>,
-    /// Why no session of Bash runs it, in English.
-    pub not_with_bash: String,
+    /// Why no session of Bash runs it, in English; absent when both harnesses do. A Bash that
+    /// announces no [`ExtensionCapabilities::extension_hooks_protocol`] runs none, whatever this says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub not_with_bash: Option<String>,
 }
 
 /// Why the fingerprint does not cover all a server runs or reaches.

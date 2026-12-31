@@ -79,7 +79,7 @@ fn turn(
                         asked.push(request.clone());
                         kernel(request)
                     }
-                    _ => None,
+                    _ => Some(Err("unknown variant, as from an older Kernel".into())),
                 };
                 let reply = match answer {
                     Some(Ok(result)) => json!({"id": event["id"], "result": result}),
@@ -185,6 +185,8 @@ fn the_block_is_not_in_the_system_prompt() {
 /// Starts a turn, its notes given, until `ready`: the engine has come as far as a test wants.
 fn leave(link: &mut Link, call: Value, ready: &dyn Fn() -> bool) {
     link.ask("harness_start", call);
+    // The last thing a turn asks before its engine starts.
+    let last = "hooks";
     loop {
         let line = link.line();
         let event = &line["event"];
@@ -200,7 +202,7 @@ fn leave(link: &mut Link, call: Value, ready: &dyn Fn() -> bool) {
             "harness_mcp_reply",
             json!({"id": event["id"], "result": result}),
         );
-        if notes {
+        if event["request"]["op"] == last {
             return machine::until("the engine did not start", ready);
         }
     }

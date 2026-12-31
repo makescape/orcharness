@@ -15,6 +15,7 @@ mod delete;
 mod failure;
 mod files;
 mod history;
+mod hooks;
 mod import;
 mod kept;
 mod making;
@@ -32,6 +33,7 @@ mod title;
 
 pub(crate) use delete::remove_dir;
 pub(crate) use history::RECAP;
+pub(crate) use hooks::HOOKS_FILE;
 pub(crate) use memory::MEMORY_FILE;
 
 use crate::audit::Entry;
@@ -710,7 +712,8 @@ impl Session {
 struct McpClient {
     writer: Option<Weak<Writer>>,
     asked: u64,
-    waiting: HashMap<u64, Sender<Answer>>,
+    /// What was asked, and the client that has it: another one may hold the servers since.
+    waiting: HashMap<u64, (Sender<Answer>, Weak<Writer>)>,
 }
 
 #[derive(Default)]
@@ -718,6 +721,8 @@ struct State {
     release: managed::release::Registry,
     comparisons: files::turn_changes::Ledger,
     mcp: McpClient,
+    /// By session, the name of the last answer of the Kernel on its hooks that was kept (`hooks`).
+    hooks_heard: HashMap<String, Value>,
     sessions: HashMap<String, Session>,
     cards: HashMap<String, PendingApproval>,
     subscribers: Vec<Weak<Writer>>,
@@ -1025,13 +1030,16 @@ fn read_sessions(data: &Path) -> Result<State, String> {
         let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
         let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
         let _ = fs::remove_file(runs.join(format!("{turns}.memory")));
+        let _ = fs::remove_file(runs.join(format!("{turns}.hooks")));
         let _ = fs::remove_file(turn_stop_file(&runs, turns));
         // Made again for the next turn: a killed daemon left those of an extension there.
         let _ = fs::remove_dir_all(runs.join("skills"));
         // Downloads, which the next turn makes again if it needs them.
         let _ = fs::remove_dir_all(runs.join(CACHE));
         let _ = fs::remove_file(approval_socket(&runs, turns));
-        let _ = fs::remove_file(crate::mcp::socket(&approval_socket(&runs, turns)));
+        let mcp = crate::mcp::socket(&approval_socket(&runs, turns));
+        let _ = fs::remove_file(hooks::socket(&mcp));
+        let _ = fs::remove_file(mcp);
         let _ = fs::remove_file(steer::socket(&runs, turns));
         if record["running"] == true {
             let journal = runs.join(format!("{turns}.jsonl"));
@@ -1371,6 +1379,8 @@ impl Daemon {
                 status["memoryProtocol"] = json!(1);
                 // Its sessions load the extensions of the Kernel beside this harness.
                 status["extensionsProtocol"] = json!(1);
+                // Their hooks too, which that Kernel starts for them.
+                status["extensionHooksProtocol"] = json!(1);
                 // Messages carry `attachments`, `fast`, `account` with its `accountHome`; the
                 // journal tells the mode and the model of a session.
                 status["composerProtocol"] = json!(1);
@@ -1568,7 +1578,7 @@ impl Daemon {
             "harness_mcp_reply" => {
                 let id = params["id"].as_u64().ok_or("Expected an MCP request id")?;
                 let waiting = self.state.lock().unwrap().mcp.waiting.remove(&id);
-                if let Some(waiting) = waiting {
+                if let Some((waiting, _)) = waiting {
                     let answer = match params["error"].as_str() {
                         Some(error) => Err(error.to_owned()),
                         None => Ok(params["result"].clone()),
@@ -2035,6 +2045,7 @@ impl Daemon {
             let notes = daemon.offer_memory(&id, turn, &mut run, &stopping);
             let mcp = daemon.offer_mcp(&id, &mut run, notes, &stopping);
             daemon.offer_skills(&id, turn, &mut run, &stopping);
+            let hooks = daemon.offer_hooks(&id, turn, &mut run, &stopping);
             let mode = run.mode;
             let result = thread::scope(|scope| {
                 if let Some(listener) = &mcp {
@@ -2042,6 +2053,9 @@ impl Daemon {
                 }
                 if let Some(listener) = &listener {
                     scope.spawn(|| daemon.listen_for_approvals(&id, turn, listener, &done));
+                }
+                if let Some(listener) = &hooks {
+                    scope.spawn(|| daemon.listen_for_hooks(&id, turn, listener, &done));
                 }
                 scope.spawn(|| daemon.follow_progress(&id, turn, &journal, &done));
                 let result = run.complete(&stopping);
@@ -2302,6 +2316,7 @@ impl Daemon {
                 searches: self.org.web(),
             },
         )?;
+        run.written = prompt.to_owned();
         for sound in sounds {
             run.command.arg("--sound").arg(sound);
         }
@@ -2946,9 +2961,9 @@ impl Daemon {
             }
         }
         let mut state = self.state.lock().unwrap();
-        state.mcp.waiting.remove(&id);
         let cancel = json!({"op": "cancel", "session": session, "call": id.to_string()});
-        let _ = state.mcp.ask(cancel);
+        state.mcp.cancel(id, cancel);
+        state.mcp.waiting.remove(&id);
         Err("the MCP call was interrupted".into())
     }
 
@@ -3369,6 +3384,17 @@ fn untimed_progress_entry(turn: usize, row: &Value) -> Option<Value> {
             json!({"type": "tool_use", "name": "bash", "id": id,
             "input": {"title": row["description"], "command": row["command"]}}),
         ),
+        // Stopped before it ran, as the Kernel tells it.
+        "tool" if row["interrupted"] == true => (
+            "user",
+            json!({"type": "tool_result", "toolUseId": id, "status": "interrupted", "output": ""}),
+        ),
+        // A guard refused it: told as the Kernel tells it, with its reason.
+        "tool" if row["denied"] == true => (
+            "user",
+            json!({"type": "tool_result", "toolUseId": id, "status": "denied", "output": "",
+                "error": row["error"]}),
+        ),
         "tool" => (
             "user",
             json!({"type": "tool_result", "toolUseId": id,
@@ -3382,20 +3408,38 @@ fn untimed_progress_entry(turn: usize, row: &Value) -> Option<Value> {
 
 impl McpClient {
     /// Sends `request`, numbered, to the client. Its answer comes on the channel.
-    fn ask(&mut self, mut request: Value) -> Result<(u64, Receiver<Answer>), String> {
+    fn ask(&mut self, request: Value) -> Result<(u64, Receiver<Answer>), String> {
+        self.send_to(self.writer.clone(), request)
+    }
+
+    /// Sends `request`, which stops the request `id`, to the client that has it.
+    fn cancel(&mut self, id: u64, request: Value) {
+        if let Some((_, client)) = self.waiting.get(&id) {
+            let _ = self.send_to(Some(client.clone()), request);
+        }
+    }
+
+    fn send_to(
+        &mut self,
+        client: Option<Weak<Writer>>,
+        mut request: Value,
+    ) -> Result<(u64, Receiver<Answer>), String> {
         let gone = "No client of this session holds MCP servers";
-        let writer = self.writer.as_ref().and_then(Weak::upgrade).ok_or(gone)?;
+        let writer = client.as_ref().and_then(Weak::upgrade).ok_or(gone)?;
         self.asked += 1;
         let id = self.asked;
         if matches!(request["op"].as_str(), Some("tools" | "decide" | "call")) {
             request["call"] = json!(id.to_string());
         }
-        let awaited = !matches!(request["op"].as_str(), Some("cancel" | "close"));
+        let awaited = !matches!(
+            request["op"].as_str(),
+            Some("cancel" | "close" | "hooksCancel")
+        );
         let event = json!({"type": "mcpRequest", "id": id, "request": request});
         let frame = serde_json::to_vec(&Event { event }).map_err(|error| error.to_string())?;
         let (answered, answer) = channel();
         if awaited {
-            self.waiting.insert(id, answered);
+            self.waiting.insert(id, (answered, Arc::downgrade(&writer)));
         }
         if send(&writer, &frame).is_err() {
             self.waiting.remove(&id);
@@ -3852,8 +3896,13 @@ struct Turn {
     command: Command,
     admission_error: Option<String>,
     prompt_file: PathBuf,
+    /// The message as the thread keeps it: neither what is added for the model alone, nor the
+    /// skill it opens.
+    written: String,
     handoff_file: Option<PathBuf>,
     memory_file: Option<PathBuf>,
+    /// What the hooks add to the message (`hooks`).
+    hooks_file: Option<PathBuf>,
     /// The skills of the turn, the user's own first.
     skills: PathBuf,
     /// Those of them somebody else wrote (`skills`): they go with the turn.
@@ -4470,7 +4519,7 @@ fn the_daemon_runs_the_benchs_profile() {
 impl Drop for Turn {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.prompt_file);
-        for path in [&self.handoff_file, &self.memory_file]
+        for path in [&self.handoff_file, &self.memory_file, &self.hooks_file]
             .into_iter()
             .flatten()
         {
@@ -4483,6 +4532,7 @@ impl Drop for Turn {
             let _ = fs::remove_file(path);
         }
         let _ = fs::remove_file(&self.mcp_path);
+        let _ = fs::remove_file(hooks::socket(&self.mcp_path));
         let _ = fs::remove_file(&self.control);
     }
 }
@@ -4641,8 +4691,10 @@ impl Turn {
             command,
             admission_error: None,
             prompt_file,
+            written: String::new(),
             handoff_file: None,
             memory_file: None,
+            hooks_file: None,
             skills,
             foreign: Vec::new(),
             journal,
@@ -4659,6 +4711,7 @@ impl Turn {
         run.command
             .env_remove(HANDOFF_FILE)
             .env_remove(MEMORY_FILE)
+            .env_remove(HOOKS_FILE)
             .env_remove(RECAP)
             .env_remove(RESUME_BINDING)
             .env_remove(FRESH_CONTEXT)

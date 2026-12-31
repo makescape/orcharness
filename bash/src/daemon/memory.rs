@@ -148,6 +148,11 @@ impl Daemon {
 
     /// An event of the journal, and its line in the thread.
     pub(super) fn tell(&self, id: &str, turn: usize, kind: &str, said: Value, text: &str) {
+        self.keep(id, turn, kind, said, Some(text));
+    }
+
+    /// An event of the journal, with its line in the thread when it has one.
+    pub(super) fn keep(&self, id: &str, turn: usize, kind: &str, said: Value, text: Option<&str>) {
         let mut state = self.state.lock().unwrap();
         state.sequence += 1;
         let (seq, at) = (state.sequence, now_millis());
@@ -158,6 +163,9 @@ impl Daemon {
             .turn_events
             .push(json!({"taskId": id, "kind": kind, "turn": turn, "seq": seq,
             "tsMs": at, "payload": said}));
+        let Some(text) = text else {
+            return;
+        };
         let mut entry = notice(kind, turn, &json!(text));
         entry["tsMs"] = json!(at);
         session.entries.push(entry.clone());

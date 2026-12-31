@@ -83,11 +83,13 @@ fn turn(link: &mut Link, trial: &Trial, method: &str, call: Value) -> (Value, Ve
                     "memory" => json!({"enabled": false}),
                     // Nor this one, for what the session loads beside the user's own skills.
                     "skills" => trusted(trial),
+                    // Asked too: that Kernel says why none runs, and starts nothing.
+                    "hooks" => json!({"allowed": 0}),
                     "decide" => json!({"rule": "allow", "readOnly": true}),
                     "call" => json!({"content": [{"type": "text", "text": "sent"}]}),
                     _ => Value::Null,
                 };
-                if !["memory", "skills"].contains(&op.as_str()) {
+                if !["memory", "skills", "hooks"].contains(&op.as_str()) {
                     asked.push(op);
                 }
                 link.ask(

@@ -404,6 +404,7 @@ impl<'a> Harness<'a> {
             batches: Arc::clone(&self.batches),
             token: self.token.clone(),
             control: None,
+            hooks: None,
             left: None,
         })
     }

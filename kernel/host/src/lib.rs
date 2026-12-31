@@ -162,6 +162,8 @@ struct Ready {
     updates: Arc<maintenance::Updates>,
     /// The MCP servers of the sessions another harness runs here.
     gateways: mcp_gateway::Sessions,
+    /// The events of those sessions whose hooks ran here.
+    hook_events: mcp_gateway::Events,
     /// The MCP servers a client holds itself.
     client_servers: Arc<client_servers::Registry>,
 }
@@ -410,6 +412,7 @@ impl HarnessHost {
             limits: std::sync::Mutex::new(limits),
             updates: Arc::default(),
             gateways: mcp_gateway::Sessions::default(),
+            hook_events: mcp_gateway::Events::default(),
             client_servers,
         })
     }

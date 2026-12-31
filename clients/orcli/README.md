@@ -534,6 +534,9 @@ An extension may have hooks: commands it would run by itself, with your rights, 
 installed. `orcli plugin hooks <name>` shows each with its whole command, and `orcli plugin hooks <name> allow <hook>` or
 `refuse <hook>` answers for one, named by the first characters of its fingerprint. A new version asks again. `--yes` allows none.
 
+A session of the Bash harness runs them too, started by the Kernel beside it. The app that holds both passes its questions on:
+`orcli` alone on a Bash daemon reaches no Kernel, so it runs none, and the thread says so where one was allowed.
+
 The Kernel keeps them, for Bash too, once its flag is on:
 `orcli call harness_flag_set '{"name":"extensions","on":true}'`, then restart the harness. See
 [extensions.md](../../docs/agents/extensions.md). In a session, skills are in the `$` menu; a command, which the model is not told

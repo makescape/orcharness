@@ -4760,7 +4760,8 @@ export type ExtensionCapabilities = {
 extensionsProtocol?: number,
 /**
  * Version 1 serves `harness_extension_hook`, and tells the hooks of each extension
- * ([`ExtensionContents::hooks`]). Absent from a Kernel that runs none, and from Bash.
+ * ([`ExtensionContents::hooks`]). Absent from a Kernel that runs none. For Bash: its sessions
+ * run those of the Kernel beside it.
  */
 extensionHooksProtocol?: number, };
 
@@ -5231,9 +5232,10 @@ blocked?: string,
  */
 unpinned: Array<ExtensionUnpinned>,
 /**
- * Why no session of Bash runs it, in English.
+ * Why no session of Bash runs it, in English; absent when both harnesses do. A Bash that
+ * announces no [`ExtensionCapabilities::extension_hooks_protocol`] runs none, whatever this says.
  */
-notWithBash: string, };
+notWithBash?: string, };
 
 /**
  * Why the fingerprint does not cover all a server runs or reaches.

@@ -327,7 +327,7 @@ fn hook(hook: core::HookView) -> ExtensionHook {
         }),
         blocked: hook.blocked,
         unpinned: hook.unpinned.into_iter().map(unpinned).collect(),
-        not_with_bash: hook.kernel_only.into(),
+        not_with_bash: hook.kernel_only.map(str::to_owned),
     }
 }
 
@@ -590,7 +590,7 @@ for line in sys.stdin:
             json!({
                 "digest": null, "event": "PreToolUse", "matcher": "Bash", "timeoutMs": 1000,
                 "command": "python3 ${CLAUDE_PLUGIN_ROOT}/guard.py", "state": "undecided",
-                "unpinned": [], "notWithBash": "a session of Bash has no point where a hook is called",
+                "unpinned": [],
             })
         );
         assert_eq!(

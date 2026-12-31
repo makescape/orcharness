@@ -10,7 +10,7 @@ use crate::harness::mcp_servers::Entry as Server;
 use crate::harness::trust::DeclarationKind;
 use crate::harness::{Harness, HarnessError, HarnessState, Task};
 use orcharness_kernel_mcp::{Launch, ServerSpec};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ const SUSPENDED: &str = "extension.suspended";
 /// The list could not be read for this message: no extension is loaded for it.
 const UNREAD: &str = "extension.unread";
 /// Hooks the user had allowed changed with the extension: none of them runs until allowed again.
-const LAPSED: &str = "extension.hooks";
+pub(super) const LAPSED: &str = "extension.hooks";
 const SCOPE: &str = "extension:";
 
 /// Who declared the servers of the extension `id`, for their sign-ins
@@ -39,7 +39,7 @@ pub(in crate::harness) struct LoadedOne {
     /// What its servers keep, whether it is there yet or not.
     pub data: PathBuf,
     /// What the user decided of its hooks, in this version or before.
-    decided: Vec<HookDecision>,
+    pub(super) decided: Vec<HookDecision>,
     /// The project it was read for, as [`orcharness_kernel_mcp::Package::session`].
     session: Option<Option<PathBuf>>,
 }
@@ -53,11 +53,57 @@ pub(in crate::harness) struct Loaded {
 }
 
 /// What a session was already told.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(in crate::harness) struct TaskExtensions {
     told: BTreeSet<String>,
     /// The hooks of each extension that ran in it ([`Lapsed::missing`]).
     had: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl TaskExtensions {
+    /// The hooks that ran in it since, by extension and fingerprint ([`Runtime::take_ran`]).
+    pub(super) fn ran(&mut self, loaded: &Loaded, ran: BTreeSet<(String, String)>) {
+        for one in &loaded.each {
+            let ran = |kept: &&HookDecision| ran.contains(&(one.id.clone(), kept.digest.clone()));
+            let said = one.decided.iter().filter(ran).map(|kept| kept.said.clone());
+            self.had.entry(one.id.clone()).or_default().extend(said);
+        }
+    }
+
+    /// `next` was not received: its news is still to tell, and what ran since is known all the same.
+    pub(super) fn unheard(&mut self, next: Self) {
+        for (id, hooks) in next.had {
+            self.had.entry(id).or_default().extend(hooks);
+        }
+    }
+
+    /// What a session is told of the hooks the user had allowed and that no longer run, once for
+    /// a version. A hook may be a guard its user counts on; one they never allowed is theirs to
+    /// look at.
+    pub(super) fn lapsed(&mut self, loaded: &Loaded) -> Vec<Value> {
+        let mut told = Vec::new();
+        for one in &loaded.each {
+            let hooks = &one.package.hooks;
+            let Lapsed { again, missing } = lapsed(hooks, &one.digest, &one.decided);
+            let had = self.had.entry(one.id.clone()).or_default();
+            // Nothing is left to decide of those that are gone: it is news for a session that had
+            // them, once, not for each one to come.
+            let lost = missing.iter().filter(|said| had.remove(*said)).count();
+            let gone = lost.min(missing.len().saturating_sub(again.replaced));
+            had.extend(running(hooks, &one.digest, &one.decided));
+            // One notice for a version, however many are decided since.
+            let news = format!("{} {}", one.id, one.digest);
+            if again.all() + gone > 0 && self.told.insert(news) {
+                let (name, count) = (&one.package.name, again.all());
+                let mut said = json!({ "id": one.id, "name": name, "count": count });
+                if gone > 0 {
+                    said["gone"] = json!(gone);
+                }
+                told.push(said);
+            }
+        }
+        told
+    }
 }
 
 /// A skill or a command, for a harness that copies it itself.
@@ -263,25 +309,10 @@ impl Harness {
                 self.record(&task.id, None, SUSPENDED, said)?;
             }
         }
-        // A hook may be a guard its user counts on. One they never allowed is theirs to look at.
-        let run = self.config.declared_mcp && !task.offline;
-        for one in loaded.each.iter().filter(|_| run) {
-            let hooks = &one.package.hooks;
-            let Lapsed { again, missing } = lapsed(hooks, &one.digest, &one.decided);
-            let had = task.extensions.had.entry(one.id.clone()).or_default();
-            // Nothing is left to decide of those that are gone: it is news for a session that had
-            // them, once, not for each one to come.
-            let lost = missing.iter().filter(|said| had.remove(*said)).count();
-            let gone = lost.min(missing.len().saturating_sub(again.replaced));
-            had.extend(running(hooks, &one.digest, &one.decided));
-            // One notice for a version, however many are decided since.
-            let news = format!("{} {}", one.id, one.digest);
-            if again.all() + gone > 0 && task.extensions.told.insert(news) {
-                let (name, count) = (&one.package.name, again.all());
-                let mut said = json!({ "id": one.id, "name": name, "count": count });
-                if gone > 0 {
-                    said["gone"] = json!(gone);
-                }
+        if self.config.declared_mcp && !task.offline {
+            let ran = self.extensions.take_ran(&task.id);
+            task.extensions.ran(&loaded, ran);
+            for said in task.extensions.lapsed(&loaded) {
                 self.record(&task.id, None, LAPSED, said)?;
             }
         }

@@ -154,7 +154,7 @@ does: the hook fails, and the thread says so.
 
 A hook that looks for files of the project in its working folder finds none: the project's folder is `cwd` in what it reads.
 
-**Bash** runs none (`notWithBash`). See [below](#bash).
+**A session of Bash** runs the same ones, which the Kernel starts for it. See [below](#hooks-in-a-session-of-bash).
 
 The command line's single turns and the bench run none, as they start none of its servers.
 
@@ -191,10 +191,85 @@ the user's own skills. A skill or a command whose file changed since the Kernel 
 A Bash session gets a skill's folder alone. A skill that names another file of the extension is therefore the Kernel's only
 (`notWithBash` in the sheet).
 
-It runs no hook. This harness starts no program of an extension, and no point of its own stands before or after a command where the
-Kernel could be asked, stopped with the turn, and heard. Two would be needed: one beside `skills` and `memory`, which the daemon
-already asks for before a message; one in the process of the turn, around each `bash` call, that waits for the Kernel through the
-client. The first alone would let a guard the user allowed be silent there, so none is loaded.
+### Hooks in a session of Bash
+
+**The Kernel starts them**, never Bash: it has the answers of the user, the lock of the list, the accepted copy and the register of
+what runs. A second reader of `index.json` in Bash would be a second lock to keep right, and a hook it started would escape a
+refusal, a removal or a switch given to the Kernel. Bash says what happens; the Kernel runs what is due and answers.
+
+```
+ process of the turn        daemon of Bash              client             Kernel beside it
+                                 │
+ before the message              ├─ hooks ───────────────>│── gateway ───>│ what is there? starts nothing
+                                 ├─ hooksRun (message) ──>│──────────────>│ SessionStart, UserPromptSubmit
+                                 │<──────── context, and what the thread is told ────┤
+ each `bash` call                │                        │               │
+   ├─ socket of the hooks ──────>├─ hooksRun (before) ───>│──────────────>│ PreToolUse ── refused: not run
+   │  the command, in its sandbox│                        │               │
+   └─ socket of the hooks ──────>├─ hooksRun (after) ────>│──────────────>│ PostToolUse
+```
+
+The way is the one of its MCP servers: `mcpRequest` to the client that called `harness_mcp_serve`, `harness_mcp_gateway` at the
+Kernel (`kernel/host/src/mcp_gateway.rs`). The client passes it on as it is. The process of the turn asks on a socket of its own,
+which no command of the sandbox reaches: a command that could name an event would start the hook with what it likes. Every engine
+runs its commands through one function (`Harness::command`), sub-agents and Code Mode included, so there is one place to ask from.
+
+The answer holds what the other harness keeps in its journal, and the line of the thread when there is one, written by the Kernel:
+the notices are the same under both. A socket is opened only when a loaded extension has a hook for the commands, allowed or not
+yet: an answer the user gives during a turn holds from its next command on. An extension installed, turned on or given to the
+project during a turn is heard from the next message, as its skills are; from the next command, when another one had already
+opened the socket of that turn.
+
+**Both points, or none.** With the first alone, a guard the user allowed would be silent.
+
+| What happens | What follows |
+|---|---|
+| No client holds the Kernel, it is stopped, restarts or does not answer | the message or the command goes on, and the thread says that the hooks did not run: see below |
+| It comes back during the turn | the next command asks it, once a hook was known to be allowed for the session or its project. Otherwise the next message does: each command would wait for a Kernel that may not come back, for hooks nobody heard of |
+| An older Kernel | it refuses the first question, and the commands ask nothing. The sheet has said since the installation that they do not run with Bash (`notWithBash`) |
+| An older client | the sheet still says that they do not run with Bash; they do, once allowed |
+| An older Bash | it announces no `extensionHooksProtocol`: the sheet says that they do not run with Bash |
+| Two clients | the last one that called `harness_mcp_serve` is asked, alone. Each event has a number the Kernel takes once, and never forgets while its hooks run. Of those that ended, or were stopped before they came, it keeps the latest 512: Bash sends none twice, but one that 512 others overtake after its stop would start. A stop goes to the client that has the event, whoever serves since |
+| The client leaves while a hook runs | an answer it gave before it left counts, a refusal first. Otherwise the Kernel stops the hook with the connection. It is not asked again of another one: it may have done its work |
+| The turn is stopped | the Kernel is told, stops the hook, and the command does not run, even when its guard answered at that very moment. The thread says that it was interrupted, not refused. Told before the event itself, it starts nothing |
+| The turn cannot start: its message or its admission was not written | no hook runs. Sent again, the message would have what they do done twice |
+| Time | that of the Kernel: 30 s for all the hooks of a message, 5 s for all those of a command. Reading the list and the copies counts in it. Bash waits 2 s more for the answer, then has it stopped: that is a hook that did not answer, not a turn that was stopped. It waits 5 s to know which there are |
+| A client stays there and no longer reads | on a socket it is left after 500 ms. With `--stdio` nothing bounds the write: the daemon waits with every session held, a stop included, whatever the event is. It is older than the hooks and common to all that the daemon says |
+| `orcharness-bash run`, the bench | none runs, as in the single turns of the Kernel's command line |
+| `hostCommands: false`, an extension off, suspended, removed, altered, kept to other projects, an offline session | the Kernel's own refusals: it is the same code |
+
+**A guard that cannot be asked lets the command go on**, and the thread says so. It is what a guard that fails does under the Kernel,
+and in Claude Code. A guard is a rule its user gave, not the wall: the sandbox and the cards are, and they stay. To block would
+stop every command of every session while the Kernel restarts, without a word from the guard. It is said at each message and, once
+a turn, for its commands; the journal has each one. It is said when the Kernel last answered that a hook was allowed for the session,
+or for the latest one of the same project (`extension.hooks_allowed`). When it never answered, a Kernel that is there and fails is
+said once for the session: a guard may wait behind it. Without a client that reaches one, nobody was promised anything.
+
+**News** of the hooks that no longer run (`extension.hooks`) are given until Bash kept them: its next question names the
+last answer it kept (`heard`). What came too late, or was read under other rules, is given again. A hook allowed during a turn
+counts as soon as it ran, under the Kernel too.
+
+**What they read.** `UserPromptSubmit` gets the message as the thread keeps it, as under the Kernel: with the list of the files
+joined to it, without what is added for the model alone nor the text of a skill it calls. `PostToolUse` gets a `status`:
+`completed`, `failed`, or `background` for a command that still runs when its tool returns. Nobody tells it later how that one
+ended. Under the Kernel it reads how the cell ended: a command the cell left in the background is not told of either.
+
+**A refused command** is told to the model in the words of the Kernel, and to the thread with the status `denied` and the reason.
+
+**Which commands.** Under the Kernel a `PreToolUse` hook reads a cell (`run_code`) and a command of the host (`Bash`). A session of
+Bash has no cell: all it does goes through `bash`, whose command the hook reads under the name `Bash`.
+
+| Under Bash | A hook reads it | Under the Kernel |
+|---|---|---|
+| Reading, searching, writing, Git, tests | yes: they are commands | yes, in the text of the cell |
+| `mcp call …`, `put`, `remember` | yes: they are commands | MCP: in the text of the cell |
+| A command of a sub-agent, of the engine or of `delegate` | yes: it may write | no: its cells only read |
+| A command of a Code Mode program | yes, each | the cell |
+| `view_media`, the start of a sub-agent, a web search of the engine | no | no |
+| A message sent while a turn works | no | no |
+| A hook whose matcher names `run_code` alone | never: said in the sheet (`notWithBash`) | yes |
+
+The user's own `hooks.json` ([context-hooks.md](context-hooks.md)) stays with the Kernel's sessions.
 
 ## Cost
 
@@ -210,6 +285,17 @@ Measured on 31/12/2026 on the same machine, for one guard before one call and an
 extension, 0.1 ms with a hook nobody allowed, 21 ms with one that does nothing, its process included.
 
 `cargo test --release -p orcharness-kernel-core --lib -- --ignored --nocapture extensions` plays it again.
+
+In a session of Bash, what each command waits for, from the call of the tool to its answer: real programs of a release package, a
+scripted engine, 30 commands `true` a case, three rounds, 31/12/2026, same machine. The time without a hook moves by itself between 31
+and 50 ms, so the differences are rounded.
+
+| | Questions a command | Median added | Worst command, all included |
+|---|---|---|---|
+| No extension, or one without a hook | 0 | 0 | 61 ms |
+| A guard nobody allowed yet | 2 | none seen | 66 ms |
+| An allowed guard | 2 | 15 to 20 ms | 83 ms |
+| An allowed guard and a `PostToolUse` hook | 2 | 30 to 35 ms | 111 ms |
 
 ## What public extensions become
 

@@ -698,6 +698,35 @@ fn a_hook_of_an_extension_does_not_run_either() {
     let error = "policy:hostCommands: Example does not allow the hooks of an extension.";
     assert_eq!(said[0], &json!({ "extension": "notes", "error": error }));
 
+    // Nor in a session of Bash, which asks this Kernel: the same words, and no command asks.
+    use orcharness_kernel::harness::extensions::{EventElsewhere, Moment};
+    let folder = Some(bench.dir.as_path());
+    let there = bench
+        .harness
+        .hooks_there("bash-1", 1, folder, false, None)
+        .unwrap();
+    assert_eq!((there.allowed, there.due, there.commands), (2, true, false));
+    let (id, command) = ("bash-1-1", "true");
+    let before = Moment::Before {
+        id,
+        command,
+        description: "",
+    };
+    for (moment, told) in [(Moment::Message { prompt: "hello" }, 1), (before, 0)] {
+        let event = EventElsewhere {
+            session: "bash-1",
+            turn: 1,
+            folder,
+            cwd: &bench.dir,
+            offline: false,
+            moment,
+        };
+        let gave = bench.harness.hooks_elsewhere(event, &|| false).unwrap();
+        assert_eq!(gave.events.len(), told);
+        assert!(gave.events.iter().all(|one| one["error"] == error));
+    }
+    assert!(!ran.exists());
+
     let one = bench.harness.extensions().unwrap().remove(0);
     let hooks = one.contents.unwrap().hooks;
     assert!(hooks

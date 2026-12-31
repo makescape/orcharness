@@ -64,6 +64,8 @@ impl CommandReply {
                 ("log", "log"),
                 ("status_file", "statusFile"),
                 ("error", "error"),
+                ("denied", "refused"),
+                ("interrupted", "interrupted"),
                 ("retained_output", "retainedOutput"),
                 ("retained_output_error", "retentionError"),
             ] {
@@ -118,6 +120,10 @@ impl Calls<'_, '_> {
         };
         h.redactor.apply_json(&mut reply.status);
         self.outcomes.push(reply.status.clone());
+        // By a guard, or by the Stop while one was asked: the program reads why, as the model does.
+        if reply.status["refused"] == true || reply.status["interrupted"] == true {
+            return Err(reply.output);
+        }
         if reply.status["timedOut"] == true || reply.status["error"].is_string() {
             return Err("Bash command timed out or could not run".into());
         }
@@ -225,6 +231,7 @@ mod tests {
             report: None,
             batches: Arc::default(),
             control: None,
+            hooks: None,
             left: None,
             token: String::new(),
             cfg,
@@ -265,6 +272,79 @@ mod tests {
 
     fn options() -> Config {
         crate::agent::tests::code_config()
+    }
+
+    /// Stopped while a guard was asked, a command of a program is told as interrupted: nobody
+    /// refused it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_during_a_guard_is_no_refusal_for_a_program() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = std::path::PathBuf::from(format!("/tmp/obc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.hks");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut asked = String::new();
+            BufReader::new(&stream).read_line(&mut asked).unwrap();
+            stream.write_all(b"{\"stopped\":true}\n").unwrap();
+        });
+        let cfg = Config {
+            hook_socket: Some(socket),
+            ..options()
+        };
+        let mut harness = fixture(&cfg);
+        let input = json!({"code": "await bash('true')", "description": "d"});
+        let (reply, failed) = execute(&mut harness, &input).unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let command = &reply["commands"][0];
+        assert!(failed && command["interrupted"] == true, "{reply}");
+        assert!(command.get("refused").is_none(), "{reply}");
+        assert!(
+            reply.to_string().contains("The turn was stopped"),
+            "{reply}"
+        );
+    }
+
+    /// The guard allows the command and the Stop, of the turn or of this sub-agent alone, came with
+    /// its answer: the command does not start.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_that_comes_with_the_answer_of_a_guard_starts_nothing() {
+        use crate::agent::hooks::Held;
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::AtomicBool;
+        let dir = std::path::PathBuf::from(format!("/tmp/obg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.hks");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut asked = String::new();
+                BufReader::new(&stream).read_line(&mut asked).unwrap();
+                stream.write_all(b"{\"refused\":null}\n").unwrap();
+            }
+        });
+        let input = json!({"command": "true", "description": "d"});
+        let stop = dir.join("stop");
+        let cfg = Config {
+            hook_socket: Some(socket),
+            stop_file: Some(stop.clone()),
+            ..options()
+        };
+        let asks = |cut: bool| {
+            let mut harness = fixture(&cfg);
+            harness.sandbox.closing = Some(Arc::new(AtomicBool::new(cut)));
+            harness.guard(&input).unwrap()
+        };
+        assert_eq!(asks(false), None);
+        assert_eq!(asks(true), Some(Held::Stopped));
+        std::fs::write(stop, "").unwrap();
+        assert_eq!(asks(false), Some(Held::Stopped));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

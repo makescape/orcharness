@@ -1,15 +1,19 @@
 //! `harness_mcp_gateway`: the MCP servers of a session another harness runs on this machine
 //! (orcharness-bash, through the client that started both). That harness asks the user before a
 //! call; this host keeps the servers, their credentials and the user's permission rules. The
-//! notes kept between sessions reach that harness here too (`memory`, core `harness::memory`), and
-//! the skills it may not choose by itself (`skills`, core `harness::extensions`).
+//! notes kept between sessions reach that harness here too (`memory`, core `harness::memory`), the
+//! skills it may not choose by itself (`skills`, core `harness::extensions`), and the hooks of the
+//! extensions, which this host starts for it (`hooks`, `hooksRun`).
 use crate::HarnessHost;
-use orcharness_kernel_core::harness::extensions::{Altered, GivenSkill};
+use orcharness_kernel_core::harness::extensions::{
+    Altered, Ended, EventElsewhere, GivenSkill, Moment,
+};
 use orcharness_kernel_core::harness::memory::{Proposal, Received, SessionNotes};
 use orcharness_kernel_core::harness::{McpGateway, RulesFor};
+use orcharness_kernel_store::transcript::hook_notice;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -86,6 +90,38 @@ enum Op {
         #[serde(default)]
         folder: Option<PathBuf>,
     },
+    /// What the hooks of the extensions are for a session, before the message of `turn`: none
+    /// starts.
+    Hooks {
+        session: String,
+        turn: u32,
+        /// None: a session without a project.
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        /// It is offline: that word alone is kept for the start of a session.
+        #[serde(default)]
+        closed: bool,
+        /// The last answer to this question that was kept, by its name.
+        #[serde(default)]
+        heard: Option<String>,
+    },
+    /// Runs those of one event, whose number is `call`: it is taken once, whoever sends it again.
+    HooksRun {
+        session: String,
+        call: String,
+        turn: u32,
+        #[serde(default)]
+        folder: Option<PathBuf>,
+        cwd: PathBuf,
+        #[serde(default)]
+        closed: bool,
+        event: Happens,
+    },
+    /// Stops the event `call`; come before it, it keeps it from starting anything.
+    HooksCancel {
+        session: String,
+        call: String,
+    },
     /// A note the agent of a session proposes: kept apart until the user decides.
     #[serde(rename_all = "camelCase")]
     MemoryPropose {
@@ -101,6 +137,106 @@ enum Op {
         #[serde(default)]
         replaces: Option<String>,
     },
+}
+
+/// What happens in a session.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Happens {
+    /// A message is about to leave.
+    Message { prompt: String },
+    /// A command is about to run.
+    Before {
+        id: String,
+        command: String,
+        #[serde(default)]
+        description: String,
+    },
+    /// Its tool returned.
+    After { id: String, ended: Ended },
+}
+
+/// An event of the hooks: its session and its number there.
+type EventName = (String, String);
+
+/// The events of the hooks this host was asked to run.
+#[derive(Default)]
+pub(crate) struct Events(Mutex<Known>);
+
+#[derive(Default)]
+struct Known {
+    /// Those that run, and what stops each: never forgotten while they do.
+    running: HashMap<EventName, Arc<AtomicBool>>,
+    /// The latest [`EVENTS_KEPT`] that ended or were stopped before they came; whether each was
+    /// stopped.
+    past: VecDeque<(EventName, bool)>,
+}
+
+/// One that runs, until it is dropped.
+struct RunningEvent<'a> {
+    events: &'a Events,
+    name: EventName,
+    stop: Arc<AtomicBool>,
+}
+
+const EVENTS_KEPT: usize = 512;
+
+impl Known {
+    fn keep(&mut self, name: EventName, stopped: bool) {
+        self.past.push_back((name, stopped));
+        if self.past.len() > EVENTS_KEPT {
+            self.past.pop_front();
+        }
+    }
+
+    /// Whether the event `name`, which is over or never came, was stopped.
+    fn stopped(&self, name: &EventName) -> Option<bool> {
+        let mut past = self.past.iter().rev();
+        past.find(|(known, _)| known == name).map(|(_, stop)| *stop)
+    }
+}
+
+impl Events {
+    /// The first time this event comes: what says to stop it, asked already or not.
+    fn begin(&self, session: &str, call: &str) -> Result<RunningEvent<'_>, String> {
+        let name = (session.to_owned(), call.to_owned());
+        let mut known = lock(&self.0);
+        let stopped = known.stopped(&name);
+        if known.running.contains_key(&name) || stopped == Some(false) {
+            return Err("this event was already given".into());
+        }
+        let stop = Arc::new(AtomicBool::new(stopped.is_some()));
+        known.running.insert(name.clone(), Arc::clone(&stop));
+        Ok(RunningEvent {
+            events: self,
+            name,
+            stop,
+        })
+    }
+
+    fn cancel(&self, session: &str, call: &str) {
+        let name = (session.to_owned(), call.to_owned());
+        let mut known = lock(&self.0);
+        match known.running.get(&name) {
+            Some(stop) => stop.store(true, Ordering::SeqCst),
+            None if known.stopped(&name).is_none() => known.keep(name, true),
+            None => {}
+        }
+    }
+}
+
+impl Drop for RunningEvent<'_> {
+    fn drop(&mut self) {
+        let mut known = lock(&self.events.0);
+        known.running.remove(&self.name);
+        let name = std::mem::take(&mut self.name);
+        known.keep(name, self.stop.load(Ordering::SeqCst));
+    }
+}
+
+/// An event of the journal of the other harness, with its line of the thread when it has one.
+fn told(kind: &str, payload: Value) -> Value {
+    json!({ "kind": kind, "text": hook_notice(kind, &payload), "payload": payload })
 }
 
 /// The harness that asks through this gateway.
@@ -348,6 +484,82 @@ pub(crate) fn rpc(
                 "untrusted": given.untrusted,
             }))
         }
+        Op::Hooks {
+            session,
+            turn,
+            folder,
+            closed,
+            heard,
+        } => {
+            named(&[&session])?;
+            let there = ready
+                .harness
+                .hooks_there(&session, turn, folder.as_deref(), closed, heard.as_deref())
+                .map_err(|e| e.to_string())?;
+            let lapsed = there.lapsed.into_iter();
+            let mut answer = json!({
+                "allowed": there.allowed, "due": there.due, "commands": there.commands,
+                "answer": there.answer,
+                "events": lapsed.map(|one| told("extension.hooks", one)).collect::<Vec<_>>(),
+            });
+            // As for the servers: that harness takes nothing chosen under other rules.
+            if let Some(digest) = ready.harness.org_policy().digest() {
+                answer["policyDigest"] = json!(digest);
+            }
+            Ok(answer)
+        }
+        Op::HooksRun {
+            session,
+            call,
+            turn,
+            folder,
+            cwd,
+            closed,
+            event,
+        } => {
+            named(&[&session, &call])?;
+            let running = ready.hook_events.begin(&session, &call)?;
+            let stopped = || {
+                let gone = disconnected.as_ref();
+                running.stop.load(Ordering::SeqCst)
+                    || gone.is_some_and(|gone| gone.load(Ordering::SeqCst))
+            };
+            let moment = match &event {
+                Happens::Message { prompt } => Moment::Message { prompt },
+                Happens::Before {
+                    id,
+                    command,
+                    description,
+                } => Moment::Before {
+                    id,
+                    command,
+                    description,
+                },
+                Happens::After { id, ended } => Moment::After { id, ended: *ended },
+            };
+            let event = EventElsewhere {
+                session: &session,
+                turn,
+                folder: folder.as_deref(),
+                cwd: &cwd,
+                offline: closed,
+                moment,
+            };
+            let gave = ready.harness.hooks_elsewhere(event, &stopped);
+            let gave = gave.map_err(|e| e.to_string())?;
+            let refused = gave.refused.map(
+                |by| json!({ "extension": by.extension, "hook": by.hook, "reason": by.reason }),
+            );
+            let events = gave.events.into_iter();
+            Ok(json!({
+                "context": gave.context, "refused": refused, "stopped": gave.stopped,
+                "events": events.map(|one| told("task.hook_context", one)).collect::<Vec<_>>(),
+            }))
+        }
+        Op::HooksCancel { session, call } => {
+            ready.hook_events.cancel(&session, &call);
+            Ok(Value::Null)
+        }
         Op::MemoryPropose {
             session,
             engine,
@@ -383,6 +595,150 @@ pub(crate) fn rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An event of a session of Bash is taken once: sent twice it starts nothing more, stopped
+    /// before it comes it starts nothing, and it ends with the client that asked.
+    #[cfg(unix)]
+    #[test]
+    fn an_event_of_another_harness_starts_its_hooks_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = orcharness_kernel_platform::canonicalize(dir.path()).unwrap();
+        let (data, project, package) =
+            (root.join("data"), root.join("project"), root.join("tools"));
+        let hooks = json!({ "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command",
+            "command": "echo ran >> \"$PLUGIN_DATA/ran\"; case \"$(cat)\" in *wait*) sleep 4;; esac; exit 3" }] }] } });
+        for (file, text) in [
+            (data.join("flags.json"), r#"{"extensions":true}"#.to_owned()),
+            (package.join("hooks/hooks.json"), hooks.to_string()),
+            (project.join("README.md"), String::new()),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let host = HarnessHost::open(data.clone());
+        let call =
+            |method: &str, params: Value| crate::rpc::dispatch(&host, method, params).unwrap();
+        let source = json!({ "source": { "kind": "folder", "path": package } });
+        let review = call("harness_extension_review", source);
+        let one = call(
+            "harness_extension_install",
+            json!({ "reviewId": review["reviewId"], "digest": review["digest"], "scope": { "kind": "all" } }),
+        );
+        // As a client asks: what refuses a word before the gateway reads it is part of the way.
+        let ask = |params: Value| crate::rpc::dispatch(&host, "harness_mcp_gateway", params);
+        let there =
+            json!({ "op": "hooks", "session": "b", "turn": 1, "folder": project, "closed": false });
+        let counts = |answer: Value| {
+            [
+                answer["allowed"].clone(),
+                answer["due"].clone(),
+                answer["commands"].clone(),
+            ]
+        };
+        assert_eq!(
+            counts(ask(there.clone()).unwrap()),
+            [json!(0), json!(false), json!(true)]
+        );
+        let hook = &one["contents"]["hooks"][0];
+        assert!(hook.get("notWithBash").is_none(), "{hook}");
+        call(
+            "harness_extension_hook",
+            json!({ "id": one["id"], "revision": one["revision"], "digest": hook["digest"], "decision": "allow" }),
+        );
+        assert_eq!(
+            counts(ask(there).unwrap()),
+            [json!(1), json!(false), json!(true)]
+        );
+
+        let ran = || {
+            let kept = std::fs::read_to_string(data.join("extension-data/tools/ran"));
+            kept.unwrap_or_default().lines().count()
+        };
+        let event = |number: &str, command: &str| {
+            json!({ "op": "hooksRun", "session": "b", "call": number, "turn": 1, "folder": project,
+                "cwd": project, "closed": false, "event": { "kind": "before", "id": "bash-1-1", "command": command } })
+        };
+        let gave = ask(event("one", "true")).unwrap();
+        assert_eq!(ran(), 1);
+        assert_eq!(gave["refused"], Value::Null);
+        let told = &gave["events"][0];
+        assert_eq!(told["kind"], "task.hook_context");
+        assert_eq!(
+            told["text"],
+            "hook PreToolUse #1 of the extension tools had no effect: exit code 3"
+        );
+        assert_eq!(told["payload"]["error"], "exit code 3");
+        // Two clients, or one that sends again: the number is the event's.
+        assert!(ask(event("one", "true")).unwrap_err().contains("already"));
+        assert_eq!(ran(), 1);
+        // The stop came first.
+        ask(json!({ "op": "hooksCancel", "session": "b", "call": "two" })).unwrap();
+        assert_eq!(ask(event("two", "true")).unwrap()["stopped"], true);
+        assert_eq!(ran(), 1);
+        // Its client leaves, or says to stop, while it runs.
+        for (number, leaves) in [("three", true), ("four", false)] {
+            let before = ran();
+            let gone = Arc::new(AtomicBool::new(false));
+            let asked = Instant::now();
+            std::thread::scope(|scope| {
+                let waits = event(number, "wait");
+                let here = Arc::clone(&gone);
+                let (host, ran) = (&host, &ran);
+                let waiting = scope.spawn(move || rpc(host, &waits, Some(here)).unwrap());
+                while ran() == before {
+                    assert!(asked.elapsed() < Duration::from_secs(3), "never started");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                match leaves {
+                    true => gone.store(true, Ordering::SeqCst),
+                    false => {
+                        let cancel = json!({ "op": "hooksCancel", "session": "b", "call": number });
+                        rpc(host, &cancel, None).unwrap();
+                    }
+                }
+                assert_eq!(waiting.join().unwrap()["stopped"], true);
+            });
+            assert!(asked.elapsed() < Duration::from_secs(3), "{number}");
+        }
+        // Bash's own questions, as its test writes them (`shared/gateway_hooks.json`).
+        let asked = include_str!("../../../shared/gateway_hooks.json");
+        let asked = asked.replace("$PROJECT", &project.display().to_string());
+        let asked: serde_json::Map<String, Value> = serde_json::from_str(&asked).unwrap();
+        for (name, mut question) in asked {
+            if question["call"].is_string() {
+                question["call"] = json!(format!("shared-{name}"));
+            }
+            ask(question).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        // A session is named, and an event is one this host knows.
+        assert!(ask(
+            json!({ "op": "hooksRun", "session": "a b", "call": "x", "turn": 1, "cwd": project,
+            "event": { "kind": "message", "prompt": "" } })
+        )
+        .is_err());
+        assert!(ask(
+            json!({ "op": "hooksRun", "session": "b", "call": "x", "turn": 1, "cwd": project,
+            "event": { "kind": "stop" } })
+        )
+        .is_err());
+    }
+
+    /// The numbers of the events that are over are forgotten in time, never one that runs: it is
+    /// still stopped, and still taken once.
+    #[test]
+    fn an_event_that_runs_is_never_forgotten() {
+        let events = Events::default();
+        let long = events.begin("b", "long").unwrap();
+        for n in 0..EVENTS_KEPT + 10 {
+            drop(events.begin("other", &n.to_string()).unwrap());
+        }
+        assert!(events.begin("b", "long").is_err(), "it would run twice");
+        events.cancel("b", "long");
+        assert!(long.stop.load(Ordering::SeqCst));
+        drop(long);
+        let known = lock(&events.0);
+        assert!(known.running.is_empty() && known.past.len() == EVENTS_KEPT);
+    }
 
     /// What the other harness copies: the project's own once trusted, those of the extensions,
     /// each file with its digest. It names no session it does not have to.

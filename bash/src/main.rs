@@ -336,6 +336,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         approval_socket: None,
         taken_ports: None,
         mcp_socket: None,
+        hook_socket: None,
         mcp_servers: Vec::new(),
         notes: false,
         folders: Vec::new(),
@@ -593,6 +594,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--approval-socket" => cfg.approval_socket = Some(PathBuf::from(value)),
             "--taken-ports" => cfg.taken_ports = Some(sandbox::ports(value)?),
             "--mcp-socket" => cfg.mcp_socket = Some(PathBuf::from(value)),
+            "--hook-socket" => cfg.hook_socket = Some(PathBuf::from(value)),
             "--control-socket" => cfg.control_socket = Some(PathBuf::from(value)),
             "--sound" => {
                 let (sha256, path) = value

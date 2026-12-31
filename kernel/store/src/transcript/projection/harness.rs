@@ -567,7 +567,7 @@ pub(super) fn cache_miss(p: &Value) -> String {
 }
 
 /// Why a context hook gave nothing, `None` when it ran.
-fn hook_failure(p: &Value) -> Option<String> {
+pub(super) fn hook_failure(p: &Value) -> Option<String> {
     let error = p["error"].as_str()?;
     // Those of an extension: one of them, or all of them; without a name, those of every one.
     if let Some(extension) = p.get("extension") {
@@ -795,7 +795,7 @@ fn goal_status(p: &serde_json::Value) -> String {
 }
 
 /// The hooks the user had allowed that a new version changed (`count`), or no longer has (`gone`).
-fn lapsed_hooks(p: &Value) -> String {
+pub(super) fn lapsed_hooks(p: &Value) -> String {
     let name = str_of(p, "name");
     let (count, gone) = (
         p["count"].as_u64().unwrap_or(1),

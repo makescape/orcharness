@@ -33,6 +33,16 @@ impl Projector {
     }
 }
 
+/// The line of the thread for what became of a hook (`task.hook_context`, `extension.hooks`), none
+/// when there is nothing to say: another harness tells it in its own thread, in the same words.
+pub fn hook_notice(kind: &str, payload: &serde_json::Value) -> Option<String> {
+    match kind {
+        "task.hook_context" => harness::hook_failure(payload),
+        "extension.hooks" => Some(harness::lapsed_hooks(payload)),
+        _ => None,
+    }
+}
+
 /// Entries of a whole task, from its journal events in `seq` order.
 pub fn project(events: &[Event]) -> Vec<Entry> {
     let mut projector = Projector::new();

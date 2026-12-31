@@ -6,6 +6,8 @@ pub(crate) mod children;
 mod code_mode;
 pub(crate) mod control;
 pub(crate) mod delegate;
+pub(crate) mod hooks;
+use hooks::Held;
 
 use crate::context::{self, Files};
 use crate::sandbox::{self, Sandbox};
@@ -73,6 +75,8 @@ pub struct Config {
     /// The daemon's socket for MCP calls, and the servers the session may name.
     pub mcp_socket: Option<PathBuf>,
     pub mcp_servers: Vec<String>,
+    /// The daemon's socket for the hooks of the extensions, around each command (`agent::hooks`).
+    pub hook_socket: Option<PathBuf>,
     /// The session may propose notes (`memory`): `remember` asks the daemon, on the same socket.
     pub notes: bool,
     /// The additional folders of the session, read-only (`folders`): `put` asks the daemon, on
@@ -473,6 +477,8 @@ pub struct Harness<'a> {
     /// What the daemon asks of the turn; none for a run that no daemon started, and for a
     /// sub-agent, which nobody speaks to.
     pub(crate) control: Option<Arc<control::Control>>,
+    /// The daemon's socket for the hooks, once a command asked.
+    hooks: Option<hooks::Line>,
     /// What accompanies the user's message once: unfinished sub-agent work, or the
     /// current visible prefix after an edit. These must never be combined. Before either, the
     /// user's notes (`daemon::MEMORY_FILE`).
@@ -713,9 +719,25 @@ impl Harness<'_> {
                 "command": command, "description": description}),
             )?;
         }
-        let (mut output, is_error, mut record, retained) = match refuse {
-            Some(msg) => (format!("error: {msg}"), true, json!({"error": msg}), None),
-            None => {
+        // Asked once the client saw the command, and before anything of it runs.
+        let guarded = match refuse {
+            None => self.guard(input)?,
+            Some(_) => None,
+        };
+        let ran = refuse.is_none() && guarded.is_none();
+        let (mut output, is_error, mut record, retained) = match (refuse, guarded) {
+            (Some(msg), _) => (format!("error: {msg}"), true, json!({"error": msg}), None),
+            (None, Some(Held::Refused(reason))) => {
+                let record = json!({"command": input["command"], "error": reason, "denied": true});
+                (hooks::refusal(&reason), true, record, None)
+            }
+            (None, Some(Held::Stopped)) => {
+                let said = "The turn was stopped. Nothing was run.";
+                let record =
+                    json!({"command": input["command"], "error": said, "interrupted": true});
+                (said.to_owned(), true, record, None)
+            }
+            (None, None) => {
                 // Half of what is left: background logs never overrun the quota.
                 let mut cap = 0;
                 let _ = self.saved_bytes.fetch_update(Relaxed, Relaxed, |saved| {
@@ -769,6 +791,11 @@ impl Harness<'_> {
             self.tell(&mut output);
         }
         self.totals.tool_errors += is_error as u32;
+        let ended = match record["backgrounded"] == true {
+            true => "background",
+            false if is_error => "failed",
+            false => "completed",
+        };
         record["description"] = input["description"].clone();
         record["turn"] = json!(self.totals.turns);
         record["role"] = json!("tool");
@@ -779,6 +806,9 @@ impl Harness<'_> {
         }
         let reply = code_mode::CommandReply::new(output, is_error, &record, cfg.code_mode);
         self.write(record)?;
+        if ran {
+            self.observe(input, ended)?;
+        }
         Ok(Some(reply))
     }
 }
@@ -1266,6 +1296,7 @@ fn attempt(
         batches: Arc::default(),
         token: token.to_owned(),
         control,
+        hooks: None,
         // Plan writes nothing, a patch neither: the next turn that may tells it.
         left: (cfg.copies.as_ref())
             .filter(|_| !cfg.read_only && !recap && !fresh)
@@ -1293,6 +1324,15 @@ fn attempt(
                 system.push_str(&h.redactor.apply(&handoff));
             }
         }
+    }
+    // What the hooks of the extensions add to the message: right before it, as with the Kernel.
+    if daemon && let Some(path) = std::env::var_os(crate::daemon::HOOKS_FILE) {
+        let context = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let context = h.redactor.apply(&context);
+        h.left = Some(match h.left.take() {
+            Some(left) => format!("{left}\n\n{context}\n"),
+            None => format!("{context}\n"),
+        });
     }
     if cfg.import.is_some() {
         let left = h.left.take().unwrap_or_default();
@@ -1418,6 +1458,7 @@ pub mod tests {
             taken_ports: None,
             mcp_socket: None,
             mcp_servers: Vec::new(),
+            hook_socket: None,
             notes: false,
             folders: Vec::new(),
             control_socket: None,
