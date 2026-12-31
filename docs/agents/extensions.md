@@ -234,7 +234,7 @@ opened the socket of that turn.
 | The turn is stopped | the Kernel is told, stops the hook, and the command does not run, even when its guard answered at that very moment. The thread says that it was interrupted, not refused. Told before the event itself, it starts nothing |
 | The turn cannot start: its message or its admission was not written | no hook runs. Sent again, the message would have what they do done twice |
 | Time | that of the Kernel: 30 s for all the hooks of a message, 5 s for all those of a command. Reading the list and the copies counts in it. Bash waits 2 s more for the answer, then has it stopped: that is a hook that did not answer, not a turn that was stopped. It waits 5 s to know which there are |
-| A client stays there and no longer reads | on a socket it is left after 500 ms. With `--stdio` nothing bounds the write: the daemon waits with every session held, a stop included, whatever the event is. It is older than the hooks and common to all that the daemon says |
+| A client stays there and no longer reads | nobody waits for it: what is said to it is kept, in order, and written by a thread of its own (`bash/src/daemon/outbox.rs`). A hook asked of it has the time above, then its command goes on. Past 64 MiB of events unread, or 500 ms without a byte taken on a socket, the client is left |
 | `orcharness-bash run`, the bench | none runs, as in the single turns of the Kernel's command line |
 | `hostCommands: false`, an extension off, suspended, removed, altered, kept to other projects, an offline session | the Kernel's own refusals: it is the same code |
 

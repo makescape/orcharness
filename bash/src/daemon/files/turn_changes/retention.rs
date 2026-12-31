@@ -1,7 +1,7 @@
 //! Explicit retention of a measured report. The live ledger and the saved
 //! copy are mutually exclusive. Only the daemon chooses the two file names.
 use super::{Answer, Daemon, Root, Session, UNAVAILABLE, finished, history, observation};
-use crate::daemon::{Output, State, Writer, now_millis};
+use crate::daemon::{State, Writer, now_millis};
 use crate::os::preview::{Dir, RELEASE_SUPPORTED};
 use orcharness_rpc::changes::{
     TurnChanges, TurnChangesCall, TurnRetentionCall, TurnRetentionReceipt, TurnRetentionState,
@@ -338,9 +338,7 @@ impl Daemon {
     }
 
     pub(in crate::daemon) fn retention_supported(&self, writer: &Writer) -> bool {
-        RELEASE_SUPPORTED
-            && matches!(*writer.lock().unwrap(), Output::Stdio(_))
-            && private(&self.data).is_some()
+        RELEASE_SUPPORTED && writer.is_stdio() && private(&self.data).is_some()
     }
 
     pub(in crate::daemon) fn set_turn_retention(self: &Arc<Self>, params: &Value) -> Answer {

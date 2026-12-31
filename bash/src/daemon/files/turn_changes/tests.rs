@@ -26,7 +26,7 @@ fn open(tag: &str) -> (Arc<Daemon>, Arc<Writer>, PathBuf, crate::agent::RunDir) 
     original.created_ms = 876;
     original.turns = 1;
     original.entries.push(message("user", 1, "First"));
-    let output = Arc::new(Mutex::new(Output::Stdio(
+    let output = Arc::new(Writer::new(Output::Stdio(
         fs::File::create(data.join("rpc")).unwrap(),
     )));
     let daemon = Arc::new(Daemon {

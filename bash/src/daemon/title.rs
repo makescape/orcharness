@@ -175,7 +175,7 @@ mod tests {
                 },
             );
         }
-        let output = Arc::new(Mutex::new(Output::Stdio(
+        let output = Arc::new(Writer::new(Output::Stdio(
             File::create(data.join("rpc")).unwrap(),
         )));
         daemon

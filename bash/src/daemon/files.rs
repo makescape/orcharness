@@ -348,7 +348,7 @@ fn listing(mut dir: Dir, path: &str, indexing: bool) -> io::Result<TaskDir> {
 
 #[test]
 fn verified_session_folder_binds_the_original_directory_and_creation() {
-    use super::{Output, State, fixture_session};
+    use super::{Output, State, Writer, fixture_session};
     use std::fs;
     use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 
@@ -362,7 +362,7 @@ fn verified_session_folder_binds_the_original_directory_and_creation() {
     original.folder_identity = fingerprint(&folder);
     original.created = 42;
     original.created_ms = 876;
-    let output = Arc::new(Mutex::new(Output::Stdio(
+    let output = Arc::new(Writer::new(Output::Stdio(
         fs::File::create(data.join("rpc")).unwrap(),
     )));
     let daemon = Arc::new(Daemon {

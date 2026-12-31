@@ -21,7 +21,7 @@ impl Fixture {
         let data = root.join("data");
         fs::create_dir(&data).unwrap();
         fs::create_dir(&repo).unwrap();
-        let writer = Arc::new(Mutex::new(Output::Stdio(
+        let writer = Arc::new(Writer::new(Output::Stdio(
             File::create(root.join("answers")).unwrap(),
         )));
         let daemon = Arc::new(Daemon {

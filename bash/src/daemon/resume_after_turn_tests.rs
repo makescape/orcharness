@@ -48,7 +48,7 @@ fn closed() -> (tempfile::TempDir, Arc<Daemon>, Value) {
 }
 
 fn request(daemon: &Arc<Daemon>, method: &str, params: &Value) -> Answer {
-    let writer = Arc::new(Mutex::new(Output::Stdio(tempfile::tempfile().unwrap())));
+    let writer = Arc::new(Writer::new(Output::Stdio(tempfile::tempfile().unwrap())));
     daemon.request(method, params, &writer)
 }
 

@@ -8,6 +8,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,10 +118,12 @@ impl Trial {
             .spawn()
             .unwrap();
         let input = child.stdin.take();
-        let lines = read_lines(child.stdout.take().unwrap());
+        let deaf = Arc::new(AtomicBool::new(false));
+        let lines = read_lines(child.stdout.take().unwrap(), Arc::clone(&deaf));
         Daemon {
             child,
             input,
+            deaf,
             lines,
             events: VecDeque::new(),
             id: 0,
@@ -127,13 +131,16 @@ impl Trial {
     }
 }
 
-/// Each line of stdout, until it closes (then the channel ends).
-fn read_lines(output: ChildStdout) -> Receiver<String> {
+/// Each line of stdout, until it closes (then the channel ends). None is read while `deaf`.
+fn read_lines(output: ChildStdout, deaf: Arc<AtomicBool>) -> Receiver<String> {
     let (send, lines) = channel();
     std::thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             if send.send(line).is_err() {
                 break;
+            }
+            while deaf.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     });
@@ -143,6 +150,8 @@ fn read_lines(output: ChildStdout) -> Receiver<String> {
 struct Daemon {
     child: Child,
     input: Option<ChildStdin>,
+    /// This client stopped reading.
+    deaf: Arc<AtomicBool>,
     lines: Receiver<String>,
     /// Events read while waiting for an answer.
     events: VecDeque<Value>,
@@ -1915,6 +1924,75 @@ fn a_stop_that_takes_time_keeps_no_other_call_waiting() {
         .map(|t| &t["state"])
         .collect();
     assert_eq!(states, ["running", "running"], "{listed}");
+}
+
+/// A client frozen in the middle of a turn, its streams still open: its Stop is heard at once, a
+/// session of another project goes on, and once it reads again it missed nothing.
+#[test]
+fn a_client_that_no_longer_reads_holds_no_session_and_misses_nothing() {
+    let long = |n: usize| json!({"command": format!("true {n} {}", "x".repeat(32 * 1024))});
+    let mut steps: Vec<Value> = (0..12).map(long).collect();
+    steps.push(json!({"command": "touch began; sleep 60; touch too-late"}));
+    let trial = Trial::new(json!({ "steps": steps }));
+    let mut rpc = trial.start();
+    rpc.call("subscribe", Value::Null);
+    start_turn(&mut rpc, &trial.project(), "deaf");
+    // Several times what the pipe holds is said from here on.
+    rpc.deaf.store(true, Ordering::Release);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("the turn did not go on", &|| {
+        trial.project().join("began").exists()
+    });
+    rpc.ask("harness_stop", json!({"taskId": "deaf"}));
+    let stop = rpc.id;
+    let over = |folder: fs::DirEntry| {
+        let record = fs::read_to_string(folder.path().join("session.json")).ok()?;
+        let record: Value = serde_json::from_str(&record).ok()?;
+        (record["taskId"] == "deaf" && record["running"] == false).then_some(())
+    };
+    until("the Stop was not heard", &|| {
+        let sessions = fs::read_dir(trial.data()).unwrap();
+        sessions.flatten().find_map(over).is_some()
+    });
+    // Another one starts and runs.
+    let other = trial.0.join("other");
+    fs::create_dir(&other).unwrap();
+    rpc.ask(
+        "harness_start",
+        json!({"taskId": "other", "repo": other, "engine": "claude-bash", "placement": "folder",
+            "permissionMode": "full", "consigne": "Use bash"}),
+    );
+    until("the other session did not run", &|| {
+        other.join("began").exists()
+    });
+    rpc.deaf.store(false, Ordering::Release);
+    let (mut commands, mut idle, mut stopped) = (Vec::new(), false, false);
+    while !(idle && stopped) {
+        let frame = rpc.next();
+        stopped |= frame["id"] == stop && frame.get("error").is_none();
+        let event = &frame["event"];
+        if event["taskId"] != "deaf" {
+            continue;
+        }
+        idle |= event["state"] == "idle";
+        for entry in event["entries"].as_array().into_iter().flatten() {
+            if let Some(command) = entry["content"][0]["input"]["command"].as_str() {
+                commands.push(command.to_owned());
+            }
+        }
+    }
+    let asked: Vec<&str> = steps
+        .iter()
+        .filter_map(|step| step["command"].as_str())
+        .collect();
+    assert!(commands == asked, "{} of {}", commands.len(), asked.len());
+    assert!(!trial.project().join("too-late").exists());
 }
 
 /// The client that holds the MCP servers is asked for them as a turn starts. Its answer may come

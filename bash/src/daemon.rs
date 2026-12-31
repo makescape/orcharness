@@ -22,6 +22,7 @@ mod making;
 mod managed;
 mod memory;
 mod offline;
+mod outbox;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod resume_after_turn_tests;
 mod roots;
@@ -51,6 +52,7 @@ use orcharness_rpc::{
     },
     session::{FreshContextGuard, ResumeAfterTurn, StopTurn},
 };
+use outbox::{Output, Writer};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -133,41 +135,7 @@ const RESUME_BINDING: &str = "ORCHARNESS_BASH_RESUME_BINDING";
 const STALE_RESUME: &str = "The closed Bash session or its last turn changed. Reload the session.";
 const UNVERIFIED_THREAD: &str = "The original Bash engine conversation could not be verified.";
 
-type Writer = Mutex<Output>;
 type Answer = Result<Value, String>;
-
-/// Where a client's responses and events go.
-enum Output {
-    Socket(UnixStream),
-    /// The process's real standard output (`os::take_stdout`).
-    Stdio(File),
-}
-
-impl Write for Output {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Output::Socket(socket) => socket.write(bytes),
-            Output::Stdio(file) => file.write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Output::Socket(socket) => socket.flush(),
-            Output::Stdio(file) => file.flush(),
-        }
-    }
-}
-
-impl Output {
-    /// After a failed write: the socket's reader ends too. Standard output
-    /// stays, its client is gone when stdin ends.
-    fn close(&self) {
-        if let Output::Socket(socket) = self {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
-        }
-    }
-}
 
 struct Session {
     // Chosen again on resume. The session file format stays unchanged.
@@ -953,7 +921,7 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
             settled: Condvar::new(),
             ending: AtomicBool::new(false),
         });
-        let writer = Arc::new(Mutex::new(Output::Stdio(output)));
+        let writer = Arc::new(Writer::new(Output::Stdio(output)));
         daemon.schedule_turn_expiry(&mut daemon.state.lock().unwrap());
         let served = Arc::clone(&daemon).connection(std::io::stdin().lock(), &writer);
         daemon.stop_titles();
@@ -963,6 +931,7 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
         while Arc::strong_count(&writer) > 1 && Instant::now() < until {
             thread::sleep(Duration::from_millis(10));
         }
+        writer.settle(until.saturating_duration_since(Instant::now()));
         return served.map_err(|error| error.to_string());
     }
     if fs::symlink_metadata(&socket).is_ok_and(|info| os::is_socket(&info.file_type())) {
@@ -1197,9 +1166,9 @@ fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
                             return Ok(());
                         }
                         let socket = os::accepted(socket)?;
-                        let writer = Arc::new(Mutex::new(Output::Socket(socket.try_clone()?)));
-                        // An event is written under the lock of every session: a client that
-                        // does not read is left. A slow link has the buffer of `attach`.
+                        let writer = Arc::new(Writer::new(Output::Socket(socket.try_clone()?)));
+                        // A client that does not read is left. A slow link has the buffer of
+                        // `attach`.
                         socket.set_write_timeout(Some(Duration::from_millis(500)))?;
                         daemon.connection(BufReader::new(socket), &writer)
                     })();
@@ -1212,12 +1181,6 @@ fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn send(writer: &Writer, line: &[u8]) -> std::io::Result<()> {
-    let mut output = writer.lock().unwrap();
-    output.write_all(line)?;
-    output.write_all(b"\n")
 }
 
 impl Daemon {
@@ -1269,19 +1232,13 @@ impl Daemon {
                     let response = Response::of(request.id, outcome);
                     if batch.is_some() {
                         // Avoid an extra encoded copy of up to 64 MiB of files.
-                        let mut out = writer.lock().unwrap();
-                        if serde_json::to_writer(&mut *out, &response).is_err()
-                            || out.write_all(b"\n").is_err()
-                        {
-                            out.close();
-                        }
+                        let _ = writer.answer_with_files(response);
                         return;
                     }
-                    let line = serde_json::to_vec(&response).expect("JSON value");
                     if own {
                         daemon.over(&task);
                     }
-                    let _ = send(&writer, &line);
+                    let _ = writer.answer(&response);
                     if own {
                         daemon.release(&task);
                     }
@@ -1295,7 +1252,7 @@ impl Daemon {
                 if state.at_work() {
                     let response =
                         Response::of(request.id, Err("Bash still has a running turn".into()));
-                    send(writer, &serde_json::to_vec(&response)?)?;
+                    writer.say(serde_json::to_vec(&response)?)?;
                     continue;
                 }
                 // Before the answer: the client that reads it may come back at once. The process
@@ -1303,10 +1260,12 @@ impl Daemon {
                 state.shutdown = true;
                 self.ending.store(true, Ordering::Release);
                 let response = Response::of(request.id, outcome);
-                return send(writer, &serde_json::to_vec(&response)?);
+                writer.say(serde_json::to_vec(&response)?)?;
+                writer.settle(LAST_ANSWERS);
+                return Ok(());
             }
             let response = Response::of(request.id, outcome);
-            send(writer, &serde_json::to_vec(&response)?)?;
+            writer.answer(&response)?;
         }
         Ok(())
     }
@@ -3441,7 +3400,7 @@ impl McpClient {
         if awaited {
             self.waiting.insert(id, (answered, Arc::downgrade(&writer)));
         }
-        if send(&writer, &frame).is_err() {
+        if writer.say(frame).is_err() {
             self.waiting.remove(&id);
             return Err(gone.into());
         }
@@ -3741,9 +3700,8 @@ fn journal(state: &State, params: &Value) -> Result<Vec<Value>, String> {
 fn emit(state: &State, event: Value) {
     let frame = serde_json::to_vec(&Event { event }).expect("JSON value");
     for writer in state.subscribers.iter().filter_map(Weak::upgrade) {
-        if send(&writer, &frame).is_err() {
-            writer.lock().unwrap().close();
-        }
+        // One that is left hears nothing more.
+        let _ = writer.say(frame.clone());
     }
 }
 

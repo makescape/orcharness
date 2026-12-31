@@ -417,7 +417,7 @@ mod tests {
         for leaves in [true, false] {
             let (session, _cleanup) = fixture_session(&format!("hook-answer-{leaves}"));
             let null = File::options().write(true).open("/dev/null").unwrap();
-            let mut client = Some(Arc::new(Mutex::new(Output::Stdio(null))));
+            let mut client = Some(Arc::new(Writer::new(Output::Stdio(null))));
             let mut state = State::default();
             state.mcp.writer = client.as_ref().map(Arc::downgrade);
             let data = session.runs.clone();
