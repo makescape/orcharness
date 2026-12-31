@@ -22,9 +22,14 @@ impl Drop for Trial {
     }
 }
 
+/// Where the trial `name` lives, its home included.
+fn root(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lh-seatbelt-{name}"))
+}
+
 impl Trial {
     fn new(name: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("lh-seatbelt-{name}"));
+        let root = root(name);
         let _ = std::fs::remove_dir_all(&root);
         for dir in ["work", "fake", "home/.claude"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -104,7 +109,8 @@ fn refused(result: &str) -> bool {
 
 #[test]
 fn the_project_is_the_only_writable_host_path_and_the_home_stays_unread() {
-    let home = std::env::var("HOME").unwrap();
+    // The login the trial wrote there: that of the user may be in the keychain, and is not a test's.
+    let login = root("files").join("home/.claude/.credentials.json");
     let account = Command::new("/usr/bin/id").arg("-P").output().unwrap();
     let account = String::from_utf8(account.stdout).unwrap();
     let account = account.trim().split(':').nth(8).unwrap().to_owned();
@@ -115,7 +121,7 @@ fn the_project_is_the_only_writable_host_path_and_the_home_stays_unread() {
         "echo x > /tmp/lh-seatbelt-outside; echo status=$?".to_owned(),
         "echo t > \"$TMPDIR/t\" && echo t > \"$HOME/h\" && echo private-ok".to_owned(),
         // The trial's home, as the runner got it, and the account's real one.
-        format!("cat {home}/.claude/.credentials.json; echo status=$?"),
+        format!("cat '{}'; echo status=$?", login.display()),
         format!("ls {account}/.ssh; echo status=$?"),
         format!("ls {account}; echo status=$?"),
         "cat .env; echo status=$?".to_owned(),
@@ -132,6 +138,8 @@ fn the_project_is_the_only_writable_host_path_and_the_home_stays_unread() {
         results[0]
     );
     assert!(t.work.join("made.txt").is_file());
+    // There to be read: a missing file would be refused by nobody.
+    assert_eq!(std::fs::read_to_string(&login).unwrap(), "LOGIN-SECRET");
     for (index, result) in results.iter().enumerate().skip(1) {
         if index == 4 {
             assert!(result.starts_with("private-ok"), "{result}");
