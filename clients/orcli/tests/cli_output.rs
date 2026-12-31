@@ -2701,6 +2701,11 @@ fn mcp_auth_sends_its_source_to_the_login() {
 #[test]
 fn mcp_auth_polls_once_a_second_without_standard_input_and_ctrl_c_cancels() {
     let dir = fixture_dir();
+    let asked = || {
+        let asked = std::fs::read_to_string(dir.path().join("status.log")).unwrap_or_default();
+        asked.lines().count() as u64
+    };
+    let started = std::time::Instant::now();
     let child = cli_with_daemon(dir.path())
         .args(["mcp", "auth", "srv"])
         .stdin(Stdio::null())
@@ -2708,7 +2713,10 @@ fn mcp_auth_polls_once_a_second_without_standard_input_and_ctrl_c_cancels() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    // However long it takes to start on a busy machine.
+    while asked() < 3 && started.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let interrupted = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()
@@ -2717,9 +2725,11 @@ fn mcp_auth_polls_once_a_second_without_standard_input_and_ctrl_c_cancels() {
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("sign-in to srv cancelled"), "{stderr}");
-    let asked = std::fs::read_to_string(dir.path().join("status.log")).unwrap_or_default();
-    let polls = asked.lines().count();
-    assert!((1..=3).contains(&polls), "{polls} polls in 2.5 s");
+    let (polls, seconds) = (asked(), started.elapsed().as_secs());
+    assert!(
+        (3..=seconds + 1).contains(&polls),
+        "{polls} polls in {seconds} s"
+    );
     let cancelled = std::fs::read_to_string(dir.path().join("cancel.log")).unwrap_or_default();
     assert!(cancelled.contains(r#""login":7"#), "{cancelled}");
 }
