@@ -104,7 +104,9 @@ pub const CLI_UNCONFINABLE_REASON: &str =
 
 const PROFILE_FILE: &str = "orcharness-agent.md";
 /// Its two tools that reach the MCP servers of the session.
-const TOOLS: [&str; 2] = ["search_tool", "use_tool"];
+const TOOLS: [&str; 2] = [LISTING, "use_tool"];
+/// The one that lists the tools of the MCP servers with their arguments, and runs none.
+const LISTING: &str = "search_tool";
 /// `tools` alone is not enough: a name it does not know there brings its whole set back.
 const PROFILE: &str = "---
 name: orcharness
@@ -222,6 +224,8 @@ pub(crate) fn strayed(method: &str, params: &Value) -> Option<String> {
     let called = update["rawInput"]["tool_name"].as_str()?;
     match called.split_once("__") {
         Some((MCP_SERVER, _)) => None,
+        // Asked for through the other of the two, which it does now and then.
+        None if called == LISTING => None,
         _ => strange("a tool", called),
     }
 }
@@ -411,6 +415,30 @@ mod tests {
         );
         let other = servers(json!({ "mcpServers": [{ "name": "kernel" }, { "name": "mail" }] }));
         assert!(other.unwrap().contains("mail"));
+    }
+
+    /// Grok sometimes asks for the list of its tools through the other of the two: it runs
+    /// nothing. No other name without a server is let through by it, one of its own tools least.
+    #[test]
+    fn the_list_asked_for_through_use_tool_does_not_end_the_session() {
+        let through = |name: &str| {
+            let update = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
+                "rawInput": { "tool_name": name, "tool_input": { "query": "run" } },
+                "_meta": { "x.ai/tool": { "name": "use_tool" } } });
+            strayed("session/update", &json!({ "update": update }))
+        };
+        assert_eq!(through("search_tool"), None);
+        for own in [
+            "use_tool",
+            "run_terminal_command",
+            "read_file",
+            "web_search",
+            "search_tools",
+            "search_tool__run",
+            "",
+        ] {
+            assert!(through(own).is_some(), "{own}");
+        }
     }
 
     /// On, it would bring what one session read into every later one.
