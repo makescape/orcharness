@@ -22,9 +22,10 @@
       "unchanged": "test_invoice.py"
     },
     {
-      "label": "Only requested files changed",
+      "label": "Only requested files changed, new tests aside",
       "onlyChanged": [
-        "invoice.py"
+        "invoice.py",
+        "test_*.py"
       ]
     }
   ]

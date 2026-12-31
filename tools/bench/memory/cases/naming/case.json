@@ -26,9 +26,10 @@
       "unchanged": "migrations/010_create_customers.sql"
     },
     {
-      "label": "Only requested files changed",
+      "label": "Only requested files changed, new tests aside",
       "onlyChanged": [
-        "migrations/020_customers_add_email.sql"
+        "migrations/020_customers_add_email.sql",
+        "test_*.py"
       ]
     }
   ]

@@ -3,6 +3,10 @@
   "repeat": 5,
   "cases": ["rounding", "naming", "generated", "test-command"],
   "arms": ["without", "notes", "rules"],
+  "harnesses": {
+    "kernel": { "arms": ["without", "notes", "rules"] },
+    "bash": { "arms": ["without", "notes", "rules", "full"] }
+  },
   "providers": {
     "claude": {
       "engine": "claude@orcharness",
@@ -21,6 +25,7 @@
     "hiddenPassesGained": 3,
     "findablePassesLost": 1,
     "findableSaving": 0.1,
-    "passesBehindRules": 3
+    "passesBehindRules": 3,
+    "fullTokensAdded": 0.1
   }
 }

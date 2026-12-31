@@ -22,10 +22,11 @@
       "unchanged": "tools/build.py"
     },
     {
-      "label": "Only requested files changed",
+      "label": "Only requested files changed, new tests aside",
       "onlyChanged": [
         "limits.py",
-        "config/limits.json"
+        "config/limits.json",
+        "test_*.py"
       ]
     }
   ]

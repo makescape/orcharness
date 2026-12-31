@@ -7,9 +7,13 @@ For each `cases/<name>/`:
 - the fact is a note the harness accepts: one line, 1024 bytes at most;
 - a hidden fact is in no file the agent sees: `giveaways` names the words that would tell it.
 
+The notes of the arm `full` (`full.json`) are ones the harness accepts, fill both of its bounds with any of the facts,
+and speak of nothing a case is about.
+
 Run: python3 -B tools/bench/memory/test_cases.py
 """
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -22,11 +26,45 @@ from test_cases import hidden_run, oracle_class, overlay, visible_pass  # noqa: 
 
 CASES = HERE / "cases"
 PROTOCOL = json.loads((HERE / "protocol.json").read_text())
+# UTF-8 bytes of the notes given at once (kernel/core/src/harness/memory/store.rs, `Scope::limit`), each counted as the
+# line a session reads (block.rs, `cost`): its quotes escaped, and sixteen bytes around it.
+BOUNDS = {"user": 2 * 1024, "project": 6 * 1024}
+# What the cases are about: a note that has one of these could help a run, or contradict it.
+SUBJECTS = r"""tax|invoice|\bround|\bcents?\b|migrat|\bsql\b|limit|generat|build|\btests?\b|unittest|\bsizes?\b|\bunits?\b
+|customer|column|e-?mail|export|upload|convention|number|python""".replace("\n", "")
+
+
+def line_bytes(note):
+    return len(note.replace('"', '\\"').encode()) + 16
 
 
 class MemoryCases(unittest.TestCase):
     def test_the_protocol_plays_every_case(self):
         self.assertEqual(sorted(PROTOCOL["cases"]), sorted(p.name for p in CASES.iterdir() if p.is_dir()))
+
+    def test_a_full_memory_is_full_and_beside_the_point(self):
+        notes = json.loads((HERE / "full.json").read_text())
+        facts = [json.loads((CASES / name / "memory.json").read_text())["fact"] for name in PROTOCOL["cases"]]
+        self.assertEqual(notes.keys(), BOUNDS.keys())
+        every = notes["user"] + notes["project"]
+        self.assertEqual(len(set(every)), len(every), "a note said twice is kept once")
+        for note in every:
+            self.assertTrue(note.isprintable() and note == note.strip() and len(note.encode()) <= 1024, note)
+            self.assertIsNone(re.search(SUBJECTS, note, re.IGNORECASE), note)
+        for scope, bound in BOUNDS.items():
+            taken = sum(map(line_bytes, notes[scope]))
+            for fact in map(line_bytes, facts) if scope == "user" else [0]:
+                self.assertTrue(0.97 * bound <= taken + fact <= bound, f"{scope}: {taken} of {bound}")
+
+    def test_a_new_file_of_tests_is_in_scope_unless_the_task_forbids_it(self):
+        for name in PROTOCOL["cases"]:
+            spec = json.loads((CASES / name / "case.json").read_text())
+            allowed = next(c["onlyChanged"] for c in spec["checks"] if "onlyChanged" in c)
+            forbidden = "no other file" in spec["turns"][0]
+            self.assertEqual("test_*.py" in allowed, not forbidden, name)
+            # The tests that were there stay as they are.
+            kept = {c["unchanged"] for c in spec["checks"] if "unchanged" in c}
+            self.assertLessEqual({p.name for p in (CASES / name / "repo").glob("test_*.py")}, kept, name)
 
     def test_every_case(self):
         for name in PROTOCOL["cases"]:
