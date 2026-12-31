@@ -291,6 +291,81 @@ fn components(lines: &mut Vec<String>, list: &Value) {
     }
 }
 
+/// When a hook runs, and for what.
+fn hook_when(hook: &Value) -> String {
+    let when = match hook["event"].as_str().unwrap_or_default() {
+        "SessionStart" => tr!(
+            "before the first message of a session",
+            "avant le premier message d’une session"
+        ),
+        "UserPromptSubmit" => tr!(
+            "before each of your messages",
+            "avant chacun de tes messages"
+        ),
+        "PreToolUse" => tr!(
+            "before a tool runs, which it may refuse",
+            "avant un outil, qu’il peut refuser"
+        ),
+        "PostToolUse" => tr!("after a tool ran", "après un outil"),
+        other => other,
+    };
+    match hook["matcher"].as_str() {
+        Some(matcher) => format!("{when} ({matcher})"),
+        None => when.to_owned(),
+    }
+}
+
+/// The hooks of a sheet, each with its whole command and what the user said of it.
+fn hook_lines(lines: &mut Vec<String>, contents: &Value) {
+    let hooks = contents["hooks"].as_array().into_iter().flatten();
+    for (at, hook) in hooks.enumerate() {
+        if at == 0 {
+            lines.push(
+                tr!(
+                    "Hooks, commands it would run by itself with your rights, outside the sandbox. \
+                     None runs before you allow it:",
+                    "Hooks, des commandes qu’elle lancerait seule avec tes droits, hors du bac à \
+                     sable. Aucune ne part avant ton accord :"
+                )
+                .to_owned(),
+            );
+        }
+        let text = |key: &str| hook[key].as_str().unwrap_or_default();
+        let digest = text("digest");
+        lines.push(format!(
+            "  {}  {}",
+            digest.get(..12).unwrap_or(digest),
+            hook_when(hook)
+        ));
+        let command = text("command");
+        lines.push(trf!("    runs: {command}", "    lance : {command}"));
+        let state = match (text("state"), text("before")) {
+            ("allowed", _) => tr!("allowed", "autorisé"),
+            ("refused", _) => tr!("refused", "refusé"),
+            (_, "allow") => tr!(
+                "to decide: you allowed it in another version, whose files were others",
+                "à décider : tu l’avais autorisé dans une autre version, aux fichiers différents"
+            ),
+            (_, "refuse") => tr!(
+                "to decide: you refused it in another version, whose files were others",
+                "à décider : tu l’avais refusé dans une autre version, aux fichiers différents"
+            ),
+            _ => tr!("to decide", "à décider"),
+        };
+        lines.push(format!("    {state}"));
+        if let Some(why) = hook["blocked"].as_str() {
+            lines.push(trf!("    does not run: {why}", "    ne part pas : {why}"));
+        }
+        let unpinned = texts(&hook["unpinned"]).collect::<Vec<_>>().join(", ");
+        if !unpinned.is_empty() {
+            lines.push(trf!(
+                "    the fingerprint does not cover all it runs: {unpinned}",
+                "    l’empreinte ne couvre pas tout ce qu’il lance : {unpinned}"
+            ));
+        }
+    }
+}
+
 /// The sheet of a review: what is loaded with all it runs, and what is not.
 pub fn sheet(review: &Value) -> Vec<String> {
     let contents = &review["contents"];
@@ -364,8 +439,14 @@ pub fn sheet(review: &Value) -> Vec<String> {
         false => {}
     }
     components(&mut lines, &contents["components"]);
+    hook_lines(&mut lines, contents);
+    // What is told of the hooks here is told again for a client that does not show them.
+    let hooks = contents["hooks"].is_array();
     let ignored = contents["ignored"].as_array().into_iter().flatten();
+    // Another file of hooks, which is not read, is told nowhere else.
+    let told = |one: &Value| hooks && one["why"] == "hooks" && one["path"] == "hooks/hooks.json";
     let ignored: Vec<String> = ignored
+        .filter(|one| !told(one))
         .map(|one| {
             let text = |key: &str| one[key].as_str().unwrap_or_default();
             format!("  {} {}: {}", text("kind"), text("path"), text("reason"))
@@ -377,6 +458,7 @@ pub fn sheet(review: &Value) -> Vec<String> {
     }
     let warnings = contents["warnings"].as_array().into_iter().flatten();
     let warnings: Vec<String> = warnings
+        .filter(|one| !(hooks && one["notice"] == "hooks"))
         .map(|one| {
             let text = |key: &str| one[key].as_str().unwrap_or_default();
             format!("  {}: {}", text("path"), text("text"))
@@ -468,6 +550,81 @@ pub fn add(options: &Options, source: &str) -> Result<(), String> {
     let name = titled(&entry["name"], &entry["version"]);
     say(trf!("{name} installed.", "{name} installée."));
     replaced(entry["id"].as_str().unwrap_or_default());
+    waiting(&entry);
+    Ok(())
+}
+
+/// Says that hooks of `entry` wait for a decision, and how to give it.
+fn waiting(entry: &Value) {
+    let hooks = entry["contents"]["hooks"].as_array().into_iter().flatten();
+    let count = hooks.filter(|hook| hook["state"] == "undecided").count();
+    let id = entry["id"].as_str().unwrap_or_default();
+    if count > 0 {
+        say(trf!(
+            "Hooks that wait for your word, and do not run: {count}. See orcli plugin hooks {id}",
+            "Hooks qui attendent ta réponse, et ne partent pas : {count}. Voir orcli plugin hooks {id}"
+        ));
+    }
+}
+
+/// The extension `name`, for one of the `plugin hooks` commands.
+fn with_hooks(options: &Options, name: &str) -> Result<(Daemon, Value), String> {
+    let daemon = service(options)??;
+    let entry = find(&daemon, name)?.ok_or_else(|| unknown(name))?;
+    Ok((daemon, entry))
+}
+
+/// `orcli plugin hooks <name>`.
+pub fn hooks(options: &Options, name: &str) -> Result<(), String> {
+    let (_, entry) = with_hooks(options, name)?;
+    if options.json {
+        let hooks = &entry["contents"]["hooks"];
+        say(match hooks.is_array() {
+            true => hooks.clone(),
+            false => json!([]),
+        });
+        return Ok(());
+    }
+    let mut lines = Vec::new();
+    hook_lines(&mut lines, &entry["contents"]);
+    if lines.is_empty() {
+        let state = state_text(&entry);
+        lines.push(trf!(
+            "{name} ({state}): no hook that can run",
+            "{name} ({state}) : aucun hook qui puisse partir"
+        ));
+    }
+    lines.iter().for_each(say);
+    Ok(())
+}
+
+/// The one hook of `entry` whose fingerprint starts with `asked`.
+fn hook_named(entry: &Value, asked: &str) -> Result<String, String> {
+    let hooks = entry["contents"]["hooks"].as_array().into_iter().flatten();
+    let digests = hooks.filter_map(|hook| hook["digest"].as_str());
+    let found: Vec<&str> = digests
+        .filter(|digest| asked.len() >= 8 && digest.starts_with(asked))
+        .collect();
+    match found[..] {
+        [one] => Ok(one.to_owned()),
+        _ => Err(trf!(
+            "{asked}: name one hook by the first characters of its fingerprint, 8 at least",
+            "{asked} : nomme un hook par le début de son empreinte, 8 caractères au moins"
+        )),
+    }
+}
+
+/// `orcli plugin hooks <name> allow|refuse <hook>`: one command, never all of them at once.
+pub fn decide(options: &Options, name: &str, hook: &str, said: &str) -> Result<(), String> {
+    let (daemon, entry) = with_hooks(options, name)?;
+    let digest = hook_named(&entry, hook)?;
+    let call = json!({
+        "id": entry["id"], "revision": entry["revision"], "digest": digest, "decision": said,
+    });
+    let entry = daemon.call("harness_extension_hook", call)?;
+    let mut lines = Vec::new();
+    hook_lines(&mut lines, &entry["contents"]);
+    lines.iter().for_each(say);
     Ok(())
 }
 
@@ -620,6 +777,7 @@ pub fn update(options: &Options, name: &str) -> Result<(), String> {
     let entry = install(&daemon, &review, None)?;
     let title = titled(&entry["name"], &entry["version"]);
     say(trf!("{title} installed.", "{title} installée."));
+    waiting(&entry);
     Ok(())
 }
 
@@ -703,6 +861,42 @@ mod tests {
         let (changes, all) = text.split_once("== All it holds").unwrap();
         assert!(changes.contains("== Added since tools 1.1.0\n") && changes.contains("\"npx\""));
         assert!(changes.contains("  + mcp.json") && all.contains("tools-look"));
+    }
+
+    #[test]
+    fn a_hook_is_shown_whole_with_what_was_said_of_it() {
+        let hook = |digest: &str, state: &str| {
+            json!({ "digest": digest.repeat(16), "event": "PreToolUse", "matcher": "Bash", "timeoutMs": 5000,
+                "command": "python3 ${CLAUDE_PLUGIN_ROOT}/guard.py --all", "state": state,
+                "unpinned": [], "notWithBash": "no" })
+        };
+        let mut again = hook("bbbb", "undecided");
+        again["before"] = json!("allow");
+        again["blocked"] = json!("policy:hostCommands: Example");
+        let entry = json!({ "contents": {
+            "hooks": [hook("aaaa", "allowed"), again],
+            "ignored": [
+                { "kind": "hooks", "path": "hooks/hooks.json", "why": "hooks", "reason": "told twice" },
+                { "kind": "hooks", "path": "hooks.json", "why": "hooks", "reason": "of another form" },
+                { "kind": "hooks", "path": "hooks/hooks.json Stop", "why": "unsupported", "reason": "no such event" },
+            ],
+            "warnings": [{ "path": "hooks/hooks.json", "notice": "hooks", "text": "told twice" }],
+        } });
+        let text = with(Lang::En, || sheet(&entry).join("\n"));
+        for part in [
+            "None runs before you allow it:\n  aaaaaaaaaaaa  before a tool runs, which it may refuse (Bash)\n",
+            "    runs: python3 ${CLAUDE_PLUGIN_ROOT}/guard.py --all\n    allowed\n",
+            "    to decide: you allowed it in another version",
+            "    does not run: policy:hostCommands: Example",
+            "Not loaded:\n  hooks hooks.json: of another form\n  hooks hooks/hooks.json Stop: no such event",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("told twice"), "{text}");
+        assert_eq!(hook_named(&entry, "bbbbbbbb").unwrap(), "bbbb".repeat(16));
+        for wrong in ["bbbb", "cccccccc", ""] {
+            assert!(hook_named(&entry, wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

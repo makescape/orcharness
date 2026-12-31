@@ -199,8 +199,8 @@ pub(crate) fn cut_error(server: &str) -> String {
     format!("MCP server {server}: removed, so its calls end here and it does not start again")
 }
 
-/// A request on a server, until it is dropped.
-pub(crate) struct Busy {
+/// A request on a server, or a connection to it, until it is dropped.
+pub struct Busy {
     board: Arc<Mutex<Board>>,
     server: String,
 }
@@ -322,19 +322,11 @@ impl Controls {
         }
     }
 
-    /// Whether nothing of `server` is left in this hub: its last connection is stopping aside
-    /// ([`crate::finish_cleanups`]) or stopped.
+    /// Whether nothing of `server` is left of this hub: no request, no connection, and none that is
+    /// stopping, its process included.
     pub fn gone(&self, server: &str) -> bool {
-        let (busy, clients) = {
-            let board = self.board();
-            let busy = board.health.get(server).is_some_and(|h| h.busy > 0);
-            (busy, board.clients.upgrade())
-        };
-        let open = clients.is_some_and(|clients| {
-            let clients = clients.lock().unwrap_or_else(|e| e.into_inner());
-            clients.contains_key(server)
-        });
-        !busy && !open
+        let board = self.board();
+        board.health.get(server).is_none_or(|h| h.busy == 0)
     }
 
     /// The mark every wait on `server` reads.
@@ -347,7 +339,8 @@ impl Controls {
             .unwrap_or_default()
     }
 
-    pub(crate) fn busy(&self, server: &str) -> Busy {
+    /// Counts a use of `server`: until what is returned is dropped, it is not [`Controls::gone`].
+    pub fn busy(&self, server: &str) -> Busy {
         if let Some(health) = self.board().health.get_mut(server) {
             health.busy += 1;
         }

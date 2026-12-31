@@ -29,7 +29,7 @@ mod tls;
 
 pub use held::ClientServers;
 use http::{next_event, request, Hangup, Response, Url};
-pub use lifecycle::{Backoff, Controls, HubEvent, Status, WeakControls};
+pub use lifecycle::{Backoff, Busy, Controls, HubEvent, Status, WeakControls};
 use lifecycle::{Clients, Outcome};
 pub use oauth::{
     check_redirect, credential_reference, logout, signed_in, CredentialStore, Login, LoginOptions,
@@ -49,8 +49,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-pub use stdio::Launcher;
 use stdio::StdioServer;
+pub use stdio::{Launch, Launcher};
 pub use tls::Tls;
 
 /// Whether each start of a stdio server waits for the user's word ([`Hub::with_hold`]).
@@ -688,6 +688,8 @@ pub struct Client {
     instructions: Option<String>,
     /// Set when its package is removed: every request on it ends.
     cut: Arc<AtomicBool>,
+    /// Last, so dropped once the transport is: a server that is stopping is there until it ended.
+    _there: Busy,
 }
 
 impl Client {
@@ -696,9 +698,11 @@ impl Client {
         auth: Option<Auth>,
         changed: Changed,
         cut: Arc<AtomicBool>,
+        there: Busy,
     ) -> Self {
         Self {
             cut,
+            _there: there,
             transport,
             next_id: 0,
             era: Era::Legacy(String::new()),
@@ -1331,8 +1335,12 @@ impl Hub {
                 let launcher = self.launcher.as_ref().ok_or_else(|| {
                     Failure::Launch("no launcher: this harness starts no stdio server".into())
                 })?;
-                let command = launcher(spec).map_err(Failure::Launch)?;
-                Box::new(StdioServer::spawn(command, changed.clone())?)
+                let Launch { command, held } = launcher(spec).map_err(Failure::Launch)?;
+                // It may have waited: stopped, or cut, meanwhile.
+                wait.left()?;
+                let server = StdioServer::spawn(command, changed.clone())?;
+                drop(held);
+                Box::new(server)
             }
             TransportKind::Client => {
                 let reached = self.holders.clone().zip(self.session.clone());
@@ -1408,7 +1416,8 @@ impl Hub {
             let mut auth = Auth::of(spec, hub.credentials.as_ref(), &hub.tls, state);
             let transport = hub.open(spec, wait, &mut auth, &changed)?;
             let cut = hub.controls.cut_mark(&spec.name);
-            Ok(Client::new(transport, auth, changed, cut))
+            let there = hub.controls.busy(&spec.name);
+            Ok(Client::new(transport, auth, changed, cut, there))
         };
         let mut client = start(self)?;
         match Self::negotiate(&mut client, spec, wait, self.probe) {

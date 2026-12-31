@@ -38,7 +38,7 @@ A key left out is free. A key that is there is a lock: nobody widens it from a w
 | `engines` | Among `claude`, `codex`, `grok`, `opencode` (their own login), `claude:api`, `claude:openrouter`. Every other engine, connection or ACP agent is refused, one that does not say how it is paid included |
 | `maxMode` | `plan`, `auto` or `full`. Under `plan` and `auto`, nothing runs without the sandbox: `sandbox=none`, `host`, `docker`, `container` and `engine.sandbox=off` are refused |
 | `network` | `cards` (as usual), `registries` (the public package registries on port 443, nothing else, no card), `none` |
-| `hostCommands` | `false`: no command outside the sandbox, no Docker, no hook of the user |
+| `hostCommands` | `false`: no command outside the sandbox, no Docker, no hook of the user nor of an extension |
 | `mcp` | The only servers allowed, each as described here |
 | `remote`, `updates` | `off`. Applied by Inser alone |
 | `audit` | A log kept `retentionDays` days, 30 to 1095, 365 when left out |

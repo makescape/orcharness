@@ -2,21 +2,25 @@
 //! copy against the fingerprint the user accepted: one that differs is suspended, the thread
 //! says so and the session goes on without it. Read once more before a server starts.
 use super::format::{Package, Text, ROOTS, SKILL_FOLDER};
-use super::index::{copy_of, verified, Altered, Entry, State};
+use super::hooks::{lapsed, running, HookDecision, Lapsed};
+use super::index::{copy_of, step, verified, Altered, Entry, Index, State};
 use super::servers::Places;
 use super::{failed, ExtensionError};
 use crate::harness::mcp_servers::Entry as Server;
 use crate::harness::trust::DeclarationKind;
 use crate::harness::{Harness, HarnessError, HarnessState, Task};
-use orcharness_kernel_mcp::ServerSpec;
+use orcharness_kernel_mcp::{Launch, ServerSpec};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Weak;
 
 const SUSPENDED: &str = "extension.suspended";
 /// The list could not be read for this message: no extension is loaded for it.
 const UNREAD: &str = "extension.unread";
+/// Hooks the user had allowed changed with the extension: none of them runs until allowed again.
+const LAPSED: &str = "extension.hooks";
 const SCOPE: &str = "extension:";
 
 /// Who declared the servers of the extension `id`, for their sign-ins
@@ -34,6 +38,10 @@ pub(in crate::harness) struct LoadedOne {
     pub root: PathBuf,
     /// What its servers keep, whether it is there yet or not.
     pub data: PathBuf,
+    /// What the user decided of its hooks, in this version or before.
+    decided: Vec<HookDecision>,
+    /// The project it was read for, as [`orcharness_kernel_mcp::Package::session`].
+    session: Option<Option<PathBuf>>,
 }
 
 /// The extensions of one project, now.
@@ -47,7 +55,9 @@ pub(in crate::harness) struct Loaded {
 /// What a session was already told.
 #[derive(Default)]
 pub(in crate::harness) struct TaskExtensions {
-    told: BTreeSet<(String, u64)>,
+    told: BTreeSet<String>,
+    /// The hooks of each extension that ran in it ([`Lapsed::missing`]).
+    had: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// A skill or a command, for a harness that copies it itself.
@@ -181,6 +191,8 @@ impl Harness {
                             digest: entry.digest,
                             package,
                             root: copy,
+                            decided: entry.hooks,
+                            session: Some(project.map(Path::to_path_buf)),
                         }),
                         None => {
                             if let Some(entry) = self.suspend_extension(&entry) {
@@ -245,13 +257,32 @@ impl Harness {
             }
         };
         for (entry, why) in &loaded.suspended {
-            if task
-                .extensions
-                .told
-                .insert((entry.id.clone(), entry.revision))
-            {
+            let news = format!("{} {}", entry.id, entry.revision);
+            if task.extensions.told.insert(news) {
                 let said = json!({ "id": entry.id, "name": entry.name, "why": why });
                 self.record(&task.id, None, SUSPENDED, said)?;
+            }
+        }
+        // A hook may be a guard its user counts on. One they never allowed is theirs to look at.
+        let run = self.config.declared_mcp && !task.offline;
+        for one in loaded.each.iter().filter(|_| run) {
+            let hooks = &one.package.hooks;
+            let Lapsed { again, missing } = lapsed(hooks, &one.digest, &one.decided);
+            let had = task.extensions.had.entry(one.id.clone()).or_default();
+            // Nothing is left to decide of those that are gone: it is news for a session that had
+            // them, once, not for each one to come.
+            let lost = missing.iter().filter(|said| had.remove(*said)).count();
+            let gone = lost.min(missing.len().saturating_sub(again.replaced));
+            had.extend(running(hooks, &one.digest, &one.decided));
+            // One notice for a version, however many are decided since.
+            let news = format!("{} {}", one.id, one.digest);
+            if again.all() + gone > 0 && task.extensions.told.insert(news) {
+                let (name, count) = (&one.package.name, again.all());
+                let mut said = json!({ "id": one.id, "name": name, "count": count });
+                if gone > 0 {
+                    said["gone"] = json!(gone);
+                }
+                self.record(&task.id, None, LAPSED, said)?;
             }
         }
         Ok(loaded)
@@ -347,10 +378,12 @@ impl Harness {
     }
 
     /// Before a server of an extension starts: its extension is still active, and its copy is
-    /// still the one accepted. Its data folder is made.
-    fn check_extension_start(&self, spec: &ServerSpec) -> Result<(), String> {
+    /// still the one accepted. Its data folder is made. The list is held by what is returned: kept
+    /// until the process is there, nothing takes the extension away in between, as for a hook
+    /// ([`Harness::start_hook`]).
+    fn check_extension_start(&self, spec: &ServerSpec) -> Result<Option<File>, String> {
         let Some(package) = &spec.package else {
-            return Ok(());
+            return Ok(None);
         };
         let refused = |why: &str| format!("MCP server {}: not started, {why}", spec.name);
         let index = self
@@ -360,10 +393,14 @@ impl Harness {
             .as_ref()
             .and_then(|index| index.find(&package.id))
             .filter(|entry| entry.state == State::Active && entry.digest == package.digest)
+            .filter(|entry| {
+                let session = package.session.as_ref();
+                session.is_none_or(|project| entry.scope.holds(project.as_deref()))
+            })
             .cloned()
             .ok_or_else(|| refused("its extension is no longer installed as it was"))?;
-        drop(index);
         if verified(&package.root, &package.digest).is_err() {
+            drop(index);
             self.suspend_extension(&entry);
             return Err(refused(
                 "its extension changed on the disk: install it again",
@@ -389,7 +426,7 @@ impl Harness {
                 .any(|folder| cwd.starts_with(folder))
         });
         match inside {
-            true => Ok(()),
+            true => Ok(index.map(Index::into_lock)),
             false => Err(refused("its working folder leaves the extension")),
         }
     }
@@ -403,12 +440,15 @@ impl Harness {
         let start = crate::mcp::stdio_launcher(folder);
         let harness: Weak<HarnessState> = std::sync::Arc::downgrade(&self.0);
         std::sync::Arc::new(move |spec: &ServerSpec| {
-            if spec.package.is_some() {
-                let harness = harness.upgrade().map(Harness);
-                let harness = harness.ok_or("the harness is closing")?;
-                harness.check_extension_start(spec)?;
+            if spec.package.is_none() {
+                return start(spec);
             }
-            start(spec)
+            let harness = harness.upgrade().map(Harness);
+            let harness = harness.ok_or("the harness is closing")?;
+            let held = harness.check_extension_start(spec)?;
+            step("server-starts");
+            let command = start(spec)?.command;
+            Ok(Launch { command, held })
         })
     }
 
@@ -435,6 +475,8 @@ impl Harness {
             digest: entry.digest,
             package,
             root: copy,
+            decided: entry.hooks,
+            session: None,
         };
         let (_, server) = one
             .servers()
@@ -458,6 +500,7 @@ impl LoadedOne {
             digest: self.digest.clone(),
             root: self.root.clone(),
             data: self.data.clone(),
+            session: self.session.clone(),
         });
     }
 

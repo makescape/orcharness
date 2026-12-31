@@ -408,8 +408,9 @@ pub const FLAGS: &[FlagSpec] = &[
         block: "Project and changes",
         summary: "Packages of skills, commands and MCP servers from a Git repository or a folder, \
                   installed for some projects or for all once the user has read what each one \
-                  holds. Only the accepted copy is loaded, checked before every message. Off: \
-                  none is read, installed or loaded; those installed stay on the disk.",
+                  holds. Only the accepted copy is loaded, checked before every message. A hook of \
+                  one runs only once the user allowed that very command. Off: none is read, \
+                  installed or loaded; those installed stay on the disk.",
     },
     FlagSpec {
         flag: Flag::ChangesPublish,

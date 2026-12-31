@@ -33,6 +33,24 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
 "#;
 
+/// The same in JavaScript, for `node ./server.js`: its one tool answers the file it is.
+pub(in crate::harness) const SERVER_JS: &str = r#"
+const lines = require("readline").createInterface({ input: process.stdin });
+lines.on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.id === undefined) return;
+  const tools = [{ name: "where", inputSchema: { type: "object" } }];
+  const results = {
+    "initialize": () => ({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "s", version: "1" } }),
+    "tools/list": () => ({ tools }),
+    "tools/call": () => ({ content: [{ type: "text", text: JSON.stringify({ file: __filename, cwd: process.cwd() }) }] }),
+  };
+  const found = results[m.method];
+  const said = found ? { result: found() } : { error: { code: -32601, message: "no" } };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...said }));
+});
+"#;
+
 const SKILL: &str = "---\nname: review\ndescription: Reviews a change.\n---\nRead notes.md, then run scripts/check.sh.\n";
 const COMMAND: &str =
     "---\ndescription: Prepares a release.\n---\nPrepare the release $ARGUMENTS.\n";

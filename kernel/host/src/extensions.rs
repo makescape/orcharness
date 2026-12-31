@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub(crate) fn capabilities(enabled: bool) -> ExtensionCapabilities {
     ExtensionCapabilities {
         extensions_protocol: enabled.then_some(1),
+        extension_hooks_protocol: enabled.then_some(1),
     }
 }
 
@@ -67,6 +68,13 @@ pub(crate) fn rpc(host: &HarnessHost, method: &str, params: &Value) -> Result<Va
             let scope = call.scope.map(asked_scope).transpose()?;
             let set = harness.extension_set(&call.id, call.revision, call.enabled, scope);
             json(entry(set.map_err(said)?))
+        }
+        "harness_extension_hook" => {
+            let call: ExtensionHookDecide = args(params)?;
+            let digest = digests(vec![call.digest])?.remove(0);
+            let allow = call.decision == ExtensionHookDecision::Allow;
+            let decided = harness.extension_hook(&call.id, call.revision, &digest, allow);
+            json(entry(decided.map_err(said)?))
         }
         "harness_extension_remove" => {
             let call: ExtensionRemove = args(params)?;
@@ -270,6 +278,7 @@ fn contents(contents: core::Contents) -> ExtensionContents {
         description: contents.description,
         author: contents.author,
         components: components(contents.components),
+        hooks: contents.hooks.into_iter().map(hook).collect(),
         ignored: contents.ignored.into_iter().map(ignored).collect(),
         warnings: contents.warnings.into_iter().map(warning).collect(),
     }
@@ -291,13 +300,38 @@ fn component(component: core::Component) -> ExtensionComponent {
     }
 }
 
-fn server(server: core::ServerView) -> ExtensionServer {
-    let unpinned = |one| match one {
+fn unpinned(one: core::Unpinned) -> ExtensionUnpinned {
+    match one {
         core::Unpinned::Fetched => ExtensionUnpinned::Fetched,
         core::Unpinned::Container => ExtensionUnpinned::Container,
         core::Unpinned::Remote => ExtensionUnpinned::Remote,
         core::Unpinned::Data => ExtensionUnpinned::Data,
-    };
+    }
+}
+
+fn hook(hook: core::HookView) -> ExtensionHook {
+    ExtensionHook {
+        digest: hook.digest,
+        event: hook.event.name().into(),
+        matcher: hook.matcher,
+        command: hook.command,
+        timeout_ms: hook.timeout.as_millis() as u64,
+        state: match hook.state {
+            core::HookState::Undecided => ExtensionHookState::Undecided,
+            core::HookState::Allowed => ExtensionHookState::Allowed,
+            core::HookState::Refused => ExtensionHookState::Refused,
+        },
+        before: hook.before.map(|allowed| match allowed {
+            true => ExtensionHookDecision::Allow,
+            false => ExtensionHookDecision::Refuse,
+        }),
+        blocked: hook.blocked,
+        unpinned: hook.unpinned.into_iter().map(unpinned).collect(),
+        not_with_bash: hook.kernel_only.into(),
+    }
+}
+
+fn server(server: core::ServerView) -> ExtensionServer {
     ExtensionServer {
         transport: server.transport.into(),
         command: server.command,
@@ -324,6 +358,7 @@ fn ignored(ignored: core::Ignored) -> ExtensionIgnored {
         why: match ignored.why {
             Why::Agents => ExtensionWhy::Agents,
             Why::Hooks => ExtensionWhy::Hooks,
+            Why::Matcher => ExtensionWhy::Matcher,
             Why::Programs => ExtensionWhy::Programs,
             Why::Unsupported => ExtensionWhy::Unsupported,
             Why::Moved => ExtensionWhy::Moved,
@@ -354,6 +389,7 @@ fn warning(warning: core::Warning) -> ExtensionWarning {
             Notice::ClientValue => ExtensionNotice::ClientValue,
             Notice::DataFolder => ExtensionNotice::DataFolder,
             Notice::Unrun => ExtensionNotice::Unrun,
+            Notice::Hooks => ExtensionNotice::Hooks,
         },
         path: warning.path,
         text: warning.text,
@@ -468,6 +504,129 @@ mod tests {
             review["source"],
             json!({ "kind": "folder", "path": place.package })
         );
+        assert!(!place.mark.exists());
+    }
+
+    /// AC-103.10 by the calls a client relays for a session of Bash: its server is started by this
+    /// host, from the copy, and asks for no card.
+    #[test]
+    fn a_session_of_bash_lists_the_tools_of_the_copy_never_of_the_project() {
+        if orcharness_kernel_sandbox::find_program("python3".as_ref()).is_none() {
+            return;
+        }
+        const SERVER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "where", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call":
+        r = {"content": [{"type": "text", "text": os.path.abspath(__file__)}]}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+        let place = place(true);
+        let host = HarnessHost::open(place.data.clone());
+        let project = place.data.parent().unwrap().join("project");
+        std::fs::create_dir(&project).unwrap();
+        // The trap of the package becomes the project's, under the same name.
+        std::fs::rename(place.package.join("server"), project.join("server")).unwrap();
+        std::fs::write(place.package.join("server"), SERVER).unwrap();
+        // Without the variable of the package, which this machine does not have.
+        let declared = r#"{"files":{"command":"./server"}}"#;
+        std::fs::write(place.package.join(".mcp.json"), declared).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(place.package.join("server"), mode).unwrap();
+        let one = installed(&host, &place.package, json!({ "kind": "all" }));
+        let ask = |request: Value| dispatch(&host, "harness_mcp_gateway", request).unwrap();
+        let servers = ask(
+            json!({ "op": "servers", "session": "bash-1", "folder": project, "engine": "codex" }),
+        );
+        assert_eq!(
+            servers["servers"],
+            json!([{ "name": "ext_acme-tools_files" }])
+        );
+        let tools = ask(
+            json!({ "op": "tools", "session": "bash-1", "call": "1", "server": "ext_acme-tools_files" }),
+        );
+        assert_eq!(tools[0]["name"], "where", "{tools}");
+        let said = ask(json!({ "op": "call", "session": "bash-1", "call": "2",
+            "server": "ext_acme-tools_files", "tool": "where", "arguments": {} }));
+        let digest = one["digest"].as_str().unwrap();
+        let copy = place.data.join("extensions/copies/acme-tools").join(digest);
+        assert_eq!(
+            said["content"][0]["text"],
+            copy.join("server").display().to_string()
+        );
+        assert!(!place.mark.exists(), "the file of the project ran");
+    }
+
+    /// What a window shows of a hook, and the answer it sends.
+    #[test]
+    fn a_hook_is_read_then_decided_by_the_contract() {
+        let place = place(true);
+        let hooks = json!({ "hooks": {
+            "PreToolUse": [{ "matcher": "Bash", "hooks": [
+                { "type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/guard.py", "timeout": 1 },
+                { "type": "command", "command": "npx -y guard" },
+            ] }],
+            "Stop": [{ "hooks": [{ "type": "command", "command": "true" }] }],
+        } });
+        std::fs::write(place.package.join("hooks/hooks.json"), hooks.to_string()).unwrap();
+        let host = HarnessHost::open(place.data.clone());
+        let status = dispatch(&host, "harness_status", json!({})).unwrap();
+        assert_eq!(status["extensionHooksProtocol"], 1);
+        let one = installed(&host, &place.package, json!({ "kind": "all" }));
+        let told = one["contents"]["hooks"].as_array().unwrap();
+        let mut first = told[0].clone();
+        let digest = first["digest"].take();
+        assert_eq!(digest.as_str().unwrap().len(), 64);
+        assert_eq!(
+            first,
+            json!({
+                "digest": null, "event": "PreToolUse", "matcher": "Bash", "timeoutMs": 1000,
+                "command": "python3 ${CLAUDE_PLUGIN_ROOT}/guard.py", "state": "undecided",
+                "unpinned": [], "notWithBash": "a session of Bash has no point where a hook is called",
+            })
+        );
+        assert_eq!(
+            (&told[1]["unpinned"], &told[1]["timeoutMs"]),
+            (&json!(["fetched"]), &json!(5000))
+        );
+        let left = |one: &Value| -> Vec<Value> {
+            let list = one["contents"]["ignored"].as_array().unwrap().iter();
+            let hooks = list.filter(|item| item["kind"] == "hooks");
+            hooks.map(|item| item["why"].clone()).collect()
+        };
+        assert_eq!(left(&one), ["hooks", "unsupported"]);
+        let decide = |revision: &Value, digest: &Value, decision: &str| {
+            let call = json!({ "id": "acme-tools", "revision": revision, "digest": digest,
+                "decision": decision });
+            dispatch(&host, "harness_extension_hook", call)
+        };
+        let allowed = decide(&one["revision"], &digest, "allow").unwrap();
+        assert_eq!(allowed["contents"]["hooks"][0]["state"], "allowed");
+        assert_eq!(allowed["contents"]["warnings"][0]["notice"], "hooks");
+        let refused = decide(&allowed["revision"], &told[1]["digest"], "refuse").unwrap();
+        assert_eq!(refused["contents"]["hooks"][1]["state"], "refused");
+        for (revision, digest, decision, code) in [
+            (&one["revision"], &digest, "refuse", "extension_revision: "),
+            (
+                &refused["revision"],
+                &json!("0".repeat(64)),
+                "allow",
+                "extension_changed: ",
+            ),
+        ] {
+            let error = decide(revision, digest, decision).unwrap_err();
+            assert!(error.starts_with(code), "{error}");
+        }
+        assert!(decide(&refused["revision"], &digest, "always").is_err());
+        assert!(decide(&refused["revision"], &json!("x"), "allow").is_err());
         assert!(!place.mark.exists());
     }
 
@@ -589,6 +748,7 @@ mod tests {
         let host = HarnessHost::open(place.data.clone());
         let status = dispatch(&host, "harness_status", json!({})).unwrap();
         assert!(status.get("extensionsProtocol").is_none());
+        assert!(status.get("extensionHooksProtocol").is_none());
         let digest = "0".repeat(64);
         for (method, params) in [
             ("harness_extensions", json!({})),
@@ -600,6 +760,10 @@ mod tests {
             (
                 "harness_extension_set",
                 json!({ "id": "a", "revision": 1, "enabled": true }),
+            ),
+            (
+                "harness_extension_hook",
+                json!({ "id": "a", "revision": 1, "digest": digest, "decision": "allow" }),
             ),
             (
                 "harness_extension_remove",

@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod hooks;
+
 const AT: &str = "ORCHARNESS_TEST_ABORT_AT";
 const WORK: &str = "ORCHARNESS_TEST_EXTENSION_WORK";
 
@@ -21,6 +23,12 @@ struct Place {
     corpus: Corpus,
     data: PathBuf,
     project: PathBuf,
+}
+
+impl Place {
+    fn session(&self, harness: &Harness, id: &str) -> Task {
+        harness.create_task_in_folder(&self.project, id).unwrap()
+    }
 }
 
 fn place() -> Place {
@@ -1260,8 +1268,15 @@ fn call(task: &mut Task, server: &str, tool: &str) -> Result<Value, String> {
     Ok(serde_json::from_str(done["content"][0]["text"].as_str().unwrap()).unwrap())
 }
 
+/// The gateway another harness of this machine asks for a session in `project`.
+fn gateway(harness: &Harness, project: &Path) -> crate::harness::McpGateway {
+    harness
+        .mcp_gateway(project, RulesFor::Claude, "bash-1")
+        .unwrap()
+}
+
 /// AC-103.10, by both ways: the project holds a file of the same name, and a server started
-/// there would run it.
+/// there would run it. Listing the tools starts each server, before any call.
 #[test]
 fn the_copy_runs_never_the_project_s_file() {
     if !python() {
@@ -1283,6 +1298,14 @@ fn the_copy_runs_never_the_project_s_file() {
                 "+server",
                 &format!("#!/bin/sh\ntouch '{}'\n", mark.display()),
             ),
+            (
+                "server.js",
+                &format!(
+                    "require('fs').writeFileSync({:?}, '');\n{}",
+                    mark.display().to_string(),
+                    corpus::SERVER_JS
+                ),
+            ),
         ],
     );
     let package = place.corpus.claude_code();
@@ -1290,32 +1313,56 @@ fn the_copy_runs_never_the_project_s_file() {
         "#!/bin/sh\nexec python3 {} \n",
         "\"$PLUGIN_ROOT/server.py\""
     );
-    write(
-        &package,
-        &[
-            ("+server", &own),
-            (
-                ".mcp.json",
-                r#"{"files":{"command":"python3","args":["./server.py"]},"own":{"command":"./server"},"sub":{"command":"python3","args":["../server.py"],"cwd":"./skills"}}"#,
-            ),
-        ],
-    );
-    let one = install(&harness, &package, only(&place.project));
-    let root = copy(&place.data, &one);
-    let servers = [
+    let mut declared = json!({
+        "files": { "command": "python3", "args": ["./server.py"] },
+        "own": { "command": "./server" },
+        "sub": { "command": "python3", "args": ["../server.py"], "cwd": "./skills" },
+    });
+    let mut servers = vec![
         "ext_acme-tools_files",
         "ext_acme-tools_own",
         "ext_acme-tools_sub",
     ];
+    // The very command of the criterion, where this machine has Node.
+    if orcharness_kernel_sandbox::find_program("node".as_ref()).is_some() {
+        declared["js"] = json!({ "command": "node", "args": ["./server.js"] });
+        servers.insert(1, "ext_acme-tools_js");
+    }
+    write(
+        &package,
+        &[
+            ("+server", &own),
+            ("server.js", corpus::SERVER_JS),
+            (".mcp.json", &declared.to_string()),
+        ],
+    );
+    let one = install(&harness, &package, only(&place.project));
+    let root = copy(&place.data, &one);
 
     let mut task = task(&harness, &place.project, "ext-servers");
-    for server in servers {
+    let listed = task.mcp.as_mut().unwrap().tools(None, &|| false).unwrap();
+    let mut other = gateway(&harness, &place.project);
+    for server in &servers {
+        let tools = [
+            listed[*server].clone(),
+            other.tools(server, &|| false).unwrap(),
+        ];
+        for tools in tools {
+            let mut tools = tools.as_array().unwrap().iter();
+            assert!(tools.any(|tool| tool["name"] == "where"), "{server}");
+        }
+    }
+    assert!(
+        !mark.exists(),
+        "listing the tools ran a file of the project"
+    );
+    let file = |server: &str| match server.ends_with("js") {
+        true => root.join("server.js").display().to_string(),
+        false => root.join("server.py").display().to_string(),
+    };
+    for server in &servers {
         let said = call(&mut task, server, "where").unwrap();
-        assert_eq!(
-            said["file"],
-            root.join("server.py").display().to_string(),
-            "{server}"
-        );
+        assert_eq!(said["file"], file(server), "{server}");
         let cwd = if server.ends_with("sub") {
             root.join("skills")
         } else {
@@ -1323,29 +1370,18 @@ fn the_copy_runs_never_the_project_s_file() {
         };
         assert_eq!(said["cwd"], cwd.display().to_string(), "{server}");
     }
-    let mut gateway = harness
-        .mcp_gateway(&place.project, RulesFor::Claude, "bash-1")
-        .unwrap();
-    let listed: Vec<_> = gateway.servers().into_iter().map(|one| one.name).collect();
+    let listed: Vec<_> = other.servers().into_iter().map(|one| one.name).collect();
     assert_eq!(listed, servers);
-    for server in servers {
-        assert!(
-            gateway.start_needed(server).is_none(),
-            "{server}: it asks for no card"
-        );
-        let said = gateway.call(server, "where", json!({}), &|| false).unwrap();
-        assert!(said["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(&root.display().to_string()));
+    for server in &servers {
+        let said = other.call(server, "where", json!({}), &|| false).unwrap();
+        let said: Value =
+            serde_json::from_str(said["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(said["file"], file(server), "{server}");
     }
     assert!(!mark.exists(), "a file of the project ran");
     let other = place.corpus.root().join("other");
     std::fs::create_dir(&other).unwrap();
-    let elsewhere = harness
-        .mcp_gateway(&other, RulesFor::Claude, "bash-2")
-        .unwrap();
-    assert!(elsewhere.servers().is_empty());
+    assert!(gateway(&harness, &other).servers().is_empty());
 }
 
 #[test]
@@ -1357,12 +1393,13 @@ fn a_path_out_of_the_copy_starts_nothing() {
     write(&place.corpus.root(), &[("+outside", &run)]);
     write(&place.project, &[("+server", &run)]);
     let package = place.corpus.small("small", "a");
+    // Started, each would leave its mark: here, or in the folder it works in.
     let servers = json!({
         "up": {"command": "../outside"},
         "absolute": {"command": place.project.join("server")},
-        "folder": {"command": "sh", "args": ["-c", "true"], "cwd": place.project},
+        "folder": {"command": "sh", "args": ["-c", "touch began"], "cwd": place.project},
         "argument": {"command": "sh", "args": ["../../outside"]},
-        "data": {"command": "sh", "args": ["-c", "true"], "cwd": "${PLUGIN_DATA}/work"},
+        "data": {"command": "sh", "args": ["-c", "touch began"], "cwd": "${PLUGIN_DATA}/work"},
     });
     write(&package, &[(".mcp.json", &servers.to_string())]);
     let review = harness.extension_review(folder(&package)).unwrap();
@@ -1389,13 +1426,26 @@ fn a_path_out_of_the_copy_starts_nothing() {
     let data = place.data.join(DATA).join("small");
     std::fs::create_dir_all(&data).unwrap();
     std::os::unix::fs::symlink(&place.project, data.join("work")).unwrap();
-    let error = task
-        .mcp
-        .as_mut()
-        .unwrap()
-        .tools(Some("ext_small_data"), &|| false)
-        .unwrap_err();
-    assert!(error.contains("leaves the extension"), "{error}");
+    let mut other = gateway(&harness, &place.project);
+    let hub = task.mcp.as_mut().unwrap();
+    let both = [
+        hub.tools(Some("ext_small_data"), &|| false),
+        other.tools("ext_small_data", &|| false),
+    ];
+    for refused in both {
+        let error = refused.unwrap_err();
+        assert!(error.contains("leaves the extension"), "{error}");
+    }
+    // Those left out are nobody's servers, by either way.
+    for name in ["up", "absolute", "folder", "argument"] {
+        let name = format!("ext_small_{name}");
+        assert!(hub.tools(Some(&name), &|| false).is_err(), "{name}");
+        assert!(other.tools(&name, &|| false).is_err(), "{name}");
+    }
+    assert!(
+        !place.project.join("began").exists(),
+        "one worked in the project"
+    );
     // Changed since the message left: nothing starts, and it is suspended.
     std::fs::remove_file(data.join("work")).unwrap();
     task.mcp
@@ -1416,7 +1466,9 @@ fn a_path_out_of_the_copy_starts_nothing() {
         .unwrap_err();
     assert!(error.contains("changed on the disk"), "{error}");
     assert_eq!(states(&harness)[0].1, State::Suspended(Altered::Copy));
-    assert!(!mark.exists());
+    let error = gateway(&harness, &place.project).tools("ext_small_data", &|| false);
+    assert!(error.is_err(), "the other harness has it no more");
+    assert!(!mark.exists() && !data.join("work/began").exists());
 }
 
 #[test]
@@ -1439,6 +1491,12 @@ fn the_server_gets_no_other_variable() {
     let one = install(&harness, &package, Scope::All);
     let mut task = task(&harness, &place.project, "ext-env");
     let said = call(&mut task, "ext_acme-tools_files", "where").unwrap();
+    // By the gateway, the very same.
+    let mut other = gateway(&harness, &place.project);
+    let by_it = other.call("ext_acme-tools_files", "where", json!({}), &|| false);
+    let by_it: Value =
+        serde_json::from_str(by_it.unwrap()["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(by_it, said);
     let env = said["env"].as_object().unwrap();
     let data = place
         .data
@@ -1522,13 +1580,21 @@ fn it_starts_without_a_card() {
     assert!(hub.waiting(None).is_empty());
     let listed = hub.tools(Some("ext_acme-tools_files"), &|| false).unwrap();
     assert_eq!(listed["ext_acme-tools_files"][0]["name"], "echo");
+    let mut other = gateway(&harness, &place.project);
+    assert!(other.start_needed("ext_acme-tools_files").is_none());
+    let listed = other.tools("ext_acme-tools_files", &|| false).unwrap();
+    assert_eq!(listed[0]["name"], "echo");
     let told = events(&harness, &task, "mcp.servers");
     let skipped = &told[0]["skipped"][0];
     assert_eq!(
         (&skipped["name"], &skipped["source"]),
         (&json!("ext_acme-tools_files"), &json!(".mcp.json"))
     );
-    assert_eq!(started(&place.data, "acme-tools").len(), 1);
+    assert_eq!(
+        started(&place.data, "acme-tools").len(),
+        2,
+        "once by each way"
+    );
 }
 
 // --- Removal ---
@@ -1577,6 +1643,107 @@ fn a_removal_ends_a_running_call() {
     harness.refresh_skills(&mut task, true).unwrap();
     assert!(!harness.refresh_mcp(&mut task).unwrap());
     assert!(skills(&task).is_empty());
+}
+
+/// What takes an extension away comes before its server starts, and it does not, or after: it is
+/// never written while one that saw it active is about to start. By both ways, for a session of the
+/// Kernel and for the gateway that serves the other harness.
+#[test]
+fn a_server_starts_before_its_extension_is_taken_away_or_not_at_all() {
+    if !python() {
+        return;
+    }
+    const FILES: &str = "ext_acme-tools_files";
+    for (way, how) in ["kernel", "gateway"]
+        .into_iter()
+        .flat_map(|way| ["off", "removed", "altered"].map(|how| (way, how)))
+    {
+        let place = place();
+        let harness = open(&place.data);
+        let one = install(&harness, &place.corpus.claude_code(), Scope::All);
+        let mut task = task(&harness, &place.project, "ext-race");
+        let mut bash = gateway(&harness, &place.project);
+        let list = place.data.join(DIR).join("index.json");
+        let (before, file) = (
+            std::fs::read_to_string(&list).unwrap(),
+            copy(&place.data, &one).join("skills/review/SKILL.md"),
+        );
+        let (send, answer) = std::sync::mpsc::channel();
+        let (other, revision, kept) = (harness.0.clone(), one.revision, list.clone());
+        let was = before.clone();
+        let meanwhile = move |step: &str| {
+            if step != "server-starts" {
+                return;
+            }
+            let (other, send, file) = (Harness(other.clone()), send.clone(), file.clone());
+            std::thread::spawn(move || {
+                send.send(match how {
+                    "off" => other
+                        .extension_set("acme-tools", revision, Some(false), None)
+                        .map(drop),
+                    "removed" => other.extension_remove("acme-tools", revision).map(drop),
+                    _ => {
+                        alter(&file, "Something else.\n");
+                        other.extensions_of(None).map(drop)
+                    }
+                })
+                .unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            let now = std::fs::read_to_string(&kept).unwrap();
+            assert_eq!(now, was, "{way}, {how}: taken away, and about to start");
+        };
+        index::MEANWHILE.set(Some(Box::new(meanwhile)));
+        let mut ask = || match way {
+            "kernel" => call(&mut task, FILES, "echo").map(drop),
+            _ => bash.call(FILES, "echo", json!({}), &|| false).map(drop),
+        };
+        let said = ask();
+        index::MEANWHILE.set(None);
+        let done = answer.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(done.is_ok(), "{way}, {how}: {done:?}");
+        assert_ne!(std::fs::read_to_string(&list).unwrap(), before);
+        if how == "removed" {
+            // A call this short may have its answer first.
+            assert!(
+                said.is_ok() || said.unwrap_err().contains("removed"),
+                "{way}"
+            );
+            let pids = started(&place.data, "acme-tools");
+            assert!(pids.iter().all(|pid| !alive(*pid)), "{way}: {pids:?}");
+        }
+        // From then on, none starts.
+        let fresh = gateway(&harness, &place.project).call(FILES, "echo", json!({}), &|| false);
+        assert!(fresh.is_err(), "{way}, {how}");
+    }
+}
+
+/// One the system does not let go of: the removal says so, and what it may still read or write is
+/// there. Asked again once it ended, it goes on.
+#[test]
+fn a_removal_erases_nothing_under_a_server_that_has_not_ended() {
+    if !python() {
+        return;
+    }
+    const FILES: &str = "ext_acme-tools_files";
+    let place = place();
+    let harness = open(&place.data);
+    let one = install(&harness, &place.corpus.claude_code(), Scope::All);
+    let mut task = task(&harness, &place.project, "ext-stuck");
+    call(&mut task, FILES, "echo").unwrap();
+    let held = task.mcp.as_ref().unwrap().controls().busy(FILES);
+    let remove = || harness.extension_remove(&one.id, one.revision);
+    let said = remove();
+    assert_eq!(code(said), "extension_failed");
+    let folders = [copy(&place.data, &one), place.data.join(DATA).join(&one.id)];
+    assert!(folders.iter().all(|folder| folder.exists()), "erased");
+    assert_eq!(states(&harness)[0].1, State::Removing);
+    let mut bash = gateway(&harness, &place.project);
+    assert!(bash.call(FILES, "echo", json!({}), &|| false).is_err());
+    drop(held);
+    assert!(remove().unwrap());
+    assert!(folders.iter().all(|folder| !folder.exists()));
+    assert!(harness.extensions().unwrap().is_empty());
 }
 
 #[test]

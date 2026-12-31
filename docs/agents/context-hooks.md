@@ -99,8 +99,15 @@ hook's `timeout` may reduce its share of that budget. Hook input and each output
 `PATH` and only home, locale and Windows system-root settings from the parent environment. On Unix,
 the harness cleans up the tool hook's process group before resuming the turn.
 
+## Hooks of an extension
+
+An [extension](extensions.md#hooks) the user installed may have hooks for the same four events. Each runs only once the user
+allowed that very command, after those of this file, under limits of its own.
+
 ## Journal
 
 `task.hook_context`, once per command run, after `turn.started`: `event`, `index`, `ms`, then `bytes` or `error`;
 or `file` and `error` when the file does not read. Never the text, which may be private: `turn.started` keeps the
-message as the user wrote it. Tool hooks add `tool`, and guards that refused add `decision: "deny"`.
+message as the user wrote it. Tool hooks add `tool`, and guards that refused add `decision: "deny"`. One of an extension
+adds `extension`, its id, and `hook`, the fingerprint the user allowed; `extension` and `error` alone tell that none of them
+ran, and why. `permission.decided` names the `extension` whose guard refused.

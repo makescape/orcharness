@@ -530,6 +530,10 @@ outside the sandbox. `--yes` answers the question for a script.
 the source again, shows what changes and asks. `orcli plugin remove <name>` stops its servers and erases its copies, its data
 and its sign-ins.
 
+An extension may have hooks: commands it would run by itself, with your rights, outside the sandbox. None runs because it is
+installed. `orcli plugin hooks <name>` shows each with its whole command, and `orcli plugin hooks <name> allow <hook>` or
+`refuse <hook>` answers for one, named by the first characters of its fingerprint. A new version asks again. `--yes` allows none.
+
 The Kernel keeps them, for Bash too, once its flag is on:
 `orcli call harness_flag_set '{"name":"extensions","on":true}'`, then restart the harness. See
 [extensions.md](../../docs/agents/extensions.md). In a session, skills are in the `$` menu; a command, which the model is not told

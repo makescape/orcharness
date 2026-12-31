@@ -366,6 +366,14 @@ impl Harness {
         rules.map_or(Ok(()), |rules| rules.check_host_command("hooks.json"))
     }
 
+    /// Why no hook of an extension runs, allowed by the user or not.
+    pub(super) fn org_extension_hooks(&self) -> Result<(), Refusal> {
+        let rules = self.org.guard.rules();
+        rules.map_or(Ok(()), |rules| {
+            rules.check_host_command("the hooks of an extension")
+        })
+    }
+
     /// Who answers the card `card_id`, told just before the answer itself.
     pub fn answered_by(&self, card_id: &str, actor: AuditActor) {
         if self.audit_imposed() {
@@ -615,7 +623,10 @@ mod audited {
                     let entry = about("request").word("kind", word("role"));
                     (entry.word("engine", engine), true)
                 }
+                // Let out, then lost on its way: what was decided of it is told already.
+                "kernel.connection" if payload["error"].is_string() => return Ok(()),
                 "kernel.connection" => {
+                    let by = payload["answeredBy"].as_str().unwrap_or(word("by"));
                     let entry = about("exit")
                         .word("kind", super::super::CONNECTION)
                         .host(word("host"));
@@ -623,10 +634,7 @@ mod audited {
                     (entry.word("by", by), allowed)
                 }
                 _ => return Ok(()),
-                // Let out, then lost on its way: what was decided of it is told already.
-                "kernel.connection" if payload["error"].is_string() => return Ok(()),
             };
-                    let by = payload["answeredBy"].as_str().unwrap_or(word("by"));
             match self.audit(entry) {
                 Err(error) if before => Err(error),
                 _ => Ok(()),

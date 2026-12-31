@@ -67,6 +67,8 @@ orcli <command> [options]
                          --project <folder>..., or --all; [--ref <ref>] [--subdir <folder>] [--yes]
   plugin list            List the installed extensions, and the old plugins to reinstall (--json: raw)
   plugin update <name>   Read its source again, show what changes, then ask to install it (--yes)
+  plugin hooks <name>    Show the commands an extension would run by itself, and what you said of each
+                         Then allow <hook> or refuse <hook>: one at a time, by its fingerprint
   plugin remove <name>   Remove an extension with its data and its sign-ins
   plugin mcp <name> <id> Show the MCP declaration of an old plugin for review
   plugin enable-mcp      Register that server with the local harness
@@ -158,6 +160,8 @@ orcli <commande> [options]
                          --project <dossier>..., ou --all ; [--ref <ref>] [--subdir <dossier>] [--yes]
   plugin list            Liste les extensions installées et les anciens plugins à réinstaller (--json : brut)
   plugin update <nom>    Relit sa source, montre ce qui change, puis demande de l’installer (--yes)
+  plugin hooks <nom>     Montre les commandes qu’une extension lancerait seule, et ta réponse pour chacune
+                         Puis allow <hook> ou refuse <hook> : une à la fois, par son empreinte
   plugin remove <nom>    Retire une extension avec ses données et ses connexions
   plugin mcp <nom> <id>  Affiche la déclaration MCP d’un ancien plugin pour examen
   plugin enable-mcp      Enregistre ce serveur auprès du harness local
@@ -1734,6 +1738,10 @@ fn main() -> ExitCode {
         ["plugin", "list"] => extensions::list(&options),
         ["plugin", "update", name] => extensions::update(&options, name),
         ["plugin", "remove", name] => extensions::remove(&options, name),
+        ["plugin", "hooks", name] => extensions::hooks(&options, name),
+        ["plugin", "hooks", name, said @ ("allow" | "refuse"), hook] => {
+            extensions::decide(&options, name, hook, said)
+        }
         ["plugin", "mcp", name, server] => install::user()
             .and_then(|user| plugin::mcp(&user, name, server))
             .map(say),

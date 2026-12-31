@@ -83,6 +83,9 @@ pub struct Package {
     pub root: PathBuf,
     /// Its own folder, kept from one version to the next.
     pub data: PathBuf,
+    /// The project of the session it was given to (`Some(None)`: a session without one). `None`:
+    /// no session, the user asked for this server.
+    pub session: Option<Option<PathBuf>>,
 }
 
 /// Bounds a server sets for itself, each phase on its own (OpenCode's `timeout`).

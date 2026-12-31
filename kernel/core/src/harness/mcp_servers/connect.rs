@@ -51,8 +51,9 @@ impl McpRuntime {
     }
 
     /// Ends every server and every sign-in under way of `scope`, wherever they are, and waits
-    /// until they are stopped, `limit` at most.
-    pub(in crate::harness) fn cut(&self, scope: &str, limit: Duration) {
+    /// until they are stopped, `limit` at most: whether they all are.
+    #[must_use]
+    pub(in crate::harness) fn cut(&self, scope: &str, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         for started in self
             .logins
@@ -75,13 +76,13 @@ impl McpRuntime {
                 cut.push((hub.clone(), server));
             }
         }
-        while !cut.is_empty() && Instant::now() < deadline {
+        loop {
             cut.retain(|(hub, server)| !hub.gone(server));
-            if !cut.is_empty() {
-                std::thread::sleep(Duration::from_millis(20));
+            if cut.is_empty() || Instant::now() >= deadline {
+                return cut.is_empty();
             }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        orcharness_kernel_mcp::finish_cleanups(deadline.saturating_duration_since(Instant::now()));
     }
 
     /// `controls` are now `task`'s (its hub was built again).

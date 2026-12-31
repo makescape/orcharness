@@ -3,10 +3,12 @@
 //! loaded from the copy they accepted and from nothing else.
 //!
 //! Declarative: an extension adds to those three lists, under names of its own, and changes no
-//! card, mode or permission rule. What the user or a project they trust already names wins.
+//! card, mode or permission rule. What the user or a project they trust already names wins. Its
+//! hooks are commands: each one runs only once the user allowed that very command.
 //!
 //! - [`format`]: what a package holds, in two layouts, and why the rest is not loaded
 //! - [`servers`]: its servers, and what keeps them within the copy
+//! - [`hooks`]: its hooks, each allowed by the user or never run
 //! - [`index`]: the accepted ones on disk, their lock, their order of writing
 //! - [`review`]: a source read, and compared with the version installed
 //! - [`load`]: what a session of a project gets, checked again before each message
@@ -14,6 +16,7 @@
 #[cfg(test)]
 pub(in crate::harness) mod corpus;
 mod format;
+mod hooks;
 mod index;
 mod load;
 mod remove;
@@ -23,6 +26,8 @@ mod servers;
 mod tests;
 
 pub use format::{Format, Ignored, Kind, Notice, Warning, Why};
+pub(in crate::harness) use hooks::{Allowed, Hooks};
+pub use hooks::{HookEvent, HookState, HookView};
 pub use index::{Altered, Scope, Source, State};
 pub(in crate::harness) use index::{COPIES, DATA, DIR};
 pub(in crate::harness) use load::{reserved, scope_of, Loaded, LoadedOne, TaskExtensions};
@@ -34,6 +39,7 @@ use super::systems::Limits;
 use super::Harness;
 use crate::flags::Flag;
 use format::Package;
+use hooks::HookDecision;
 use index::{Entry, Index};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -156,6 +162,8 @@ pub struct Contents {
     pub author: Option<String>,
     /// Servers first, then skills, then commands.
     pub components: Vec<Component>,
+    /// The commands it may run by itself, each once the user allowed it.
+    pub hooks: Vec<HookView>,
     /// What it holds that is not loaded.
     pub ignored: Vec<Ignored>,
     /// Remarks on what is loaded.
@@ -196,6 +204,8 @@ pub struct ExtensionView {
 pub(super) struct Runtime {
     /// The sources read and not accepted yet, by the identifier the user accepts one with.
     reviews: Mutex<HashMap<String, review::Read>>,
+    /// The hooks that run now.
+    started: hooks::Started,
 }
 
 /// Whether the address `url` may be repeated: one that is read, which holds nobody's password.
@@ -214,7 +224,7 @@ fn failed(error: impl std::fmt::Display) -> ExtensionError {
 }
 
 impl Package {
-    fn contents(&self) -> Contents {
+    fn components(&self) -> Vec<Component> {
         let texts = self.texts.iter().map(|text| Component {
             kind: match text.command {
                 true => Kind::Command,
@@ -238,6 +248,41 @@ impl Package {
         });
         let mut components: Vec<Component> = servers.chain(texts).collect();
         components.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        components
+    }
+
+    /// What it holds, in the copy whose fingerprint is `copy`, once `decided` was said of its
+    /// hooks. A client that shows no hook reads all the same that some do not run, or that some do.
+    fn contents(&self, copy: &str, decided: &[HookDecision]) -> Contents {
+        let hooks: Vec<HookView> = self
+            .hooks
+            .iter()
+            .map(|hook| hook.view(copy, decided))
+            .collect();
+        let allowed = |hook: &&HookView| hook.state == HookState::Allowed;
+        let (all, allowed) = (hooks.len(), hooks.iter().filter(allowed).count());
+        let (mut ignored, mut warnings) = (self.ignored.clone(), self.warnings.clone());
+        if allowed < all {
+            ignored.push(Ignored {
+                kind: "hooks",
+                path: hooks::FILE.into(),
+                why: Why::Hooks,
+                reason: format!(
+                    "{} of its {all} commands may not run: each one waits for the user to allow it",
+                    all - allowed
+                ),
+            });
+            ignored.sort_by(|a, b| (a.kind, &a.path).cmp(&(b.kind, &b.path)));
+        }
+        if allowed > 0 {
+            warnings.push(Warning {
+                notice: Notice::Hooks,
+                path: hooks::FILE.into(),
+                text: format!(
+                    "{allowed} of its {all} commands, which the user allowed, run by themselves outside the sandbox"
+                ),
+            });
+        }
         Contents {
             format: self.format,
             name: self.name.clone(),
@@ -245,9 +290,10 @@ impl Package {
             version: self.version.clone(),
             description: self.description.clone(),
             author: self.author.clone(),
-            components,
-            ignored: self.ignored.clone(),
-            warnings: self.warnings.clone(),
+            components: self.components(),
+            hooks,
+            ignored,
+            warnings,
         }
     }
 }
@@ -315,13 +361,23 @@ impl Harness {
     }
 
     fn extension_index(&self) -> Result<Option<Index<'_>>, ExtensionError> {
-        Index::hold(&self.config.data_dir, &self.journal, false)
+        Index::hold(&self.config.data_dir, &self.journal, false, None)
     }
 
     /// The index held for a change, made when it is the first.
     fn extension_index_held(&self) -> Result<Index<'_>, ExtensionError> {
-        let index = Index::hold(&self.config.data_dir, &self.journal, true)?;
+        let index = Index::hold(&self.config.data_dir, &self.journal, true, None)?;
         index.ok_or_else(|| failed("the list of extensions could not be made"))
+    }
+
+    /// What `package` holds, a rule of the organization that stops its hooks included.
+    fn contents_of(&self, package: &Package, copy: &str, decided: &[HookDecision]) -> Contents {
+        let mut contents = package.contents(copy, decided);
+        let blocked = self.org_extension_hooks().err();
+        for hook in &mut contents.hooks {
+            hook.blocked = blocked.as_ref().map(ToString::to_string);
+        }
+        contents
     }
 
     fn extension_data(&self, id: &str) -> PathBuf {
@@ -349,7 +405,7 @@ impl Harness {
                 let copy = index::copy_of(root, &entry.id, &entry.digest);
                 match index::verified(&copy, &entry.digest) {
                     Ok(snapshot) => Package::read(&snapshot, &entry.id).ok().map(|package| {
-                        let mut contents = package.contents();
+                        let mut contents = self.contents_of(&package, &entry.digest, &entry.hooks);
                         for service in package.services() {
                             let signed_in = self.extension_signed_in(&entry.id, &service);
                             let mut components = contents.components.iter_mut();
@@ -500,6 +556,9 @@ impl Harness {
             review: review.to_owned(),
             names: package.names(),
             services: services.clone(),
+            hooks: current.as_ref().map_or_else(Vec::new, |entry| {
+                hooks::carried(&entry.hooks, &package.hooks)
+            }),
         });
         index.room()?;
         index.publish(&package.id, digest, &snapshot)?;
@@ -552,6 +611,9 @@ impl Harness {
         index.write()?;
         let root = index.root.clone();
         drop(index);
+        if entry.state == State::Off {
+            self.stop_extension_hooks(id, None)?;
+        }
         Ok(self.extension_view(&root, entry))
     }
 

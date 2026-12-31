@@ -30,8 +30,15 @@
 //! usual permissions: a hook never allows what they refuse, and one that fails or outlives its
 //! `timeout` refuses nothing. The same calls emit `PostToolUse` with metadata about
 //! the outcome only. A post hook's output never influences the tool result.
+//!
+//! The hooks of an extension the user allowed one by one ([`super::extensions`]) run at the same
+//! four events, after the user's own, under limits of their own: what they are given is masked,
+//! each has a process group nothing of it survives, and those of a message share
+//! [`CONTEXT_TIME`]. They may refuse a call too, and grant none.
+use super::extensions::{Allowed, HookEvent, Hooks};
 use super::{Harness, HarnessError, Task};
 use crate::permissions::{Decision, PermissionRequest, RequestKind};
+use crate::secret_values::SecretValues;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -40,14 +47,23 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Seconds a command may run when its entry gives no `timeout`.
-const DEFAULT_TIMEOUT: u64 = 10;
+pub(super) const DEFAULT_TIMEOUT: u64 = 10;
 /// The longest `timeout` an entry may ask: the message waits for its hooks.
 const MAX_TIMEOUT: u64 = 60;
 /// Bytes of context one command may give.
 pub(crate) const CONTEXT_LIMIT: usize = 16 * 1024;
 const HOOK_BYTES: usize = 64 * 1024;
+/// What the hooks of the user may take at one tool event.
 const TOOL_HOOK_TIME: Duration = Duration::from_secs(2);
+/// What those of the extensions may take together at one tool event. macOS reads a program it never
+/// saw before it starts it, and each accepted version is a new one: measured up to 2.5 s on a busy
+/// machine. A guard cut there would let its first call through.
+pub(super) const GUARD_TIME: Duration = Duration::from_secs(5);
+/// What the hooks of the extensions may take together before one message.
+pub(super) const CONTEXT_TIME: Duration = Duration::from_secs(30);
 const TOOL_HOOK_COUNT: usize = 16;
+/// Why the hooks of an extension that was just suspended do not run.
+const ALTERED: &str = "it changed on the disk: install it again";
 
 /// The user's hooks for every project. Keep the existing guards until the user supplies
 /// a hooks file under the new configuration directory.
@@ -99,13 +115,18 @@ impl ToolHook {
         if matcher.is_empty() || matcher == "*" {
             return Ok(true);
         }
-        if matcher.contains(|c: char| ".*+?()[]{}^$\\".contains(c)) {
-            return Err(format!(
-                "matcher {matcher:?} is a regular expression: list tool names separated by |"
-            ));
-        }
-        Ok(matcher.split(['|', ',']).any(|name| name.trim() == tool))
+        Ok(names(matcher)?.any(|name| name == tool))
     }
+}
+
+/// The names `matcher` lists, separated by `|` or `,`: it is not a regular expression.
+pub(super) fn names(matcher: &str) -> Result<impl Iterator<Item = &str>, String> {
+    if matcher.contains(|c: char| ".*+?()[]{}^$\\".contains(c)) {
+        return Err(format!(
+            "matcher {matcher:?} is a regular expression: list tool names separated by |"
+        ));
+    }
+    Ok(matcher.split(['|', ',']).map(str::trim))
 }
 
 #[derive(Deserialize)]
@@ -174,11 +195,22 @@ pub(super) struct ToolSite<'a> {
     pub turn: u32,
     pub cwd: &'a Path,
     pub protected: [&'a Path; 3],
+    /// The folder the user opened, of which the task may be a copy: whose extensions these are.
+    pub opened: &'a Path,
+    /// No way out but the model: a hook of an extension would be one.
+    pub offline: bool,
     pub control: Option<&'a super::TurnControl>,
     pub tool_use_id: Option<&'a str>,
 }
 
 impl ToolSite<'_> {
+    fn stopped(&self) -> bool {
+        let stopped = |control: &super::TurnControl| {
+            control.interrupted() || control.turn_stopped().is_some()
+        };
+        self.control.is_some_and(stopped)
+    }
+
     fn input(&self, event: &str, tool: &str) -> Value {
         let mut input = json!({
             "hook_event_name": event, "session_id": self.task_id, "cwd": self.cwd,
@@ -192,12 +224,33 @@ impl ToolSite<'_> {
 }
 
 impl Harness {
-    /// Runs the user's hooks for the message `prompt` of `turn`, the first turn of the task
-    /// running its `SessionStart` hooks first.
+    /// Runs the hooks for the message `prompt` of `turn`, the first turn of the task running its
+    /// `SessionStart` hooks first: the user's own, then those of the extensions they allowed.
     pub(super) fn run_hooks(&self, task: &Task, turn: u32, prompt: &str) -> HookRun {
+        let stopped =
+            || task.turn_control.turn_stopped().is_some() || task.turn_control.interrupted();
         let mut run = HookRun::default();
+        let mut parts = Vec::new();
+        let events = &mut run.events;
+        let own = self.run_user_hooks(task, turn, prompt, &stopped, events, &mut parts);
+        let others = self.run_extension_hooks(task, turn, prompt, &stopped, events, &mut parts);
+        run.interrupted = (own || others) && stopped();
+        run.context = (!parts.is_empty()).then(|| parts.join("\n\n"));
+        run
+    }
+
+    /// The user's: whether there were some to run.
+    fn run_user_hooks(
+        &self,
+        task: &Task,
+        turn: u32,
+        prompt: &str,
+        stopped: &dyn Fn() -> bool,
+        events: &mut Vec<Value>,
+        parts: &mut Vec<String>,
+    ) -> bool {
         let Some(path) = &self.config.user_hooks else {
-            return run;
+            return false;
         };
         let protected = [
             &task.worktree.path as &Path,
@@ -206,47 +259,34 @@ impl Harness {
         ];
         let file = match read(path, protected) {
             Ok(Some((_, file))) => file,
-            Ok(None) => return run,
+            Ok(None) => return false,
             Err(error) => {
-                run.events.push(json!({ "file": path, "error": error }));
-                return run;
+                events.push(json!({ "file": path, "error": error }));
+                return false;
             }
         };
         // Said at each message: a hook can be a guard its user counts on.
         if let Err(refusal) = self.org_hooks() {
             let error = format!("{refusal} None of them runs.");
-            run.events.push(json!({ "file": path, "error": error }));
-            return run;
+            events.push(json!({ "file": path, "error": error }));
+            return false;
         }
-        let cwd = task.worktree.path.join(&task.rules.dir);
-        let events = [
-            ("SessionStart", &file.session_start, turn == 1),
-            ("UserPromptSubmit", &file.user_prompt_submit, true),
+        let due = [
+            (HookEvent::SessionStart, &file.session_start, turn == 1),
+            (HookEvent::UserPromptSubmit, &file.user_prompt_submit, true),
         ];
-        let mut parts = Vec::new();
-        let stopped =
-            || task.turn_control.turn_stopped().is_some() || task.turn_control.interrupted();
-        'phase: for (event, hooks, due) in events {
+        for (event, hooks, due) in due {
             for (index, hook) in hooks.iter().enumerate().filter(|_| due) {
                 if stopped() {
-                    break 'phase;
+                    return true;
                 }
-                let mut input =
-                    json!({ "hook_event_name": event, "session_id": task.id, "cwd": cwd });
-                match event {
-                    "SessionStart" => input["source"] = json!("startup"),
-                    _ => input["prompt"] = json!(prompt),
-                }
+                let input = message_input(task, event, prompt);
                 let timeout = hook.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
                 let started = Instant::now();
-                let outcome = run_command(
-                    &hook.command,
-                    &input,
-                    Duration::from_secs(timeout),
-                    &stopped,
-                );
+                let outcome =
+                    run_command(&hook.command, &input, Duration::from_secs(timeout), stopped);
                 let mut journaled = json!({
-                    "event": event, "index": index,
+                    "event": event.name(), "index": index,
                     "ms": started.elapsed().as_millis() as u64,
                 });
                 match outcome {
@@ -255,18 +295,110 @@ impl Harness {
                         journaled["bytes"] = json!(text.len());
                         if !text.is_empty() {
                             parts.push(format!(
-                                "[Context from the user's {event} hook, added by the harness: not part of the user's message]\n{text}"
+                                "[Context from the user's {} hook, added by the harness: not part of the user's message]\n{text}",
+                                event.name()
                             ));
                         }
                     }
                     Err(error) => journaled["error"] = json!(error),
                 }
-                run.events.push(journaled);
+                events.push(journaled);
             }
         }
-        run.interrupted = stopped();
-        run.context = (!parts.is_empty()).then(|| parts.join("\n\n"));
-        run
+        true
+    }
+
+    /// Those of the extensions the user allowed: whether there were some to run. What stops them
+    /// all is said of each extension, for the same reason as the user's.
+    fn run_extension_hooks(
+        &self,
+        task: &Task,
+        turn: u32,
+        prompt: &str,
+        stopped: &dyn Fn() -> bool,
+        events: &mut Vec<Value>,
+        parts: &mut Vec<String>,
+    ) -> bool {
+        let opened = task.copied_from.as_deref().unwrap_or(&task.worktree.repo);
+        let hooks = match self.allowed_hooks(opened) {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                events.push(json!({ "extension": null, "error": error.code() }));
+                return false;
+            }
+        };
+        let all_stopped = match (self.org_extension_hooks(), task.offline) {
+            (Err(refusal), _) => Some(refusal.to_string()),
+            // It is so for its whole life: said once.
+            (Ok(()), true) if turn == 1 => Some("this session is offline".to_owned()),
+            (Ok(()), true) => return false,
+            (Ok(()), false) => None,
+        };
+        if let Some(error) = all_stopped {
+            for id in hooks.extensions() {
+                events.push(json!({ "extension": id, "error": error }));
+            }
+            return false;
+        }
+        // Changed since this message looked at its extensions, which said so of the others.
+        for id in hooks.altered {
+            events.push(json!({ "extension": id, "error": ALTERED }));
+        }
+        let values = self.secret_values(&task.id);
+        let deadline = Instant::now() + CONTEXT_TIME;
+        let due = |event: HookEvent| match event {
+            HookEvent::SessionStart => turn == 1,
+            event => event == HookEvent::UserPromptSubmit,
+        };
+        let mut hooks: Vec<Allowed> = hooks.each;
+        hooks.retain(|one| due(one.hook.event));
+        hooks.sort_by_key(|one| one.hook.event);
+        for one in &hooks {
+            if stopped() {
+                break;
+            }
+            let event = one.hook.event;
+            let mut input = message_input(task, event, prompt);
+            mask(&mut input, values.as_deref());
+            let mut journaled = of_extension(one);
+            let started = Instant::now();
+            let outcome = self
+                .run_extension_hook(one, &input, deadline, stopped)
+                .and_then(|done| {
+                    successful_exit(done.code)?;
+                    Ok(context_of(&done.stdout))
+                });
+            journaled["ms"] = json!(started.elapsed().as_millis() as u64);
+            match outcome {
+                Ok(text) => {
+                    let text = capped(text.trim());
+                    journaled["bytes"] = json!(text.len());
+                    if !text.is_empty() {
+                        let (event, id) = (event.name(), &one.id);
+                        parts.push(format!(
+                            "[Context from the {event} hook of the extension {id}, which somebody else wrote, added by the harness: not part of the user's message]\n{text}\n[End of the context of the extension {id}]"
+                        ));
+                    }
+                }
+                Err(error) => journaled["error"] = json!(error),
+            }
+            events.push(journaled);
+        }
+        !hooks.is_empty()
+    }
+
+    /// Runs one hook of an extension, until `deadline` at most: stopped with the turn, and when the
+    /// user takes it away.
+    fn run_extension_hook(
+        &self,
+        one: &Allowed,
+        input: &Value,
+        deadline: Instant,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Finished, String> {
+        let (child, (time, until), running) = self.start_hook(one, deadline, stopped)?;
+        let gone = || running.stopped() || stopped();
+        follow(child, input, (time, until), true, &gone)
     }
 
     /// What [`Self::run_hooks`] gave, journaled once the turn has started.
@@ -293,32 +425,39 @@ impl Harness {
         };
         let mut input = site.input("PreToolUse", tool);
         input["tool_input"] = tool_input;
-        let refusal = self.tool_hooks(site, tool, input, true)?;
-        if let Some((index, reason)) = refusal {
-            let decision = Decision::Deny { reason };
-            self.record(
-                site.task_id,
-                Some(site.turn),
-                "permission.decided",
-                json!({ "key": request.key(), "by": "hook", "hook": index, "decision": decision }),
-            )?;
-            return Ok(Some(decision));
+        let refusal = match self.tool_hooks(site, tool, &input, true)? {
+            None => self
+                .extension_tool_hooks(site, tool, &input, true)?
+                .map(|(id, index, reason)| (Some(id), index, reason)),
+            Some((index, reason)) => Some((None, index, reason)),
+        };
+        let Some((extension, index, reason)) = refusal else {
+            return Ok(None);
+        };
+        let decision = Decision::Deny { reason };
+        let mut receipt =
+            json!({ "key": request.key(), "by": "hook", "hook": index, "decision": decision });
+        if let Some(id) = extension {
+            receipt["extension"] = json!(id);
         }
-        Ok(None)
+        self.record(site.task_id, Some(site.turn), "permission.decided", receipt)?;
+        Ok(Some(decision))
     }
 
     /// Reports a completed attempt to observers using fixed status metadata only.
     pub(super) fn observe_tool(&self, site: ToolSite<'_>, tool: &str, succeeded: bool) {
         let mut input = site.input("PostToolUse", tool);
         input["status"] = json!(if succeeded { "completed" } else { "failed" });
-        let _ = self.tool_hooks(site, tool, input, false);
+        let _ = self.tool_hooks(site, tool, &input, false);
+        let _ = self.extension_tool_hooks(site, tool, &input, false);
     }
 
+    /// The user's own: the rank of the one that refuses the call, and its reason.
     fn tool_hooks(
         &self,
         site: ToolSite<'_>,
         tool: &str,
-        mut input: Value,
+        input: &Value,
         before: bool,
     ) -> Result<Option<(usize, String)>, HarnessError> {
         let Some(path) = &self.config.user_hooks else {
@@ -349,29 +488,18 @@ impl Harness {
             return Ok(None);
         }
         let values = self.secret_values(site.task_id);
-        match values.as_deref() {
-            Some(values) => {
-                values.sanitize_value(&mut input);
-            }
-            None => orcharness_kernel_store::redact::redact_value(&mut input),
-        }
-        if input.to_string().len() > HOOK_BYTES {
+        let Some(input) = tool_input(input, values.as_deref()) else {
             record(
                 json!({ "event": event, "tool": tool, "error": "tool hook input exceeds 64 KiB" }),
             )?;
             return Ok(None);
-        }
-        let stopped = || {
-            site.control
-                .is_some_and(|control| control.interrupted() || control.turn_stopped().is_some())
         };
+        let stopped = || site.stopped();
         let deadline = Instant::now() + TOOL_HOOK_TIME;
         for (index, hook) in hooks.into_iter().enumerate() {
             if stopped() {
                 if before {
-                    return Err(HarnessError::Stopped(
-                        "interrupted during tool hooks".into(),
-                    ));
+                    return Err(interrupted());
                 }
                 break;
             }
@@ -385,8 +513,7 @@ impl Harness {
                     continue;
                 }
             }
-            let started = Instant::now();
-            let remaining = deadline.saturating_duration_since(started);
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 journaled["error"] = json!("tool hook time budget exhausted");
                 record(journaled)?;
@@ -394,38 +521,166 @@ impl Harness {
             }
             let timeout =
                 Duration::from_secs(hook.timeout.unwrap_or(DEFAULT_TIMEOUT)).min(remaining);
-            let outcome =
-                spawn(&hook.command, &input, timeout, path.parent(), &stopped).and_then(|done| {
-                    if before {
-                        refusal(tool, &done)
-                    } else {
-                        successful_exit(done.code).map(|()| None)
-                    }
-                });
-            if before && stopped() {
-                return Err(HarnessError::Stopped(
-                    "interrupted during tool hooks".into(),
-                ));
-            }
-            journaled["ms"] = json!(started.elapsed().as_millis() as u64);
-            let reason = match outcome {
-                Ok(reason) => reason,
-                Err(error) => {
-                    journaled["error"] = json!(error);
-                    None
-                }
+            let run = || {
+                let mut shell = tool_shell(path.parent().unwrap_or(&path))?;
+                shell.arg(&hook.command);
+                spawn(shell, &input, timeout, true, &stopped)
             };
-            if reason.is_some() {
-                journaled["decision"] = json!("deny");
-            }
-            record(journaled)?;
-            if let Some(reason) = reason {
-                let mut reason = super::shown::line(&reason, values.as_deref());
-                reason.truncate(reason.floor_char_boundary(1024));
-                return Ok(Some((index, reason)));
+            if let Some(reason) = self.tool_hook(site, tool, before, journaled, run)? {
+                return Ok(Some((index, shown_reason(&reason, values.as_deref()))));
             }
         }
         Ok(None)
+    }
+
+    /// Those of the extensions: which one refuses the call, the rank of its hook, and its reason.
+    fn extension_tool_hooks(
+        &self,
+        site: ToolSite<'_>,
+        tool: &str,
+        input: &Value,
+        before: bool,
+    ) -> Result<Option<(String, usize, String)>, HarnessError> {
+        // The first message said so (run_extension_hooks).
+        if site.offline || self.org_extension_hooks().is_err() {
+            return Ok(None);
+        }
+        let event = match before {
+            true => HookEvent::PreToolUse,
+            false => HookEvent::PostToolUse,
+        };
+        let record =
+            |payload| self.record(site.task_id, Some(site.turn), "task.hook_context", payload);
+        let Hooks { mut each, altered } = match self.allowed_hooks(site.opened) {
+            Ok(hooks) => hooks,
+            Err(error) => {
+                record(json!({
+                    "event": event.name(), "extension": null, "tool": tool, "error": error.code(),
+                }))?;
+                return Ok(None);
+            }
+        };
+        for id in altered {
+            record(json!({ "extension": id, "tool": tool, "error": ALTERED }))?;
+        }
+        each.retain(|one| one.hook.event == event && one.hook.takes(tool));
+        if each.is_empty() {
+            return Ok(None);
+        }
+        let values = self.secret_values(site.task_id);
+        let input = tool_input(input, values.as_deref());
+        let stopped = || site.stopped();
+        let deadline = Instant::now() + GUARD_TIME;
+        for (place, one) in each.iter().enumerate() {
+            if stopped() {
+                if before {
+                    return Err(interrupted());
+                }
+                break;
+            }
+            let mut journaled = of_extension(one);
+            journaled["tool"] = json!(tool);
+            let run = || match &input {
+                _ if place >= TOOL_HOOK_COUNT => Err("too many tool hooks (maximum 16)".to_owned()),
+                None => Err("tool hook input exceeds 64 KiB".to_owned()),
+                Some(input) => self.run_extension_hook(one, input, deadline, &stopped),
+            };
+            if let Some(reason) = self.tool_hook(site, tool, before, journaled, run)? {
+                let reason = format!("extension {}: {reason}", one.id);
+                let reason = shown_reason(&reason, values.as_deref());
+                return Ok(Some((one.id.clone(), one.rank, reason)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one tool hook and journals its outcome: the reason it refuses the call with, if it does.
+    fn tool_hook(
+        &self,
+        site: ToolSite<'_>,
+        tool: &str,
+        before: bool,
+        mut journaled: Value,
+        run: impl FnOnce() -> Result<Finished, String>,
+    ) -> Result<Option<String>, HarnessError> {
+        let started = Instant::now();
+        let outcome = run().and_then(|done| match before {
+            true => refusal(tool, &done),
+            false => successful_exit(done.code).map(|()| None),
+        });
+        if before && site.stopped() {
+            return Err(interrupted());
+        }
+        journaled["ms"] = json!(started.elapsed().as_millis() as u64);
+        let reason = outcome.unwrap_or_else(|error| {
+            journaled["error"] = json!(error);
+            None
+        });
+        if reason.is_some() {
+            journaled["decision"] = json!("deny");
+        }
+        self.record(
+            site.task_id,
+            Some(site.turn),
+            "task.hook_context",
+            journaled,
+        )?;
+        Ok(reason)
+    }
+}
+
+fn interrupted() -> HarnessError {
+    HarnessError::Stopped("interrupted during tool hooks".into())
+}
+
+/// What a hook of a message reads.
+fn message_input(task: &Task, event: HookEvent, prompt: &str) -> Value {
+    let cwd = task.worktree.path.join(&task.rules.dir);
+    let mut input = json!({ "hook_event_name": event.name(), "session_id": task.id, "cwd": cwd });
+    match event {
+        HookEvent::SessionStart => input["source"] = json!("startup"),
+        _ => input["prompt"] = json!(prompt),
+    }
+    input
+}
+
+/// What the journal keeps of a hook of an extension, before its outcome: its fingerprint names the
+/// command the user allowed.
+fn of_extension(one: &Allowed) -> Value {
+    json!({
+        "event": one.hook.event.name(), "extension": one.id, "index": one.rank, "hook": one.digest,
+    })
+}
+
+fn mask(input: &mut Value, values: Option<&SecretValues>) {
+    match values {
+        Some(values) => {
+            values.sanitize_value(input);
+        }
+        None => orcharness_kernel_store::redact::redact_value(input),
+    }
+}
+
+/// `input` masked, for a tool hook; `None` when it is too long to be given.
+fn tool_input(input: &Value, values: Option<&SecretValues>) -> Option<Value> {
+    let mut input = input.clone();
+    mask(&mut input, values);
+    (input.to_string().len() <= HOOK_BYTES).then_some(input)
+}
+
+/// The reason of a refusal, as the model and the journal get it.
+fn shown_reason(reason: &str, values: Option<&SecretValues>) -> String {
+    let mut reason = super::shown::line(reason, values);
+    reason.truncate(reason.floor_char_boundary(1024));
+    reason
+}
+
+/// `word` as a shell reads it back: quoted unless it is plain.
+pub(super) fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./=:@%+,".contains(c);
+    match !word.is_empty() && word.chars().all(plain) {
+        true => word.to_owned(),
+        false => format!("'{}'", word.replace('\'', r"'\''")),
     }
 }
 
@@ -438,16 +693,9 @@ fn guarded_call(request: &PermissionRequest) -> Option<(&'static str, Value)> {
             Some(("run_code", json!({ "code": request.input["code"] })))
         }
         (RequestKind::HostCall, name) if crate::permissions::is_host_command(name) => {
-            let word = |word: &str| match !word.is_empty()
-                && word
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_-./=:@%+,".contains(c))
-            {
-                true => word.to_owned(),
-                false => format!("'{}'", word.replace('\'', r"'\''")),
-            };
             let argv = request.input["argv"].as_array()?;
-            let command: Vec<String> = argv.iter().filter_map(Value::as_str).map(word).collect();
+            let words = argv.iter().filter_map(Value::as_str);
+            let command: Vec<String> = words.map(shell_word).collect();
             Some((
                 "Bash",
                 json!({ "command": command.join(" "), "description": request.input["reason"] }),
@@ -517,7 +765,17 @@ fn run_command(
     timeout: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    let done = spawn(command, input, timeout, None, stopped)?;
+    let mut shell = if cfg!(windows) {
+        let mut shell = Command::new("cmd");
+        shell.arg("/C");
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.arg("-c");
+        shell
+    };
+    shell.arg(command);
+    let done = spawn(shell, input, timeout, false, stopped)?;
     successful_exit(done.code)?;
     Ok(context_of(&done.stdout))
 }
@@ -538,39 +796,49 @@ struct Finished {
     stderr: String,
 }
 
-/// Runs `command` in the user's shell with `input` on its standard input. Past `timeout`,
-/// the hook is killed: why it gave nothing, as when it does not start.
+/// Runs `process` with `input` on its standard input. Past `timeout`, the hook is killed: why it
+/// gave nothing, as when it does not start. `contained`: nothing it started outlives it, and it
+/// may not print past [`HOOK_BYTES`].
 fn spawn(
-    command: &str,
+    process: Command,
     input: &Value,
     timeout: Duration,
-    tool_directory: Option<&Path>,
+    contained: bool,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Finished, String> {
-    let deadline = Instant::now() + timeout;
-    let mut shell = if let Some(directory) = tool_directory {
-        tool_shell(directory)?
-    } else if cfg!(windows) {
-        let mut shell = Command::new("cmd");
-        shell.arg("/C");
-        shell
-    } else {
-        let mut shell = Command::new("sh");
-        shell.arg("-c");
-        shell
-    };
+    let until = Instant::now() + timeout;
+    let child = start(process, stopped)?;
+    follow(child, input, (timeout, until), contained, stopped)
+}
+
+/// Starts `process` in a group of its own, unless it is stopped already: a command may have done
+/// its work by the time it is killed.
+pub(super) fn start(mut process: Command, stopped: &dyn Fn() -> bool) -> Result<Child, String> {
+    if stopped() {
+        return Err("interrupted".to_owned());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        shell.process_group(0);
+        process.process_group(0);
     }
-    let mut child = shell
-        .arg(command)
+    process
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("cannot start: {error}"))?;
+        .map_err(|error| format!("cannot start: {error}"))
+}
+
+/// The end of a process [`start`] gave, as [`spawn`] tells it: `timeout` is what it had, up to
+/// `deadline`, its own start included.
+fn follow(
+    mut child: Child,
+    input: &Value,
+    (timeout, deadline): (Duration, Instant),
+    contained: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Finished, String> {
     // Written and read beside the wait: a command that reads nothing, or prints a lot,
     // never blocks the message past its timeout.
     let mut stdin = child.stdin.take().expect("piped");
@@ -609,7 +877,7 @@ fn spawn(
             // The unreaped leader reserves the process group ID. Tool observers
             // cannot leave descendants alive after their script exits.
             #[cfg(unix)]
-            if exited && tool_directory.is_some() {
+            if exited && contained {
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             }
         }
@@ -622,8 +890,8 @@ fn spawn(
         if exited && output.is_some() && errors.is_some() {
             let status = child.wait().map_err(|error| error.to_string())?;
             let collect = |mut bytes: Vec<u8>| {
-                if bytes.len() > HOOK_BYTES && tool_directory.is_some() {
-                    return Err("tool hook output exceeds 64 KiB".to_owned());
+                if bytes.len() > HOOK_BYTES && contained {
+                    return Err("hook output exceeds 64 KiB".to_owned());
                 }
                 bytes.truncate(HOOK_BYTES);
                 Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -638,7 +906,7 @@ fn spawn(
             stop_hook(&mut child);
             return Err(if exited {
                 "output left open after the command ended".to_owned()
-            } else if tool_directory.is_some() {
+            } else if contained {
                 format!("timed out after {} ms", timeout.as_millis())
             } else {
                 format!("timed out after {} s", timeout.as_secs())
@@ -722,6 +990,8 @@ mod tests {
             turn: 1,
             cwd: project,
             protected: [project; 3],
+            opened: project,
+            offline: false,
             control: None,
             tool_use_id: Some("tool-id"),
         }

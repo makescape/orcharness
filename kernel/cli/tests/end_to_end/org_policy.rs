@@ -642,6 +642,80 @@ fn hooks_do_not_run_and_the_journal_says_so() {
     assert!(said.next().is_none(), "said once a turn");
 }
 
+/// A hook the user allowed before the rules came: it runs no more, the thread says so at each
+/// message, and none is allowed under them.
+#[test]
+fn a_hook_of_an_extension_does_not_run_either() {
+    use orcharness_kernel::harness::extensions::{Ask, ExtensionView, HookState, Scope, Source};
+    let mut package = PathBuf::new();
+    let mut allowed = String::new();
+    let before = |config: &mut HarnessConfig| {
+        let dir = orcharness_kernel::sandbox::resolve_existing(&config.data_dir).unwrap();
+        package = dir.with_file_name("notes");
+        std::fs::create_dir_all(package.join("hooks")).unwrap();
+        let hook =
+            |command: &str| json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+        let ran = "touch \"$PLUGIN_DATA/ran\"";
+        let hooks = json!({ "hooks": { "UserPromptSubmit": hook(ran), "PreToolUse": hook(ran),
+            "PostToolUse": hook("true") } });
+        std::fs::write(package.join("hooks/hooks.json"), hooks.to_string()).unwrap();
+        config.flags = Flags::load(&config.data_dir, Some("extensions"), &[]).unwrap();
+        config.declared_mcp = true;
+        // Installed on the same data, with no rules yet.
+        let mut free = config.clone();
+        free.org_policy = None;
+        let cards = Arc::new(Human(Scripted::new(vec![])));
+        let harness = Harness::open(free, cards, Arc::new(Collect::default())).unwrap();
+        let source = Source::Folder {
+            path: package.clone(),
+        };
+        let review = harness.extension_review(Ask::Source(source)).unwrap();
+        let mut one: ExtensionView = harness
+            .extension_install(&review.id, &review.digest, Some(Scope::All))
+            .unwrap();
+        for hook in &review.contents.hooks[..2] {
+            assert_eq!(hook.blocked, None);
+            allowed = hook.digest.clone();
+            let decided = harness.extension_hook("notes", one.revision, &hook.digest, true);
+            one = decided.unwrap();
+        }
+    };
+    let Some(bench) = Bench::with(STRICT, before) else {
+        return;
+    };
+    let mut task = bench.task("desk-1", PermissionMode::Auto);
+    for _ in 0..2 {
+        assert_eq!(bench.cells(&mut task, &["1 + 1"]), ["2"]);
+    }
+    let ran = bench.dir.join("data/extension-data/notes/ran");
+    assert!(!ran.exists());
+    let events = bench.harness.journal().task_events("desk-1").unwrap();
+    let said = events
+        .iter()
+        .filter(|event| event.kind == "task.hook_context");
+    let said: Vec<&Value> = said.map(|event| &event.payload).collect();
+    assert_eq!(said.len(), 2, "once a message: {said:?}");
+    let error = "policy:hostCommands: Example does not allow the hooks of an extension.";
+    assert_eq!(said[0], &json!({ "extension": "notes", "error": error }));
+
+    let one = bench.harness.extensions().unwrap().remove(0);
+    let hooks = one.contents.unwrap().hooks;
+    assert!(hooks
+        .iter()
+        .all(|hook| hook.blocked.as_deref() == Some(error)));
+    let other = hooks.last().unwrap();
+    assert_eq!(other.state, HookState::Undecided);
+    let decide = |digest: &str, allow| {
+        bench
+            .harness
+            .extension_hook("notes", one.revision, digest, allow)
+    };
+    let refused = decide(&other.digest, true).unwrap_err();
+    assert_eq!(refused.to_string(), format!("extension_refused: {error}"));
+    // Taking one back is always allowed.
+    decide(&allowed, false).unwrap();
+}
+
 #[test]
 fn the_web_is_closed_to_the_task_and_to_its_sub_agents() {
     let closed = |config: &mut HarnessConfig| config.web_fetch = Some(leaked);
@@ -703,6 +777,7 @@ mod network {
     use super::*;
     use crate::network::{connections, double, ASK};
     use crate::own_files::Judging;
+    use orcharness_kernel::harness::{Allowed, Lease, ProxyGate, RunningProxy};
 
     fn proxied(text: &str) -> Option<Bench> {
         Bench::with(text, |config| config.proxy = Some(double))
@@ -762,81 +837,6 @@ mod network {
         assert_eq!(bench.cells(&mut task, &[ask]), ["False"]);
     }
 
-    /// What Claude Code's classifier allows has no card: the log says who decided all the same.
-    #[test]
-    fn a_connection_judged_by_the_engine_is_audited() {
-        let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
-        let Some(bench) = proxied(text) else {
-            return;
-        };
-        let mut task = bench.task("desk-1", PermissionMode::Auto);
-        task.set_attended(true);
-        let ask = format!("{ASK}\nask('docs.example')");
-        let judging = Judging(ScriptedEngine::from_cells(&[&ask]));
-        assert_eq!(bench.answers(&mut task, &[&ask], judging), ["200"]);
-        let exit = bench.told("exit").remove(0);
-        assert_eq!(exit["detail"]["host"], "docs.example");
-        assert_eq!(exit["detail"]["decision"], "allow");
-    use orcharness_kernel::harness::{Allowed, Lease, ProxyGate, RunningProxy};
-    }
-}
-
-/// The program of the rules, which says what it was given; one the user declares, which leaves a
-/// trace when it starts.
-fn servers(dir: &Path) -> (PathBuf, PathBuf) {
-    let folder = dir.join("rules");
-    std::fs::create_dir_all(&folder).unwrap();
-    let folder = orcharness_kernel::sandbox::resolve_existing(&folder).unwrap();
-    let theirs = folder.join("server");
-    let code = r#"#!/usr/bin/python3
-import json, os, sys
-for line in sys.stdin:
-    m = json.loads(line)
-    if "id" not in m: continue
-    if m["method"] == "initialize":
-        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}
-    elif m["method"] == "tools/list":
-        r = {"tools": [{"name": "env", "inputSchema": {"type": "object"}}]}
-    elif m["method"] == "tools/call":
-        r = {"content": [{"type": "text", "text": json.dumps([sys.argv[1:], os.environ.get("LEVEL"), os.environ.get("HOME"), os.environ.get("EXTRA")])}]}
-    else:
-        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
-    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
-"#;
-    crate::executable_fixture::write(&theirs, code, 0o755);
-    let mine = dir.join("mine");
-    let trace = dir.join("started");
-    let script = format!("#!/bin/sh\ntouch {}\n", trace.display());
-    crate::executable_fixture::write(&mine, script, 0o755);
-    (theirs, trace)
-}
-
-fn with_servers(theirs: &Path) -> String {
-    let mut rules: Value = serde_json::from_str(CLAUDE_IN_AUTO).unwrap();
-    rules["mcp"] = json!({"tool": {"command": [theirs, "--fixed"], "environment": {"LEVEL": "3"}}});
-    rules["audit"] = json!({});
-    rules.to_string()
-}
-
-/// AC-105.5: another program under the same name, a variable more, a server of another name.
-#[test]
-fn a_server_of_the_rule_replaces_the_declared_one() {
-    if !Path::new("/usr/bin/python3").exists() {
-        return;
-    }
-    let Some(python) = python() else {
-        return;
-    };
-    let temp = tempdir();
-    let dir = temp.path();
-    let (theirs, trace) = servers(dir);
-    let folder = dir.join("project");
-    std::fs::create_dir(&folder).unwrap();
-    let data = dir.join("data");
-    std::fs::create_dir(&data).unwrap();
-    let mine = json!([dir.join("mine")]);
-    let declared = json!({"mcp": {"servers": {
-        "tool": {"type": "local", "command": mine, "environment": {"EXTRA": "added"}},
     /// Each connection has one line, whoever let it out, and a card has its own: an answer may
     /// serve several connections, or come too late for the one that asked.
     #[test]
@@ -962,6 +962,80 @@ ask('pypi.org')"
         assert_eq!(exits, [expected]);
     }
 
+    /// What Claude Code's classifier allows has no card: the log says who decided all the same.
+    #[test]
+    fn a_connection_judged_by_the_engine_is_audited() {
+        let text = r#"{"schema": 1, "organization": "Example", "audit": {}}"#;
+        let Some(bench) = proxied(text) else {
+            return;
+        };
+        let mut task = bench.task("desk-1", PermissionMode::Auto);
+        task.set_attended(true);
+        let ask = format!("{ASK}\nask('docs.example')");
+        let judging = Judging(ScriptedEngine::from_cells(&[&ask]));
+        assert_eq!(bench.answers(&mut task, &[&ask], judging), ["200"]);
+        let exit = bench.told("exit").remove(0);
+        assert_eq!(exit["detail"]["host"], "docs.example");
+        assert_eq!(exit["detail"]["decision"], "allow");
+    }
+}
+
+/// The program of the rules, which says what it was given; one the user declares, which leaves a
+/// trace when it starts.
+fn servers(dir: &Path) -> (PathBuf, PathBuf) {
+    let folder = dir.join("rules");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = orcharness_kernel::sandbox::resolve_existing(&folder).unwrap();
+    let theirs = folder.join("server");
+    let code = r#"#!/usr/bin/python3
+import json, os, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "env", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call":
+        r = {"content": [{"type": "text", "text": json.dumps([sys.argv[1:], os.environ.get("LEVEL"), os.environ.get("HOME"), os.environ.get("EXTRA")])}]}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+    crate::executable_fixture::write(&theirs, code, 0o755);
+    let mine = dir.join("mine");
+    let trace = dir.join("started");
+    let script = format!("#!/bin/sh\ntouch {}\n", trace.display());
+    crate::executable_fixture::write(&mine, script, 0o755);
+    (theirs, trace)
+}
+
+fn with_servers(theirs: &Path) -> String {
+    let mut rules: Value = serde_json::from_str(CLAUDE_IN_AUTO).unwrap();
+    rules["mcp"] = json!({"tool": {"command": [theirs, "--fixed"], "environment": {"LEVEL": "3"}}});
+    rules["audit"] = json!({});
+    rules.to_string()
+}
+
+/// AC-105.5: another program under the same name, a variable more, a server of another name.
+#[test]
+fn a_server_of_the_rule_replaces_the_declared_one() {
+    if !Path::new("/usr/bin/python3").exists() {
+        return;
+    }
+    let Some(python) = python() else {
+        return;
+    };
+    let temp = tempdir();
+    let dir = temp.path();
+    let (theirs, trace) = servers(dir);
+    let folder = dir.join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let data = dir.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let mine = json!([dir.join("mine")]);
+    let declared = json!({"mcp": {"servers": {
+        "tool": {"type": "local", "command": mine, "environment": {"EXTRA": "added"}},
         "other": {"type": "local", "command": mine},
         "off": {"type": "local", "command": mine, "enabled": false},
     }}, "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]});
@@ -1023,6 +1097,41 @@ ask('pypi.org')"
     let probed = serde_json::to_value(harness.probe_mcp_server("tool", None).unwrap()).unwrap();
     assert_eq!(probed["tools"][0]["name"], "env", "{probed}");
     assert!(!trace.exists());
+}
+
+/// A call to a server the rules leave out reaches nothing: the log says it was refused, by whom and
+/// for which server, never that it was let through.
+#[test]
+fn a_call_to_a_server_left_out_is_told_as_refused() {
+    let one = r#""mcp": {"tool": {"url": "https://tool.example/mcp"}}"#;
+    for rules in [STRICT.to_owned(), STRICT.replace(r#""mcp": {}"#, one)] {
+        let Some(bench) = Bench::new(&rules) else {
+            return;
+        };
+        let mut task = bench.task("desk-1", PermissionMode::Auto);
+        let calls = [
+            "orcharness._call('mcp.call', {'server': 'other', 'tool': 'env', 'arguments': {}})",
+            "orcharness._call('mcp.read', {'server': 'other', 'uri': 'note://1'})",
+            "orcharness._call('mcp.tools', {'server': 'other'})",
+        ];
+        let answers = bench.cells(&mut task, &calls);
+        let told: Vec<Value> = bench
+            .told("exit")
+            .iter()
+            .map(|l| l["detail"].clone())
+            .collect();
+        let line = |kind: &str| json!({ "kind": kind, "server": "other", "decision": "deny", "by": "organization" });
+        let mut call = line("mcp.call");
+        call["tool"] = json!("env");
+        assert_eq!(told, [call, line("mcp.read"), line("mcp.tools")]);
+        for answer in answers {
+            assert!(
+                answer.contains("policy:mcp: Example does not allow other."),
+                "{answer}"
+            );
+        }
+        assert!(bench.told("card.decided").is_empty());
+    }
 }
 
 /// Those of a client (Inser's browser) reach where that client does: they need the rules too.
@@ -1099,41 +1208,6 @@ fn a_server_of_an_extension_is_left_out_and_its_skill_stays() {
         .harness
         .extension_review(Ask::Source(From::Folder { path }));
     let review = review.unwrap();
-/// A call to a server the rules leave out reaches nothing: the log says it was refused, by whom and
-/// for which server, never that it was let through.
-#[test]
-fn a_call_to_a_server_left_out_is_told_as_refused() {
-    let one = r#""mcp": {"tool": {"url": "https://tool.example/mcp"}}"#;
-    for rules in [STRICT.to_owned(), STRICT.replace(r#""mcp": {}"#, one)] {
-        let Some(bench) = Bench::new(&rules) else {
-            return;
-        };
-        let mut task = bench.task("desk-1", PermissionMode::Auto);
-        let calls = [
-            "orcharness._call('mcp.call', {'server': 'other', 'tool': 'env', 'arguments': {}})",
-            "orcharness._call('mcp.read', {'server': 'other', 'uri': 'note://1'})",
-            "orcharness._call('mcp.tools', {'server': 'other'})",
-        ];
-        let answers = bench.cells(&mut task, &calls);
-        let told: Vec<Value> = bench
-            .told("exit")
-            .iter()
-            .map(|l| l["detail"].clone())
-            .collect();
-        let line = |kind: &str| json!({ "kind": kind, "server": "other", "decision": "deny", "by": "organization" });
-        let mut call = line("mcp.call");
-        call["tool"] = json!("env");
-        assert_eq!(told, [call, line("mcp.read"), line("mcp.tools")]);
-        for answer in answers {
-            assert!(
-                answer.contains("policy:mcp: Example does not allow other."),
-                "{answer}"
-            );
-        }
-        assert!(bench.told("card.decided").is_empty());
-    }
-}
-
     let installed = bench
         .harness
         .extension_install(&review.id, &review.digest, Some(For::All));

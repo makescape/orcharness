@@ -479,6 +479,8 @@ fn contract() -> String {
     declare::<extensions::ExtensionScope>(&cfg, &mut out);
     declare::<extensions::ExtensionInstall>(&cfg, &mut out);
     declare::<extensions::ExtensionSet>(&cfg, &mut out);
+    declare::<extensions::ExtensionHookDecision>(&cfg, &mut out);
+    declare::<extensions::ExtensionHookDecide>(&cfg, &mut out);
     declare::<extensions::ExtensionRemove>(&cfg, &mut out);
     declare::<extensions::ExtensionRemoved>(&cfg, &mut out);
     declare::<extensions::ExtensionList>(&cfg, &mut out);
@@ -494,6 +496,8 @@ fn contract() -> String {
     declare::<extensions::ExtensionContents>(&cfg, &mut out);
     declare::<extensions::ExtensionKind>(&cfg, &mut out);
     declare::<extensions::ExtensionComponent>(&cfg, &mut out);
+    declare::<extensions::ExtensionHookState>(&cfg, &mut out);
+    declare::<extensions::ExtensionHook>(&cfg, &mut out);
     declare::<extensions::ExtensionUnpinned>(&cfg, &mut out);
     declare::<extensions::ExtensionServer>(&cfg, &mut out);
     declare::<extensions::ExtensionVariable>(&cfg, &mut out);

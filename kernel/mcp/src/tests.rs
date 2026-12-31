@@ -374,6 +374,59 @@ done
 /// Runs the command as given: the harness's launcher is tested in
 /// orcharness-kernel-core. Counts the processes started.
 #[cfg(unix)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process is there.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Cut, a server that ignores the end of its input and SIGTERM is gone once it is, not once it is
+/// told to stop; the end of its session, which stops it too, changes nothing to that.
+#[cfg(unix)]
+#[test]
+fn a_server_that_is_slow_to_stop_is_not_gone_yet() {
+    for closed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let script = format!(
+            "trap '' TERM; echo $$ > '{}'\n{FAKE_STDIO}\nwhile :; do sleep 0.1; done",
+            file.display()
+        );
+        let (launcher, _) = plain_launcher();
+        let mut hub = Hub::new(vec![stdio_spec("slow", &script)], Timeouts::default())
+            .with_launcher(launcher);
+        hub.tools(Some("slow"), &|| false).unwrap();
+        let pid: i32 = std::fs::read_to_string(&file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let weak = hub.controls().downgrade();
+        let ending = match closed {
+            true => Some(std::thread::spawn(move || drop(hub))),
+            false => {
+                hub.controls().cut("slow");
+                std::mem::forget(hub);
+                None
+            }
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(alive(pid));
+        let controls = weak.upgrade().expect("its server still runs");
+        controls.cut("slow");
+        assert!(!controls.gone("slow"), "closed: {closed}");
+        let limit = Instant::now() + Duration::from_secs(20);
+        while !controls.gone("slow") {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(pid), "closed: {closed}");
+        if let Some(ending) = ending {
+            ending.join().unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
 fn plain_launcher() -> (Launcher, Arc<std::sync::atomic::AtomicUsize>) {
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = started.clone();
@@ -382,7 +435,7 @@ fn plain_launcher() -> (Launcher, Arc<std::sync::atomic::AtomicUsize>) {
         let argv = spec.command.clone().unwrap();
         let mut command = std::process::Command::new(&argv[0]);
         command.args(&argv[1..]);
-        Ok(command)
+        Ok(command.into())
     });
     (launcher, started)
 }
@@ -1687,8 +1740,15 @@ fn a_cut_server_ends_idle_working_or_connecting_and_never_comes_back() {
     }
     assert!(!controls.gone("idle") && !controls.gone("working"));
 
+    let ends = |name: &str| {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !controls.gone(name) {
+            assert!(Instant::now() < limit, "{name}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     controls.cut("idle");
-    assert!(controls.gone("idle"));
+    ends("idle");
     // The two others wait on their server when they are cut, from another thread.
     for (name, busy) in [("working", "hang"), ("connecting", "anything")] {
         let cutter = std::thread::spawn({
@@ -1706,7 +1766,7 @@ fn a_cut_server_ends_idle_working_or_connecting_and_never_comes_back() {
         assert_eq!(error, lifecycle::cut_error(name));
         let took = ended.saturating_duration_since(cut);
         assert!(took < Duration::from_millis(700), "{name}: {took:?}");
-        assert!(controls.gone(name), "{name}");
+        ends(name);
     }
     // Neither a call, a listing nor a client's own switch starts one again.
     for name in ["idle", "working", "connecting"] {

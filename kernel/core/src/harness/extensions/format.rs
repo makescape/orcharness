@@ -5,8 +5,10 @@
 //! `.mcp.json`. A package may hold both manifests: the first gives its name, and its commands
 //! count.
 //!
-//! Skills, commands and MCP servers are loaded. Everything else a package holds is listed with
-//! the reason it is not ([`Why`]), so that the user never believes it runs.
+//! Skills, commands and MCP servers are loaded, and a hook once the user allowed it
+//! ([`super::hooks`]). Everything else a package holds is listed with the reason it is not
+//! ([`Why`]), so that the user never believes it runs.
+use super::hooks::{self, Hook};
 use super::servers::{self, Server};
 use crate::harness::shown;
 use crate::harness::skills::frontmatter;
@@ -70,8 +72,10 @@ pub enum Kind {
 pub enum Why {
     /// Agents an extension declares are not loaded.
     Agents,
-    /// Hooks are not loaded.
+    /// Hooks that do not run: the user did not allow them, or their file holds none.
     Hooks,
+    /// A hook whose matcher names nothing that happens here, or is a regular expression.
+    Matcher,
     /// The programs of `bin/` are not put on anybody's path.
     Programs,
     /// Orcharness has nothing of this kind.
@@ -119,6 +123,8 @@ pub enum Notice {
     DataFolder,
     /// A skill whose text runs a command when Claude Code loads it: it is not run.
     Unrun,
+    /// Hooks the user allowed: commands that run by themselves.
+    Hooks,
 }
 
 /// Something a package holds that is not loaded.
@@ -177,6 +183,8 @@ pub(in crate::harness) struct Package {
     pub format: Format,
     pub texts: Vec<Text>,
     pub servers: Vec<Server>,
+    /// Those that may run, each once the user allowed it.
+    pub hooks: Vec<Hook>,
     pub ignored: Vec<Ignored>,
     pub warnings: Vec<Warning>,
 }
@@ -292,6 +300,7 @@ impl Package {
             format,
             texts: Vec::new(),
             servers: Vec::new(),
+            hooks: Vec::new(),
             ignored: Vec::new(),
             warnings,
         };
@@ -304,6 +313,7 @@ impl Package {
         reader.skills();
         reader.commands();
         reader.servers();
+        reader.hooks();
         reader.others();
         reader
             .package
@@ -321,7 +331,7 @@ impl Package {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.texts.is_empty() && self.servers.is_empty()
+        self.texts.is_empty() && self.servers.is_empty() && self.hooks.is_empty()
     }
 }
 
@@ -427,7 +437,8 @@ pub(super) const ROOTS: [&str; 2] = ["CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"];
 pub(super) const DATAS: [&str; 2] = ["CLAUDE_PLUGIN_DATA", "PLUGIN_DATA"];
 pub(in crate::harness) const SKILL_FOLDER: &str = "CLAUDE_SKILL_DIR";
 /// What Claude Code alone puts in a text.
-const CLIENT_VALUES: [&str; 3] = ["CLAUDE_PROJECT_DIR", "CLAUDE_SESSION_ID", "CLAUDE_EFFORT"];
+pub(super) const CLIENT_VALUES: [&str; 3] =
+    ["CLAUDE_PROJECT_DIR", "CLAUDE_SESSION_ID", "CLAUDE_EFFORT"];
 
 impl Reader<'_> {
     fn ignore(&mut self, kind: &'static str, path: &str, why: Why, reason: impl Into<String>) {
@@ -793,15 +804,54 @@ impl Reader<'_> {
             .unwrap_or_default()
     }
 
-    /// What the package holds beside skills, commands and servers.
+    /// The hooks of Claude Code's own file. Those of the root are Agent Plugins': another form.
+    fn hooks(&mut self) {
+        const ROOT: &str = "hooks.json";
+        let moved = self.moved("hooks", "hooks", hooks::FILE);
+        let agent = self.package.format == Format::AgentPlugins;
+        if self.snapshot.contains(ROOT) {
+            let (why, reason) = match agent {
+                true => (
+                    Why::Hooks,
+                    "hooks of Agent Plugins get and answer a form of their own, not read here: none of their commands runs",
+                ),
+                false => (Why::Layout, "this layout reads hooks/hooks.json"),
+            };
+            self.ignore("hooks", ROOT, why, reason);
+        }
+        if !self.snapshot.contains(hooks::FILE) {
+            if self.holds("hooks") && !moved {
+                let reason = "it holds no hooks.json, the one file of it that is read";
+                self.ignore("hooks", "hooks/", Why::Hooks, reason);
+            }
+            return;
+        }
+        if agent && self.claude.is_empty() {
+            let reason = "Agent Plugins reads hooks.json";
+            return self.ignore("hooks", hooks::FILE, Why::Layout, reason);
+        }
+        let read =
+            json(self.snapshot, hooks::FILE).and_then(|fields| hooks::read(&fields, self.snapshot));
+        let (found, left) = match read {
+            Ok(read) => read,
+            Err(reason) => return self.ignore("hooks", hooks::FILE, Why::Declaration, reason),
+        };
+        if found.is_empty() && left.is_empty() {
+            self.ignore("hooks", hooks::FILE, Why::Hooks, "it declares no hook");
+        }
+        for (place, why, reason) in left {
+            self.ignore("hooks", &place, why, reason);
+        }
+        self.package.hooks = found;
+    }
+
+    /// What the package holds beside skills, commands, servers and hooks.
     fn others(&mut self) {
         const AGENTS: &str = "agents of an extension are not loaded";
-        const HOOKS: &str = "hooks are not loaded: none of their commands runs";
         const PROGRAMS: &str = "its programs are put on nobody's path";
         const NOTHING: &str = "Orcharness has nothing of this kind";
-        const FOLDERS: [(&str, &str, Why, &str); 8] = [
+        const FOLDERS: [(&str, &str, Why, &str); 7] = [
             ("agents", "agents", Why::Agents, AGENTS),
-            ("hooks", "hooks", Why::Hooks, HOOKS),
             ("bin", "bin", Why::Programs, PROGRAMS),
             ("outputStyles", "output-styles", Why::Unsupported, NOTHING),
             ("themes", "themes", Why::Unsupported, NOTHING),
@@ -809,8 +859,7 @@ impl Reader<'_> {
             ("monitors", "monitors", Why::Unsupported, NOTHING),
             ("mods", "mods", Why::Unsupported, NOTHING),
         ];
-        const FILES: [(&str, &str, Why, &str); 3] = [
-            ("hooks", "hooks.json", Why::Hooks, HOOKS),
+        const FILES: [(&str, &str, Why, &str); 2] = [
             ("lspServers", ".lsp.json", Why::Unsupported, NOTHING),
             ("settings", "settings.json", Why::Unsupported, NOTHING),
         ];
@@ -831,9 +880,8 @@ impl Reader<'_> {
             .cloned();
         let mut fields = self.claude.clone();
         fields.extend(experimental.unwrap_or_default());
-        const KEYS: [(&str, Why, &str); 9] = [
+        const KEYS: [(&str, Why, &str); 8] = [
             ("agents", Why::Agents, AGENTS),
-            ("hooks", Why::Hooks, HOOKS),
             ("lspServers", Why::Unsupported, NOTHING),
             ("outputStyles", Why::Unsupported, NOTHING),
             ("themes", Why::Unsupported, NOTHING),
@@ -1152,12 +1200,76 @@ pub(super) mod tests {
             whys(&package),
             [
                 ("command", "more/x.md", Why::Moved),
-                ("hooks", CLAUDE_CODE, Why::Hooks),
+                ("hooks", "hooks.json", Why::Moved),
                 ("server", CLAUDE_CODE, Why::Moved),
                 ("userConfig", CLAUDE_CODE, Why::UserConfig),
             ]
         );
         assert_eq!(package.warnings[0].notice, Notice::Dependencies);
+    }
+
+    /// Claude Code's own file, where its manifest or no manifest says so. What is not read is said.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_are_those_of_claude_code_in_their_own_place() {
+        let hooks = r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}"#;
+        let agent = format!(r#"{{"$schema":"{SCHEMAS}1.1.0/plugin.schema.json","name":"pack"}}"#);
+        let (agent, claude) = (
+            (AGENT_PLUGINS, &*agent),
+            (CLAUDE_CODE, r#"{"name":"pack"}"#),
+        );
+        let elsewhere = r#"{"name":"pack","hooks":"./hooks/more.json"}"#;
+        let (theirs, root) = (("hooks/hooks.json", hooks), ("hooks.json", hooks));
+        for (files, count, left) in [
+            (vec![theirs], 1, vec![]),
+            (vec![claude, theirs], 1, vec![]),
+            (
+                vec![claude, theirs, root],
+                1,
+                vec![("hooks.json", Why::Layout)],
+            ),
+            (
+                vec![agent, theirs],
+                0,
+                vec![("hooks/hooks.json", Why::Layout)],
+            ),
+            (vec![agent, root], 0, vec![("hooks.json", Why::Hooks)]),
+            (
+                vec![agent, claude, theirs, root],
+                1,
+                vec![("hooks.json", Why::Hooks)],
+            ),
+            (
+                vec![claude, ("hooks/run.sh", "")],
+                0,
+                vec![("hooks/", Why::Hooks)],
+            ),
+            (
+                vec![claude, ("hooks/hooks.json", "{}")],
+                0,
+                vec![("hooks/hooks.json", Why::Hooks)],
+            ),
+            (
+                vec![claude, ("hooks/hooks.json", "[")],
+                0,
+                vec![("hooks/hooks.json", Why::Declaration)],
+            ),
+            (
+                vec![(CLAUDE_CODE, elsewhere), ("hooks/more.json", hooks)],
+                0,
+                vec![("hooks/more.json", Why::Moved)],
+            ),
+        ] {
+            let package = read(&files).unwrap();
+            assert_eq!(package.hooks.len(), count, "{files:?}");
+            assert_eq!(package.is_empty(), count == 0);
+            let told: Vec<_> = package
+                .ignored
+                .iter()
+                .map(|one| (&*one.path, one.why))
+                .collect();
+            assert_eq!(told, left, "{files:?}");
+        }
     }
 
     #[test]

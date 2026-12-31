@@ -2286,6 +2286,7 @@ fn route(
         | "harness_extension_review"
         | "harness_extension_install"
         | "harness_extension_set"
+        | "harness_extension_hook"
         | "harness_extension_remove" => crate::extensions::rpc(host, method, params),
         "harness_policy" | "harness_audit" | "harness_audit_note" => {
             crate::org::rpc(host, method, params)

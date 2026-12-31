@@ -503,6 +503,12 @@ impl Server {
         })
     }
 
+    /// Its program, then each of its arguments, as they start.
+    pub(super) fn argv(&self, places: Places<'_>) -> Result<(String, Vec<String>), String> {
+        let started = self.stdio(places).map_err(|(_, reason)| reason)?;
+        Ok((started.command, started.args))
+    }
+
     /// The entry the servers of a session are made from, its paths those of the copy.
     pub(super) fn entry(&self, places: Places<'_>) -> Result<Entry, String> {
         let kind = match &self.kind {

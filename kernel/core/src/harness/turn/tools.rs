@@ -55,6 +55,8 @@ impl Harness {
             turn,
             cwd: &cwd,
             protected: [&task.worktree.path, &task.worktree.repo, &task.scratch],
+            opened: task.copied_from.as_deref().unwrap_or(&task.worktree.repo),
+            offline: task.offline,
             control: Some(&task.turn_control),
             tool_use_id: Some(&id),
         };
@@ -146,6 +148,8 @@ impl Harness {
                                     &task.worktree.repo,
                                     &task.scratch,
                                 ],
+                                opened: task.copied_from.as_deref().unwrap_or(&task.worktree.repo),
+                                offline: task.offline,
                                 control: Some(&task.turn_control),
                                 tool_use_id: Some(&id),
                             },

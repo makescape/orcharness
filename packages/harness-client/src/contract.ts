@@ -53,7 +53,7 @@ event: T, };
 // ---------- methods ----------
 
 /** A method of the harness (`METHODS`), served by `harness_call`, `orcharness-kerneld` and `orcharness-kernel-server`. */
-export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_extensions" | "harness_extension_review" | "harness_extension_install" | "harness_extension_set" | "harness_extension_remove" | "harness_policy" | "harness_audit" | "harness_audit_note" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
+export type HarnessMethod = "harness_factory_reset" | "harness_system_import" | "harness_systems" | "harness_system_inspect" | "harness_system_revoke" | "harness_status" | "harness_kernels" | "harness_activity" | "harness_usage_summary" | "harness_engines" | "harness_driver_enable" | "harness_provider_instances" | "harness_provider_instance_add" | "harness_provider_instance_update" | "harness_provider_instance_remove" | "harness_models" | "harness_model_catalog" | "harness_session_folder" | "harness_browse" | "harness_folder_kind" | "harness_catalog" | "harness_transcript" | "harness_sessions" | "harness_changes" | "harness_session_roots" | "harness_root_restore" | "harness_worktree_proof" | "harness_read_file" | "harness_list_dir" | "harness_journal" | "harness_card_payload" | "harness_project_rules" | "harness_project_rule_revoke" | "harness_start" | "harness_start_admission" | "harness_native_import_check" | "harness_prepare" | "harness_resume" | "harness_resume_after_turn" | "harness_send" | "harness_send_admission" | "harness_send_fresh" | "harness_steer" | "harness_side_question" | "harness_rewrite_text" | "harness_plan_decide" | "harness_user_shell" | "harness_wake_set" | "harness_goal_set" | "harness_goal_control" | "harness_goal_get" | "harness_plan_control" | "harness_plan_state" | "harness_mission_state" | "harness_mission_decide" | "harness_workers" | "harness_interrupt" | "harness_interrupt_agent" | "harness_stop" | "harness_stop_turn" | "harness_close" | "harness_delete" | "harness_answer" | "harness_answer_question" | "harness_question_left" | "harness_apply_changes" | "harness_worktree_release_preview" | "harness_worktree_release" | "harness_restore_checkpoint" | "harness_undo_turn" | "harness_redo_turn" | "harness_turn_history" | "harness_turn_attachments" | "harness_compact" | "harness_session_title_set" | "harness_session_archive_set" | "harness_fork_task" | "harness_fork_receipt" | "harness_account" | "harness_install_codex" | "harness_install_cancel" | "harness_login" | "harness_login_url" | "harness_login_device_code" | "harness_login_cancel" | "harness_logout" | "harness_engine_accounts" | "harness_engine_account_home" | "harness_engine_account_add" | "harness_engine_account_rename" | "harness_engine_account_remove" | "harness_engine_install" | "harness_engine_login_terminal" | "harness_engine_sign_out" | "harness_engine_maintenance" | "harness_engine_runtime_remove" | "harness_project_trust" | "harness_trust_project" | "harness_distrust_project" | "harness_trusted_projects" | "harness_memory" | "harness_memory_add" | "harness_memory_decide" | "harness_memory_forget" | "harness_memory_resume" | "harness_extensions" | "harness_extension_review" | "harness_extension_install" | "harness_extension_set" | "harness_extension_hook" | "harness_extension_remove" | "harness_policy" | "harness_audit" | "harness_audit_note" | "harness_mcp_servers" | "harness_mcp_add" | "harness_mcp_remove" | "harness_mcp_enable" | "harness_mcp_probe" | "harness_mcp_statuses" | "harness_mcp_connect" | "harness_mcp_disconnect" | "harness_mcp_login" | "harness_mcp_login_status" | "harness_mcp_login_paste" | "harness_mcp_login_cancel" | "harness_mcp_logout" | "harness_mcp_prompts" | "harness_mcp_prompt" | "harness_mcp_gateway" | "harness_engine_update" | "harness_engine_places" | "harness_set_engine_limit" | "harness_flags" | "harness_flag_set" | "harness_secret_identities" | "harness_secret_identities_save" | "harness_secret_value_set" | "harness_secret_value_remove" | "harness_provider_endpoint_add" | "harness_publish_changes" | "harness_rebase_task";
 
 /** Served by the connection or the daemon itself, never by `harness_call`. */
 export type ConnectionMethod = "subscribe" | "server_version" | "server_shutdown";
@@ -4757,7 +4757,12 @@ export type ExtensionCapabilities = {
  * one whose flag `extensions` is off. For Bash: its sessions load those of the Kernel beside
  * it, which alone says whether there are any.
  */
-extensionsProtocol?: number, };
+extensionsProtocol?: number,
+/**
+ * Version 1 serves `harness_extension_hook`, and tells the hooks of each extension
+ * ([`ExtensionContents::hooks`]). Absent from a Kernel that runs none, and from Bash.
+ */
+extensionHooksProtocol?: number, };
 
 /**
  * Where an extension is read from.
@@ -4840,6 +4845,36 @@ enabled?: boolean,
  * Where it is loaded.
  */
 scope?: ExtensionScope, };
+
+/**
+ * What the user says of one hook.
+ */
+export type ExtensionHookDecision = "allow" | "refuse";
+
+/**
+ * `harness_extension_hook`, answered as an [`ExtensionEntry`]: one decision for one hook, which
+ * the user read whole. Holds from the next event on; a refusal also stops the one that runs. Sent
+ * again, the entry it made. A `digest` that is no longer one of the installed version is refused
+ * with `extension_changed`, and an agreement with `extension_refused` when the organization of
+ * this machine allows no hook.
+ */
+export type ExtensionHookDecide = {
+/**
+ * The extension.
+ */
+id: string,
+/**
+ * The revision that was read.
+ */
+revision: number,
+/**
+ * `digest` of the hook that was read.
+ */
+digest: string,
+/**
+ * What the user says of it.
+ */
+decision: ExtensionHookDecision, };
 
 /**
  * `harness_extension_remove`: stops its servers, then erases its copies, its data and its
@@ -5091,6 +5126,13 @@ author?: string,
  */
 components: Array<ExtensionComponent>,
 /**
+ * The commands it may run by itself at an event, each once the user allowed it
+ * (`harness_extension_hook`). While one is not allowed, `ignored` holds an item with `why`
+ * `hooks` too, and `warnings` one with `notice` `hooks` while one is: a client that shows this
+ * list leaves both out.
+ */
+hooks?: Array<ExtensionHook>,
+/**
  * What is not, and why.
  */
 ignored: Array<ExtensionIgnored>,
@@ -5136,6 +5178,62 @@ notWithBash?: string,
  * For a server.
  */
 server?: ExtensionServer, };
+
+/**
+ * Where a hook stands.
+ */
+export type ExtensionHookState = "undecided" | "allowed" | "refused";
+
+/**
+ * A command an extension wants run at an event. It runs on this machine with the user's rights,
+ * outside the sandbox, in the copy of the extension, and reads what the event is about: the user's
+ * message, or the call of a tool, known secrets masked.
+ */
+export type ExtensionHook = {
+/**
+ * Names it in `harness_extension_hook`: the fingerprint of the command, of when it runs and
+ * of every file of the extension. Any of them changed, it is another one, undecided.
+ */
+digest: string,
+/**
+ * `SessionStart` (before the first message), `UserPromptSubmit` (before each message),
+ * `PreToolUse` (before a cell or a command of the host, which it may refuse) or `PostToolUse`
+ * (after it).
+ */
+event: string,
+/**
+ * The names it was written for, as written; absent: every occurrence of its event.
+ */
+matcher?: string,
+/**
+ * The whole command, on one line, as a shell reads it. Never cut; a token it holds is masked.
+ */
+command: string,
+/**
+ * It is stopped past this.
+ */
+timeoutMs: number,
+/**
+ * Where it stands.
+ */
+state: ExtensionHookState,
+/**
+ * For an undecided one: what the user had said of the same command, in a version whose files
+ * were others.
+ */
+before?: ExtensionHookDecision,
+/**
+ * Why it does not run even when it is allowed, in English: a rule of the organization.
+ */
+blocked?: string,
+/**
+ * Empty when the fingerprint covers all it runs.
+ */
+unpinned: Array<ExtensionUnpinned>,
+/**
+ * Why no session of Bash runs it, in English.
+ */
+notWithBash: string, };
 
 /**
  * Why the fingerprint does not cover all a server runs or reaches.
@@ -5205,7 +5303,7 @@ value: string, };
 /**
  * Why something is not loaded, as a word a client translates.
  */
-export type ExtensionWhy = "agents" | "hooks" | "programs" | "unsupported" | "moved" | "name" | "taken" | "header" | "arguments" | "subfolder" | "userConfig" | "clientValue" | "outside" | "declaration" | "layout";
+export type ExtensionWhy = "agents" | "hooks" | "matcher" | "programs" | "unsupported" | "moved" | "name" | "taken" | "header" | "arguments" | "subfolder" | "userConfig" | "clientValue" | "outside" | "declaration" | "layout";
 
 /**
  * Something a package holds that is not loaded.
@@ -5231,7 +5329,7 @@ reason: string, };
 /**
  * What a remark is about, as a word a client translates.
  */
-export type ExtensionNotice = "unknownField" | "otherManifest" | "dependencies" | "packages" | "skillName" | "clientValue" | "dataFolder" | "unrun";
+export type ExtensionNotice = "unknownField" | "otherManifest" | "dependencies" | "packages" | "skillName" | "clientValue" | "dataFolder" | "unrun" | "hooks";
 
 /**
  * A remark on something that is loaded.

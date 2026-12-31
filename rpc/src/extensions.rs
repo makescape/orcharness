@@ -26,6 +26,11 @@ pub struct ExtensionCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub extensions_protocol: Option<u32>,
+    /// Version 1 serves `harness_extension_hook`, and tells the hooks of each extension
+    /// ([`ExtensionContents::hooks`]). Absent from a Kernel that runs none, and from Bash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub extension_hooks_protocol: Option<u32>,
 }
 
 /// Where an extension is read from.
@@ -120,6 +125,36 @@ pub struct ExtensionSet {
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub scope: Option<ExtensionScope>,
+}
+
+/// What the user says of one hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionHookDecision {
+    /// It runs at its event.
+    Allow,
+    /// It never does.
+    Refuse,
+}
+
+/// `harness_extension_hook`, answered as an [`ExtensionEntry`]: one decision for one hook, which
+/// the user read whole. Holds from the next event on; a refusal also stops the one that runs. Sent
+/// again, the entry it made. A `digest` that is no longer one of the installed version is refused
+/// with `extension_changed`, and an agreement with `extension_refused` when the organization of
+/// this machine allows no hook.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtensionHookDecide {
+    /// The extension.
+    pub id: String,
+    /// The revision that was read.
+    pub revision: u64,
+    /// `digest` of the hook that was read.
+    pub digest: String,
+    /// What the user says of it.
+    pub decision: ExtensionHookDecision,
 }
 
 /// `harness_extension_remove`: stops its servers, then erases its copies, its data and its
@@ -356,6 +391,13 @@ pub struct ExtensionContents {
     pub author: Option<String>,
     /// What is loaded: servers, then skills, then commands.
     pub components: Vec<ExtensionComponent>,
+    /// The commands it may run by itself at an event, each once the user allowed it
+    /// (`harness_extension_hook`). While one is not allowed, `ignored` holds an item with `why`
+    /// `hooks` too, and `warnings` one with `notice` `hooks` while one is: a client that shows this
+    /// list leaves both out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<ExtensionHook>>", optional))]
+    pub hooks: Vec<ExtensionHook>,
     /// What is not, and why.
     pub ignored: Vec<ExtensionIgnored>,
     /// Remarks on what is loaded.
@@ -400,6 +442,58 @@ pub struct ExtensionComponent {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub server: Option<ExtensionServer>,
+}
+
+/// Where a hook stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionHookState {
+    /// Nothing was decided of it as it is now: it does not run.
+    Undecided,
+    /// It runs at its event.
+    Allowed,
+    /// It does not run.
+    Refused,
+}
+
+/// A command an extension wants run at an event. It runs on this machine with the user's rights,
+/// outside the sandbox, in the copy of the extension, and reads what the event is about: the user's
+/// message, or the call of a tool, known secrets masked.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionHook {
+    /// Names it in `harness_extension_hook`: the fingerprint of the command, of when it runs and
+    /// of every file of the extension. Any of them changed, it is another one, undecided.
+    pub digest: String,
+    /// `SessionStart` (before the first message), `UserPromptSubmit` (before each message),
+    /// `PreToolUse` (before a cell or a command of the host, which it may refuse) or `PostToolUse`
+    /// (after it).
+    pub event: String,
+    /// The names it was written for, as written; absent: every occurrence of its event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub matcher: Option<String>,
+    /// The whole command, on one line, as a shell reads it. Never cut; a token it holds is masked.
+    pub command: String,
+    /// It is stopped past this.
+    pub timeout_ms: u64,
+    /// Where it stands.
+    pub state: ExtensionHookState,
+    /// For an undecided one: what the user had said of the same command, in a version whose files
+    /// were others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub before: Option<ExtensionHookDecision>,
+    /// Why it does not run even when it is allowed, in English: a rule of the organization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub blocked: Option<String>,
+    /// Empty when the fingerprint covers all it runs.
+    pub unpinned: Vec<ExtensionUnpinned>,
+    /// Why no session of Bash runs it, in English.
+    pub not_with_bash: String,
 }
 
 /// Why the fingerprint does not cover all a server runs or reaches.
@@ -472,8 +566,10 @@ pub struct ExtensionVariable {
 pub enum ExtensionWhy {
     /// Agents of an extension are not loaded.
     Agents,
-    /// Hooks are not loaded.
+    /// Hooks that do not run: they wait for the user to allow them, or their file holds none.
     Hooks,
+    /// A hook whose matcher names nothing that happens here, or is a regular expression.
+    Matcher,
     /// The programs of `bin/` are put on nobody's path.
     Programs,
     /// The harness has nothing of this kind.
@@ -538,6 +634,8 @@ pub enum ExtensionNotice {
     DataFolder,
     /// A skill whose text runs a command when Claude Code loads it: it is not run.
     Unrun,
+    /// Hooks the user allowed run by themselves.
+    Hooks,
 }
 
 /// A remark on something that is loaded.

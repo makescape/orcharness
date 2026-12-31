@@ -371,6 +371,8 @@ impl Turn {
                 "Extension {} changed on the disk: not loaded.",
                 str_of(p, "name")
             ))],
+            // Hooks the user had allowed in another version: a guard may be one of them.
+            "extension.hooks" => vec![emit.notice(lapsed_hooks(p))],
             "extension.unread" => {
                 vec![emit.notice("Extensions not read for this message: none is loaded.".into())]
             }
@@ -567,6 +569,19 @@ pub(super) fn cache_miss(p: &Value) -> String {
 /// Why a context hook gave nothing, `None` when it ran.
 fn hook_failure(p: &Value) -> Option<String> {
     let error = p["error"].as_str()?;
+    // Those of an extension: one of them, or all of them; without a name, those of every one.
+    if let Some(extension) = p.get("extension") {
+        let of = match extension.as_str() {
+            Some(id) => format!("of the extension {id}"),
+            None => "of the extensions".to_owned(),
+        };
+        return Some(capped(&match (p["event"].as_str(), p["index"].as_u64()) {
+            (Some(event), Some(index)) => {
+                format!("hook {event} #{} {of} had no effect: {error}", index + 1)
+            }
+            _ => format!("hooks {of} not run: {error}"),
+        }));
+    }
     Some(match p["file"].as_str() {
         Some(file) => capped(&format!(
             "context hooks skipped: {file} unreadable ({error})"
@@ -779,9 +794,76 @@ fn goal_status(p: &serde_json::Value) -> String {
     }
 }
 
+/// The hooks the user had allowed that a new version changed (`count`), or no longer has (`gone`).
+fn lapsed_hooks(p: &Value) -> String {
+    let name = str_of(p, "name");
+    let (count, gone) = (
+        p["count"].as_u64().unwrap_or(1),
+        p["gone"].as_u64().unwrap_or(0),
+    );
+    let changed = format!(
+        "Extension {name}: {count} of its hooks changed since they were allowed, and will not run until they are allowed again."
+    );
+    let are = if gone == 1 { "is" } else { "are" };
+    match (count, gone) {
+        (_, 0) => changed,
+        (0, gone) => {
+            format!("Extension {name}: {gone} of the hooks you had allowed {are} no longer in it.")
+        }
+        (_, gone) => format!("{changed} {gone} more {are} no longer in it."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{agents, cache_miss, declarations, engine_change, kernel_state, rules, skills};
+    /// A guard the user had allowed is told whether it changed or is gone.
+    #[test]
+    fn hooks_that_no_longer_run_are_told() {
+        let changed = "Extension pack: 2 of its hooks changed since they were allowed, and will not run until they are allowed again.";
+        for (payload, said) in [
+            (json!({ "name": "pack", "count": 2 }), changed.to_owned()),
+            (
+                json!({ "name": "pack", "count": 2, "gone": 1 }),
+                format!("{changed} 1 more is no longer in it."),
+            ),
+            (
+                json!({ "name": "pack", "count": 0, "gone": 3 }),
+                "Extension pack: 3 of the hooks you had allowed are no longer in it.".to_owned(),
+            ),
+        ] {
+            assert_eq!(lapsed_hooks(&payload), said);
+        }
+    }
+
+    use super::{
+        agents, cache_miss, declarations, engine_change, hook_failure, kernel_state, lapsed_hooks,
+        rules, skills,
+    };
+
+    #[test]
+    fn a_hook_notice_says_whose_it_is() {
+        let said = |payload: serde_json::Value| hook_failure(&payload);
+        let one = json!({ "event": "PreToolUse", "index": 1, "extension": "notes", "ms": 3 });
+        assert_eq!(said(one.clone()), None, "it ran");
+        let mut failed = one;
+        failed["error"] = json!("exit code 3");
+        assert_eq!(
+            said(failed).unwrap(),
+            "hook PreToolUse #2 of the extension notes had no effect: exit code 3"
+        );
+        assert_eq!(
+            said(json!({ "extension": "notes", "error": "this session is offline" })).unwrap(),
+            "hooks of the extension notes not run: this session is offline"
+        );
+        assert_eq!(
+            said(json!({ "extension": null, "error": "extension_busy" })).unwrap(),
+            "hooks of the extensions not run: extension_busy"
+        );
+        assert_eq!(
+            said(json!({ "event": "SessionStart", "index": 0, "error": "exit code 1" })).unwrap(),
+            "context hook SessionStart #1 had no effect: exit code 1"
+        );
+    }
 
     #[test]
     fn a_cache_miss_notice_says_how_much_and_why() {

@@ -189,7 +189,7 @@ fn nothing(catalogue: Option<&str>, ignored: &[Ignored]) -> String {
         let why: Vec<String> = why
             .map(|one| format!("{}: {}", one.path, one.reason))
             .collect();
-        let nothing = "it holds no skill, command or MCP server that can be loaded";
+        let nothing = "it holds no skill, command, MCP server or hook that can be loaded";
         return match why.is_empty() {
             true => nothing.into(),
             false => format!("{nothing} ({})", why.join("; ")),
@@ -208,7 +208,7 @@ fn nothing(catalogue: Option<&str>, ignored: &[Ignored]) -> String {
 /// Every change from `before` to `after`.
 fn changes(before: (&Package, &Snapshot), after: (&Package, &Snapshot)) -> Changes {
     let said = |package: &Package| -> BTreeMap<(Kind, String), Component> {
-        let components = package.contents().components;
+        let components = package.components();
         components
             .into_iter()
             .map(|one| ((one.kind, one.name.clone()), one))
@@ -392,6 +392,8 @@ impl Harness {
             at: now_ms(),
         };
         let until_ms = read.at + KEPT.as_millis() as i64;
+        let decided = current.as_ref().map(|entry| entry.hooks.clone());
+        let decided = decided.unwrap_or_default();
         let installed = current.zip(copy).map(|(entry, copy)| {
             let before = verified(&copy, &entry.digest).ok().and_then(|snapshot| {
                 let package = Package::read(&snapshot, &entry.id).ok()?;
@@ -406,6 +408,7 @@ impl Harness {
             }
         });
         self.reviews().insert(id.to_owned(), read);
+        let contents = self.contents_of(&package, &digest, &decided);
         Ok(Review {
             id: id.to_owned(),
             extension: package.id.clone(),
@@ -414,7 +417,7 @@ impl Harness {
             commit,
             files: snapshot.files().count(),
             bytes: snapshot.size(),
-            contents: package.contents(),
+            contents,
             taken,
             installed,
             until_ms,

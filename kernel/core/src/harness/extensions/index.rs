@@ -8,6 +8,7 @@
 //! its place, and none of it is loaded until it is installed again. The write that puts such a
 //! file right names it as the one before: killed in between, it is still not one of ours, and the
 //! next reader starts again.
+use super::hooks::HookDecision;
 use super::{ExtensionError, LIMITS};
 use crate::harness::fs::{read_beneath, write_beneath};
 use crate::harness::systems::Snapshot;
@@ -158,6 +159,10 @@ pub(in crate::harness) struct Entry {
     /// Its services, `(final name, address as written)`: whose sign-in a removal erases.
     #[serde(default)]
     pub services: Vec<(String, String)>,
+    /// What the user decided of its hooks. A Kernel that does not know them drops them when it
+    /// writes the list, and runs none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookDecision>,
 }
 
 impl Entry {
@@ -209,9 +214,25 @@ pub(super) fn random(bytes: usize) -> Result<String, ExtensionError> {
     Ok(drawn.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// What a test does in this thread when it gets to a step.
+#[cfg(test)]
+pub(super) type Meanwhile = Box<dyn Fn(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MEANWHILE: std::cell::RefCell<Option<Meanwhile>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where a test stops the process, between two steps of a write: `renamed`, or `renamed#2` for
 /// the second time it gets there.
 pub(super) fn step(name: &str) {
+    #[cfg(test)]
+    MEANWHILE.with(|at| {
+        if let Some(meanwhile) = &*at.borrow() {
+            meanwhile(name);
+        }
+    });
     #[cfg(test)]
     if let Ok(at) = std::env::var("ORCHARNESS_TEST_ABORT_AT") {
         static LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -238,16 +259,17 @@ pub(super) struct Index<'a> {
     digest: Option<String>,
     /// Bytes of the file.
     length: usize,
-    _lock: File,
+    lock: File,
 }
 
 impl<'a> Index<'a> {
-    /// Waits [`WAIT`] at most for another holder. `None` when nothing was ever kept, unless
-    /// `create`.
+    /// Waits for another holder, [`WAIT`] at most and not past `limit`. `None` when nothing was ever
+    /// kept, unless `create`.
     pub fn hold(
         data_dir: &Path,
         journal: &'a Journal,
         create: bool,
+        limit: Option<Instant>,
     ) -> Result<Option<Self>, ExtensionError> {
         let root = orcharness_kernel_platform::canonicalize(data_dir)
             .map_err(failed)?
@@ -267,6 +289,7 @@ impl<'a> Index<'a> {
             .open(root.join(LOCK))
             .map_err(failed)?;
         let deadline = Instant::now() + WAIT;
+        let deadline = limit.map_or(deadline, |limit| limit.min(deadline));
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -285,10 +308,15 @@ impl<'a> Index<'a> {
             revision: 0,
             digest: None,
             length: 0,
-            _lock: lock,
+            lock,
         };
         index.read()?;
         Ok(Some(index))
+    }
+
+    /// The list still held alone, once all is read of it: until the file returned is closed.
+    pub fn into_lock(self) -> File {
+        self.lock
     }
 
     fn read(&mut self) -> Result<(), ExtensionError> {

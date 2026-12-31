@@ -70,19 +70,7 @@ pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<
                 spec.name
             ));
         };
-        command.env_clear().current_dir(cwd);
-        for name in BASE_VARIABLES {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        command.envs(spec.env.iter().map(|(name, value)| (name, value)));
-        for name in ["PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"] {
-            command.env(name, &package.root);
-        }
-        for name in ["PLUGIN_DATA", "CLAUDE_PLUGIN_DATA"] {
-            command.env(name, &package.data);
-        }
+        package_process(&mut command, cwd, (&package.root, &package.data), &spec.env);
         return Ok(command);
     }
     // The daemon's environment is inherited whole: the harness puts no secret of its
@@ -100,10 +88,34 @@ pub fn stdio_server_command(spec: &ServerSpec, folder: Option<&Path>) -> Result<
     Ok(command)
 }
 
+/// Makes `command`, a program of an extension (a server, a hook), work in `cwd` with
+/// [`BASE_VARIABLES`], its own `env` and the names of its two folders: its copy, then its data.
+/// Nothing else of the daemon's environment reaches it.
+pub(crate) fn package_process(
+    command: &mut Command,
+    cwd: &Path,
+    (root, data): (&Path, &Path),
+    env: &[(String, String)],
+) {
+    command.env_clear().current_dir(cwd);
+    for name in BASE_VARIABLES {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command.envs(env.iter().map(|(name, value)| (name, value)));
+    for name in ["PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"] {
+        command.env(name, root);
+    }
+    for name in ["PLUGIN_DATA", "CLAUDE_PLUGIN_DATA"] {
+        command.env(name, data);
+    }
+}
+
 /// The launcher a hub starts its stdio servers with, in `folder`: the task's
 /// worktree, or the user's home for a check from the window.
 pub fn stdio_launcher(folder: Option<PathBuf>) -> Launcher {
-    Arc::new(move |spec: &ServerSpec| stdio_server_command(spec, folder.as_deref()))
+    Arc::new(move |spec: &ServerSpec| Ok(stdio_server_command(spec, folder.as_deref())?.into()))
 }
 
 #[cfg(all(test, unix))]

@@ -12,7 +12,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Builds the command of a stdio server; an error starts nothing.
-pub type Launcher = Arc<dyn Fn(&ServerSpec) -> Result<Command, String> + Send + Sync>;
+pub type Launcher = Arc<dyn Fn(&ServerSpec) -> Result<Launch, String> + Send + Sync>;
+
+/// A stdio server about to start.
+pub struct Launch {
+    /// Its command.
+    pub command: Command,
+    /// Kept until its process is there, not until it answers: what allowed the start, which nothing
+    /// may take back in between.
+    pub held: Option<std::fs::File>,
+}
+
+impl From<Command> for Launch {
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            held: None,
+        }
+    }
+}
 
 /// Longest message line kept from a server (a screenshot in base64 fits).
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;

@@ -230,6 +230,7 @@ pub const METHODS: &[Method] = &[
     works("harness_extension_review"),
     works("harness_extension_install"),
     works("harness_extension_set"),
+    works("harness_extension_hook"),
     works("harness_extension_remove"),
     // The rules of an organization, and the audit log ([`crate::policy`]).
     reads("harness_policy"),
@@ -416,6 +417,7 @@ mod tests {
             "harness_extension_review",
             "harness_extension_install",
             "harness_extension_set",
+            "harness_extension_hook",
             "harness_extension_remove",
             "harness_mcp_add",
             "harness_mcp_remove",

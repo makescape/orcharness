@@ -41,7 +41,15 @@ impl Harness {
     /// a stop, it goes on where it was.
     pub(super) fn finish_removal(&self, id: &str) -> Result<(), ExtensionError> {
         // Nothing starts one any more: the entry is no longer active.
-        self.mcp.cut(&scope_of(id), STOPPING);
+        let servers = self.mcp.cut(&scope_of(id), STOPPING);
+        self.stop_extension_hooks(id, None)?;
+        if !servers {
+            return Err(ExtensionError::Failed(
+                "a server of this extension was told to stop and still runs. Nothing of it was \
+                 erased, and it does not start again. Try again"
+                    .into(),
+            ));
+        }
         step("stopped");
         let Some(mut index) = self.extension_index()? else {
             return Ok(());
