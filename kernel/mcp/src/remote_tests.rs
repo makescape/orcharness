@@ -328,7 +328,7 @@ exec sleep 30
         let argv = spec.command.clone().unwrap();
         let mut command = std::process::Command::new(&argv[0]);
         command.args(&argv[1..]);
-        Ok(command)
+        Ok(command.into())
     });
     let spec = ServerSpec::stdio("s", vec!["/bin/sh".into(), "-c".into(), script.into()]).unwrap();
     let mut hub = quick_hub(vec![spec]).with_launcher(launcher);
@@ -1152,46 +1152,46 @@ fn a_project_server_never_reads_a_user_s_credential() {
 }
 
 /// A client registered with another authorization server is not reused: a new one is
-/// registered; one of the same server is reused.
+/// registered. One of the same server is reused on the port it was registered with; with that
+/// port taken, the login listens on another one, which that client does not cover.
 #[test]
 fn a_client_of_another_issuer_is_registered_again() {
-    for (issuer, expected) in [
-        ("https://elsewhere.example/as", Registration::Registered),
-        ("", Registration::Reused),
-    ] {
+    /// Whether a login that finds a client of `issuer` (its own server's without one) sends its
+    /// id, and whether it listens on the port of that client, `held` by another program or not.
+    fn login(issuer: Option<&str>, held: bool) -> (Registration, bool) {
         let (port, log) = protected(As::default(), Arc::default());
-        let free = TcpListener::bind("127.0.0.1:0").unwrap();
-        let callback = free.local_addr().unwrap().port();
-        drop(free);
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let callback = taken.local_addr().unwrap().port();
+        let _taken = held.then_some(taken);
         let store = Arc::new(Memory::default());
         let server = spec("docs", port);
-        let issuer = match issuer {
-            "" => format!("http://127.0.0.1:{port}/as"),
-            other => other.to_owned(),
-        };
-        let authority =
-            json!({ "issuer": issuer, "token_origin": format!("http://127.0.0.1:{port}") });
+        let own = format!("http://127.0.0.1:{port}/as");
+        let authority = json!({ "issuer": issuer.unwrap_or(&own), "token_origin": format!("http://127.0.0.1:{port}") });
         let client = json!({ "client": { "client_id": "old-1", "authority": authority, "redirect_uris": [
             format!("http://127.0.0.1:{callback}/callback"), format!("http://localhost:{callback}/callback")] } });
         stored_with(&store, &server, "access-old-0123456789", 3_600_000, client);
         let (login, registration) =
             Login::start(&server, store, Tls::default(), LoginOptions::default()).unwrap();
-        assert_eq!(registration, expected);
-        let registered = log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.path() == "/as/register")
-            .count();
+        let asked = |r: &&Req| r.path() == "/as/register";
+        let registered = log.lock().unwrap().iter().filter(asked).count();
         assert_eq!(
             registered,
-            usize::from(expected == Registration::Registered)
+            usize::from(registration == Registration::Registered)
         );
         assert_eq!(
             login.url().contains("client_id=old-1"),
-            expected == Registration::Reused
+            registration == Registration::Reused
         );
+        let listens = url::Url::parse(login.redirect_uri()).unwrap().port();
+        (registration, listens == Some(callback))
     }
+    let elsewhere = Some("https://elsewhere.example/as");
+    assert_eq!(login(elsewhere, false).0, Registration::Registered);
+    assert_eq!(login(None, true), (Registration::Registered, false));
+    // A port let go of is anybody's: a server or a connection of another test may have it before
+    // the login does, which then says nothing of a client found with its port free.
+    let on_its_port = (0..50).map(|_| login(None, false)).find(|(_, own)| *own);
+    assert_eq!(on_its_port, Some((Registration::Reused, true)));
 }
 
 /// A token is masked before it is first sent: a server that refuses the connection with
