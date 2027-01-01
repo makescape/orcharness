@@ -108,7 +108,7 @@ enum Op {
     /// Runs those of one event, whose number is `call`: it is taken once, whoever sends it again.
     HooksRun {
         session: String,
-        call: String,
+        call: HookCall,
         turn: u32,
         #[serde(default)]
         folder: Option<PathBuf>,
@@ -120,7 +120,7 @@ enum Op {
     /// Stops the event `call`; come before it, it keeps it from starting anything.
     HooksCancel {
         session: String,
-        call: String,
+        call: HookCall,
     },
     /// A note the agent of a session proposes: kept apart until the user decides.
     #[serde(rename_all = "camelCase")]
@@ -137,6 +137,20 @@ enum Op {
         #[serde(default)]
         replaces: Option<String>,
     },
+}
+
+/// A string from an older harness can still stop a call, never start one. An older Kernel
+/// expects a string and cannot accept a bound call without checking its rules.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum HookCall {
+    Bound {
+        id: String,
+        // Explicit null means no policy. An absent field is not a binding.
+        #[serde(rename = "policyDigest", deserialize_with = "Option::deserialize")]
+        policy_digest: Option<String>,
+    },
+    Legacy(String),
 }
 
 /// What happens in a session.
@@ -434,6 +448,7 @@ pub(crate) fn rpc(
             }
             Ok(json!(running.is_some()))
         }
+        // Bash can resume after close. hooks_there resets its bounded history on a fresh first turn.
         Op::Close { session } => Ok(json!(lock(&sessions.0).remove(&session).is_some())),
         Op::Memory {
             session,
@@ -517,8 +532,18 @@ pub(crate) fn rpc(
             closed,
             event,
         } => {
-            named(&[&session, &call])?;
-            let running = ready.hook_events.begin(&session, &call)?;
+            let HookCall::Bound { id, policy_digest } = call else {
+                return Err(
+                    "extension_refused: a hook call requires the turn's policy digest".into(),
+                );
+            };
+            named(&[&session, &id])?;
+            let policy = ready.harness.org_policy();
+            if policy.digest() != policy_digest.as_deref() {
+                return Err(orcharness_kernel_core::org_policy::Refusal::changed().into());
+            }
+            policy.ready()?;
+            let running = ready.hook_events.begin(&session, &id)?;
             let stopped = || {
                 let gone = disconnected.as_ref();
                 running.stop.load(Ordering::SeqCst)
@@ -557,7 +582,8 @@ pub(crate) fn rpc(
             }))
         }
         Op::HooksCancel { session, call } => {
-            ready.hook_events.cancel(&session, &call);
+            let (HookCall::Bound { id, .. } | HookCall::Legacy(id)) = call;
+            ready.hook_events.cancel(&session, &id);
             Ok(Value::Null)
         }
         Op::MemoryPropose {
@@ -610,6 +636,7 @@ mod tests {
         for (file, text) in [
             (data.join("flags.json"), r#"{"extensions":true}"#.to_owned()),
             (package.join("hooks/hooks.json"), hooks.to_string()),
+            (package.join("commands/go.md"), "Go.".to_owned()),
             (project.join("README.md"), String::new()),
         ] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -619,11 +646,14 @@ mod tests {
         let call =
             |method: &str, params: Value| crate::rpc::dispatch(&host, method, params).unwrap();
         let source = json!({ "source": { "kind": "folder", "path": package } });
-        let review = call("harness_extension_review", source);
-        let one = call(
-            "harness_extension_install",
-            json!({ "reviewId": review["reviewId"], "digest": review["digest"], "scope": { "kind": "all" } }),
-        );
+        let install = || {
+            let review = call("harness_extension_review", source.clone());
+            call(
+                "harness_extension_install",
+                json!({ "reviewId": review["reviewId"], "digest": review["digest"], "scope": { "kind": "all" } }),
+            )
+        };
+        let one = install();
         // As a client asks: what refuses a word before the gateway reads it is part of the way.
         let ask = |params: Value| crate::rpc::dispatch(&host, "harness_mcp_gateway", params);
         let there =
@@ -645,19 +675,29 @@ mod tests {
             "harness_extension_hook",
             json!({ "id": one["id"], "revision": one["revision"], "digest": hook["digest"], "decision": "allow" }),
         );
-        assert_eq!(
-            counts(ask(there).unwrap()),
-            [json!(1), json!(false), json!(true)]
-        );
+        let answer = ask(there).unwrap();
+        let heard = answer["answer"].clone();
+        assert_eq!(counts(answer), [json!(1), json!(false), json!(true)]);
 
         let ran = || {
             let kept = std::fs::read_to_string(data.join("extension-data/tools/ran"));
             kept.unwrap_or_default().lines().count()
         };
+        let bound = |id: &str| json!({ "id": id, "policyDigest": null });
         let event = |number: &str, command: &str| {
-            json!({ "op": "hooksRun", "session": "b", "call": number, "turn": 1, "folder": project,
+            json!({ "op": "hooksRun", "session": "b", "call": bound(number), "turn": 1, "folder": project,
                 "cwd": project, "closed": false, "event": { "kind": "before", "id": "bash-1-1", "command": command } })
         };
+        for call in [
+            json!("one"),
+            json!({ "id": "one" }),
+            json!({ "id": "one", "policyDigest": "a".repeat(64) }),
+        ] {
+            let mut other = event("one", "true");
+            other["call"] = call;
+            assert!(ask(other).is_err());
+            assert_eq!(ran(), 0);
+        }
         let gave = ask(event("one", "true")).unwrap();
         assert_eq!(ran(), 1);
         assert_eq!(gave["refused"], Value::Null);
@@ -692,7 +732,8 @@ mod tests {
                 match leaves {
                     true => gone.store(true, Ordering::SeqCst),
                     false => {
-                        let cancel = json!({ "op": "hooksCancel", "session": "b", "call": number });
+                        let cancel =
+                            json!({ "op": "hooksCancel", "session": "b", "call": bound(number) });
                         rpc(host, &cancel, None).unwrap();
                     }
                 }
@@ -706,18 +747,25 @@ mod tests {
         let asked: serde_json::Map<String, Value> = serde_json::from_str(&asked).unwrap();
         for (name, mut question) in asked {
             if question["call"].is_string() {
-                question["call"] = json!(format!("shared-{name}"));
+                question["call"] = bound(&format!("shared-{name}"));
             }
             ask(question).unwrap_or_else(|error| panic!("{name}: {error}"));
         }
+        // A session resumed after close must hear about the guard it lost while closed.
+        ask(json!({ "op": "close", "session": "b" })).unwrap();
+        std::fs::write(package.join("hooks/hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        install();
+        let resume =
+            json!({ "op": "hooks", "session": "b", "turn": 2, "folder": project, "heard": heard });
+        assert_eq!(ask(resume).unwrap()["events"][0]["payload"]["gone"], 1);
         // A session is named, and an event is one this host knows.
         assert!(ask(
-            json!({ "op": "hooksRun", "session": "a b", "call": "x", "turn": 1, "cwd": project,
+            json!({ "op": "hooksRun", "session": "a b", "call": bound("x"), "turn": 1, "cwd": project,
             "event": { "kind": "message", "prompt": "" } })
         )
         .is_err());
         assert!(ask(
-            json!({ "op": "hooksRun", "session": "b", "call": "x", "turn": 1, "cwd": project,
+            json!({ "op": "hooksRun", "session": "b", "call": bound("x"), "turn": 1, "cwd": project,
             "event": { "kind": "stop" } })
         )
         .is_err());

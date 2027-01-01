@@ -198,6 +198,33 @@ fn a_guard_of_another_harness_refuses_in_the_same_words() {
     assert!(run(&harness, at(&place.project, 1, free)).refused.is_none());
 }
 
+#[test]
+fn bash_has_no_news_of_a_guard_for_cells_alone() {
+    let place = place();
+    let harness = open(&place.data);
+    let mut guard = hook("true");
+    guard["matcher"] = json!("run_code");
+    let root = package(&place, "guard", json!({ "PreToolUse": [guard] }));
+    install(&harness, &root, Scope::All);
+    allow_all(&harness, "guard");
+    let check = |heard: Option<&str>| {
+        let there = harness.hooks_there(SESSION, 2, Some(&place.project), false, heard);
+        let there = there.unwrap();
+        assert_eq!(there.allowed, 0);
+        assert!(there.lapsed.is_empty(), "{:?}", there.lapsed);
+        there.answer.unwrap()
+    };
+    let first = check(None);
+    write(&root, &[("more", "a new version")]);
+    install(&harness, &root, Scope::All);
+    let next = check(Some(&first));
+    // An unrelated Bash hook cannot replace a guard this session never had.
+    let hooks = json!({ "hooks": { "PreToolUse": [hook("echo new")] } });
+    write(&root, &[("hooks/hooks.json", &hooks.to_string())]);
+    install(&harness, &root, Scope::All);
+    check(Some(&next));
+}
+
 /// A new version asks again, and each session is told once of what no longer runs.
 #[test]
 fn a_session_of_another_harness_is_told_once_that_a_hook_changed() {
@@ -221,8 +248,36 @@ fn a_session_of_another_harness_is_told_once_that_a_hook_changed() {
     let said = [json!({ "id": "notes", "name": "notes", "count": 4 })];
     assert_eq!(told(SESSION), said);
     assert!(told(SESSION).is_empty(), "once");
+    let fresh = harness.hooks_there(SESSION, 1, Some(&place.project), false, None);
+    assert_eq!(fresh.unwrap().lapsed, said, "the name was reused");
     assert_eq!(told("bash-2"), said, "another session has not heard it");
     assert!(turn(&harness, &place.project).is_empty() && kept.take().is_empty());
+}
+
+#[test]
+fn a_missing_close_cannot_keep_every_session_forever() {
+    let place = place();
+    let harness = open(&place.data);
+    let limit = crate::harness::extensions::elsewhere::NOTICES_KEPT;
+    let root = package(&place, "guard", json!({ "PreToolUse": [hook("true")] }));
+    install(&harness, &root, Scope::All);
+    harness.hooks_there(SESSION, 1, None, false, None).unwrap();
+    allow_all(&harness, "guard");
+    harness
+        .guard_tool(site(SESSION, &place.project), &host_command(&["true"]))
+        .unwrap();
+    assert_eq!(run(&harness, at(&place.project, 1, BEFORE)).events.len(), 1);
+    for n in 1..=limit {
+        harness
+            .hooks_there(&n.to_string(), 1, None, false, None)
+            .unwrap();
+    }
+    let told = harness.extensions.elsewhere.lock().unwrap();
+    assert_eq!(told.len(), limit);
+    assert!(told.contains_key(&limit.to_string()));
+    assert!(!told.contains_key(SESSION));
+    assert_eq!(harness.extensions.take_ran(SESSION).len(), 1, "Kernel");
+    assert!(harness.extensions.ran.lock().unwrap().is_empty(), "Bash");
 }
 
 /// An answer nobody kept is given again, and what ran meanwhile is known all the same.
@@ -299,6 +354,11 @@ fn a_guard_allowed_during_a_turn_is_missed_when_it_goes() {
     assert!(none.is_empty());
     allow_all(&harness, "guard");
     assert_eq!(run(&harness, at(&place.project, 2, BEFORE)).events.len(), 1);
+    // Neither harness can consume the other's pending guard under the same ID.
+    assert!(harness.extensions.take_ran(SESSION).is_empty());
+    harness
+        .guard_tool(site(SESSION, &place.project), &host_command(&["true"]))
+        .unwrap();
     write(&root, &[("+hooks/hooks.json", r#"{ "hooks": {} }"#)]);
     install(&harness, &root, Scope::All);
     let (_, news) = told(Some(&kept));
@@ -307,6 +367,7 @@ fn a_guard_allowed_during_a_turn_is_missed_when_it_goes() {
     let (kept, again) = told(Some(&kept));
     assert_eq!(again, news);
     assert!(told(Some(&kept)).1.is_empty(), "once");
+    assert_eq!(harness.extensions.take_ran(SESSION).len(), 1, "Kernel");
 }
 
 /// So is a session of the Kernel.
@@ -320,10 +381,17 @@ fn a_guard_allowed_during_a_turn_of_the_kernel_is_missed_too() {
         .create_task_in_folder(&place.project, "own")
         .unwrap();
     send(&harness, &mut task, "one");
+    harness
+        .hooks_there(&task.id, 1, Some(&place.project), false, None)
+        .unwrap();
     allow_all(&harness, "guard");
     let request = host_command(&["true"]);
     harness
         .guard_tool(site(&task.id, &place.project), &request)
+        .unwrap();
+    // A new session of Bash with the same name clears nothing of the Kernel's.
+    harness
+        .hooks_there(&task.id, 1, Some(&place.project), false, None)
         .unwrap();
     write(&root, &[("+hooks/hooks.json", r#"{ "hooks": {} }"#)]);
     install(&harness, &root, Scope::All);

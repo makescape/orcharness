@@ -115,6 +115,9 @@ pub(in crate::harness) struct HookDecision {
     pub digest: String,
     /// [`Hook::said`]: finds the same command in another version, where nothing is decided yet.
     pub said: String,
+    /// Once the hook is gone its fingerprint alone cannot tell which harness could run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kernel_only: bool,
     pub allowed: bool,
     pub at: i64,
 }
@@ -438,7 +441,7 @@ impl Hook {
     }
 
     /// What its author wrote of it.
-    fn said(&self) -> String {
+    pub(super) fn said(&self) -> String {
         let said = json!([
             self.event.name(),
             self.matcher,
@@ -746,6 +749,7 @@ impl Harness {
         entry.hooks.push(HookDecision {
             digest: hook.to_owned(),
             said,
+            kernel_only: !found.with_bash(),
             allowed: allow,
             at: now_ms(),
         });

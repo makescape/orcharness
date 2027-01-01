@@ -66,6 +66,14 @@ pub enum Ended {
     Background,
 }
 
+/// A client can disappear before it relays a close.
+pub(super) const NOTICES_KEPT: usize = 512;
+
+/// Kernel task IDs cannot contain ':'. The hook input keeps the original session ID.
+fn gateway_key(session: &str) -> String {
+    format!("gateway:{session}")
+}
+
 /// What a session of another harness was told of its hooks.
 #[derive(Default)]
 pub(super) struct Told {
@@ -129,10 +137,21 @@ impl Harness {
             return Ok(there);
         }
         let project = folder.and_then(|folder| self.memory_project(folder).ok().flatten());
-        let loaded = self.extensions_of(project.as_deref())?;
+        let mut loaded = self.extensions_of(project.as_deref())?;
         let refused = self.org_extension_hooks().is_err();
-        for one in &loaded.each {
-            for hook in one.package.hooks.iter().filter(|hook| hook.with_bash()) {
+        for one in &mut loaded.each {
+            // A cell guard is neither a guard Bash had nor one that can replace it.
+            one.decided.retain(|decision| !decision.kernel_only);
+            one.package.hooks.retain(|hook| {
+                if hook.with_bash() {
+                    return true;
+                }
+                // Older decisions did not record the matcher's applicability.
+                let said = hook.said();
+                one.decided.retain(|decision| decision.said != said);
+                false
+            });
+            for hook in &one.package.hooks {
                 if hook.stands(&one.digest, &one.decided).0 == HookState::Allowed {
                     there.allowed += 1;
                     // Why none runs is told before the message too.
@@ -144,13 +163,32 @@ impl Harness {
         if !offline {
             let told = &self.extensions.elsewhere;
             let mut told = told.lock().unwrap_or_else(|p| p.into_inner());
+            // A close sent while disconnected may never have reached this Kernel.
+            let ran = self.extensions.take_ran(&gateway_key(session));
+            let fresh = turn == 1 && heard.is_none();
+            if fresh {
+                told.remove(session);
+            }
+            if told.len() >= NOTICES_KEPT && !told.contains_key(session) {
+                // Answer names are timestamps. Forget the least recently asked session first.
+                let oldest = told
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.sent.as_ref().map(|(name, _)| name));
+                if let Some((id, _)) = oldest {
+                    let id = id.clone();
+                    told.remove(&id);
+                    self.extensions.take_ran(&gateway_key(&id));
+                }
+            }
             let told = told.entry(session.to_owned()).or_default();
             match told.sent.take() {
                 Some((name, sent)) if heard == Some(name.as_str()) => told.known = sent,
                 Some((_, sent)) => told.known.unheard(sent),
                 None => {}
             }
-            told.known.ran(&loaded, self.extensions.take_ran(session));
+            if !fresh {
+                told.known.ran(&loaded, ran);
+            }
             let mut next = told.known.clone();
             there.lapsed = next.lapsed(&loaded);
             // Of this Kernel alone: that harness may have kept the answer of the one before it.
@@ -170,8 +208,9 @@ impl Harness {
     ) -> Result<HooksElsewhere, HarnessError> {
         let mut gave = HooksElsewhere::default();
         let EventElsewhere { session, cwd, .. } = event;
+        let key = gateway_key(session);
         let call = |before| ToolCall {
-            id: session,
+            id: &key,
             opened: event.folder,
             offline: event.offline,
             tool: BASH,

@@ -215,11 +215,20 @@ fn the_gateway_names_its_rules_and_serves_none_it_no_longer_has() {
     let digest = served.ready_ref().unwrap().harness.org_policy().digest();
     let listed = dispatch(&served, "harness_mcp_gateway", ask.clone()).unwrap();
     assert_eq!(listed["policyDigest"].as_str(), digest);
+    let hooks = |policy: Option<&str>| {
+        json!({ "op": "hooksRun", "session": "s", "turn": 1, "cwd": project,
+            "call": { "id": "one", "policyDigest": policy },
+            "event": { "kind": "message", "prompt": "hello" } })
+    };
+    refused(&served, "harness_mcp_gateway", hooks(None), "changed");
+    dispatch(&served, "harness_mcp_gateway", hooks(digest)).unwrap();
     std::fs::write(dir.path().join("rules/policy.json"), AUDITED).unwrap();
     refused(&served, "harness_mcp_gateway", ask.clone(), "changed");
+    refused(&served, "harness_mcp_gateway", hooks(digest), "changed");
 
     let other = tempfile::tempdir().unwrap();
     let free = host(other.path(), None);
+    refused(&free, "harness_mcp_gateway", hooks(digest), "changed");
     let listed = dispatch(&free, "harness_mcp_gateway", ask).unwrap();
     assert!(listed.get("policyDigest").is_none());
 }

@@ -222,13 +222,17 @@ opened the socket of that turn.
 
 **Both points, or none.** With the first alone, a guard the user allowed would be silent.
 
+Each `hooksRun` carries a `call` object with the event's `id` and the `policyDigest` of the rules that admitted the turn.
+Explicit `null` means the turn had no policy. The receiving Kernel checks the digest and its current policy file before
+starting any hook, even after a reconnect or a failed probe. A mismatch starts nothing. A stop names the same call.
+
 | What happens | What follows |
 |---|---|
 | No client holds the Kernel, it is stopped, restarts or does not answer | the message or the command goes on, and the thread says that the hooks did not run: see below |
 | It comes back during the turn | the next command asks it, once a hook was known to be allowed for the session or its project. Otherwise the next message does: each command would wait for a Kernel that may not come back, for hooks nobody heard of |
-| An older Kernel | it refuses the first question, and the commands ask nothing. The sheet has said since the installation that they do not run with Bash (`notWithBash`) |
+| An older Kernel | it refuses the first question or, if it only knows string call IDs, refuses the bound call before running any hook |
 | An older client | the sheet still says that they do not run with Bash; they do, once allowed |
-| An older Bash | it announces no `extensionHooksProtocol`: the sheet says that they do not run with Bash |
+| An older Bash | one without `extensionHooksProtocol` asks nothing. A string call ID alone can still cancel a hook but cannot start one |
 | Two clients | the last one that called `harness_mcp_serve` is asked, alone. Each event has a number the Kernel takes once, and never forgets while its hooks run. Of those that ended, or were stopped before they came, it keeps the latest 512: Bash sends none twice, but one that 512 others overtake after its stop would start. A stop goes to the client that has the event, whoever serves since |
 | The client leaves while a hook runs | an answer it gave before it left counts, a refusal first. Otherwise the Kernel stops the hook with the connection. It is not asked again of another one: it may have done its work |
 | The turn is stopped | the Kernel is told, stops the hook, and the command does not run, even when its guard answered at that very moment. The thread says that it was interrupted, not refused. Told before the event itself, it starts nothing |
@@ -247,7 +251,9 @@ said once for the session: a guard may wait behind it. Without a client that rea
 
 **News** of the hooks that no longer run (`extension.hooks`) are given until Bash kept them: its next question names the
 last answer it kept (`heard`). What came too late, or was read under other rules, is given again. A hook allowed during a turn
-counts as soon as it ran, under the Kernel too.
+counts as soon as it ran, under the Kernel too. Bash hears only about hooks that can run there. The Kernel keeps
+them past a close, since the session can be resumed, for at most the last 512 sessions queried. The first turn of a new
+session with the same task ID starts fresh, and Bash forgets its answer on deletion.
 
 **What they read.** `UserPromptSubmit` gets the message as the thread keeps it, as under the Kernel: with the list of the files
 joined to it, without what is added for the model alone nor the text of a skill it calls. `PostToolUse` gets a `status`:

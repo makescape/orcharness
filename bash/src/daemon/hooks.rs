@@ -38,7 +38,10 @@ pub(super) fn socket(mcp: &Path) -> PathBuf {
 fn why(error: &str) -> String {
     match error.split_once(':') {
         Some((code, _)) if code.starts_with("extension_") => code.to_owned(),
-        _ if error.contains("unknown variant") => OLDER.to_owned(),
+        _ if error.starts_with("policy:changed:") => crate::org_policy::Refusal::changed().into(),
+        _ if error.contains("unknown variant") || error.contains("map, expected a string") => {
+            OLDER.to_owned()
+        }
         _ if error.starts_with("No client") || error == NO_CLIENT => NO_CLIENT.to_owned(),
         _ if error == STOPPED => STOPPED.to_owned(),
         _ => NO_ANSWER.to_owned(),
@@ -66,6 +69,16 @@ impl State {
 }
 
 impl Daemon {
+    pub(super) fn delete_and_forget_hooks(&self, params: &Value) -> Answer {
+        let id = task_id(params)?;
+        let answer = self.delete(params);
+        let mut state = self.state.lock().unwrap();
+        if !state.sessions.contains_key(id) {
+            state.hooks_heard.remove(id);
+        }
+        answer
+    }
+
     /// Runs the hooks the Kernel has for the message of the turn about to run, and opens the socket
     /// its commands ask on. None when no command has to, or when the turn will not start.
     pub(super) fn offer_hooks(
@@ -75,6 +88,10 @@ impl Daemon {
         run: &mut super::Turn,
         stopping: &AtomicBool,
     ) -> Option<UnixListener> {
+        // A new session can take the name while deletion of the old one is still finishing.
+        if turn == 1 {
+            self.state.lock().unwrap().hooks_heard.remove(id);
+        }
         // Sent again, that message would have what they do done twice.
         if run.admission_error.is_some() {
             return None;
@@ -285,7 +302,10 @@ impl Daemon {
                 return Err(STOPPED.into());
             }
             let session = &state.sessions[id];
-            let call = format!("{daemon}-{}", state.mcp.asked + 1);
+            // A new client can reach another Kernel after the probe. An older Kernel accepts
+            // only a string here, so it cannot silently ignore the binding, even with no rules.
+            let call = json!({"id": format!("{daemon}-{}", state.mcp.asked + 1),
+                "policyDigest": self.org.digest()});
             let mut request = json!({"op": "hooksRun", "session": id, "call": call, "turn": turn,
                 "cwd": cwd, "closed": session.offline, "event": event});
             if !session.origin.as_os_str().is_empty() {
@@ -410,20 +430,48 @@ impl Daemon {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_deleted_session_leaves_no_hook_answer_for_its_name() {
+        let (mut session, _cleanup) = fixture_session("hook-delete");
+        session.native_id.clear();
+        let mut state = State::default();
+        state.hooks_heard.insert("t".into(), json!("old"));
+        state.sessions.insert("t".into(), session);
+        let data = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Daemon {
+            org: Org::default(),
+            data: data.path().canonicalize().unwrap(),
+            state: Mutex::new(state),
+            settled: Condvar::new(),
+            ending: AtomicBool::new(false),
+        });
+        let null = File::options().write(true).open("/dev/null").unwrap();
+        let client = Arc::new(Writer::new(Output::Stdio(null)));
+        daemon
+            .request("harness_delete", &json!({"taskId": "t"}), &client)
+            .unwrap();
+        assert!(daemon.state.lock().unwrap().hooks_heard.is_empty());
+    }
+
     /// Whatever ends the wait, its client gone or its time over, an answer that client already gave
     /// is read: a refusal that was received is never lost.
     #[test]
     fn an_answer_already_given_outlives_its_client_and_its_time() {
         for leaves in [true, false] {
             let (session, _cleanup) = fixture_session(&format!("hook-answer-{leaves}"));
-            let null = File::options().write(true).open("/dev/null").unwrap();
-            let mut client = Some(Arc::new(Writer::new(Output::Stdio(null))));
+            let sent = session.runs.join("requests");
+            let output = Output::Stdio(File::create(&sent).unwrap());
+            let mut client = Some(Arc::new(Writer::new(output)));
             let mut state = State::default();
             state.mcp.writer = client.as_ref().map(Arc::downgrade);
             let data = session.runs.clone();
             state.sessions.insert("t".into(), session);
             let daemon = Daemon {
-                org: Default::default(),
+                org: if leaves {
+                    Org::under(r#"{"schema":1,"organization":"Example"}"#)
+                } else {
+                    Org::default()
+                },
                 data,
                 state: Mutex::new(state),
                 settled: Condvar::new(),
@@ -445,6 +493,13 @@ mod tests {
                         None => thread::sleep(Duration::from_millis(5)),
                     }
                 };
+                client.as_ref().unwrap().settle(Duration::from_secs(1));
+                let frames = fs::read_to_string(&sent).unwrap();
+                let first: Value = serde_json::from_str(frames.lines().next().unwrap()).unwrap();
+                let call = &first["event"]["request"]["call"];
+                assert!(call["id"].is_string());
+                assert_eq!(daemon.org.digest().is_some(), leaves);
+                assert_eq!(call.get("policyDigest"), Some(&json!(daemon.org.digest())));
                 if leaves {
                     drop(client.take());
                 }
