@@ -737,6 +737,11 @@ mod tests {
         wait("the journal of the failure", || {
             count(&host, task, "session.start_failed") == 1
         });
+        // Why is kept with it, as the window was told.
+        let journal = host.ready_ref().unwrap().harness.journal();
+        let failed = journal.latest_task_kind(task, "session.start_failed");
+        let why = failed.unwrap().unwrap().payload["error"].clone();
+        assert!(why.as_str().is_some_and(|why| why.contains("20")), "{why}");
         drop(host);
         let host = HarnessHost::open(setup.data.clone());
         assert_eq!(state(&host, "slot"), (StartState::Failed, false));

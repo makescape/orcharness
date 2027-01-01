@@ -685,7 +685,14 @@ impl HarnessHost {
     }
 
     fn reserve_deletion<'a>(&'a self, task_id: &'a str) -> Result<Held<'a>, String> {
-        self.hold(task_id, Hold::Deletion, |_| Ok(()))
+        self.hold(task_id, Hold::Deletion, |session| {
+            // A worker still spawning during the sweep must see the interruption,
+            // and a dismissed card must wake a turn that is already stopped.
+            if let Some(session) = session {
+                session.close_for_deletion();
+            }
+            Ok(())
+        })
     }
 
     /// Where the workers of a coordinator on `home` run; `None` when only stopping them.
@@ -2463,8 +2470,6 @@ impl HarnessHost {
             self.reaper()?.release(task_id)?;
         }
         let _held = self.reserve_deletion(task_id)?;
-        // A task of an earlier launch has no session here: it is already stopped.
-        let _ = self.with_session(task_id, Session::close);
         // Its workers stop, and stay: deleting them is the user's choice, one by one.
         self.stop_workers(task_id, "deleted")?;
         let deadline = Instant::now() + STOP_TIMEOUT;
@@ -2472,6 +2477,7 @@ impl HarnessHost {
             ready.approver.deny_task(task_id, "the task was deleted");
             let stopped = self
                 .with_session(task_id, |s| {
+                    // A cell may have been starting at the first interruption.
                     s.interrupt();
                     s.stopped()
                 })
@@ -3547,6 +3553,34 @@ mod tests {
             "keep contents"
         );
         assert_eq!(journal.task_events(task).unwrap().len(), 2);
+    }
+
+    #[cfg(all(not(windows), not(feature = "server")))]
+    #[test]
+    fn deletion_signals_the_coordinator_before_the_worker_and_card_sweeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = HarnessHost::open(dir.path().into());
+        let task = "desk-deleting";
+        let session = Session::reset_fixture(dir.path().into(), task, None);
+        let control = orcharness_kernel_core::harness::TurnControl::default();
+        *session.turn_control() = Some(control.clone());
+        let _admitted = control.admit();
+        host.sessions().unwrap().insert(task.into(), session);
+
+        let _held = host.reserve_deletion(task).unwrap();
+        assert!(control.interruptions() > 0);
+        let probe = control.stop_probe();
+        assert!(probe.check().is_err());
+        assert_eq!(
+            probe.take_seen().as_deref(),
+            Some("its session was deleted")
+        );
+        let mut session = host.sessions().unwrap().remove(task).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.join_if_finished().unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 
     #[test]

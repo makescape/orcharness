@@ -163,11 +163,55 @@ fn activity_payload(event: &Event) -> serde_json::Value {
                 {
                     shown["params"]["url"] = json!(url.origin().ascii_serialization());
                 }
+            } else if method == "mcp.call" {
+                // Which tool runs, never what it is given. The model writes both words: only
+                // what looks like a name passes.
+                let name = |key: &str| p["params"][key].as_str().filter(|name| is_name(name));
+                if let (Some(server), Some(tool)) = (name("server"), name("tool")) {
+                    shown["params"] = json!({"server":server, "tool":tool});
+                }
             }
             shown
         }
         _ => p.clone(),
     }
+}
+
+/// What an MCP server or one of its tools is called.
+fn is_name(text: &str) -> bool {
+    // host.call precedes tool resolution. Apply the MCP redact::looks_secret
+    // rules to both names, including prefixes the journal allows in free text.
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "rk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "ya29.",
+        "eyJ",
+        "npm_",
+        "hf_",
+    ];
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !(text.len() >= 12 && PREFIXES.iter().any(|prefix| text.starts_with(prefix)))
+        && !(text.len() >= 32
+            && !text.contains('.')
+            && text.bytes().any(|b| b.is_ascii_digit())
+            && text.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 /// Where updates go: the window's channel, or the socket of `orcharness-kernel-server`. False once it is gone.
@@ -505,6 +549,23 @@ mod tests {
                 "host.result",
                 json!({"method":"fs.write","ok":false,"error":"private"}),
             ),
+            (
+                "host.call",
+                json!({"method":"mcp.call","params":{"server":"docs","tool":"read_page","arguments":{"path":"private"}}}),
+            ),
+            // The words are the model's: what is no name stays here.
+            (
+                "host.call",
+                json!({"method":"mcp.call","params":{"server":"docs","tool":"read private/file"}}),
+            ),
+            (
+                "host.call",
+                json!({"method":"mcp.call","params":{"server":"docs","tool":"sk_test_example"}}),
+            ),
+            (
+                "host.call",
+                json!({"method":"mcp.call","params":{"server":"a1".repeat(16),"tool":"read_page"}}),
+            ),
         ];
         for (i, (kind, payload)) in events.into_iter().enumerate() {
             hub.publish(&Event {
@@ -542,6 +603,10 @@ mod tests {
                 json!([12,"host.result",{"method":"web.search","ok":true,"summary":{"count":5}}]),
                 json!([13,"host.call",{"method":"fs.write"}]),
                 json!([14,"host.result",{"method":"fs.write","ok":false}]),
+                json!([15,"host.call",{"method":"mcp.call","params":{"server":"docs","tool":"read_page"}}]),
+                json!([16,"host.call",{"method":"mcp.call"}]),
+                json!([17,"host.call",{"method":"mcp.call"}]),
+                json!([18,"host.call",{"method":"mcp.call"}]),
             ]
         );
     }

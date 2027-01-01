@@ -277,6 +277,12 @@ fn serve_stdio(data: &Path) -> Result<(), String> {
 #[cfg(unix)]
 fn serve(data: &Path) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
+    // Shared by every project, it outlives the folder it was started from. Once that one is
+    // deleted, `claude auth status` fails there, and says that nobody is signed in. Relative data
+    // are found from that folder only: made absolute, their socket could be too long to bind.
+    if data.is_absolute() {
+        std::env::set_current_dir("/").map_err(|e| e.to_string())?;
+    }
     orcharness_kernel_platform::private_dir(data).map_err(|e| e.to_string())?;
     let path = socket(data);
     // Held until exit: only its holder removes a dead socket and binds.
@@ -289,18 +295,64 @@ fn serve(data: &Path) -> Result<(), String> {
         return Ok(());
     };
     refuse_bash_data(data)?;
-    let listener = super::bind(&path).map_err(|e| e.to_string())?;
     eprintln!(
         "orcharness-kerneld {}: {} (sandbox: {})",
         build_id(),
         path.display(),
         sandbox_label()
     );
-    let host = opened(data);
+    let (host, listener) = open_and_bind(
+        &path,
+        Duration::from_secs(2),
+        || {
+            let host = opened(data);
+            host.ready_ref()?;
+            Ok(host)
+        },
+        super::bind,
+    )?;
     host.prepare_python_env_in_background();
     watch_pid();
     super::Daemon::new(host, build_id(), path).listen(listener);
     Ok(())
+}
+
+/// Give startup errors time to reach the launcher before it connects. During
+/// longer recovery, queue connections well before START_TIMEOUT, but serve
+/// nothing until the host is ready. The instance lock covers both operations.
+#[cfg(unix)]
+fn open_and_bind<H, L: Send>(
+    path: &Path,
+    grace: Duration,
+    open: impl FnOnce() -> Result<H, String>,
+    bind: impl FnOnce(&Path) -> std::io::Result<L> + Send,
+) -> Result<(H, L), String> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    std::thread::scope(|scope| {
+        let (done, wait) = mpsc::channel();
+        let binding = std::thread::Builder::new()
+            .spawn_scoped(scope, move || match wait.recv_timeout(grace) {
+                Ok(true) | Err(RecvTimeoutError::Timeout) => Some(bind(path)),
+                Ok(false) | Err(RecvTimeoutError::Disconnected) => None,
+            })
+            .map_err(|e| e.to_string())?;
+        let host = open();
+        let _ = done.send(host.is_ok());
+        let listener = binding
+            .join()
+            .map_err(|_| "socket binding thread panicked")?;
+        if host.is_err() && matches!(listener, Some(Ok(_))) {
+            // Recovery failed after the socket was already visible.
+            if let Err(error) = std::fs::remove_file(path) {
+                eprintln!("orcharness-kerneld: {}: {error}", path.display());
+            }
+        }
+        let host = host?;
+        let listener = listener
+            .ok_or("socket binding cancelled during startup")?
+            .map_err(|e| e.to_string())?;
+        Ok((host, listener))
+    })
 }
 
 fn refuse_bash_data(data: &Path) -> Result<(), String> {
@@ -563,6 +615,39 @@ pub fn take_back(_data: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_recovery_binds_before_it_finishes_and_failure_leaves_no_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket(dir.path());
+        let failed = Err("cannot open journal".to_owned());
+        let quick = open_and_bind(
+            &path,
+            Duration::from_secs(2),
+            || failed.clone(),
+            |_| -> std::io::Result<()> { panic!("bound before reporting startup failure") },
+        );
+        assert_eq!(quick, Err("cannot open journal".to_owned()));
+        for outcome in [failed, Ok(())] {
+            let (bound, wait) = std::sync::mpsc::channel();
+            let result = open_and_bind(
+                &path,
+                Duration::from_millis(10),
+                || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    outcome.clone()
+                },
+                |path| {
+                    std::fs::write(path, [])?;
+                    bound.send(()).unwrap();
+                    Ok(())
+                },
+            );
+            assert_eq!(path.exists(), outcome.is_ok());
+            assert_eq!(result, outcome.map(|()| ((), ())));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

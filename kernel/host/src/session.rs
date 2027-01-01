@@ -686,16 +686,7 @@ impl Session {
             .name(format!("orcharness-task-{}", spec.task_id))
             .spawn(move || {
                 guarded(&worker, || run(&harness, &worker, spec, inbox, None));
-                if worker.view().state == TaskState::Failed {
-                    if let Err(error) = harness.journal().append(
-                        &task_id,
-                        None,
-                        "session.start_failed",
-                        serde_json::json!({}),
-                    ) {
-                        eprintln!("[orcharness] start failure not journaled: {error}");
-                    }
-                }
+                keep_start_failure(&harness, &worker, &task_id);
             })
             .map_err(|e| format!("task not started: {e}"))?;
         Ok(Self {
@@ -740,16 +731,7 @@ impl Session {
             .name(format!("orcharness-task-{}", spec.task_id))
             .spawn(move || {
                 guarded(&worker, || run(&harness, &worker, spec, inbox, Some(warm)));
-                if worker.view().state == TaskState::Failed {
-                    if let Err(error) = harness.journal().append(
-                        &task_id,
-                        None,
-                        "session.start_failed",
-                        serde_json::json!({}),
-                    ) {
-                        eprintln!("[orcharness] start failure not journaled: {error}");
-                    }
-                }
+                keep_start_failure(&harness, &worker, &task_id);
                 // Over without ever being used: nothing of it is kept.
                 if worker.unclaimed() {
                     unused();
@@ -1073,6 +1055,15 @@ impl Session {
             .is_some_and(Interrupter::kernel_alive)
     }
 
+    /// Deletion also cancels a first turn queued before its control was installed,
+    /// even on sessions without automatic wakes.
+    pub(crate) fn close_for_deletion(&self) {
+        self.admission().closing = true;
+        self.stop_turn("its session was deleted");
+        self.interrupt();
+        let _ = self.commands.send(Command::Close);
+    }
+
     /// Requests orderly close on the task thread and blocks later automatic wakes.
     pub fn close(&self) {
         let mut admission = self
@@ -1299,6 +1290,28 @@ fn guarded(shared: &Shared, work: impl FnOnce()) {
         TaskState::Failed,
         Some(format!("internal error of the task: {reason}")),
     );
+}
+
+/// `session.start_failed`, with why (`error`): the window that was told may be gone when someone
+/// looks for it. Secrets are masked as in any event, and a long reason keeps its beginning.
+fn keep_start_failure(harness: &Harness, worker: &Shared, task_id: &str) {
+    const KEPT: usize = 2_000;
+    let error = {
+        let view = worker.view();
+        if view.state != TaskState::Failed {
+            return;
+        }
+        view.error.clone()
+    };
+    let payload = match error {
+        Some(error) => {
+            serde_json::json!({ "error": error.chars().take(KEPT).collect::<String>() })
+        }
+        None => serde_json::json!({}),
+    };
+    if let Err(error) = (harness.journal()).append(task_id, None, "session.start_failed", payload) {
+        eprintln!("[orcharness] start failure not journaled: {error}");
+    }
 }
 
 /// Where a task stands once its engine would not connect and its worktree was closed again.
@@ -2725,6 +2738,61 @@ mod prepared_tests {
         };
         session.admission().prepared = true;
         (session, inbox)
+    }
+
+    #[test]
+    fn a_failed_start_keeps_why_without_its_secrets_nor_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().into());
+        let harness = &host.ready_ref().unwrap().harness;
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let said = format!("the engine refused {token}: {}", "é".repeat(5_000));
+        for (state, error, kept) in [
+            (TaskState::Failed, Some(said), true),
+            (TaskState::Failed, None, true),
+            (TaskState::Closed, Some("not a failed start".into()), false),
+        ] {
+            let task = format!("desk-{state:?}-{}", error.is_some()).to_lowercase();
+            let (session, _inbox) = session(state);
+            session.shared.view().error = error.clone();
+            keep_start_failure(harness, &session.shared, &task);
+            let event = harness
+                .journal()
+                .latest_task_kind(&task, "session.start_failed");
+            let event = event.unwrap();
+            assert_eq!(event.is_some(), kept, "{task}");
+            let Some(event) = event else { continue };
+            assert_eq!(event.payload["error"].is_string(), error.is_some());
+            let why = event.payload["error"].as_str().unwrap_or_default();
+            assert!(
+                !why.contains(token) && why.chars().count() <= 2_100,
+                "{why}"
+            );
+            assert!(error.is_none() || why.starts_with("the engine refused"));
+        }
+    }
+
+    #[test]
+    fn deletion_blocks_a_queued_first_turn_and_stops_a_native_prompt_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = crate::HarnessHost::open(dir.path().into());
+        let harness = &host.ready_ref().unwrap().harness;
+        let (starting, inbox) = session(TaskState::Starting);
+        starting.first_turn(turn("early"), None, false).unwrap();
+        starting.close_for_deletion();
+        assert!(matches!(inbox.try_recv(), Ok(Command::Turn(..))));
+        assert!(!starting.shared.take_turn(harness, "desk-prepared", false));
+        assert!(matches!(inbox.try_recv(), Ok(Command::Close)));
+
+        let (running, _inbox) = session(TaskState::Running);
+        running.shared.view().isolation = engines::Isolation::Native;
+        let control = orcharness_kernel_core::harness::TurnControl::default();
+        *running.turn_control() = Some(control.clone());
+        let admitted = control.admit();
+        running.close_for_deletion();
+        assert!(control.stop_probe().check().is_err());
+        drop(admitted);
+        assert!(control.stop_probe().check().is_err());
     }
 
     #[test]

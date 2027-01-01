@@ -747,6 +747,23 @@ fn requests(log: &Path, method: &str) -> usize {
         .count()
 }
 
+/// After turn/interrupt the strict fake logs replies to the dropped call only as late answers.
+fn assert_only_abort_reply(log: &Path) {
+    assert_eq!(logged(log, "pending_at_interrupt"), [json!("s-2-U1")]);
+    until("the held call did not get its abandon answer", || {
+        !logged(log, "late_answer").is_empty()
+    });
+    let replies: Vec<Value> = logged(log, "received")
+        .into_iter()
+        .filter(|m| m["id"] == "s-2-U1" && m.get("method").is_none())
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(
+        replies[0]["result"],
+        json!({"success":false,"contentItems":[{"type":"inputText","text":"Operation aborted"}]})
+    );
+}
+
 fn state(window: &Connection, task: &str) -> Option<String> {
     state_of(&window.call("subscribe", Value::Null).unwrap(), task)
 }
@@ -872,6 +889,79 @@ fn harness_stop_ends_a_silent_turn_and_the_session_takes_the_next_message() {
     assert_eq!(turn_ends(&data, task)[2].0, "turn.finished");
 }
 
+/// The folder a running process works in.
+fn working_folder(pid: u32) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    }
+    let listed = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let folder = listed.lines().find_map(|line| line.strip_prefix('n'));
+    folder.expect("no working folder").into()
+}
+
+/// The first client can start the shared daemon from a project deleted later: it works from
+/// elsewhere.
+#[test]
+fn a_shared_daemon_does_not_work_in_the_folder_it_was_started_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let project = data.parent().unwrap().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let child = Command::new(ORCHARNESS_KERNELD)
+        .arg("--data")
+        .arg(&data)
+        .current_dir(&project)
+        .env(local::WATCH_PID_ENV, std::process::id().to_string())
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let daemon = Daemon(child);
+    until("the daemon did not open its socket", || {
+        local::socket(&data).exists()
+    });
+    std::fs::remove_dir(&project).unwrap();
+    assert_eq!(working_folder(daemon.0.id()), Path::new("/"));
+    let (window, _updates) = window(&data);
+    assert!(window.call("harness_status", Value::Null).is_ok());
+}
+
+/// A session deleted while its cell runs: the turn ends there, its result never reaches Codex,
+/// and nothing of the session stays.
+#[test]
+fn deleting_a_session_ends_its_running_turn_and_asks_nothing_more_of_the_model() {
+    let Some(python) = ready() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let log = dir.path().join("codex.log");
+    let agent = agent(dir.path(), &python, "hold_once", &[("FAKE_LOG", &log)]);
+    let folder = folder(dir.path());
+    let _daemon = spawn(&data, &agent);
+    let (window, updates) = window(&data);
+    window.call("subscribe", Value::Null).unwrap();
+    let task = "desk-delete-cell";
+    start(&window, task, &folder);
+    until("the cell did not start", || {
+        std::fs::read_to_string(folder.join("kernel.pid")).is_ok_and(|p| !p.is_empty())
+    });
+    let raised = Instant::now();
+    window
+        .call("harness_delete", json!({ "taskId": task }))
+        .unwrap();
+    assert!(raised.elapsed() < Duration::from_secs(10));
+    assert!(logged(&log, "tool_answer").is_empty());
+    assert_only_abort_reply(&log);
+    assert_eq!(requests(&log, "turn/start"), 1);
+    assert!(events(&data, task).is_empty());
+    // Whoever follows the turn hears why it ended.
+    let said: Vec<Value> = updates.try_iter().collect();
+    let why = |update: &Value| update.to_string().contains("its session was deleted");
+    assert!(said.iter().any(why), "{said:?}");
+}
+
 /// Stop during a running cell: the cell is interrupted at once and its result never reaches
 /// Codex; the turn ends as stopped and the next message runs. Interrupt alone
 /// (`harness_interrupt`) is unchanged: the cell ends, its result goes to Codex, and the turn goes on to its end.
@@ -928,22 +1018,7 @@ fn harness_stop_ends_a_running_cell_without_its_result_and_interrupt_lets_the_tu
                 [("turn.failed".to_owned(), json!("interrupted"))]
             );
             assert!(answers.is_empty(), "{answers:?}");
-            // The withheld call was dropped by `turn/interrupt`, and answered only once Codex
-            // confirmed it: a failed "Operation aborted", never its result.
-            assert_eq!(logged(&log, "pending_at_interrupt"), [json!("s-2-U1")]);
-            until("the held call did not get its abandon answer", || {
-                !logged(&log, "late_answer").is_empty()
-            });
-            let replies: Vec<Value> = logged(&log, "received")
-                .into_iter()
-                .filter(|m| m["id"] == "s-2-U1" && m.get("method").is_none())
-                .collect();
-            assert_eq!(replies.len(), 1, "{replies:?}");
-            assert_eq!(replies[0]["result"]["success"], false);
-            assert_eq!(
-                replies[0]["result"]["contentItems"][0]["text"],
-                "Operation aborted"
-            );
+            assert_only_abort_reply(&log);
         } else {
             assert_eq!(
                 turn_ends(&data, task),
@@ -1300,6 +1375,58 @@ fn harness_start_turns_off_the_mcp_servers_it_names() {
         json!({ "status": "disabled" }),
         "{statuses}"
     );
+}
+
+/// Data it cannot open end the daemon with the reason, naming the file: it holds neither the socket
+/// nor the lock, and the next one opens as soon as the file is repaired.
+#[test]
+fn a_daemon_that_cannot_open_its_data_says_why_and_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = offline_data(dir.path());
+    let flags = data.join("flags.json");
+    let sound = std::fs::read(&flags).ok();
+    for damaged in ["{", "[]", r#"{"python_env":"yes"}"#] {
+        std::fs::write(&flags, damaged).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let mut child = Command::new(ORCHARNESS_KERNELD)
+            .arg("--data")
+            .arg(&data)
+            .env(local::WATCH_PID_ENV, std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("{damaged}: the daemon stays");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut said = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        assert!(!status.success(), "{damaged}: {said}");
+        assert!(
+            said.lines().last().unwrap().contains("flags.json"),
+            "{damaged}: {said}"
+        );
+        assert!(!local::socket(&data).exists(), "{damaged}");
+    }
+    match sound {
+        Some(sound) => std::fs::write(&flags, sound).unwrap(),
+        None => std::fs::remove_file(&flags).unwrap(),
+    }
+    let _daemon = spawn(&data, Path::new("/nonexistent"));
+    let (window, _events) = window(&data);
+    drop(window);
 }
 
 /// A daemon the test starts itself ([`spawn_from`]) watches the test process, so that it

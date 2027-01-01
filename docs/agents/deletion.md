@@ -13,8 +13,10 @@ touched, only `sessions/<tâche>` (for a session without a project) goes with it
 deleting it deletes those sessions and removes it from recent folders. The worktree the harness made beside the user's
 repository for a variant ([variants.md](variants.md)) or for a session [asked to work
 apart](session-placement.md#a-copy-of-a-folder-already-worked-in) goes too when it holds nothing more; otherwise the answer names it (`keptCopy`). `HarnessHost::delete` reserves the task (`start` and
-`resume` are refused until it finishes), stops it first (at most 20 s), and removes the journal last so a failure can be
-retried. Usage read from the journal loses those turns. The deleted events leave no text in the journal's files:
+`resume` are refused until it finishes), blocks queued turns and stops the running turn before stopping workers or
+dismissing cards. The model cannot retry the interrupted command (`turn stopped before its end: its session was deleted`).
+Deletion waits up to 20 s for the session to stop and removes the journal last so a failure can be retried.
+Usage read from the journal loses those turns. The deleted events leave no text in the journal's files:
 `secure_delete` zeroes the pages they free, the search index is rewritten without them (`optimize`) and the write-ahead log
 is checkpointed and emptied; a reader of another connection can keep old pages in that log until the next checkpoint.
 
