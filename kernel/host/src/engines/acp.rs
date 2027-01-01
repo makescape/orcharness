@@ -92,9 +92,7 @@ pub(super) fn connect_with(
     config.capabilities = at.capabilities;
     config.sandbox = at.sandbox.map(|mut sandbox| {
         if apart {
-            // Its own tools are not known: the project is the kernel's to read.
-            sandbox.readable.retain(|path| path != at.worktree);
-            sandbox.denied.push(at.worktree.to_path_buf());
+            keep_apart(&mut sandbox, at.worktree);
         }
         sandbox
     });
@@ -103,6 +101,16 @@ pub(super) fn connect_with(
     let mut engine = AcpEngine::connect(config, TURN_TIMEOUT).map_err(|e| e.0)?;
     engine.set_cwd(at.worktree.to_path_buf());
     Ok(Box::new(engine))
+}
+
+/// The own tools of an agent are not known: the project is the kernel's to read. No folder that
+/// holds it stays readable either, that of every worktree first: a profile that grants a folder
+/// around a denied one is refused, and the agent would never start.
+fn keep_apart(sandbox: &mut orcharness_kernel_engine_acp::EngineSandbox, worktree: &Path) {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let project = real(worktree);
+    (sandbox.readable).retain(|path| !project.starts_with(real(path)));
+    sandbox.denied.push(worktree.to_path_buf());
 }
 
 pub(super) fn models(agent: &'static AcpAgent, data_dir: &Path) -> Result<Vec<ModelInfo>, String> {
@@ -490,5 +498,33 @@ mod tests {
         // Its catalog: the agent's own choice, since the script declares no model.
         let catalog = models(choice(), &EngineIdentity::default(), &data).unwrap();
         assert_eq!(catalog[0].id, "default");
+    }
+
+    /// Grok and the agents of the machine never read the project, in a worktree of the data folder
+    /// as in the folder itself, and their profile is one the sandbox accepts.
+    #[test]
+    fn an_agent_kept_apart_starts_in_a_worktree_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let worktree = data.join("worktrees/desk-1");
+        let folder = dir.path().join("project");
+        for path in [&worktree, &folder] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for project in [&worktree, &folder] {
+            let mut sandbox = orcharness_kernel_engine_acp::EngineSandbox {
+                writable: Vec::new(),
+                readable: vec![data.join("worktrees"), folder.clone()],
+                denied: vec![data.clone()],
+            };
+            keep_apart(&mut sandbox, project);
+            for path in &sandbox.readable {
+                orcharness_kernel_sandbox::refuse_around(path, std::slice::from_ref(project))
+                    .unwrap();
+            }
+            assert!(sandbox.denied.contains(project));
+            // What does not hold the project stays.
+            assert_eq!(sandbox.readable.len(), 1);
+        }
     }
 }
