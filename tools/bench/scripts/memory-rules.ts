@@ -37,6 +37,9 @@ export type Result = Job & { passed: boolean; tokens: number; actions: number }
 /** One run of a bench record (`orcharness-kernel-bench/1`). */
 export type BenchRun = { invalid: boolean; passed: boolean; turnErrors: unknown[]; tokens: number | null; actions: number }
 
+/** The pass thresholds in the README are per five runs, even for a supplement. */
+const BASELINE = 5
+
 export function protocolProblems(protocol: Protocol): string[] {
   const found: string[] = []
   if (protocol.format !== 'orcharness-memory-protocol/1') found.push(`unknown format ${protocol.format}`)
@@ -49,7 +52,8 @@ export function protocolProblems(protocol: Protocol): string[] {
   }
   if (has('full') && !(protocol.rule.fullTokensAdded! > 0)) found.push('the rule says nothing of the arm full')
   if (new Set(protocol.cases).size !== protocol.cases.length) found.push('repeated case')
-  if (!(protocol.repeat >= protocol.rule.hiddenPassesWithNotes)) found.push('the rule asks for more passes than runs')
+  if (!Number.isSafeInteger(protocol.repeat) || protocol.repeat < 1) found.push('repeat must be a positive integer')
+  if (!(BASELINE >= protocol.rule.hiddenPassesWithNotes)) found.push('the rule asks for more passes than runs')
   if (protocol.harnessFlags.some((flag) => flag.startsWith('memory.notes'))) found.push('memory.notes is set by the arm')
   return found
 }
@@ -125,17 +129,20 @@ export function joined<T extends { provider: string; harness?: string; facts: un
 }
 
 /** The decision of the README, in its order, over the arms the campaign played. `findable`: the cases whose fact the
- * repository tells. A case may have more runs than `repeat`, once a supplement is joined ([`joined`]): what the rule says
- * of `repeat` runs is asked of the same share of them. */
+ * repository tells. A case may have more runs than `repeat` once a supplement is joined ([`joined`]). */
 export function decide(protocol: Protocol, findable: string[], results: Result[]): Verdict {
   const { rule, repeat, cases, arms } = protocol
   const of = (arm: ArmId, names: string[]) => results.filter((r) => r.arm === arm && names.includes(r.case))
   const passes = Object.fromEntries(cases.map((name) => [name, Object.fromEntries(arms.map((arm) =>
     [arm, of(arm, [name]).filter((r) => r.passed).length])) as PerArm<number>]))
-  /** Passes, brought to `repeat` runs. */
-  const passed = (name: string, arm: ArmId) => (passes[name]![arm] ?? 0) * repeat / of(arm, [name]).length
+  // A common denominator keeps differences and totals exact even with unequal supplements.
+  const counts = new Set(cases.flatMap((name) => arms.map((arm) => of(arm, [name]).length)))
+  const scale = [...counts].reduce((product, count) => product * BigInt(count), 1n)
+  const threshold = (count: number) => BigInt(count) * scale
+  const passed = (name: string, arm: ArmId) =>
+    BigInt((passes[name]![arm] ?? 0) * BASELINE) * scale / BigInt(of(arm, [name]).length)
   /** One more than may be lost, or its share of more runs: between the two, a part of a run is no run. */
-  const tooMany = (lost: number) => lost >= rule.findablePassesLost + 1
+  const tooMany = (lost: bigint) => lost >= threshold(rule.findablePassesLost + 1)
   const told = cases.filter((name) => findable.includes(name))
   const means = (arm: ArmId, name: string): Cost => {
     const good = of(arm, [name]).filter((r) => r.passed)
@@ -160,24 +167,26 @@ export function decide(protocol: Protocol, findable: string[], results: Result[]
   /** The part of the README on a full memory: every reason it harms, or none. */
   function fullMemory(): NonNullable<Verdict['full']> {
     const harms: string[] = []
-    const drowned = hidden.filter((name) => passed(name, 'full') < rule.hiddenPassesWithNotes)
+    const drowned = hidden.filter((name) => passed(name, 'full') < threshold(rule.hiddenPassesWithNotes))
     if (drowned.length) harms.push(`the fact is lost among the other notes: ${drowned.join(', ')}`)
     const worse = told.filter((name) => tooMany(passed(name, 'without') - passed(name, 'full')))
     if (worse.length) harms.push(`fewer passes with a full memory: ${worse.join(', ')}`)
     const added = changes.full!.tokens
-    if (added === null) harms.push('no run passed to compare the tokens of')
-    else if (added >= rule.fullTokensAdded!) harms.push(`a full memory costs ${Math.round(added * 100)} % more tokens than none on the findable facts`)
-    return harms.length
-      ? { verdict: 'harmful', reasons: harms }
-      : { verdict: 'harmless', reasons: [...(hidden.length ? ['the hidden facts are applied'] : []), `${Math.round(added! * 100)} % of tokens on the findable facts, against no memory`] }
+    if (added === null && told.length) harms.push('no run passed to compare the tokens of')
+    if (added !== null && added >= rule.fullTokensAdded!) harms.push(`a full memory costs ${Math.round(added * 100)} % more tokens than none on the findable facts`)
+    if (harms.length) return { verdict: 'harmful', reasons: harms }
+    const reasons = hidden.length ? ['the hidden facts are applied'] : []
+    if (added !== null) reasons.push(`${Math.round(added * 100)} % of tokens on the findable facts, against no memory`)
+    return { verdict: 'harmless', reasons }
   }
 
   const lost = (name: string) => passed(name, 'without') - passed(name, 'notes')
-  const harmed = cases.filter((name) => (findable.includes(name) ? tooMany(lost(name)) : lost(name) > 0))
+  const harmed = cases.filter((name) => (findable.includes(name) ? tooMany(lost(name)) : lost(name) > 0n))
   if (harmed.length) return answer('stop', `fewer passes with the notes: ${harmed.join(', ')}`)
 
   const reasons: string[] = []
-  if (hidden.length && hidden.every((name) => passed(name, 'notes') >= rule.hiddenPassesWithNotes && -lost(name) >= rule.hiddenPassesGained)) {
+  if (hidden.length && hidden.every((name) =>
+    passed(name, 'notes') >= threshold(rule.hiddenPassesWithNotes) && -lost(name) >= threshold(rule.hiddenPassesGained))) {
     reasons.push('the hidden facts are applied with the notes and not without')
   }
   const saved = [changes.notes!.tokens, changes.notes!.actions]
@@ -186,8 +195,9 @@ export function decide(protocol: Protocol, findable: string[], results: Result[]
   }
   if (!reasons.length) return answer('stop', 'no gain large enough')
 
-  const total = (arm: ArmId) => cases.reduce((sum, name) => sum + passed(name, arm), 0)
+  const total = (arm: ArmId) => cases.reduce((sum, name) => sum + passed(name, arm), 0n)
+  const show = (value: bigint) => Number(value) / Number(scale)
   const behind = total('rules') - total('notes')
-  if (behind >= rule.passesBehindRules) return answer('stop', `AGENTS.md does it better: ${behind} more passes`)
-  return answer('go', ...reasons, `passes over every case: ${total('notes')} with the notes, ${total('rules')} with AGENTS.md`)
+  if (behind >= threshold(rule.passesBehindRules)) return answer('stop', `AGENTS.md does it better: ${show(behind)} more passes`)
+  return answer('go', ...reasons, `passes over every case: ${show(total('notes'))} with the notes, ${show(total('rules'))} with AGENTS.md`)
 }

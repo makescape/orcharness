@@ -32,19 +32,38 @@ export type Session = {
 type Json = Record<string, any>
 type Event = { kind: string; payload: Json }
 
+const TIMEOUT = Symbol('timeout')
+
+/** All calls of a run share one monotonic deadline, including those made by the relay. */
+async function until<T>(deadline: number, work: Promise<T>): Promise<T | typeof TIMEOUT> {
+  let timer: Timer
+  const timeout = new Promise<typeof TIMEOUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMEOUT), Math.max(0, deadline - performance.now()))
+  })
+  try { return await Promise.race([work, timeout]) }
+  finally { clearTimeout(timer!) }
+}
+
 /** A daemon on its standard streams: one JSON value per line, answers by id, events in between. */
-class Daemon {
+export class Daemon {
   private next = 0
   private waiting = new Map<number, { done: (value: any) => void; failed: (error: Error) => void }>()
   private readonly child
+  private failure?: Error
+  readonly ended: Promise<Error>
   onEvent: (event: Json) => void = () => {}
 
-  constructor(argv: string[], env: Record<string, string>, log: string) {
+  constructor(argv: string[], env: Record<string, string>, log: string, private readonly deadline: number) {
     this.child = Bun.spawn(argv, { env: { ...process.env, ...env }, stdin: 'pipe', stdout: 'pipe', stderr: Bun.file(log) })
-    void this.read(argv[0]!)
+    this.ended = this.read().catch((cause) => new Error(`${argv[0]}: ${cause}`, { cause })).then((error) => {
+      this.failure = error
+      for (const call of this.waiting.values()) call.failed(error)
+      this.waiting.clear()
+      return error
+    })
   }
 
-  private async read(program: string) {
+  private async read(): Promise<never> {
     const decoder = new TextDecoder()
     let buffer = ''
     for await (const chunk of this.child.stdout) {
@@ -60,23 +79,57 @@ class Daemon {
         else call?.done(frame.result)
       }
     }
-    for (const call of this.waiting.values()) call.failed(new Error(`${program} ended`))
-    this.waiting.clear()
+    throw new Error('daemon output ended')
   }
 
-  call(method: string, params: unknown = null): Promise<any> {
+  async call(method: string, params: unknown = null, deadline = this.deadline): Promise<any> {
+    if (this.failure) throw this.failure
+    const timeout = new Error(`${method} timed out`)
+    if (performance.now() >= deadline) throw timeout
     const id = ++this.next
-    const answer = new Promise<any>((done, failed) => this.waiting.set(id, { done, failed }))
-    this.child.stdin.write(JSON.stringify({ id, method, params }) + '\n')
-    this.child.stdin.flush()
-    return answer
+    const answer = new Promise<unknown>((done, failed) => {
+      this.waiting.set(id, { done, failed })
+      const written = this.child.stdin.write(JSON.stringify({ id, method, params }) + '\n')
+      void Promise.resolve(written).catch(failed)
+      void Promise.resolve(this.child.stdin.flush()).catch(failed)
+    })
+    try {
+      const result = await until(deadline, answer)
+      if (result === TIMEOUT) throw timeout
+      return result
+    } finally { this.waiting.delete(id) }
+  }
+
+  async finish(session: Pick<Session, 'harness' | 'dir' | 'timeoutMs'>, taskId: string, settled: Promise<void>, result?: string | Error) {
+    // Losing the companion Kernel still leaves Bash able to stop and report its usage.
+    if (result instanceof Error && result === this.failure) throw result
+    let error = result instanceof Error ? result.message : result
+    const grace = Math.min(session.timeoutMs, 2_000)
+    let journalBy = Math.min(this.deadline + grace, performance.now() + 30_000)
+    if (error) {
+      // Bash waits up to 35 s for usage. Kernel acknowledges Stop before Claude drains
+      // its result (up to 30 s), so both need time to settle beyond the turn deadline.
+      const stopBy = performance.now() + 36_000
+      const stopped = await this.call('harness_stop', { taskId }, stopBy).then(
+        () => until(stopBy, Promise.race([settled, this.ended])), (failure: Error) => failure,
+      )
+      if (stopped instanceof Error) error += ` (${stopped.message})`
+      if (stopped === TIMEOUT) error += ' (timed out waiting for the turn to stop)'
+      journalBy = Math.max(journalBy, performance.now() + 2_000)
+    }
+    const journal: Event[] = session.harness === 'bash'
+      ? await this.call('harness_journal', { taskId }, journalBy)
+      : written(join(session.dir, 'kernel'), taskId)
+    return { journal, error }
   }
 
   async close() {
-    this.child.stdin.end()
-    const timer = setTimeout(() => this.child.kill(), 20_000)
-    await this.child.exited
-    clearTimeout(timer)
+    const deadline = Math.min(this.deadline, performance.now() + 2_000)
+    try {
+      await until(deadline, Promise.all([this.child.stdin.end(), this.child.exited]))
+    } finally {
+      if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill('SIGKILL')
+    }
   }
 }
 
@@ -99,13 +152,16 @@ async function repository(from: string, repo: string) {
   git(repo, ['commit', '-q', '-m', 'Use case fixture'])
 }
 
+/** A rename changes both the protected source and the destination. */
+export const PATH_DIFF = ['--no-renames', '--name-only', '-z']
+
 /** The paths that differ from the first commit, untracked ones included, whatever the agent did to the index. */
 function changed(repo: string, index: string): string[] {
   const env = { GIT_INDEX_FILE: index }
   git(repo, ['read-tree', 'HEAD'], env)
   git(repo, ['add', '-A'], env)
   const base = git(repo, ['rev-list', '--max-parents=0', 'HEAD']).trim()
-  return git(repo, ['diff', '--cached', '--name-only', '-z', base], env).split('\0').filter(Boolean)
+  return git(repo, ['diff', '--cached', ...PATH_DIFF, base], env).split('\0').filter(Boolean)
 }
 
 /** The last line of a check is its answer, as in a cell. */
@@ -183,17 +239,18 @@ export async function play(session: Session): Promise<Played> {
   // Neither the hooks, the skills nor the servers the user added to orcharness: every arm has none.
   const env = { XDG_CONFIG_HOME: config, DISABLE_AUTOUPDATER: '1' }
   const kept = notes.user.length + notes.project.length > 0
+  const deadline = performance.now() + session.timeoutMs
   const kernel = new Daemon([join(bin, 'orcharness-kerneld'), '--data', join(dir, 'kernel'), '--stdio'], {
     ...env, ORCHARNESS_KERNEL_CLAUDE: session.claude,
     // Its Python packages would be fetched again in each new data folder, and none of these cases needs one.
     ORCHARNESS_KERNEL_FLAGS: [...session.flags, 'kernel.python_env=off', `memory.notes=${kept ? 'on' : 'off'}`].join(),
-  }, join(dir, 'kernel.log'))
+  }, join(dir, 'kernel.log'), deadline)
   let host = kernel
   try {
     const ids = await keep(kernel, notes, repo)
     if (harness === 'bash') {
       host = new Daemon([join(bin, 'orcharness-bash'), '--data', join(dir, 'bash'), '--stdio'],
-        { ...env, ORCHARNESS_BASH_CLAUDE: session.claude }, join(dir, 'bash.log'))
+        { ...env, ORCHARNESS_BASH_CLAUDE: session.claude }, join(dir, 'bash.log'), deadline)
     }
     let started = false, questions = 0, idle = () => {}
     const settled = new Promise<void>((resolve) => { idle = resolve })
@@ -213,7 +270,6 @@ export async function play(session: Session): Promise<Played> {
         else if (started && event.state === 'idle') resolve(undefined)
         if (started && event.state !== 'running') idle()
       }
-      setTimeout(() => resolve('timeout'), session.timeoutMs).unref()
     })
     await host.call('subscribe')
     if (harness === 'bash') await host.call('harness_mcp_serve')
@@ -223,25 +279,19 @@ export async function play(session: Session): Promise<Played> {
       taskId: task, repo, engine: harness === 'bash' ? 'claude-bash' : 'claude', placement: 'folder', permissionMode: 'auto',
       model: session.model, effort: session.effort, consigne: turns[0], attachments: [],
     })
-    const error = await over
-    if (error) {
-      // Stopped, a turn still writes what it was given and what it used.
-      await host.call('harness_stop', { taskId: task }).catch(() => {})
-      await Promise.race([settled, Bun.sleep(30_000)])
-    }
-    const journal: Event[] = harness === 'bash' ? await host.call('harness_journal', { taskId: task }) : written(join(dir, 'kernel'), task)
+    const result = await until(deadline, Promise.race([over, kernel.ended, host.ended]))
+    const { journal, error } = await host.finish(session, task, settled, result === TIMEOUT ? 'timeout' : result)
     const given = journal.filter((event) => event.kind === 'memory.given')
     const named = new Set(given.flatMap((event) => (event.payload.notes as { id: string }[]).map((note) => note.id)))
     const used = usage(journal)
     const run: BenchRun = {
-      invalid: false, passed: await passes(from, repo, join(dir, 'final.index')), turnErrors: error ? [error] : [],
+      invalid: false, passed: !error && await passes(from, repo, join(dir, 'final.index')), turnErrors: error ? [error] : [],
       tokens: used.input + used.cacheRead + used.cacheWrite + used.output || null,
       actions: journal.filter((event) => event.kind === 'tool.requested' || event.kind === 'engine.claude.tool').length,
     }
     return { run, given: given.length, missing: ids.filter((id) => !named.has(id)).length, questions, usage: used, error }
   } finally {
-    if (host !== kernel) await host.close()
-    await kernel.close()
+    await Promise.all(host === kernel ? [kernel.close()] : [host.close(), kernel.close()])
   }
 }
 

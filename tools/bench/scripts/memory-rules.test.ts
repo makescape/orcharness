@@ -24,6 +24,8 @@ const verdict = (cells: Parameters<typeof campaign>[0]) => decide(rules, findabl
 
 test('the protocol is consistent and plays each arm of each case five times, none always first', () => {
   expect(protocolProblems(rules)).toEqual([])
+  expect(protocolProblems({ ...rules, repeat: 2 })).toEqual([])
+  for (const repeat of [0, 1.5, Infinity]) expect(protocolProblems({ ...rules, repeat })).toHaveLength(1)
   const all = jobs(rules)
   expect(all).toHaveLength(60)
   expect(new Set(all.map((job) => `${job.repeat}|${job.case}|${job.arm}`)).size).toBe(60)
@@ -107,6 +109,39 @@ test('a full memory harms when it drowns a hidden fact, loses a findable one or 
   expect(full(dear(1099)).full!.verdict).toBe('harmless')
   expect(full(dear(1100)).full!.verdict).toBe('harmful')
   expect(full({ ...drowned(2), ...dear(1500) }).full!.reasons).toHaveLength(2)
+})
+
+test('repeat changes completeness but the thresholds are always per five runs', () => {
+  const played = { ...withFull, cases: ['generated'], repeat: 10 }
+  const runs = (passes: number) => campaign({ generated: { without: { passes: 10 }, full: { passes } } }, played)
+  expect(decide(played, findable, runs(8)).full!.verdict).toBe('harmless')
+  expect(decide(played, findable, runs(6)).full!.verdict).toBe('harmful')
+  expect(decide(played, findable, runs(8).slice(1)).full!.verdict).toBe('incomplete')
+  const fifteen = { ...played, repeat: 15, arms: rules.harnesses!.bash!.arms }
+  const loss = (passes: number) => full({ generated: {
+    without: { passes: 11 }, full: { passes }, notes: { passes, tokens: 800 },
+  } }, fifteen)
+  expect(loss(5).full!.verdict).toBe('harmful')
+  expect(loss(5).verdict).toBe('stop')
+  expect(loss(6).full!.verdict).toBe('harmless')
+  expect(loss(6).verdict).toBe('go')
+  const ten = { ...rules, cases: ['rounding'], repeat: 10 }
+  expect(decide(ten, findable, campaign(hidden(2, 8, 10), ten)).verdict).toBe('go')
+  expect(decide(ten, findable, campaign(hidden(0, 7, 7), ten)).verdict).toBe('stop')
+  const more = { ...ten, repeat: 25 }
+  expect(decide(more, findable, campaign(hidden(8, 23, 23), more)).verdict).toBe('go')
+  const behind = { ...more, cases: ['generated'] }
+  const cells = { generated: { without: { passes: 8 }, notes: { passes: 8, tokens: 800 }, rules: { passes: 23 } } }
+  expect(decide(behind, findable, campaign(cells, behind)).reasons).toEqual(['AGENTS.md does it better: 3 more passes'])
+})
+
+test('a hidden-only supplement has no cost comparison, unlike a findable case with no passes', () => {
+  const played = { ...withFull, cases: ['rounding'] }
+  expect(full({}, played).full).toEqual({ verdict: 'harmless', reasons: ['the hidden facts are applied'] })
+  expect(full(drowned(3), played).full!.verdict).toBe('harmful')
+  const failed = full({ generated: { without: { passes: 0 }, full: { passes: 0 } } })
+  expect(failed.full!.verdict).toBe('harmful')
+  expect(failed.full!.reasons.join()).toContain('no run passed')
 })
 
 test('the verdict of a full memory and that of the notes do not touch each other', () => {
