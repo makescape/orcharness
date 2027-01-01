@@ -423,8 +423,7 @@ fn machine_program(
     home.map(|home| home.join(format!(".local/bin/claude{exe}")))
         .filter(|native| native.exists())
         .or_else(|| {
-            orcharness_kernel_platform::shell_path::find_all("claude", &login_path())
-                .into_iter()
+            orcharness_kernel_platform::shell_path::engine_programs("claude", &login_path())
                 .find_map(|found| usable_program(&found))
         })
 }
@@ -462,7 +461,7 @@ pub fn usable_program(found: &Path) -> Option<PathBuf> {
 /// PATH to add their hooks. npm's `claude` runs under `node` and stays usable.
 fn is_shell_wrapper(path: &Path) -> bool {
     let mut head = [0u8; 128];
-    let read = std::fs::File::open(path)
+    let read = orcharness_kernel_platform::shell_path::open_program(path)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .unwrap_or(0);
     let head = String::from_utf8_lossy(&head[..read]);

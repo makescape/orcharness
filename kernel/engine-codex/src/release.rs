@@ -129,8 +129,7 @@ pub fn default_program() -> OsString {
 /// machine (`programs/`), the CLI and the bench by [`choose_program`].
 pub fn machine_programs() -> Vec<PathBuf> {
     let path = orcharness_kernel_platform::shell_path::login_path();
-    orcharness_kernel_platform::shell_path::find_all("codex", &path)
-        .into_iter()
+    orcharness_kernel_platform::shell_path::engine_programs("codex", &path)
         .take(1)
         .chain(standalone_program())
         .collect()

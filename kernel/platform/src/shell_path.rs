@@ -443,6 +443,39 @@ fn executable(path: &Path) -> bool {
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+/// Open a program for shebang inspection. A FIFO swapped in after PATH
+/// discovery must neither stall the open nor supply bytes for the probe.
+pub fn open_program(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular program file"));
+    }
+    Ok(file)
+}
+
+/// A script that an application carries (`cmux.app/Contents/Resources/bin/grok`): a terminal puts
+/// such wrappers first in its PATH, to start the user's program with something of its own. The
+/// wrapper then looks for that program along a PATH it may not be given.
+#[cfg(unix)]
+fn application_script(path: &Path) -> bool {
+    let bundled = |path: &Path| {
+        path.ancestors().any(|dir| {
+            dir.file_name() == Some(OsStr::new("Contents"))
+                && dir.parent().and_then(Path::extension) == Some(OsStr::new("app"))
+        })
+    };
+    let mut start = [0; 2];
+    (bundled(path) || path.canonicalize().is_ok_and(|real| bundled(&real)))
+        && open_program(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        && start == *b"#!"
+}
+
 /// Every match of `name` along `path`, in order: with each extension of
 /// `PATHEXT` on Windows, executable files elsewhere.
 pub fn find_all(name: &str, path: &OsStr) -> Vec<PathBuf> {
@@ -471,6 +504,28 @@ pub fn find_all(name: &str, path: &OsStr) -> Vec<PathBuf> {
             return candidate.is_file();
         })
         .collect()
+}
+
+/// Engine discovery alone defers application scripts. Inspect headers only
+/// until the caller finds a usable program, retaining PATH order within each group.
+pub fn engine_programs(name: &str, path: &OsStr) -> impl Iterator<Item = PathBuf> {
+    let found = find_all(name, path).into_iter();
+    #[cfg(unix)]
+    {
+        let mut found = found;
+        let mut scripts = std::collections::VecDeque::new();
+        std::iter::from_fn(move || {
+            for candidate in found.by_ref() {
+                if !application_script(&candidate) {
+                    return Some(candidate);
+                }
+                scripts.push_back(candidate);
+            }
+            scripts.pop_front()
+        })
+    }
+    #[cfg(not(unix))]
+    found
 }
 
 /// The program an npm `.cmd` shim starts, when it is an executable next to it:
@@ -536,6 +591,65 @@ mod tests {
         let root = temporary.path().ancestors().last().unwrap();
         assert_eq!(without_temporary(&path, root), path);
         assert!(without_temporary(OsStr::new(""), temporary.path()).is_empty());
+    }
+
+    /// A terminal's wrapper gives way to the program it wraps, and still runs alone; a program an
+    /// application carries keeps its place.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_carried_by_an_application_comes_after_the_installed_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Term.app/Contents/Resources/bin");
+        let installed = root.path().join("bin");
+        let program = |folder: &Path, name: &str, content: &str| {
+            std::fs::create_dir_all(folder).unwrap();
+            let path = folder.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let wrapper = program(&bundle, "agent", "#!/bin/sh\n");
+        let path = std::env::join_paths([&bundle, &installed]).unwrap();
+        assert_eq!(
+            engine_programs("agent", &path).next().as_ref(),
+            Some(&wrapper)
+        );
+        let real = program(&installed, "agent", "#!/bin/sh\n");
+        assert_eq!(find_all("agent", &path), [wrapper.clone(), real.clone()]);
+        let links = root.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        let link = links.join("agent");
+        std::os::unix::fs::symlink(&wrapper, &link).unwrap();
+        let linked = std::env::join_paths([&links, &bundle, &installed]).unwrap();
+        assert_eq!(
+            engine_programs("agent", &linked).collect::<Vec<_>>(),
+            [real, link, wrapper]
+        );
+        let carried = program(&bundle, "tool", "\u{7f}ELF");
+        let other = program(&installed, "tool", "#!/bin/sh\n");
+        assert_eq!(
+            engine_programs("tool", &path).collect::<Vec<_>>(),
+            [carried, other]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_replacing_an_application_script_never_waits_for_a_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("Term.app/Contents");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let path = bundle.join("agent");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C path in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o700) }, 0);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(application_script(&path));
+        });
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)), Ok(false));
+        assert!(open_program(&bundle.join("agent")).is_err());
     }
 
     /// Only the names asked come back, and a name is never shell code: the shell runs

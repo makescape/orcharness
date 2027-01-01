@@ -76,8 +76,7 @@ impl ProgramSpec {
             Machine::Find(find) => find(),
             Machine::OnPath(name) => {
                 let path = orcharness_kernel_platform::shell_path::login_path();
-                orcharness_kernel_platform::shell_path::find_all(name, &path)
-                    .into_iter()
+                orcharness_kernel_platform::shell_path::engine_programs(name, &path)
                     .take(1)
                     .collect()
             }

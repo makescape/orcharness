@@ -179,8 +179,7 @@ fn starting() -> std::sync::MutexGuard<'static, ()> {
 /// `name` along the PATH of the user's login shell, else the bare name.
 pub fn program_on_path(name: &str) -> OsString {
     let path = orcharness_kernel_platform::shell_path::login_path();
-    orcharness_kernel_platform::shell_path::find_all(name, &path)
-        .into_iter()
+    orcharness_kernel_platform::shell_path::engine_programs(name, &path)
         .next()
         .map_or_else(|| name.into(), PathBuf::into_os_string)
 }

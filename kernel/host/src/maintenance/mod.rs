@@ -101,14 +101,14 @@ pub fn locate(program: &Path) -> Option<Located> {
 pub fn machine_program(engine: EngineChoice) -> Option<PathBuf> {
     let product = products::of(engine.id());
     let path = orcharness_kernel_platform::shell_path::login_path();
-    let found = orcharness_kernel_platform::shell_path::find_all(product.binary, &path);
+    let mut found = orcharness_kernel_platform::shell_path::engine_programs(product.binary, &path);
     let usable = |found: &Path| match product.native {
         Some(products::NativeInstaller::Claude) => {
             orcharness_kernel_engine_claude::usable_program(found)
         }
         _ => Some(found.to_path_buf()),
     };
-    found.iter().find_map(|found| usable(found)).or_else(|| {
+    found.find_map(|found| usable(&found)).or_else(|| {
         let home = orcharness_kernel_platform::home_dir()?;
         products::usual_places(&product, &home)
             .into_iter()

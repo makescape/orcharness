@@ -171,8 +171,7 @@ const SPEC: Spec<'static> = Spec {
 /// shell (the user's current CLI), the place orcharness-kernel-host looks too (`Machine::OnPath`).
 pub fn machine_programs() -> Vec<PathBuf> {
     let path = orcharness_kernel_platform::shell_path::login_path();
-    orcharness_kernel_platform::shell_path::find_all(SETUP.command, &path)
-        .into_iter()
+    orcharness_kernel_platform::shell_path::engine_programs(SETUP.command, &path)
         .take(1)
         .collect()
 }
