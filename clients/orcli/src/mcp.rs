@@ -10,6 +10,15 @@ use std::time::{Duration, Instant};
 /// declaration to use when Claude's and Codex's own files declare one name differently.
 pub const SOURCES: [&str; 4] = ["claude", "codex", "opencode", "user"];
 
+/// Why nothing is asked of Bash: it keeps no server, and gives a session those its client holds
+/// (`harness_mcp_serve`), which orcli does not.
+pub fn none_under_bash() -> &'static str {
+    tr!(
+        "An orcli session on Bash has no MCP server: run this on the Kernel harness.",
+        "Une session d’orcli sous Bash n’a aucun serveur MCP : fais-le sur le harness Kernel."
+    )
+}
+
 /// Which agents' own servers (`claude`, `codex`) a list keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agents<'a> {
@@ -131,7 +140,8 @@ pub fn list_lines(servers: &[&Value]) -> Vec<String> {
                     let error = error.unwrap_or_default();
                     ("✗", trf!("failed: {error}", "échec : {error}"))
                 }
-                ("pending", _) => ("○", tr!("pending", "en attente").to_owned()),
+                // The list connects to none: `mcp test` does.
+                ("pending", _) => ("○", tr!("not checked", "non contrôlé").to_owned()),
                 ("disabled", _) => ("○", tr!("disabled", "désactivé").to_owned()),
                 ("untrusted", _) => ("○", tr!("not trusted", "non approuvé").to_owned()),
                 (status, _) => ("○", status.to_owned()),
@@ -540,7 +550,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "○ both    pending · claude",
+                "○ both    not checked · claude",
                 "⚠ both    needs authentication · codex",
                 "✓ docs    connected · user",
                 "✓ shared  connected · .mcp.json"
@@ -610,7 +620,7 @@ mod tests {
             [
                 "○ db    not trusted · .mcp.json",
                 "✓ docs  connected · .mcp.json",
-                "○ web   pending · user"
+                "○ web   not checked · user"
             ]
         );
         assert_eq!(status_of(servers[0]).0, "untrusted");

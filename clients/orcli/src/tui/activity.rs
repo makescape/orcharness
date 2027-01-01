@@ -71,6 +71,11 @@ pub fn params(task: &str, engine: Option<&str>) -> Value {
         Some(engine) => !kind.starts_with("engine.") || kind.split('.').nth(1) == Some(engine),
         None => *kind != "task.model_selected",
     });
+    let refusal;
+    if let Some(engine) = engine {
+        refusal = format!("engine.{engine}.model_not_restored");
+        kinds.push(&refusal);
+    }
     let extra;
     match engine {
         Some(id @ ("grok" | "openrouter" | "openai-compatible")) => {

@@ -2,7 +2,7 @@
 //! (`--lang fr`, or `ORCLI_LANG=fr`). Every text the user reads is written in both, side
 //! by side where it is used: [`tr!`] for a fixed text, [`trf!`] for one with values.
 //!
-//! What the harness says (a refusal, a turn's error) comes as it wrote it.
+//! Untyped messages from the harness are shown as received.
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

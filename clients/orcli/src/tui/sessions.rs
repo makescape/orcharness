@@ -27,6 +27,8 @@ pub struct Past {
     pub coordinator: Option<String>,
     pub origin: Option<ForkOrigin>,
     pub repo: PathBuf,
+    /// An additional project match for a managed copy, never its working folder.
+    pub source: Option<PathBuf>,
     /// The last engine change, or the engine or instance named at creation.
     pub engine: String,
     /// The journal names the engine itself; otherwise `engine` is the instance's id,
@@ -108,6 +110,17 @@ pub struct Page {
 }
 
 impl Past {
+    pub fn belongs_to(&self, folder: &Path, remote: bool) -> bool {
+        let matches = |path: &Path| {
+            if remote {
+                path == folder
+            } else {
+                belongs(path, folder)
+            }
+        };
+        matches(&self.repo) || self.source.as_deref().is_some_and(matches)
+    }
+
     pub(crate) fn apply_engine_change(&mut self, event: &Value) {
         let payload = &event["payload"];
         if let Some(engine) = text(payload, "to") {
@@ -462,6 +475,7 @@ pub(crate) fn read_with_workers(created: &Value, activity: &Value) -> Vec<Past> 
             .map(first_line)
             .unwrap_or_default();
         let last_turn = mine.first().and_then(|turn| turn["tsMs"].as_i64());
+        let source = copy_source(payload);
         let mut past = Past {
             id: id.to_owned(),
             coordinator,
@@ -475,10 +489,11 @@ pub(crate) fn read_with_workers(created: &Value, activity: &Value) -> Vec<Past> 
             instance: instance.map(str::to_owned),
             account: text(payload, "account").map(str::to_owned),
             placement: match payload["inPlace"].as_bool() {
-                Some(true) => "folder",
+                Some(true) if source.is_none() => "folder",
                 _ => "worktree",
             }
             .to_owned(),
+            source,
             at_ms: last_turn.or(event["tsMs"].as_i64()).unwrap_or(0),
             created_ms: event["tsMs"].as_i64().unwrap_or(0),
             title,
@@ -512,6 +527,32 @@ pub fn same_folder(a: &Path, b: &Path) -> bool {
         true => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
         false => a == b,
     }
+}
+
+/// The project of a Kernel copy, including the subfolder in which it was opened.
+/// Bash already records the original project in `repo`.
+pub fn copy_source(payload: &Value) -> Option<PathBuf> {
+    let copy = payload
+        .get("copy")
+        .filter(|copy| copy.is_object())
+        .unwrap_or(&payload["forkedFrom"]["copy"]);
+    let folder = Path::new(text(copy, "folder")?);
+    if folder != Path::new(text(payload, "repo")?) {
+        return None;
+    }
+    let inside = folder.strip_prefix(text(copy, "root")?).ok()?;
+    if inside
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    Some(Path::new(text(copy, "checkout")?).join(inside))
+}
+
+/// Past sessions carry their project from creation, never inferred from a directory name.
+pub fn belongs(repo: &Path, folder: &Path) -> bool {
+    !repo.as_os_str().is_empty() && same_folder(repo, folder)
 }
 
 /// How long ago `at_ms` was, from `now_ms`, in a few words.
@@ -821,5 +862,24 @@ mod tests {
             assert!(same_folder(dir.path(), &upper));
         }
         assert!(!same_folder(dir.path(), &dir.path().join("autre")));
+        let copies = dir.path().join("shop.worktrees/kernel-1");
+        assert!(!belongs(&copies, &dir.path().join("shop")));
+        assert!(!belongs(&copies.join("api"), &dir.path().join("shop/api")));
+        let checkout = dir.path().join("shop");
+        let folder = copies.join("api");
+        let copy = json!({"root": copies, "folder": folder, "checkout": checkout});
+        for mut payload in [json!({"copy":copy}), json!({"forkedFrom":{"copy":copy}})] {
+            payload["repo"] = json!(folder);
+            payload["engine"] = json!("test");
+            payload["inPlace"] = json!(true);
+            let past = read(&json!([{"taskId":"t","payload":payload}]), &Value::Null);
+            assert_eq!(past[0].repo, folder);
+            assert!(past[0].belongs_to(&folder, false));
+            assert!(past[0].belongs_to(&checkout.join("api"), false));
+            assert_eq!(past[0].placement, "worktree");
+            assert!(!past[0].belongs_to(&checkout, false));
+            payload["repo"] = json!(copies);
+            assert_eq!(copy_source(&payload), None);
+        }
     }
 }

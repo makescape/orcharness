@@ -413,6 +413,7 @@ pub struct Report {
     pub command: Option<CommandReport>,
     pub card: Option<String>,
     pub side_question: Option<SideQuestion>,
+    pub notice: Option<(&'static str, String)>,
     /// Lines scrolled off the top; the view stops it at the end of the text.
     pub scroll: usize,
 }

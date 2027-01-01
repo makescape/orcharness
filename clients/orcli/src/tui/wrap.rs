@@ -6,6 +6,44 @@ pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
+/// Characters that change the order in which the text around them is drawn.
+fn reorders(ch: char) -> bool {
+    matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Characters a terminal does not draw, which [`width`] counts.
+fn undrawn(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\n' | '\t' | '\r')
+}
+
+pub(super) fn hidden(ch: char) -> bool {
+    undrawn(ch) || reorders(ch)
+}
+
+/// `text` as it is drawn: without what would shift the columns after it, nor show its words in
+/// another order.
+pub fn drawn(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.contains(hidden) {
+        true => text.replace(hidden, "").into(),
+        false => text.into(),
+    }
+}
+
+/// `text` the user is asked to allow: what they would not see in it is named.
+pub fn revealed(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(hidden) {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match hidden(ch) {
+            true => shown.push_str(&format!("<U+{:04X}>", ch as u32)),
+            false => shown.push(ch),
+        }
+    }
+    shown.into()
+}
+
 /// `text` followed by spaces up to `width` columns.
 pub fn pad(text: &str, to: usize) -> String {
     let mut padded = text.to_owned();
@@ -101,6 +139,24 @@ fn wrap_line(raw: &str, width: usize, hanging: bool, lines: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Escapes and direction marks neither move the columns nor turn the words around; what the
+    /// user is asked to allow names them.
+    #[test]
+    fn what_is_not_drawn_is_not_counted_and_never_hidden_in_a_request() {
+        let trap = "\u{1b}[31mrm\u{0} \u{202e}txt.cod\u{202c}\n\tend";
+        assert_eq!(drawn(trap), "[31mrm txt.cod\n\tend");
+        assert_eq!(
+            revealed(trap),
+            "<U+001B>[31mrm<U+0000> <U+202E>txt.cod<U+202C>\n\tend"
+        );
+        for plain in ["é漢字🙂 mot", "a\r\nb"] {
+            assert_eq!(
+                (drawn(plain), revealed(plain)),
+                (plain.into(), plain.into())
+            );
+        }
+    }
 
     #[test]
     fn a_line_is_cut_at_a_space_and_a_long_word_in_its_middle() {

@@ -16,6 +16,8 @@ struct Call {
     seq: u64,
     method: String,
     host: Option<String>,
+    /// The server and the tool of an MCP call; none from a Kernel that does not tell them live.
+    tool: Option<String>,
     ok: Option<bool>,
     number: Option<u64>,
 }
@@ -90,12 +92,21 @@ impl Branch {
                             .all(|b| b.is_ascii_alphanumeric() || b".:-[]".contains(&b))
                 })
                 .map(str::to_owned);
+            let name = |key: &str| {
+                let name = payload["params"][key].as_str()?;
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+                ((1..=64).contains(&name.len()) && name.bytes().all(plain)).then_some(name)
+            };
+            let tool = (method == "mcp.call")
+                .then(|| Some(format!("{} · {}", name("server")?, name("tool")?)))
+                .flatten();
             self.calls.insert(
                 at,
                 Call {
                     seq,
                     method: method.to_owned(),
                     host,
+                    tool,
                     ok: None,
                     number: None,
                 },
@@ -242,7 +253,7 @@ impl Branch {
                 "search.grep" => tr!("Search files", "Recherche de texte"),
                 "command.once" | "command.docker" => tr!("Command", "Commande"),
                 "skill.load" => tr!("Load skill", "Chargement de compétence"),
-                "mcp.call" => tr!("MCP tool", "Outil MCP"),
+                "mcp.call" => (call.tool.as_deref()).unwrap_or(tr!("MCP tool", "Outil MCP")),
                 method => method,
             };
             let detail = match (call.method.as_str(), call.number) {

@@ -281,7 +281,7 @@ pub(crate) fn for_channel(home: &Path, channel: Channel) -> Result<String, Strin
 pub(crate) fn local_update_notice() -> String {
     tr!(
         "Public updates are disabled for 0.1.X. Run the installer with an explicit version or rebuild from source.",
-        "Les mises à jour publiques sont désactivées en 0.1.X. Relancez l’installateur avec une version explicite ou recompilez depuis les sources."
+        "Les mises à jour publiques sont désactivées en 0.1.X. Relance l’installateur avec une version explicite ou recompile depuis les sources."
     )
     .to_owned()
 }

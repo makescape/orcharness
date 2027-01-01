@@ -128,6 +128,15 @@ const KERNEL_DATA_FILES: &[&str] = &[
 ];
 
 fn check_data_kind(data: &Path, kind: HarnessKind) -> Result<(), String> {
+    // `--data` given for `--cd`: a project would be filled with data, and Bash refuses ever after
+    // to work in it.
+    if data.join(".git").exists() {
+        let data = data.display();
+        return Err(trf!(
+            "{data} is a Git repository, not a data folder: --cd names the project",
+            "{data} est un dépôt Git, pas un dossier de données : --cd désigne le projet"
+        ));
+    }
     let names = match kind {
         HarnessKind::Kernel => &[BASH_DATA_MARKER],
         HarnessKind::Bash => KERNEL_DATA_FILES,
@@ -371,6 +380,13 @@ impl Daemon {
         check_data_kind(data, harness.kind)?;
         let socket = data.join(SOCKET);
         let stream = std::os::unix::net::UnixStream::connect(&socket).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return tr!(
+                    "the harness is stopped, no session is working: orcli sessions list tells their state",
+                    "le harness est arrêté, aucune session ne travaille : orcli sessions list donne leur état"
+                )
+                .to_owned();
+            }
             let socket = socket.display();
             trf!(
                 "cannot connect to the shared daemon at {socket}: {error}",

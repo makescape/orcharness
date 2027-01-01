@@ -109,9 +109,16 @@ fn said(organization: &str, rules: &PolicyRules, digest: &str) -> String {
 
 /// `audit verify`: the log of an engine's data by itself, then against `export` when there is one.
 pub fn verify(options: &Options, export: Option<&Path>) -> Result<String, String> {
+    // The data of the harness named, Bash's included; without a harness, those of the Kernel.
     let data = match &options.data {
         Some(data) => data.clone(),
-        None => install::home()?.join("data"),
+        None => {
+            let kind = match crate::requested_harness(options) {
+                Some(program) => install::selected(program)?.kind,
+                None => install::HarnessKind::Kernel,
+            };
+            install::home()?.join(kind.data_folder())
+        }
     };
     let folder = data.join(audit::DIR);
     let shown = folder.display();

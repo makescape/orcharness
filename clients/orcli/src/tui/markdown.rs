@@ -6,7 +6,7 @@
 //! stays as it is, and a line that is none of the above is prose.
 use super::find::{self, Matcher};
 use super::theme::{self, FAINT, HINT, INLINE_CODE, LINK, MUTED, TEXT};
-use super::wrap::{truncate, width as text_width, wrap_hanging};
+use super::wrap::{hidden, truncate, width as text_width, wrap_hanging};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -135,7 +135,11 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
         if ch == '`' {
             if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '`') {
                 flush(&mut plain, spans);
-                let code: String = chars[at + 1..at + 1 + end].iter().collect();
+                let code: String = chars[at + 1..at + 1 + end]
+                    .iter()
+                    .copied()
+                    .filter(|ch| !hidden(*ch))
+                    .collect();
                 spans.push(Span::styled(code, theme::bold(INLINE_CODE)));
                 at += end + 2;
                 continue;
@@ -152,6 +156,13 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
             if let Some((label_end, url_from, url_end)) = link {
                 let label: String = chars[at + 1..label_end].iter().collect();
                 let url: String = chars[url_from..url_end].iter().collect();
+                // A filtered destination would open a different address.
+                if url.contains(hidden) {
+                    let literal: String = chars[at..=url_end].iter().collect();
+                    plain.push_str(&super::wrap::revealed(&literal));
+                    at = url_end + 1;
+                    continue;
+                }
                 let url = url.split_whitespace().next().unwrap_or_default().to_owned();
                 if !url.is_empty() {
                     flush(&mut plain, spans);
@@ -198,7 +209,9 @@ fn inline(text: &str, base: Style, links: &mut Links, spans: &mut Spans) {
                 continue;
             }
         }
-        plain.push(ch);
+        if !hidden(ch) {
+            plain.push(ch);
+        }
         at += 1;
     }
     if !plain.is_empty() {
@@ -688,8 +701,13 @@ pub fn answer_with_find(
         if let Some(fence) = Fence::opening(trimmed) {
             let end = at + fence.end(&rows[at..]);
             let code = &rows[at..end];
-            super::code::block(fence.info, code, width, lines, search.as_deref_mut());
-            let language = fence.info.split_whitespace().next().unwrap_or_default();
+            // Find fence boundaries and copy from the original, even when a hidden
+            // character would make a line look like a closing fence.
+            let info = super::wrap::drawn(fence.info);
+            let visible: Vec<_> = code.iter().map(|row| super::wrap::drawn(row)).collect();
+            let visible: Vec<_> = visible.iter().map(|row| row.as_ref()).collect();
+            super::code::block(&info, &visible, width, lines, search.as_deref_mut());
+            let language = info.split_whitespace().next().unwrap_or_default();
             let kind = match language {
                 "" => tr!("code", "code"),
                 language => language,
@@ -929,6 +947,17 @@ mod tests {
             ]
         );
         assert!(found("du `code` et [1] sans lien", 80).is_empty());
+        assert!(found("[page](https://example.org/a\u{85}b)", 80).is_empty());
+        let hidden = "[page](https://example.org/a\u{2066}b)";
+        for text in [
+            hidden.to_owned(),
+            format!("| page | link |\n|---|---|\n| x | {hidden} |"),
+        ] {
+            assert!(found(&text, 80).is_empty());
+            let shown = rows(&text, 80).join("");
+            assert!(!shown.contains('\u{2066}'));
+            assert!(shown.contains("a<U+2066>b"), "{shown}");
+        }
         // An indented label that wraps keeps its style on every row: no row gains spaces
         // that are not the text's.
         let lines = drawn("  [abcdefghij klmnop](https://example.com)", 12);
@@ -1013,7 +1042,7 @@ mod tests {
 
     #[test]
     fn a_table_and_a_block_of_code_end_on_buttons_that_copy_them() {
-        let text = "| a | b |\n|---|---|\n| 1, 2 | \"x\" |\n\n```python\nprint(1)\n```";
+        let text = "| a | b |\n|---|---|\n| 1, 2 | \"x\" |\n\n```python\nprint(\u{2066}1)\n```";
         let mut lines = Vec::new();
         let mut clicks = Vec::new();
         answer_with_find(text, 100, &mut lines, None, &mut clicks);
@@ -1043,9 +1072,11 @@ mod tests {
                 (table, "a\tb\n1, 2\t\"x\""),
                 (table, "a,b\n\"1, 2\",\"\"\"x\"\"\""),
                 (table, "| a | b |\n|---|---|\n| 1, 2 | \"x\" |"),
-                (code, "print(1)"),
+                (code, "print(\u{2066}1)"),
             ]
         );
+        assert_eq!(clicks[3].copy, fenced_blocks(text)[0].1);
+        assert!(shown.iter().all(|row| !row.contains('\u{2066}')));
         // Each button is where it is drawn.
         let button = &clicks[3];
         let row: String = shown[code]

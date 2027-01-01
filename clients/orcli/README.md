@@ -129,7 +129,7 @@ orcli sessions list [--all] [--archived] [--json]
 orcli sessions export <id> [--json] [-o <file>]
 orcli sessions archive <id>
 orcli sessions unarchive <id>
-orcli sessions delete <id> [--yes]
+orcli sessions delete <id> [--yes]   Under Bash too; a worktree that holds work kept nowhere else stays, its path is said
 orcli mcp list [--json]    The MCP servers of your file and of this folder, with their status and source
 orcli mcp add <name> --url <url> [--header name=value]...
 orcli mcp add <name> [--env name=value]... -- <command>...
@@ -165,13 +165,20 @@ speaks the same RPC protocol, the CLI restores that package.
 Use `orcli sessions list --json` for session IDs, folders, titles, status, archive flags, and
 `updatedAtMs` (Unix milliseconds when available). Add `--all` for every folder and
 `--archived` to include archived sessions. `sessions export` uses the same transcript as
-`/export`. Kernel session deletion removes its transcript, its worktree and uncommitted changes
-after confirmation. Pass `--yes` for a script that has already confirmed deletion.
+`/export`. Deleting a session removes its transcript and its worktree after confirmation. A worktree beside the
+project that holds work kept nowhere else stays. The CLI reports retained paths on stderr.
+Bash requires `deleteProtocol` 2 or later. An older worktree in the Kernel's data folder goes
+with its uncommitted changes. Deleting a session without a project removes **all files in its
+session folder**. Save anything you need elsewhere first. Pass `--yes` for a script that has
+already confirmed deletion.
 
 Print mode's `--continue` and `--session` keep the past session's engine and account. A missing
 session reports an error on stderr and exits nonzero. A `-p` run closes its session once the turn
-ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C (or SIGTERM, SIGHUP) stops
-the turn, and the commands it runs, before orcli exits with code 130.
+ends, so its kernel stops and a following `-c` or `-s` reopens it. Ctrl+C, SIGTERM and SIGHUP
+request cancellation of that turn and exit with code 130. A closed output pipe during the turn
+(`orcli -p … | head -1`) requests cancellation and exits with code 141. If the harness cannot
+confirm the stop, orcli warns that the turn may still be running, closes a session it started and
+leaves one it resumed open. SIGKILL also leaves the turn running. Use `orcli sessions wait <id>` to follow it.
 
 On Kernel, use `orcli -s <id> --fork` or `orcli -c --fork -p "try a continuation"` to continue
 from a copy of the session's latest checkpoint. The original does not receive a new turn.
@@ -220,7 +227,9 @@ Print mode refuses every permission card, since no one is there to answer it (fe
 `--mode auto` or `--yolo`; a host command always asks). Each refusal is said on stderr and listed in
 `permissionDenials`, the model is told no one could answer, and the run exits with 1.
 
-Use `-o <file>` or `--output <file>` to also write the last assistant message as plain text to a file.
+`--json` and `--json-stream` give their object when the turn could not start too (`isError`, `error`).
+
+Use `-o <file>` or `--output <file>` to also write the last assistant message as plain text to a file. A turn that fails before it answers leaves the file as it was.
 A write error goes to stderr and exits nonzero after the turn.
 
 With `git diff | orcli -p "review this"`, the diff follows the prompt in a `<stdin>`
@@ -359,7 +368,7 @@ the composer; the usual permission cards are lifted, the harness's own decisions
 orcharness's `docs/agents/permission-modes.md`); Codex and Claude Code keep their engine sandbox
 while `engine.sandbox` is on;
 `--harness <path>` (or `ORCLI_HARNESS`) runs a given `orcharness-kerneld` instead of the installed
-package; `--data <dir>` uses another data folder.
+package; `--data <dir>` uses another data folder, never a Git repository: `--cd` names the project.
 
 For writing workers, start a Kernel session with `orcli --workers`. This selects
 a Git worktree for a new session and enables delegation in Auto or Full access.

@@ -233,6 +233,16 @@ pub struct OwnFolder {
     used: bool,
 }
 
+const SELECTION_PAGE: usize = 64;
+
+/// Follow the journal until the first local choice, including an explicit reset.
+/// Activity and selection reads can arrive in either order.
+#[derive(Default)]
+struct SessionSelection {
+    seq: u64,
+    choice: Value,
+}
+
 /// The active engine's composer selection while a different one waits for admission.
 struct PreviousEngine {
     id: String,
@@ -352,6 +362,8 @@ pub enum Call {
     Export(u32, super::export::Export),
     ReviewChoices(u64, PickerKind),
     Compactions(String),
+    /// The model and the effort a session opened again last ran with.
+    Selection(String, Option<u64>),
     SessionPreview(String, u32),
     Resume,
     /// What the task spent and the tools it called, from its journal, for that task only.
@@ -743,6 +755,9 @@ pub struct App {
     /// The name of the model last shown for this engine, kept from the session before:
     /// shown until the harness lists the models.
     model_kept: Option<String>,
+    /// What the session on screen last ran with, read as it opens again: the next turn does too as
+    /// long as nothing else is chosen here (`task.model_selected`).
+    session_selection: Option<SessionSelection>,
     /// The effort last shown for this engine, kept the same way.
     effort_kept: Option<String>,
     /// The speed chosen for this engine, with `None` before an explicit choice.
@@ -906,6 +921,7 @@ pub struct App {
     plan_waiting_turn: bool,
     /// Rows of the help scrolled past, when it is taller than the screen.
     pub dialog: Option<Dialog>,
+    kept_copies: VecDeque<String>,
     fork_points: Vec<sessions::ForkPoint>,
     pub changes: Vec<Change>,
     /// With no anchor, the conversation follows its end.
@@ -938,6 +954,7 @@ pub struct App {
     /// current_exe() could return a path ending in " (deleted)".
     executable: Option<PathBuf>,
     pub(super) restart: Option<PathBuf>,
+    pub(super) restart_draft: Option<PathBuf>,
     /// The past session this one continues; its task is in the journal.
     pub past: Option<Past>,
     /// The task is closed: the next message resumes it rather than sends to it.
@@ -1173,6 +1190,7 @@ impl App {
             models: Vec::new(),
             model_order,
             model_kept: None,
+            session_selection: None,
             effort_kept: None,
             speed_fast: None,
             model_preference: None,
@@ -1293,6 +1311,7 @@ impl App {
             plan_deciding: None,
             plan_waiting_turn: false,
             dialog: None,
+            kept_copies: VecDeque::new(),
             fork_points: Vec::new(),
             changes: Vec::new(),
             reading: ReadingPosition::default(),
@@ -1311,6 +1330,7 @@ impl App {
             quit: false,
             executable: std::env::current_exe().ok(),
             restart: None,
+            restart_draft: None,
             past: None,
             closed: false,
             created: None,
@@ -1416,6 +1436,105 @@ impl App {
                 activity::params(task, self.settings.engine.as_deref()),
             );
         }
+    }
+
+    fn read_selection(&self) {
+        if let (Some(task), Some(engine)) = (&self.task, &self.settings.engine) {
+            self.call(
+                Call::Selection(task.clone(), None),
+                "harness_journal",
+                Self::selection_params(task, engine),
+            );
+        }
+    }
+
+    fn selection_params(task: &str, engine: &str) -> Value {
+        json!({
+            "taskId": task, "limit": SELECTION_PAGE,
+            "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
+        })
+    }
+
+    /// The selection those events hold: the last one asked for, or the one kept instead.
+    fn selection_of<'a>(&self, events: &'a [Value]) -> Option<(u64, &'a Value)> {
+        let engine = self.settings.engine.as_deref()?;
+        let refused = format!("engine.{engine}.model_not_restored");
+        events
+            .iter()
+            .filter_map(|row| {
+                let payload = &row["payload"];
+                let choice = match row["kind"].as_str()? {
+                    "task.model_selected"
+                        if payload["engine"].is_null() || payload["engine"] == engine =>
+                    {
+                        payload
+                    }
+                    kind if kind == refused => &payload["kept"],
+                    _ => return None,
+                };
+                Some((row["seq"].as_u64().unwrap_or_default(), choice))
+            })
+            .max_by_key(|(seq, _)| *seq)
+    }
+
+    fn update_selection(&mut self, events: &[Value]) {
+        let Some((seq, choice)) = self.selection_of(events) else {
+            return;
+        };
+        let Some(selection) = &mut self.session_selection else {
+            return;
+        };
+        if seq < selection.seq || (seq == selection.seq && *choice == selection.choice) {
+            return;
+        }
+        selection.seq = seq;
+        selection.choice = choice.clone();
+        self.settings.model = None;
+        self.settings.effort = None;
+        self.model_preference = None;
+        self.speed_fast = None;
+        self.restore_session_model();
+    }
+
+    fn selection_page(&mut self, task: String, before: Option<u64>, events: &[Value]) {
+        if self.session_selection.is_none() {
+            return;
+        }
+        if events.len() != SELECTION_PAGE || self.selection_of(events).is_some() {
+            return self.update_selection(events);
+        }
+        // Kernel applies beforeSeq only to single-kind reads. If a whole page
+        // belongs to other engines, check the last refusal and page back by model.
+        let Some(seq) = events.last().and_then(|row| row["seq"].as_u64()) else {
+            return;
+        };
+        if before.is_some_and(|cursor| seq >= cursor) {
+            return;
+        }
+        if before.is_none() {
+            if let Some(engine) = &self.settings.engine {
+                self.call(
+                    Call::Selection(task.clone(), Some(seq)),
+                    "harness_journal",
+                    json!({"taskId": task, "kind": format!("engine.{engine}.model_not_restored"),
+                        "limit": 1, "beforeSeq": seq}),
+                );
+            }
+        }
+        self.call(
+            Call::Selection(task.clone(), Some(seq)),
+            "harness_journal",
+            json!({"taskId": task, "kind": "task.model_selected",
+                "limit": SELECTION_PAGE, "beforeSeq": seq}),
+        );
+    }
+
+    /// What the session keeps running with: nothing once a choice was made here.
+    fn session_choice(&self, key: &str) -> Option<&str> {
+        if self.settings.model.is_some() || self.settings.effort.is_some() {
+            return None;
+        }
+        self.session_selection.as_ref()?.choice[key].as_str()
     }
 
     /// Fetch nested calls once on resume or after a turn edit. Live activities
@@ -1688,13 +1807,7 @@ impl App {
                     .is_some_and(|metadata| metadata.archived)
                     == self.sessions_archived
             })
-            .filter(|past| {
-                all || if self.ssh_host().is_some() {
-                    past.repo == *folder
-                } else {
-                    sessions::same_folder(&past.repo, folder)
-                }
-            })
+            .filter(|past| all || past.belongs_to(folder, self.ssh_host().is_some()))
             .filter(|past| !self.deleting.contains(&past.id))
             .cloned()
             .collect();
@@ -1978,8 +2091,11 @@ impl App {
         }
         self.settings.model = None;
         self.settings.effort = None;
+        self.model_kept = None;
+        self.effort_kept = None;
         self.speed_fast = None;
         self.model_preference = None;
+        self.session_selection = Some(SessionSelection::default());
         self.settings.placement = Some(past.placement.clone());
         self.worktree = None;
         self.worktree_reading = false;
@@ -2016,6 +2132,7 @@ impl App {
         self.read_task_placement();
         self.past = Some(past);
         self.read_activity();
+        self.read_selection();
         self.load_catalog();
         self.hook_session_start();
     }
@@ -2350,16 +2467,40 @@ impl App {
         });
     }
 
-    /// The slash line and command palette both come here. Check again on Enter:
-    /// a turn or an automatic install can start while the dialog is open.
+    /// Only plain text can be restored whole after losing the harness.
+    fn kept_draft(&self) -> Option<String> {
+        if !self.lost || self.shell_mode || self.editor.blocks().next().is_some() {
+            return None;
+        }
+        let text = self.editor.text();
+        (!text.trim().is_empty()).then(|| text.to_owned())
+    }
+
+    /// Check again on Enter: a turn or an install can start while the dialog is open.
     fn restart_client(&mut self, confirmed: bool) {
         let title = dialog::command_title("restart");
+        let draft = self.kept_draft();
         let blocked = if matches!(self.update, Some(UpdateNotice::Installing(_))) {
             tr!(
                 "Wait for the update to finish.",
                 "Attends la fin de la mise à jour."
             )
-        } else if !self.editor.is_empty() {
+        } else if self.draft.as_ref().is_some_and(|draft| !draft.is_empty()) {
+            tr!(
+                "Press Down to return to your unsent draft before restarting.",
+                "Appuie sur ↓ pour retrouver ton brouillon avant de redémarrer."
+            )
+        } else if !self.editor.is_empty() && self.shell_mode {
+            tr!(
+                "Save your shell command elsewhere and clear it before restarting.",
+                "Sauvegarde ta commande shell ailleurs et efface-la avant de redémarrer."
+            )
+        } else if self.editor.blocks().next().is_some() {
+            tr!(
+                "Restart cannot restore attached files, images or collapsed pastes. Save your draft elsewhere and clear it first.",
+                "Le redémarrage ne peut pas restaurer les fichiers joints, les images ou les collages repliés. Sauvegarde ton brouillon ailleurs et efface-le d’abord."
+            )
+        } else if !self.editor.is_empty() && draft.is_none() {
             tr!(
                 "Send or clear your draft before restarting.",
                 "Envoie ou efface ton brouillon avant de redémarrer."
@@ -2388,11 +2529,31 @@ impl App {
                 "L’exécutable orcli est indisponible. Cette fenêtre reste ouverte."
             )
         } else if confirmed {
+            if let Some(text) = draft {
+                match super::restart::save(self, &text) {
+                    Ok(path) => self.restart_draft = Some(path),
+                    Err(error) => {
+                        self.dialog = Some(Dialog::Notice {
+                            title,
+                            message: trf!(
+                                "Couldn't save your draft for restart: {error}",
+                                "Impossible de garder ton brouillon pour le redémarrage : {error}"
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
             self.restart = self.executable.take();
             self.quit = true;
             return;
         } else {
-            let message = if self.task.is_some() {
+            let message = if draft.is_some() {
+                tr!(
+                    "The harness stopped. Restart orcli in this terminal? Your message stays in the input.",
+                    "Le harness s’est arrêté. Redémarrer orcli dans ce terminal ? Ton message reste dans la saisie."
+                )
+            } else if self.task.is_some() {
                 tr!(
                     "Restart orcli in this terminal and reopen this conversation?",
                     "Redémarrer orcli dans ce terminal et rouvrir cette conversation ?"
@@ -3469,11 +3630,11 @@ impl App {
                 reads.push((StatusRead::Account, "harness_account", params));
             }
             if let Some(task) = &self.task {
-                reads.push((StatusRead::Journal, "harness_journal", json!({
-                    "taskId": task,
-                    "kinds": ["task.model_selected", format!("engine.{engine}.model_not_restored")],
-                    "limit": 1,
-                })));
+                reads.push((
+                    StatusRead::Journal,
+                    "harness_journal",
+                    Self::selection_params(task, engine),
+                ));
                 // What fills the context, as the engine reported it after its last turn
                 // (Claude Code's `/context`); nothing for an engine that does not say.
                 reads.push((
@@ -3566,14 +3727,12 @@ impl App {
         let selected = if self.settings.model.is_none()
             && self.settings.effort.is_none()
             && self.speed_fast.is_none()
+            && self.model_preference.is_none()
         {
-            journal.as_array().and_then(|rows| rows.first()).map(|row| {
-                if row["kind"] == "task.model_selected" {
-                    &row["payload"]
-                } else {
-                    &row["payload"]["kept"]
-                }
-            })
+            journal
+                .as_array()
+                .and_then(|rows| self.selection_of(rows))
+                .map(|(_, choice)| choice)
         } else {
             None
         };
@@ -4962,7 +5121,8 @@ impl App {
     /// What the harness says of the model in use. Without a model chosen, the engine's
     /// default is the first it lists.
     fn model_entry(&self) -> Option<&Value> {
-        self.entry_for(self.settings.model.as_deref())
+        let model = self.settings.model.as_deref();
+        self.entry_for(model.or_else(|| self.session_choice("model")))
     }
 
     /// The reasoning efforts the model takes, in the harness's order.
@@ -4987,6 +5147,7 @@ impl App {
         self.settings
             .effort
             .clone()
+            .or_else(|| self.session_choice("effort").map(str::to_owned))
             .or_else(|| self.default_effort())
             .or_else(|| {
                 // Until the harness lists the models: the effort shown the session before.
@@ -5143,6 +5304,7 @@ impl App {
         }
         self.model_kept = None;
         self.effort_kept = None;
+        self.session_selection = None;
         self.settings.model = model;
         self.model_preference = context;
         let efforts = self.efforts();
@@ -5339,6 +5501,8 @@ impl App {
                 .model_kept
                 .clone()
                 .or_else(|| self.settings.model.clone())
+                .or_else(|| self.session_choice("model").map(str::to_owned))
+                .map(|id| claude_model_name(&id))
                 .unwrap_or_else(|| "…".to_owned());
         };
         Self::catalog_model_name(entry)
@@ -5580,6 +5744,8 @@ impl App {
             Msg::Daemon(Incoming::Event(event)) => self.event(&event),
             Msg::Daemon(Incoming::Closed) => {
                 self.lost = true;
+                // No terminal status can arrive on this connection.
+                self.halting = false;
                 self.turn_edit = None;
                 self.edit_reloading = false;
                 self.compact_requested = false;
@@ -5596,8 +5762,8 @@ impl App {
                     .and_then(Daemon::ssh_lost)
                     .unwrap_or_else(|| {
                         tr!(
-                            "the orcharness-kerneld daemon stopped; restart orcli",
-                            "le daemon orcharness-kerneld s’est arrêté ; relance orcli"
+                            "the harness stopped; /restart opens this session again",
+                            "le harness s’est arrêté ; /redémarrer rouvre cette session"
                         )
                         .to_owned()
                     });
@@ -5638,6 +5804,20 @@ impl App {
             }
         }
         self.read_card_payload();
+        if self.dialog.is_none() {
+            if let Some(paths) = self.kept_copies.pop_front() {
+                self.dialog = Some(Dialog::Report(Report {
+                    notice: Some((
+                        tr!(
+                            "Session deleted · Kept copies",
+                            "Session supprimée · Copies conservées"
+                        ),
+                        paths,
+                    )),
+                    ..Default::default()
+                }));
+            }
+        }
         if self.editor.revision != revision {
             if self.range_send.as_ref().is_some_and(|pending| {
                 pending
@@ -6433,6 +6613,12 @@ impl App {
                     return;
                 }
                 self.plan_activity(event);
+                if event["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.ends_with(".model_not_restored"))
+                {
+                    self.update_selection(std::slice::from_ref(event));
+                }
                 let seq = event["seq"].as_i64();
                 if !self
                     .activity_events
@@ -6546,11 +6732,7 @@ impl App {
                             "Vérifie la clé et les droits de l’endpoint, puis reconnecte-le avec /connexion."
                         ));
                     }
-                    // The turn's `turn.failed` notice already said it: one line per failure.
-                    let error = Item::Error(error.to_owned());
-                    if !self.transcript.turn_shows(&error) {
-                        self.transcript.push(error);
-                    }
+                    self.transcript.turn_error(error.to_owned());
                     // Refused before the model answered (an engine that takes no image, a
                     // budget spent): the message comes back to be changed and sent again.
                     self.restore_sent();
@@ -6979,9 +7161,15 @@ impl App {
             (Call::CardAnswer(id), result) if self.answering_card.as_ref() == Some(&id) => {
                 self.answering_card = None;
                 match result {
-                    Ok(_) if self.cards.front().is_some_and(|card| card["id"] == id) => {
-                        self.cards.pop_front();
-                        self.card_selected = 0;
+                    Ok(_) => {
+                        if matches!(&self.dialog, Some(Dialog::DenialNote { card, .. }) if *card == id)
+                        {
+                            self.dialog = None;
+                        }
+                        if self.cards.front().is_some_and(|card| card["id"] == id) {
+                            self.cards.pop_front();
+                            self.card_selected = 0;
+                        }
                     }
                     Err(reason) => {
                         if let Some(Dialog::DenialNote { card, error, .. }) = &mut self.dialog {
@@ -6992,7 +7180,6 @@ impl App {
                         }
                         self.flash(reason);
                     }
-                    _ => {}
                 }
             }
             (Call::RulesProject(read), result) if read == self.rules_read => {
@@ -7132,13 +7319,18 @@ impl App {
             (Call::SessionDeleted(task), answer) => {
                 self.deleting.remove(&task);
                 match answer {
-                    Ok(_) => {
+                    Ok(left) => {
                         self.all_sessions.retain(|past| past.id != task);
                         if self.task.as_ref() == Some(&task) {
                             self.new_session(false);
                         }
                         self.states.remove(&task);
                         self.toast(tr!("session deleted", "session supprimée"));
+                        // Where the work it leaves is: a passing line would be missed.
+                        let kept = crate::sessions::kept_copies(&left).join("\n");
+                        if !kept.is_empty() {
+                            self.kept_copies.push_back(kept);
+                        }
                     }
                     // Kept: its row comes back. Deletion may already have closed the engine.
                     Err(error) => {
@@ -7395,6 +7587,7 @@ impl App {
                 | Call::Transcript(task)
                 | Call::Subtools(task)
                 | Call::Compactions(task)
+                | Call::Selection(task, _)
                 | Call::Activity(task),
                 _,
             ) if self.task.as_ref() != Some(&task) => {}
@@ -7606,6 +7799,9 @@ impl App {
             (Call::Subtools(_), Ok(events)) => self.transcript.restore_subtools(&events),
             (Call::Subtools(_), Err(_)) => {} // The transcript is still usable on an older host.
             (Call::Compactions(_), Ok(events)) => self.transcript.update_compactions(&events),
+            (Call::Selection(task, before), Ok(Value::Array(events))) => {
+                self.selection_page(task, before, &events);
+            }
             (Call::Transcript(_), Err(error)) => self.transcript.push(Item::Error(trf!(
                 "unreadable conversation: {error}",
                 "conversation illisible : {error}"
@@ -7735,8 +7931,10 @@ impl App {
                         .drain(..)
                         .filter(|live| live["seq"].as_u64().is_some_and(|seq| seq > last)),
                 );
+                if self.session_selection.is_some() {
+                    self.update_selection(&journal);
+                }
                 self.activity_events = journal;
-                self.restore_session_model();
                 self.activity_read();
             }
             // The answer to an older request: the latest one stands.
@@ -8855,7 +9053,10 @@ impl App {
             // plain answer mnemonic can authorize it.
             if action == Some(Details) {
                 self.expanded = !self.expanded;
-            } else if action == Some(CardDetails) && self.supports("cardPayloadProtocol") {
+            } else if action == Some(CardDetails)
+                && (self.supports("cardPayloadProtocol")
+                    || super::view::connection(&self.cards[0]).is_some())
+            {
                 if let Some(card) = self.cards.front().and_then(|card| card["id"].as_str()) {
                     self.dialog = Some(Dialog::Report(Report {
                         card: Some(card.to_owned()),
@@ -9978,11 +10179,9 @@ impl App {
         if self.deleting_active() {
             return self.flash(Self::delete_in_progress());
         }
+        // Nobody to send it to: orcli opens again on this session, with the message in its input.
         if self.lost {
-            return self.flash(tr!(
-                "the daemon stopped: restart orcli",
-                "le daemon s’est arrêté : relance orcli"
-            ));
+            return self.restart_client(false);
         }
         // A resume is pending: the message is for the session it opens, never the queue
         // of the one still open; it stays in the input.
@@ -10143,6 +10342,7 @@ impl App {
         let instance = self.instance_for(&engine);
         self.set_task_engine(engine.clone(), instance);
         self.remember_engine(&engine);
+        self.session_selection = None;
         self.settings.model = None;
         self.settings.effort = None;
         self.recall_choice();
@@ -10484,10 +10684,7 @@ impl App {
             return self.flash(busy());
         }
         if self.lost {
-            return self.flash(tr!(
-                "the daemon stopped: restart orcli",
-                "le daemon s’est arrêté : relance orcli"
-            ));
+            return self.restart_client(false);
         }
         if self.settings.resume.is_some() {
             return self.flash(tr!("loading the session…", "session en chargement…"));
@@ -11521,6 +11718,7 @@ impl App {
                 turn: point.turn,
             }),
             repo: self.settings.folder.clone(),
+            source: None,
             engine: self.settings.engine.clone().unwrap_or_default(),
             engine_named: true,
             instance: self.task_instance.clone().flatten(),
@@ -11682,6 +11880,10 @@ impl App {
     /// status, a key per action. Before the task, each opening probes the servers again
     /// ([`Self::mcp_probe_next`]).
     fn open_mcps(&mut self) {
+        // Bash keeps no server, and its session has those its client gives it: orcli gives none.
+        if self.bash_harness {
+            return self.flash(crate::mcp::none_under_bash());
+        }
         // Each opening shows every server: a search or a filter left from the last one goes.
         let panel = &mut self.mcps.panel;
         panel.searching = false;
@@ -13098,6 +13300,7 @@ impl App {
         (self.past, self.closed) = (None, false);
         self.turns = 0;
         self.clear_session_model();
+        self.session_selection = None;
         self.reading = ReadingPosition::default();
         self.find = None;
         // A new session: where it goes is read again, its model list follows.
@@ -13779,10 +13982,12 @@ impl App {
             PickerKind::Context | PickerKind::AutoCompact => self.pick_context(kind, &choice),
             PickerKind::DefaultCompact => self.pick_default(&choice.id),
             PickerKind::Effort => {
+                self.session_selection = None;
                 self.settings.effort = Some(choice.id).filter(|id| !id.is_empty());
                 self.remember_choice();
             }
             PickerKind::Speed => {
+                self.session_selection = None;
                 self.speed_fast = Some(choice.id == "fast");
                 self.remember_choice();
             }
@@ -14192,19 +14397,47 @@ impl App {
         }
     }
 
+    /// Closure can precede the answer reply. Keep the note until delivery is confirmed,
+    /// separate from any command or draft belonging to another session.
+    fn keep_unsent_note(&mut self) {
+        let Some(Dialog::DenialNote { card, input, error }) = &self.dialog else {
+            return;
+        };
+        let there = self
+            .cards
+            .front()
+            .is_some_and(|front| front["id"] == **card);
+        if there || self.answering_card.as_ref() == Some(card) {
+            return;
+        }
+        self.dialog = (!input.is_empty()).then(|| {
+            let note = input.text();
+            let text = match error {
+                Some(reason) => format!("{reason}\n\n{note}"),
+                None => note.to_owned(),
+            };
+            Dialog::Report(Report {
+                notice: Some((tr!("Unsent denial note", "Note de refus non envoyée"), text)),
+                ..Default::default()
+            })
+        });
+    }
+
     fn read_card_payload(&mut self) {
+        self.keep_unsent_note();
         let current = self.cards.front().and_then(|card| card["id"].as_str());
         if self.card_shown.as_ref().map(|(id, _)| id.as_str()) != current {
             self.card_shown = current.map(|id| (id.to_owned(), Instant::now()));
         }
         if matches!(&self.dialog, Some(Dialog::Report(report))
             if report.card.as_deref().is_some_and(|id| Some(id) != current))
-            || matches!(&self.dialog, Some(Dialog::DenialNote { card, .. })
-                if Some(card.as_str()) != current)
         {
             self.dialog = None;
         }
-        if self.answering_card.as_deref() != current {
+        if self.answering_card.as_deref() != current
+            && !matches!(&self.dialog, Some(Dialog::DenialNote { card, .. })
+                if self.answering_card.as_ref() == Some(card))
+        {
             self.answering_card = None;
         }
         if !self.supports("cardPayloadProtocol") {
@@ -14283,8 +14516,8 @@ impl App {
             KeyCode::Enter => self.card_selected.min(refuse),
             KeyCode::Esc => refuse,
             // The digit of an answer, as the card numbers them from 1, chooses and answers.
-            KeyCode::Char(digit @ '1'..='9') => {
-                let at = digit as usize - '1' as usize;
+            KeyCode::Char(typed) if digit_of(typed).is_some() => {
+                let at = digit_of(typed).unwrap_or_default() - 1;
                 if at == answers.len() && count > answers.len() {
                     return self.allow_project();
                 }
@@ -14312,11 +14545,11 @@ impl App {
         let Some(Dialog::DenialNote { card, input, error }) = &mut self.dialog else {
             return;
         };
-        if action == Some(Cancel) {
-            self.dialog = None;
+        if self.answering_card.as_ref() == Some(card) {
             return;
         }
-        if self.answering_card.as_ref() == Some(card) {
+        if action == Some(Cancel) {
+            self.dialog = None;
             return;
         }
         match action {
@@ -14353,6 +14586,20 @@ impl App {
         }
         self.answering_card = Some(card.clone());
         self.call(Call::CardAnswer(card), "harness_answer", params);
+    }
+}
+
+/// The digit a key says. On a French keyboard the row of the digits types these signs without
+/// Shift; none of them is the letter of an answer.
+fn digit_of(typed: char) -> Option<usize> {
+    let azerty = ['&', 'é', '"', '\'', '(', '-', 'è', '_', 'ç'];
+    match typed.to_digit(10) {
+        Some(0) => None,
+        Some(digit) => Some(digit as usize),
+        None => azerty
+            .iter()
+            .position(|sign| *sign == typed)
+            .map(|at| at + 1),
     }
 }
 
@@ -14481,6 +14728,34 @@ mod tests {
             ])),
         ));
         app
+    }
+
+    #[test]
+    fn a_resumed_copy_is_found_from_both_folders_and_reads_its_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("shop");
+        let root = dir.path().join("shop.worktrees/kernel-1");
+        let folder = root.join("api");
+        for (base, text) in [(&checkout, "original"), (&root, "copy")] {
+            std::fs::create_dir_all(base.join("api")).unwrap();
+            std::fs::write(base.join("notes.txt"), text).unwrap();
+        }
+        let created = json!([{"taskId":"t","payload":{"engine":"codex","repo":folder,
+            "copy":{"root":root,"checkout":checkout,"folder":folder}}}]);
+        let mut app = app();
+        app.all_sessions = sessions::read(&created, &Value::Null);
+        app.sessions_all = false;
+        for here in [checkout.join("api"), folder.clone()] {
+            app.settings.folder = here;
+            app.sort_sessions();
+            assert_eq!(app.sessions.len(), 1);
+        }
+        app.open_past(app.sessions[0].clone());
+        assert_eq!(app.settings.folder, folder);
+        assert_eq!(
+            files::selected_text(&app.settings.folder, "../notes.txt").unwrap(),
+            "copy"
+        );
     }
 
     #[test]
@@ -16286,6 +16561,7 @@ mod tests {
             instance: None,
             account: Some("claude-pro".into()),
             repo: PathBuf::from("/projets/demo"),
+            source: None,
             placement: "worktree".into(),
             at_ms: 0,
             created_ms: 0,
@@ -18566,9 +18842,11 @@ mod tests {
                 ] },
             ] }),
         );
+        app.transcript.turn_error(said.into());
+        let detail = format!("{said} Journal: runs/turn.jsonl");
         pushed(
             &mut app,
-            json!({ "type": "status", "taskId": task, "state": "idle", "error": said }),
+            json!({ "type": "status", "taskId": task, "state": "idle", "error": detail }),
         );
         let said_items: Vec<_> = app
             .transcript
@@ -18576,7 +18854,7 @@ mod tests {
             .iter()
             .filter(|item| matches!(item, Item::Error(_) | Item::Notice(_)))
             .collect();
-        assert_eq!(said_items, [&Item::Error(said.into())]);
+        assert_eq!(said_items, [&Item::Error(detail)]);
         // A status error the turn has not said is still shown.
         type_text(&mut app, "encore");
         press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -19553,6 +19831,187 @@ mod tests {
         let mut app = resumed(Resume::Pick { all: false });
         press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(app.quit);
+    }
+
+    /// A session opened again goes on with its own model: the engine's default is not shown in its
+    /// place, nor the default effort. A choice made here wins, and an answer about another
+    /// session or engine tells nothing.
+    #[test]
+    fn a_session_opened_again_shows_the_model_it_goes_on_with() {
+        let mut app = resumed(Resume::Id("desk-old".into()));
+        let asked = calls_of(&app, "harness_journal");
+        let read = asked
+            .iter()
+            .find(|call| call["kinds"][0] == "task.model_selected" && call["taskId"] == "desk-old");
+        assert_eq!(read.unwrap()["limit"], SELECTION_PAGE);
+        assert!(asked
+            .iter()
+            .any(|params| params["kinds"][0] == "budget.usage"
+                && params["kinds"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("engine.codex.model_not_restored"))));
+        app.update(Msg::Reply(
+            Call::Models(app.models_asked),
+            Ok(json!([
+                { "id": "big", "name": "Big", "efforts": ["low", "high"], "defaultEffort": "high" },
+                { "id": "small", "name": "Small", "efforts": ["low", "high"], "defaultEffort": "high" },
+            ])),
+        ));
+        let shown = |app: &App| (app.model_name(), app.effort_name());
+        let answer = |app: &mut App, task: &str, payload: Value| {
+            let row = json!([{ "kind": "task.model_selected", "payload": payload }]);
+            app.update(Msg::Reply(Call::Selection(task.into(), None), Ok(row)));
+        };
+        let small = json!({ "engine": "codex", "model": "small", "effort": "low" });
+        answer(&mut app, "another", small.clone());
+        answer(
+            &mut app,
+            "desk-old",
+            json!({ "engine": "claude", "model": "small", "effort": "low" }),
+        );
+        assert_eq!(shown(&app), ("Big".into(), Some("high".into())));
+        app.update(Msg::Reply(
+            Call::Selection("desk-old".into(), None),
+            Ok(json!([
+                {"seq": 5, "kind":"task.model_selected", "payload":{"engine":"claude","model":"big"}},
+                {"seq": 4, "kind":"task.model_selected", "payload":small}
+            ])),
+        ));
+        assert_eq!(shown(&app), ("Small".into(), Some("low".into())));
+        // One the catalogue no longer lists is named as it is, without the effort of another.
+        let retired = json!([
+            {"seq": 7, "kind":"task.model_selected", "payload":{"engine":"codex","model":"gone"}}
+        ]);
+        app.update(Msg::Reply(
+            Call::Selection("desk-old".into(), None),
+            Ok(retired.clone()),
+        ));
+        assert_eq!(shown(&app), ("gone".into(), None));
+        app.update(Msg::Reply(
+            Call::Activity("desk-old".into()),
+            Ok(json!([
+                {"seq": 8, "kind": "engine.codex.model_not_restored", "payload": {"kept": {"model": null}}},
+                {"seq": 7, "kind": "task.model_selected", "payload": {"engine":"codex","model":"gone"}}
+            ])),
+        ));
+        app.update(Msg::Reply(
+            Call::Selection("desk-old".into(), None),
+            Ok(retired),
+        ));
+        assert_eq!(shown(&app), ("Big".into(), Some("high".into())));
+        app.set_model("big".into());
+        assert_eq!(shown(&app), ("Big".into(), Some("high".into())));
+        // Asked for by its full id, a Claude model has one name, during its turn and after it.
+        app.settings.model = Some("claude-haiku-5-5".into());
+        assert_eq!(app.model_name(), "Haiku 5.5");
+    }
+
+    #[test]
+    fn resumed_claude_uses_the_resolved_catalog_id_and_forgets_cached_names() {
+        let mut app = app();
+        app.model_kept = Some("Previous model".into());
+        app.effort_kept = Some("high".into());
+        let created = json!([{"taskId":"t","payload":{"engine":"claude","repo":"here"}}]);
+        app.open_past(sessions::read(&created, &Value::Null).remove(0));
+        assert_eq!(app.effort_name(), None);
+        let id = "claude-opus-5-6[1m]";
+        app.models = vec![
+            json!({"id":"opus", "resolvedId":id, "efforts":["low","high"],
+            "fast":{"id":"fast"}}),
+        ];
+        let selected = |model| {
+            Msg::Reply(
+                Call::Selection("t".into(), None),
+                Ok(json!([
+                    {"kind":"task.model_selected","payload":{"engine":"claude","model":model}}
+                ])),
+            )
+        };
+        app.update(selected("retired"));
+        assert_eq!(app.model_name(), "retired");
+        app.update(selected(id));
+        assert_eq!(app.efforts(), ["low", "high"]);
+        assert_eq!(app.speed_name(), Some("Standard"));
+        app.models.push(json!({"id":id}));
+        assert_eq!(app.model_entry().unwrap()["id"], id);
+    }
+
+    #[test]
+    fn resumed_model_reads_respect_default_and_effort_edits() {
+        for reset in [true, false] {
+            let mut app = resumed(Resume::Id("desk-old".into()));
+            app.update(Msg::Reply(
+                Call::Models(app.models_asked),
+                Ok(json!([
+                    {"id":"big", "name":"Big", "efforts":["low","high"]},
+                    {"id":"small", "name":"Small", "efforts":["low","high"]}
+                ])),
+            ));
+            let journal = json!([
+                {"seq": 8, "kind":"task.model_selected", "payload":{"engine":"codex","model":"small","effort":"low"}}
+            ]);
+            if reset {
+                app.apply_model(None, None, Some(Default::default()));
+            }
+            app.update(Msg::Reply(
+                Call::Selection("desk-old".into(), None),
+                Ok(journal.clone()),
+            ));
+            if !reset {
+                assert_eq!(app.model_name(), "Small");
+                press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
+            }
+            app.update(Msg::Reply(
+                Call::Activity("desk-old".into()),
+                Ok(journal.clone()),
+            ));
+            let message = preference_message(&app);
+            if reset {
+                assert_eq!(app.model_name(), "Big");
+                assert_eq!(message["model"], "big");
+                assert_eq!(app.status_selection(&journal)[0].as_deref(), Some("Big"));
+                assert!(message["effort"].is_null());
+            } else {
+                assert_eq!(app.model_name(), "Small");
+                assert_eq!(message["model"], "small");
+                assert_eq!(message["effort"], "high");
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_model_pages_past_other_engines_and_honors_a_newer_refusal() {
+        let mut app = resumed(Resume::Id("desk-old".into()));
+        let rows = (0..SELECTION_PAGE)
+            .rev()
+            .map(|i| json!({"seq": i+10, "kind":"task.model_selected", "payload":{"engine":"claude"}}))
+            .collect();
+        app.update(Msg::Reply(
+            Call::Selection("desk-old".into(), None),
+            Ok(Value::Array(rows)),
+        ));
+        let reads = calls_of(&app, "harness_journal");
+        for kind in ["task.model_selected", "engine.codex.model_not_restored"] {
+            assert!(reads
+                .iter()
+                .any(|p| p["kind"] == kind && p["beforeSeq"] == 10));
+        }
+        let page = || Call::Selection("desk-old".into(), Some(10));
+        app.update(Msg::Reply(
+            page(),
+            Ok(json!([
+                {"seq": 4, "kind":"task.model_selected", "payload":{"engine":"codex","model":"old"}}
+            ])),
+        ));
+        assert_eq!(app.model_name(), "old");
+        app.update(Msg::Reply(
+            page(),
+            Ok(json!([
+                {"seq": 6, "kind":"engine.codex.model_not_restored", "payload":{"kept":{}}}
+            ])),
+        ));
+        assert_ne!(app.model_name(), "old");
     }
 
     #[test]
@@ -21461,6 +21920,67 @@ mod tests {
             json!({ "type": "cardClosed", "taskId": "t", "cardId": "c2" }),
         );
         assert!(app.cards.is_empty());
+    }
+
+    #[test]
+    fn a_closed_cards_note_stays_separate_until_delivery_is_confirmed() {
+        for reply in [None, Some(Ok(Value::Null)), Some(Err("expired".to_owned()))] {
+            let mut app = app();
+            app.shell_mode = true;
+            app.editor.set("pwd".into());
+            app.status = json!({ "denialNoteProtocol": 1 });
+            let card = json!({ "id": "c1", "summary": "x", "taskId": "other" });
+            pushed(&mut app, json!({ "type": "card", "card": card }));
+            press(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+            assert!(matches!(app.dialog, Some(Dialog::DenialNote { .. })));
+            type_text(&mut app, "do not run");
+            if reply.is_some() {
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            pushed(
+                &mut app,
+                json!({ "type": "cardClosed", "taskId": "t", "cardId": "c1" }),
+            );
+            assert!(app.cards.is_empty());
+            if let Some(result) = &reply {
+                assert!(matches!(app.dialog, Some(Dialog::DenialNote { .. })));
+                app.update(Msg::Reply(Call::CardAnswer("c1".into()), result.clone()));
+            }
+            if matches!(reply, Some(Ok(_))) {
+                assert!(app.dialog.is_none());
+            } else {
+                let Some(Dialog::Report(report)) = &app.dialog else {
+                    panic!("missing note");
+                };
+                let text = &report.notice.as_ref().unwrap().1;
+                assert!(text.contains("do not run"));
+                assert_eq!(text.contains("expired"), reply.is_some());
+                press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(app.shell_mode);
+            assert_eq!(app.editor.text(), "pwd");
+        }
+    }
+
+    /// The digits row of a French keyboard, without Shift, answers as the digits shown do.
+    #[test]
+    fn the_digits_row_of_a_french_keyboard_answers_a_card() {
+        for (key, decision, scope) in [
+            ('&', "allow", "once"),
+            ('é', "allow", "turn"),
+            ('"', "deny", "once"),
+        ] {
+            let mut app = app();
+            let input = json!({ "host": "example.com", "port": 443, "allowForTurn": true });
+            let card = json!({ "id": "c1", "name": "bash.https", "summary": "x", "input": input });
+            pushed(&mut app, json!({ "type": "card", "card": card }));
+            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
+            let answer = &calls_of(&app, "harness_answer")[0];
+            assert_eq!(
+                (&answer["decision"], &answer["scope"]),
+                (&json!(decision), &json!(scope))
+            );
+        }
     }
 
     #[test]
@@ -23605,6 +24125,175 @@ mod tests {
                 .iter()
                 .all(|(m, _)| *m == "harness_mcp_prompts"));
         }
+    }
+
+    /// The work a deleted session leaves is said with its place, and stays on screen.
+    #[test]
+    fn a_deleted_session_that_leaves_work_says_where() {
+        let mut app = app();
+        app.open_rename("desk-b".into(), "unsaved".into(), None);
+        for path in ["/work/a", "/work/c"] {
+            let kept = json!({ "keptCopy": { "path": path, "reason": "shared" } });
+            app.update(Msg::Reply(Call::SessionDeleted(path.into()), Ok(kept)));
+        }
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Rename { input, .. }) if input.text() == "unsaved")
+        );
+        for path in ["/work/a", "/work/c"] {
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            let Some(Dialog::Report(report)) = &app.dialog else {
+                panic!("missing retained path");
+            };
+            let (title, text) = report.notice.as_ref().unwrap();
+            assert!(title.contains("Copies conservées"));
+            assert_eq!(text, path);
+        }
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        app.update(Msg::Reply(
+            Call::SessionDeleted("desk-b".into()),
+            Ok(Value::Null),
+        ));
+        assert!(app.dialog.is_none());
+    }
+
+    /// Bash has no MCP server to manage: the panel would offer what it refuses.
+    #[test]
+    fn the_mcp_panel_stays_closed_under_bash() {
+        let mut app = app();
+        app.bash_harness = true;
+        app.sent.borrow_mut().clear();
+        app.open_mcps();
+        assert!(app.dialog.is_none() && app.flash.is_some());
+        assert!(app.sent.borrow().is_empty());
+    }
+
+    /// The harness is gone: Enter offers to open the session again, and what was typed goes with it.
+    #[test]
+    fn a_message_typed_once_the_harness_is_gone_goes_with_the_restart() {
+        let mut app = app();
+        app.task = Some("desk-current".into());
+        app.update(Msg::Daemon(Incoming::Closed));
+        type_text(&mut app, "still there?");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Dialog::Confirm {
+            action: Confirmation::Restart,
+            ..
+        }) = &app.dialog
+        else {
+            panic!("nothing offers to restart");
+        };
+        // Refused, the message is still there.
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!((app.editor.text(), app.quit), ("still there?", false));
+        let dir = tempfile::tempdir().unwrap();
+        app.settings.history = Some(dir.path().join("history.jsonl"));
+        let draft = format!("still there?\n{}", "x".repeat(40_000));
+        app.editor.set(draft.clone());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.quit && app.restart.is_some());
+        let options = crate::parse(["--harness", "bash"].map(String::from)).unwrap();
+        let next =
+            super::super::restart::command(std::path::Path::new("orcli"), &options, &app).unwrap();
+        let name = next
+            .get_envs()
+            .find(|(key, _)| *key == super::super::restart::DRAFT)
+            .unwrap()
+            .1
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let path = dir.path().join(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        use super::super::restart::{after_draw, receive};
+        app.editor.take();
+        assert!(receive(&mut app, &format!("../{name}")).is_err());
+        receive(&mut app, name).unwrap();
+        assert_eq!(app.editor.text(), draft);
+        assert!(after_draw(&mut app, Err(std::io::ErrorKind::BrokenPipe.into())).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), draft);
+        after_draw(&mut app, Ok(())).unwrap();
+        assert!(!path.exists());
+        let next = crate::parse(next.get_args().map(|arg| arg.to_str().unwrap().to_owned()));
+        let next = next.unwrap();
+        assert_eq!(next.resume_id.as_deref(), Some("desk-current"));
+        assert_eq!(next.initial_prompt, None);
+        // With the harness there, a draft still keeps orcli open.
+        app.lost = false;
+        assert_eq!(app.kept_draft(), None);
+    }
+
+    #[test]
+    fn restart_keeps_shell_commands_and_collapsed_slash_pastes_in_place() {
+        for shell in [true, false] {
+            let mut app = app();
+            app.update(Msg::Daemon(Incoming::Closed));
+            let dir = tempfile::tempdir().unwrap();
+            app.settings.history = Some(dir.path().join("history.jsonl"));
+            if shell {
+                app.shell_mode = true;
+                app.editor.set("echo draft".into());
+            } else {
+                app.editor
+                    .collapse_paste(&format!("/help {}", "x".repeat(1001)));
+            }
+            let before = app.editor.text().to_owned();
+            app.restart_client(true);
+            assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+            assert!(!app.quit && app.restart_draft.is_none());
+            assert_eq!(app.editor.text(), before);
+            assert_eq!(app.shell_mode, shell);
+            assert_eq!(app.editor.blocks().count(), usize::from(!shell));
+        }
+    }
+
+    #[test]
+    fn disconnect_during_stop_allows_restart_but_requires_a_complete_draft() {
+        let mut app = app();
+        app.task = Some("desk-current".into());
+        app.busy = true;
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.halting);
+        app.update(Msg::Daemon(Incoming::Closed));
+        app.update(Msg::Reply(Call::Stop, Err("offline".into())));
+        app.editor.set("unfinished".into());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { .. })));
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "file").unwrap();
+        app.settings.history = Some(blocked.join("history.jsonl"));
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.quit && app.restart.is_none());
+        assert_eq!(app.editor.text(), "unfinished");
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        app.settings.history = Some(dir.path().join("history.jsonl"));
+        app.editor.join_file("@../notes.txt", "snapshot".into());
+        let before = app.outgoing();
+        assert_eq!(before.files.len(), 1);
+        app.restart_client(true);
+        assert!(!app.quit && app.restart_draft.is_none());
+        assert_eq!(before, app.outgoing());
+        app.history.entries.push("earlier message".into());
+        app.recall(false);
+        assert_eq!(app.editor.text(), "earlier message");
+        app.restart_client(true);
+        assert!(matches!(app.dialog, Some(Dialog::Notice { .. })));
+        assert!(!app.quit && app.restart_draft.is_none());
+        app.recall(true);
+        assert_eq!(before, app.outgoing());
+        app.editor.take();
+        let image = dir.path().join("draft.png");
+        std::fs::write(&image, b"png").unwrap();
+        app.dialog = None;
+        app.update(Msg::Term(Event::Paste(image.display().to_string())));
+        app.restart_client(true);
+        assert_eq!(app.editor.images().len(), 1);
+        assert!(!app.quit && app.restart_draft.is_none());
     }
 
     #[test]

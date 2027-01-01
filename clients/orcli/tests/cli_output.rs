@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use serde_json::{json, Value};
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::{os::unix::fs::PermissionsExt, path::Path};
 
@@ -203,7 +204,7 @@ while IFS= read -r line; do
             if [ -f no-turn-limits ]; then limits=null; fi
             extensions=null
             if [ -f extensions.json ]; then extensions=1; fi
-            result="{\"extensionsProtocol\":$extensions,\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol,\"sessionMetadataProtocol\":1,\"extraDirectoriesProtocol\":$grants,\"turnLimitsProtocol\":$limits}"
+            result="{\"stopTurnProtocol\":1,\"extensionsProtocol\":$extensions,\"rpcProtocol\":$protocol,\"denialNoteProtocol\":1,\"outputSchemaProtocol\":$schema_protocol,\"sessionMetadataProtocol\":1,\"extraDirectoriesProtocol\":$grants,\"turnLimitsProtocol\":$limits}"
             ;;
         *'"method":"harness_answer"'*)
             printf '%s\n' "$line" >> answer.log
@@ -251,7 +252,7 @@ while IFS= read -r line; do
             ;;
         *'"method":"harness_delete"'*)
             printf '%s\n' "$line" >> mutations.log
-            result=null
+            result='{"keptCopy":{"path":"/copy/shared","code":"shared"}}'
             ;;
         *'"method":"harness_engines"'*)
             if [ -f grok-provider ]; then
@@ -292,7 +293,7 @@ while IFS= read -r line; do
                     ;;
                 *'"engine.message"'*) result="$(cat schema-journal.json)" ;;
                 *'"kind":"task.created"'*'"taskId":"previous-codex"'*|*'"beforeSeq":null'*)
-                    result="[{\"seq\":1,\"taskId\":\"previous-codex\",\"kind\":\"task.created\",\"payload\":{\"repo\":\"$resume_repo\",\"engine\":\"codex\",\"account\":\"fixture-account\"}}]"
+                    result="[{\"seq\":1,\"tsMs\":10,\"taskId\":\"previous-codex\",\"kind\":\"task.created\",\"payload\":{\"repo\":\"$resume_repo\",\"engine\":\"codex\",\"account\":\"fixture-account\"}}]"
                     ;;
                 *'"kind":"task.created"'*'"taskId":"previous-grok"'*)
                     result='[{"seq":1,"taskId":"previous-grok","kind":"task.created","payload":{"repo":"/projects/grok","engine":"grok","account":"named","instance":"grok-named"}}]'
@@ -305,7 +306,13 @@ while IFS= read -r line; do
                         result='[{"kind":"task.archive_set","taskId":"previous-codex","payload":{"archived":true}}]'
                     fi
                     ;;
+                *'"kind":"turn.started"'*)
+                    result="[{\"kind\":\"turn.started\",\"taskId\":\"$task\",\"seq\":4,\"turn\":1}]"
+                    ;;
                 *'"kind":"task.created"'*)
+                    if [ -n "$task" ]; then
+                        result="[{\"kind\":\"task.created\",\"taskId\":\"$task\",\"seq\":1,\"tsMs\":10}]"
+                    fi
                     case "$(cat start.json 2>/dev/null)" in
                         *'"placement":"worktree"'*) result="[{\"kind\":\"task.created\",\"taskId\":\"$task\",\"payload\":{\"inPlace\":false,\"worktree\":\"/data/worktrees/$task\",\"base\":\"ddbd9d2a0b1c\"}}]" ;;
                     esac
@@ -351,7 +358,7 @@ while IFS= read -r line; do
             esac
             result='{"login":7,"server":"srv","url":"ftp://fake/authorize","redirectUri":"http://127.0.0.1:1/callback","registration":"registered","state":{"status":"waiting"}}'
             ;;
-        *'"method":"harness_stop"'*) printf '%s\n' "$line" >> stop.log; result=true ;;
+        *'"method":"harness_stop_turn"'*) printf '%s\n' "$line" >> stop.log; result=true ;;
         *'"method":"harness_close"'*)
             printf '%s\n' "$line" >> close.log
             printf '%s\n' "$line" >> mutations.log
@@ -433,16 +440,19 @@ while IFS= read -r line; do
                     ;;
             esac
             printf '{"event":{"type":"delta","taskId":"%s","kind":"text","text":"bonjour\\n"}}\n' "$task"
-            printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"bonjour\\n"},{"type":"tool_use","id":"step","name":"read","input":{"path":"README.md"}}]}]}}\n' "$task"
-            printf '{"event":{"type":"question","question":{"id":"q","taskId":"%s","questions":[{"id":"a","question":"Continuer ?"}]}}}\n' "$task"
             case "$line" in
                 *'"consigne":"two messages"'*) two_messages=yes ;;
                 *'"consigne":"committed last"'*) two_messages=committed ;;
                 *'"consigne":"never ends"'*) two_messages=never ;;
                 *'"consigne":"asks a card"'*) two_messages=card ;;
+                *'"consigne":"talks for ever"'*) two_messages=ever ;;
                 *'"consigne":"refused answer"'*) two_messages=refused ;;
                 *) two_messages=no ;;
             esac
+            if [ "$two_messages" != ever ]; then
+                printf '{"event":{"type":"entries","taskId":"%s","entries":[{"role":"assistant","content":[{"type":"text","text":"bonjour\\n"},{"type":"tool_use","id":"step","name":"read","input":{"path":"README.md"}}]}]}}\n' "$task"
+            fi
+            printf '{"event":{"type":"question","question":{"id":"q","taskId":"%s","questions":[{"id":"a","question":"Continuer ?"}]}}}\n' "$task"
             result='{}'
             ;;
         *'"method":"harness_answer_question"'*'"answers":{}'*'"questionId":"q"'*)
@@ -458,6 +468,8 @@ while IFS= read -r line; do
                 printf '{"event":{"type":"card","card":{"id":"card-1","taskId":"%s","name":"command.once"}}}\n' "$task"
             elif [ "$two_messages" = refused ]; then
                 printf '{"event":{"type":"card","card":{"id":"refused-answer","taskId":"%s","name":"command.once"}}}\n' "$task"
+            elif [ "$two_messages" = ever ]; then
+                (while printf '{"event":{"type":"delta","taskId":"%s","text":"more"}}\n' "$task"; do sleep 0.05; done) &
             elif [ "$two_messages" != never ]; then
                 printf '{"event":{"type":"status","taskId":"%s","state":"idle"}}\n' "$task"
             fi
@@ -676,15 +688,49 @@ fn review_history(root: &Path) -> [String; 3] {
     [ancestor, base, head]
 }
 
-fn review_without_daemon(home: &Path, folder: &Path) -> Command {
+fn cli_without_daemon(home: &Path, folder: &Path) -> Command {
     let mut cli = Command::new(env!("CARGO_BIN_EXE_orcli"));
     cli.current_dir(folder)
         .env("ORCLI_HOME", home)
         .env("ORCLI_LANG", "en")
         .env_remove("ORCLI_PROFILE")
         .env_remove("ORCLI_DEBUG")
-        .args(["review", "--json", "--harness"])
+        .arg("--harness")
         .arg(home.join("missing-daemon"));
+    cli
+}
+
+#[test]
+fn restart_reports_the_saved_draft_before_the_interface_opens() {
+    let dir = fixture_dir();
+    let name = ".restart-0123456789abcdefghij";
+    let path = dir.path().join(name);
+    std::fs::write(&path, "unsent text").unwrap();
+    for (lang, message) in [("en", "Your draft is in"), ("fr", "Ton brouillon est dans")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+            .current_dir(dir.path())
+            .env("ORCLI_HOME", dir.path())
+            .env_remove("ORCLI_PROFILE")
+            .env("ORCLI_BASH_HARNESS", dir.path().join("missing"))
+            .env("ORCLI_RESTART_DRAFT", name)
+            .args(["--harness", "bash", "--lang", lang, "--session", "desk"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("ORCLI_BASH_HARNESS"), "{error}");
+        assert!(
+            error.contains(&format!("{message} {}", path.display())),
+            "{error}"
+        );
+        assert!(!error.contains("unsent text"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "unsent text");
+    }
+}
+
+fn review_without_daemon(home: &Path, folder: &Path) -> Command {
+    let mut cli = cli_without_daemon(home, folder);
+    cli.args(["review", "--json"]);
     cli
 }
 
@@ -710,23 +756,6 @@ fn review_rejects_bad_scopes_and_conflicting_arguments_before_the_daemon() {
         assert!(json["scope"].is_null());
         assert!(json["error"].as_str().unwrap().contains(args[1]));
     }
-    for args in [
-        &[][..],
-        &["--base", "main", "--commit", "HEAD"],
-        &["--uncommitted", "--uncommitted"],
-        &["--uncommitted", "custom instructions"],
-        &["--base", "main", "--mode", "full"],
-        &["--uncommitted", "--workers"],
-        &["--uncommitted", "-p"],
-    ] {
-        let output = review_without_daemon(dir.path(), &repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("review"));
-    }
     let output = review_without_daemon(dir.path(), dir.path())
         .arg("--uncommitted")
         .output()
@@ -735,6 +764,35 @@ fn review_rejects_bad_scopes_and_conflicting_arguments_before_the_daemon() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["status"], "invalid_scope");
     assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn review_argument_errors_explain_the_scope_and_point_to_help() {
+    let dir = fixture_dir();
+    let dir = dir.path();
+    let scope = "Review requires exactly one scope";
+    let plan = "Review starts a new read-only Plan session";
+    for (args, reason) in [
+        (&[][..], scope),
+        (&["--base", "main", "--commit", "HEAD"], scope),
+        (&["--uncommitted", "--uncommitted"], scope),
+        (&["--uncommitted", "custom instructions"], scope),
+        (&["--base", "main", "--mode", "full"], plan),
+        (&["--uncommitted", "--workers"], plan),
+        (
+            &["--uncommitted", "-p"],
+            "Git review options require orcli review",
+        ),
+    ] {
+        let output = review_without_daemon(dir, dir).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        // The reason and where the help is, not the help itself, which would push it off screen.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.starts_with(reason), "{args:?}: {stderr}");
+        assert!(stderr.contains("See orcli --help"), "{stderr}");
+        assert!((2..=4).contains(&stderr.lines().count()), "{stderr}");
+    }
 }
 
 #[test]
@@ -931,7 +989,7 @@ fn session_wait_aliases_require_an_already_running_daemon() {
         assert!(output.stdout.is_empty(), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("cannot connect to the shared daemon"),
+            stderr.contains("the harness is stopped, no session is working"),
             "{stderr}"
         );
         assert!(!data.exists());
@@ -1484,8 +1542,8 @@ fn print_failures_have_a_diagnostic_and_one_final_json_result() {
     for (prompt, english, french) in [
         (
             "daemon disconnected",
-            "the orcharness-kerneld daemon stopped",
-            "le daemon orcharness-kerneld s’est arrêté",
+            "connection lost to session",
+            "connexion perdue avec la session",
         ),
         ("task failed", "fixture failed", "fixture failed"),
         ("task closed", "the task failed", "la tâche a échoué"),
@@ -1524,7 +1582,15 @@ fn print_failures_have_a_diagnostic_and_one_final_json_result() {
                 .collect();
             let answer = values.last().unwrap();
             assert_eq!(answer["isError"], true, "{answer}");
-            assert_eq!(answer["error"], expected);
+            if prompt == "daemon disconnected" {
+                let task = started_task(dir.path());
+                let message = answer["error"].as_str().unwrap();
+                assert!(
+                    message.starts_with(expected) && message.ends_with(&format!("orcli -s {task}"))
+                );
+            } else {
+                assert_eq!(answer["error"], expected);
+            }
             if format == "--json" {
                 assert_eq!(values.len(), 1);
             } else {
@@ -1907,8 +1973,17 @@ fn session_archive_and_delete_use_the_durable_id_and_require_consent_for_deletio
     assert!(!std::fs::read_to_string(&mutations)
         .unwrap()
         .contains("harness_delete"));
-    let deleted = cli(&["sessions", "delete", "previous-codex", "--yes"]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let deleted = cli_with_daemon(dir.path())
+        .args(["sessions", "delete", "previous-codex", "--yes"])
+        .stdout(writer)
+        .output()
+        .unwrap();
     assert!(deleted.status.success(), "{deleted:?}");
+    let kept = String::from_utf8_lossy(&deleted.stderr);
+    assert!(kept.contains("Worktree kept: /copy/shared"), "{kept}");
+    assert!(!kept.contains("nowhere else"), "{kept}");
     let raw = std::fs::read_to_string(&mutations).unwrap();
     let request: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
     assert_eq!(request["method"], "harness_delete");
@@ -2039,7 +2114,11 @@ fn status_and_call_emit_json_and_bad_commands_do_not_contact_the_daemon() {
     ] {
         let output = cli_with_daemon(dir.path()).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("orcli <command>"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("error: unknown or incomplete command: orcli "),
+            "{stderr}"
+        );
         assert!(!call.exists());
     }
 }
@@ -2850,4 +2929,351 @@ fn a_refused_card_tells_the_model_why_and_fails_the_run() {
     let note = answer["params"]["note"].as_str().unwrap();
     assert!(note.contains("print mode (-p)"), "{note}");
     assert!(note.contains("interactive orcli"), "{note}");
+}
+
+/// What a script gets wrong stops before anything is sent: an option taken for words of the prompt,
+/// one that swallows the next, a variable that is empty.
+#[test]
+fn a_mistyped_or_empty_option_never_reaches_the_model() {
+    let dir = fixture_dir();
+    for (args, reason) in [
+        (&["-x", "hello"][..], "unknown option: -x"),
+        (&["-verbose", "hello"], "unknown option: -verbose"),
+        (&["hello", "-o", "--json"], "-o expects a value"),
+        (&["--model", "--json", "hello"], "--model expects a value"),
+        (&["--harness", "", "hello"], "--harness expects a value"),
+        (&["--engine", "", "hello"], "--engine expects a value"),
+    ] {
+        let output = print_cli(dir.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.starts_with(reason), "{args:?}: {said}");
+        assert!(!dir.path().join("start.json").exists(), "{args:?}");
+        assert!(!dir.path().join("--json").exists());
+    }
+    // Words that begin as an option does are still words.
+    for words in ["- fix this list", "-5 degrees", "-x is not an option here"] {
+        let output = print_cli(dir.path()).arg(words).output().unwrap();
+        assert!(output.status.success(), "{words}: {output:?}");
+    }
+    // An empty profile is none, as an empty harness of the environment is.
+    let mut profile = print_cli(dir.path());
+    let output = profile.env("ORCLI_PROFILE", "").arg("hello").output();
+    assert!(output.unwrap().status.success());
+}
+
+/// The settings that keep orcli from starting keep neither its help nor its version; a file given
+/// for a folder is said to be one.
+#[test]
+fn help_and_version_need_no_settings_and_cd_names_a_file() {
+    let dir = fixture_dir();
+    std::fs::write(dir.path().join("config.json"), "").unwrap();
+    let run = |args: &[&str]| {
+        let output = cli_without_daemon(dir.path(), dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            said,
+        )
+    };
+    for args in [&["--help"][..], &["help"]] {
+        let (code, out, said) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {said}");
+        assert!(out.contains("orcli <command>"), "{args:?}: {out}");
+    }
+    let version = format!("orcli {}\n", env!("CARGO_PKG_VERSION"));
+    for args in [&["--version"][..], &["-V"], &["--lang", "fr", "--version"]] {
+        assert_eq!(
+            run(args),
+            (Some(0), version.clone(), String::new()),
+            "{args:?}"
+        );
+    }
+    for words in [&["-p", "help", "me"][..], &["help", "-p"]] {
+        assert_eq!(run(words).0, Some(2));
+        assert!(!dir.path().join("start.json").exists());
+    }
+    let (code, _, said) = run(&["status"]);
+    assert_eq!(code, Some(2));
+    assert!(said.contains("config.json"), "{said}");
+    std::fs::remove_file(dir.path().join("config.json")).unwrap();
+    assert_eq!(
+        run(&["--profile", "missing-profile", "-p", "help", "me"]).0,
+        Some(2)
+    );
+    std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+    let (code, _, said) = run(&["--cd", "notes.txt", "status"]);
+    assert_eq!(code, Some(2));
+    assert!(said.contains("notes.txt is a file"), "{said}");
+}
+
+#[test]
+fn unavailable_bash_never_verifies_the_kernel_audit_log() {
+    let dir = fixture_dir();
+    let output = Command::new(env!("CARGO_BIN_EXE_orcli"))
+        .current_dir(dir.path())
+        .env("ORCLI_HOME", dir.path())
+        .env("ORCLI_LANG", "en")
+        .env_remove("ORCLI_PROFILE")
+        .env("ORCLI_BASH_HARNESS", dir.path().join("missing"))
+        .args(["--harness", "bash", "audit", "verify"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("ORCLI_BASH_HARNESS"), "{error}");
+    assert!(!error.contains("data/audit"));
+}
+
+#[test]
+fn a_preclosed_pipe_preserves_startup_errors_and_prevents_admission() {
+    let dir = fixture_dir();
+    for (args, code) in [(&["-i", "missing.png", "hi"][..], 1), (&["hi"], 141)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = cli_without_daemon(dir.path(), dir.path())
+            .args(["-p", "--json"])
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        if code == 1 {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("missing.png"),
+                "{output:?}"
+            );
+        }
+        assert!(!dir.path().join("start.json").exists());
+    }
+}
+
+#[test]
+fn stdin_with_nuls_is_rejected_before_decoding() {
+    let dir = fixture_dir();
+    for binary in [&b"\x89PNG\0\0"[..], b"\0\0\0\0", b"h\0i\0"] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(binary).unwrap();
+        drop(writer);
+        let output = cli_without_daemon(dir.path(), dir.path())
+            .args(["-p", "review"])
+            .stdin(reader)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not text"));
+    }
+}
+
+#[test]
+fn local_setup_errors_have_one_json_result() {
+    let dir = fixture_dir();
+    for format in ["--json", "--json-stream"] {
+        for args in [
+            ["--cd", "absent-folder"],
+            ["--output-schema", "absent.json"],
+        ] {
+            let output = cli_without_daemon(dir.path(), dir.path())
+                .args(["-p", format, "hello"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(answer["isError"], true);
+            assert!(answer["error"].as_str().unwrap().contains(args[1]));
+            if args[0] == "--output-schema" {
+                assert_eq!(answer.get("result"), Some(&Value::Null));
+            }
+            if format == "--json-stream" {
+                assert_eq!(answer["type"], "result");
+            }
+        }
+    }
+}
+
+/// A script that reads JSON gets its object even when nothing started.
+#[test]
+fn an_error_before_the_turn_is_one_json_object_too() {
+    let dir = fixture_dir();
+    for format in ["--json", "--json-stream"] {
+        for args in [
+            &["--session", "absent", "hello"][..],
+            &["--image", "absent.png", "hello"],
+            &["  "],
+        ] {
+            let output = print_cli(dir.path())
+                .arg(format)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(stdout.lines().count(), 1, "{args:?}: {stdout}");
+            let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(answer["isError"], true, "{answer}");
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(said.contains(answer["error"].as_str().unwrap()), "{said}");
+        }
+    }
+}
+
+/// Nobody reads the answer any more (`| head -1`): the turn is stopped and its session closed, with
+/// the code of a closed pipe. A closed standard error alone ends nothing.
+#[test]
+fn a_turn_nobody_reads_is_stopped_and_closed() {
+    let dir = fixture_dir();
+    for format in ["--json-stream", ""] {
+        let logged = |name: &str| dir.path().join(name);
+        for log in ["stop.log", "close.log"] {
+            let _ = std::fs::remove_file(logged(log));
+        }
+        let mut cli = print_cli(dir.path());
+        if !format.is_empty() {
+            cli.arg(format);
+        }
+        std::fs::write(logged("answer.txt"), "previous").unwrap();
+        let mut child = cli
+            .args(["--timeout", "20", "-o", "answer.txt", "talks for ever"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first = [0; 1];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut first)
+            .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(141), "{format}: {output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("the turn was stopped"), "{said}");
+        assert!(logged("stop.log").exists() && logged("close.log").exists());
+        assert_eq!(std::fs::read(logged("answer.txt")).unwrap(), b"previous");
+    }
+    // A turn that says nothing for long is stopped as soon as the reader leaves.
+    let dir = fixture_dir();
+    let mut quiet = print_cli(dir.path());
+    let mut child = quiet
+        .args(["--timeout", "20", "--json", "never ends"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The question is answered only after this invocation's admission returned.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !dir.path().join("question.log").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "quiet turn never admitted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let task = started_task(dir.path());
+    let left = std::time::Instant::now();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(141));
+    assert!(left.elapsed() < std::time::Duration::from_secs(5));
+    for (log, method) in [
+        ("stop.log", "harness_stop_turn"),
+        ("close.log", "harness_close"),
+    ] {
+        let logged = std::fs::read(dir.path().join(log)).unwrap();
+        let request: Value = serde_json::from_slice(&logged).unwrap();
+        assert_eq!(request["method"], method);
+        assert_eq!(request["params"]["taskId"], task);
+        if method == "harness_stop_turn" {
+            assert_eq!(request["params"]["expectedCreated"], 1);
+            assert_eq!(request["params"]["expectedCreatedMs"], 10);
+            assert_eq!(request["params"]["expectedTurn"], 1);
+            assert_eq!(request["params"]["expectedStartedSeq"], 4);
+        }
+    }
+    let mut deaf = print_cli(dir.path());
+    let mut child = deaf
+        .args(["asks a card", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
+}
+
+/// A diff may hold a line of another encoding: it is sent, what is not UTF-8 replaced and said. A
+/// binary file is refused. A turn that fails before it answers keeps the file of `-o`.
+#[test]
+fn input_of_another_encoding_is_sent_and_a_failed_turn_keeps_the_answer_file() {
+    let dir = fixture_dir();
+    let given = |bytes: &[u8]| {
+        let mut child = print_cli(dir.path())
+            .arg("review")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let output = given(b"caf\xe9\n");
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not all UTF-8"));
+    let start = std::fs::read(dir.path().join("start.json")).unwrap();
+    let start: serde_json::Value = serde_json::from_slice(&start).unwrap();
+    assert_eq!(
+        start["params"]["consigne"],
+        "review\n\n<stdin>\ncaf\u{fffd}\n</stdin>"
+    );
+    std::fs::remove_file(dir.path().join("start.json")).unwrap();
+
+    let answer = dir.path().join("answer.md");
+    std::fs::write(&answer, "the last good one").unwrap();
+    let mut failed = print_cli(dir.path());
+    failed.arg("-o").arg(&answer).arg("task failed");
+    assert_eq!(failed.output().unwrap().status.code(), Some(1));
+    let kept = std::fs::read_to_string(&answer).unwrap();
+    assert_eq!(kept, "the last good one");
+}
+
+/// `--data` given where `--cd` was meant leaves the project as it was, under either harness.
+#[test]
+fn a_repository_is_never_taken_for_a_data_folder() {
+    let dir = fixture_dir();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let output = cli_without_daemon(dir.path(), dir.path())
+        .arg("--data")
+        .arg(&project)
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("is a Git repository, not a data folder"),
+        "{said}"
+    );
+    let wait = cli_without_daemon(dir.path(), dir.path())
+        .arg("--data")
+        .arg(&project)
+        .args(["sessions", "wait", "desk"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&wait.stderr).contains("is a Git repository, not a data folder")
+    );
+    assert_eq!(std::fs::read_dir(&project).unwrap().count(), 1);
 }

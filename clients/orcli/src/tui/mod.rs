@@ -43,7 +43,7 @@ mod prompts;
 mod ranges;
 mod reader;
 mod reports;
-mod restart;
+pub(crate) mod restart;
 pub(crate) mod sessions;
 mod shrink;
 mod status;
@@ -88,6 +88,7 @@ pub fn run(
     mut settings: Settings,
     options: &crate::Options,
     extra_directories: Vec<String>,
+    draft: Option<&str>,
 ) -> Result<(), String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(tr!(
@@ -143,8 +144,10 @@ pub fn run(
     }
     app.bash_harness = bash;
 
-    // `init` also restores the terminal if orcli panics.
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init().map_err(|e| {
+        ratatui::restore();
+        trf!("terminal: {e}", "terminal : {e}")
+    })?;
     // Asked before the key reader starts: the reader would take the terminal's answer,
     // and crossterm would wait 2 s for it at every launch.
     let mouse = app.settings.chrome.capture_mouse();
@@ -158,6 +161,16 @@ pub fn run(
         disable_input(enhanced, mouse);
         ratatui::restore();
         return Err(trf!("keys: {why}", "keys : {why}"));
+    }
+    if let Some(name) = draft {
+        if let Err(error) = restart::receive(&mut app, name) {
+            disable_input(enhanced, mouse);
+            ratatui::restore();
+            return Err(trf!(
+                "Couldn't recover the restart draft {name:?}: {error}",
+                "Impossible de récupérer le brouillon de redémarrage {name:?} : {error}"
+            ));
+        }
     }
     app.boot();
     // The local release cache shares the check across simultaneous interactive sessions.
@@ -238,7 +251,10 @@ pub fn run(
     let outcome = if let Some(program) = app.restart.take() {
         // Release stdin before the new client asks the terminal for its capabilities.
         let _ = input.join();
-        restart::launch(restart::command(&program, options, &app))
+        restart::launch(
+            restart::command(&program, options, &app),
+            app.restart_draft.as_deref(),
+        )
     } else {
         outcome
     };
@@ -478,7 +494,8 @@ fn pump(
             // do not know the mode (2026) ignore it.
             let _ = execute!(std::io::stdout(), BeginSynchronizedUpdate);
             let drawn = terminal.draw(|frame| view::draw(frame, app));
-            let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
+            let end = execute!(std::io::stdout(), EndSynchronizedUpdate);
+            restart::after_draw(app, drawn.and(end))?;
             // What a selection just copied: to the clipboard, through the terminal.
             let screen = app.drawn.borrow_mut().copy.take();
             let is_selection = screen.is_some();
@@ -489,7 +506,6 @@ fn pump(
                     app.toast(selection_toast(&text, sent.is_ok()));
                 }
             }
-            drawn.map_err(|e| trf!("terminal: {e}", "terminal : {e}"))?;
         }
         let message = match next(app, messages, drawn_at) {
             Next::Message(message) => Some(message),
@@ -630,7 +646,7 @@ mod tests {
         )
         .unwrap();
         let parse_next = |app: &App, options| {
-            let cmd = restart::command(std::path::Path::new("orcli"), options, app);
+            let cmd = restart::command(std::path::Path::new("orcli"), options, app).unwrap();
             crate::parse(cmd.get_args().map(|arg| arg.to_str().unwrap().to_owned())).unwrap()
         };
         let next = parse_next(&app, &options);
@@ -647,10 +663,30 @@ mod tests {
         assert_eq!(next.ssh, remote.ssh);
         assert_eq!(next.resume_id, app.task);
         app.task = None;
-        let fresh = crate::parse(["--", "already sent"].map(String::from)).unwrap();
+        app.settings.folder = PathBuf::from("/projects/active");
+        let fresh = crate::parse(
+            [
+                "--data",
+                "data",
+                "--harness",
+                "./local",
+                "--",
+                "already sent",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
         let next = parse_next(&app, &fresh);
+        assert_eq!(next.folder.as_ref(), Some(&app.settings.folder));
+        assert_eq!(next.data.unwrap(), std::path::absolute("data").unwrap());
+        assert_eq!(
+            next.harness.unwrap(),
+            std::path::absolute("./local").unwrap()
+        );
         assert!(next.initial_prompt.is_none() && next.resume_id.is_none());
         assert_eq!(next.extra_directories, [PathBuf::from("other folder")]);
+        app.extra_directories.clear();
+        assert!(parse_next(&app, &remote).folder.is_none());
     }
 
     #[test]
@@ -1956,6 +1992,18 @@ mod tests {
         assert!(has(&shown, "auto · /projets/demo · Contexte 25 / 100 · 75 % restants · 1,25 $ · Limite de la semaine : 80 % utilisé"), "{shown:#?}");
         assert!(redraw_after(&mut app, [Msg::Tick]));
         assert!(!redraw_after(&mut app, [Msg::Tick]));
+    }
+
+    #[test]
+    fn past_bash_turns_do_not_establish_context_support() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        app.bash_harness = true;
+        app.task = Some("desk-resumed".into());
+        app.turns = 2;
+        let rows = screen(&mut app, 150, 40);
+        assert!(has(&rows, "Pas encore de mesure"), "{rows:#?}");
     }
 
     #[test]
@@ -5047,7 +5095,7 @@ mod tests {
             .position(|row| row.ends_with("Contexte"))
             .unwrap();
         assert!(
-            wide[heading + 1].ends_with("En attente du prochain message"),
+            wide[heading + 1].ends_with("Connu à la fin du tour"),
             "{wide:#?}"
         );
         assert!(!has(&wide, "restants") && has(&wide, "0,00 $ dépensés"));
@@ -5391,6 +5439,113 @@ mod tests {
         assert_eq!(app.cards.len(), 1);
     }
 
+    #[test]
+    fn connection_cards_show_the_destination_and_keep_unrecognized_input() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        app.update(engines());
+        let host = format!("{}.{}.example.org", "a".repeat(55), "b".repeat(40));
+        for (name, input, visible, hidden) in [
+            (
+                "net.connect",
+                json!({"host": host, "port": 8443}),
+                ".example.org:8443",
+                "\"host\"",
+            ),
+            (
+                "bash.https",
+                json!({"host":"short.org", "port":443}),
+                "short.org:443",
+                "\"host\"",
+            ),
+            (
+                "other",
+                json!({"host":"short.org", "port":443}),
+                "\"host\"",
+                "short.org:443",
+            ),
+            (
+                "bash.https",
+                json!({"host":"short.org"}),
+                "\"host\"",
+                "short.org:443",
+            ),
+            (
+                "net.connect",
+                json!({"host":"short.org", "port":443, "extra":true}),
+                "\"extra\"",
+                "short.org:444",
+            ),
+        ] {
+            app.cards.clear();
+            app.cards.push_back(json!({"name": name, "input": input}));
+            let rows = screen(&mut app, 80, 24);
+            assert!(has(&rows, visible) && !has(&rows, hidden), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn a_long_connection_keeps_its_answers_and_scrolls_to_the_port() {
+        let mut app = App::new(None, channel().0, settings());
+        app.update(engines());
+        let host = format!("{}{}.org", ("a".repeat(63) + ".").repeat(3), "b".repeat(57));
+        assert_eq!(host.len(), 253);
+        app.update(Msg::Daemon(Incoming::Event(json!({
+            "type":"card", "card":{"id":"connect","name":"bash.https",
+                "input":{"host":host,"port":443,"allowForTurn":true}}
+        }))));
+        for protocol in [false, true] {
+            if protocol {
+                app.update(Msg::Reply(
+                    Call::Status,
+                    Ok(json!({"cardPayloadProtocol":1})),
+                ));
+                let input = app.cards[0]["input"].to_string();
+                app.update(Msg::Reply(
+                    Call::CardPayload("connect".into()),
+                    Ok(json!({"payload":input})),
+                ));
+            }
+            let rows = screen(&mut app, 40, 12);
+            for label in ["Autoriser", "Tout le tour", "Refuser", "Ctrl+f"] {
+                assert!(has(&rows, label), "{rows:#?}");
+            }
+            app.update(Msg::Term(Event::Key(KeyEvent::new(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL,
+            ))));
+            assert!(!has(&screen(&mut app, 40, 12), ":443"));
+            for _ in 0..12 {
+                press(&mut app, KeyCode::Down);
+                if has(&screen(&mut app, 40, 12), ":443") {
+                    break;
+                }
+            }
+            let rows = screen(&mut app, 40, 12);
+            assert!(has(&rows, ":443"), "{rows:#?}");
+            press(&mut app, KeyCode::Esc);
+        }
+    }
+
+    #[test]
+    fn retained_copies_scroll_to_the_last_path_on_a_short_screen() {
+        let (tx, _) = channel();
+        let mut app = App::new(None, tx, settings());
+        let copies: Vec<_> = (0..20)
+            .map(|i| json!({"path": format!("/work/{}/copy-{i}", "x".repeat(80)), "reason": "locked"}))
+            .collect();
+        app.update(Msg::Reply(
+            Call::SessionDeleted("task".into()),
+            Ok(json!({"keptCopies": copies})),
+        ));
+        assert!(!has(&screen(&mut app, 60, 16), "copy-19"));
+        for _ in 0..10 {
+            press(&mut app, KeyCode::PageDown);
+        }
+        let rows = screen(&mut app, 60, 16);
+        assert!(has(&rows, "copy-19"), "{rows:#?}");
+    }
+
     /// B3 (fifth review): the daemon sends every session's cards to every window; one of
     /// another session says its project and task before the choices, one of this session
     /// does not.
@@ -5547,7 +5702,7 @@ mod tests {
         for (columns, rows) in (12..=40).map(|rows| (80, rows)).chain([(60, 12), (60, 16)]) {
             let shown = screen(&mut app, columns, rows);
             let joined = shown.join("\n");
-            assert!(has(&shown, "Let the agent use Docker?"), "{joined}");
+            assert!(has(&shown, "Laisser l’agent utiliser Docker ?"), "{joined}");
             // The warning's own words: the question row is cut before them.
             assert!(has(&shown, "rights on"), "{columns}×{rows}\n{joined}");
             for (label, key, _, _) in dialog::card_answers(&card) {

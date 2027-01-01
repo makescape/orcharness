@@ -5,6 +5,17 @@
 //! - [`client`]: the JSON lines of the RPC
 //! - [`tui`]: the interactive session, full screen in the terminal
 //! - [`print`]: one turn without the interface (`-p`)
+/// A line on standard error, dropped when nothing takes it any more (`2>&1 | head`, a full disk):
+/// the one of `std` panics there, and would leave a turn running with nobody to stop it.
+macro_rules! eprintln {
+    ($($said:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($said)*)),
+        );
+    }};
+}
+
 #[macro_use]
 mod i18n;
 #[path = "../../../shared/audit.rs"]
@@ -368,6 +379,31 @@ fn early_value<'a>(args: &'a [impl AsRef<str>], option: &str) -> Result<Option<&
     Ok(chosen)
 }
 
+/// `-x`, `-verbose`: an option, where `-5` and `- a list` are words.
+fn short_option(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic()) && !name.contains(char::is_whitespace)
+    })
+}
+
+fn version_asked(args: &[String]) -> bool {
+    let mut words = Vec::new();
+    for (arg, _) in early_arguments(args) {
+        match arg {
+            "-p" | "--print" => return false,
+            "-V" | "--version" => return true,
+            word if !word.starts_with('-') => {
+                words.push(word);
+                if matches!(words.as_slice(), ["mcp", "add", _, _]) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn help_asked(args: &[String]) -> bool {
     early_arguments(args)
         .take_while(|(arg, _)| !matches!(*arg, "-p" | "--print"))
@@ -379,8 +415,17 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut args = args.into_iter();
     let mut literal_prompt = false;
     while let Some(arg) = args.next() {
+        // The next option is no value, nor is what an unset variable leaves (`--harness "$X"`).
         let mut value = || {
             args.next()
+                .filter(|value| {
+                    !value.is_empty()
+                        && !value.starts_with("--")
+                        && !matches!(
+                            value.as_str(),
+                            "-c" | "-s" | "-p" | "-o" | "-i" | "-h" | "-V"
+                        )
+                })
                 .ok_or_else(|| trf!("{arg} expects a value", "{arg} attend une valeur"))
         };
         match arg.as_str() {
@@ -531,7 +576,18 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                 literal_prompt = options.positional.is_empty();
                 options.positional.extend(args.by_ref());
             }
-            flag if flag.starts_with("--") => {
+            name if !options.print
+                && short_option(name)
+                && valid_server_name(name)
+                && matches!(options.positional.as_slice(), [cmd, action] if cmd == "mcp"
+                    && matches!(action.as_str(), "remove" | "enable" | "disable" | "test" | "auth" | "logout")) =>
+            {
+                options.positional.push(arg);
+            }
+            flag if flag.starts_with("--")
+                // The words of the command that `mcp add` keeps may be options of its own.
+                || short_option(flag) && !options.positional.starts_with(&["mcp".into(), "add".into()]) =>
+            {
                 return Err(trf!("unknown option: {flag}", "option inconnue : {flag}"))
             }
             _ => options.positional.push(arg),
@@ -860,6 +916,14 @@ fn review_scope_usage() -> &'static str {
     )
 }
 
+fn requested_harness(options: &Options) -> Option<PathBuf> {
+    options.harness.clone().or_else(|| {
+        std::env::var_os("ORCLI_HARNESS")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
 /// The harness of this command: `--harness`, `ORCLI_HARNESS`, else the installed package.
 fn harness(options: &Options) -> Result<(install::Harness, PathBuf), String> {
     harness_with_default(options, install::installed)
@@ -869,11 +933,7 @@ fn harness_with_default(
     options: &Options,
     default_package: impl FnOnce(&Path) -> Result<install::Harness, String>,
 ) -> Result<(install::Harness, PathBuf), String> {
-    let given = options.harness.clone().or_else(|| {
-        std::env::var_os("ORCLI_HARNESS")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    });
+    let given = requested_harness(options);
     let harness = match given {
         Some(program) => install::selected(program),
         None => default_package(&install::home()?),
@@ -998,7 +1058,7 @@ fn status(options: &Options) -> Result<(), String> {
     row("orcli", &env!("CARGO_PKG_VERSION"));
     row("harness", &text(&version));
     for (label, value) in updates.rows() {
-        row(&format!("{label}: "), &value);
+        say(trf!("{label}: {value}", "{label} : {value}"));
     }
     match endpoint {
         daemon::Endpoint::Local { harness, data } => {
@@ -1014,7 +1074,7 @@ fn status(options: &Options) -> Result<(), String> {
                     ),
                 );
             }
-            row(tr!("program", "programme"), &harness.program.display());
+            row(tr!("program", "programme"), &program_line(&harness.program));
             row(tr!("data", "données"), &data.display());
         }
         daemon::Endpoint::Ssh(host) => row("SSH", &host),
@@ -1059,7 +1119,13 @@ fn traced_command(options: &Options) -> Vec<String> {
         (true, _) => Vec::new(),
         (false, Some("call")) => options.positional.iter().take(2).cloned().collect(),
         // The command of `mcp add` may hold a key: its name is enough.
-        (false, Some("mcp")) => options.positional.iter().take(3).cloned().collect(),
+        (false, Some("mcp")) => options
+            .positional
+            .iter()
+            .take(3)
+            .take_while(|word| valid_server_name(word))
+            .cloned()
+            .collect(),
         (false, _) => options.positional.clone(),
     }
 }
@@ -1106,7 +1172,7 @@ fn doctor(options: &Options) -> Result<(), String> {
             vec![
                 (
                     tr!("program", "programme").to_owned(),
-                    harness.program.display().to_string(),
+                    program_line(&harness.program),
                 ),
                 (
                     tr!("data", "données").to_owned(),
@@ -1122,6 +1188,9 @@ fn doctor(options: &Options) -> Result<(), String> {
     let mut report =
         doctor::collect(&|method, params| daemon.call_within(method, params, DOCTOR_CALL_LIMIT));
     report["terminal"] = doctor::terminal(keyboard_enhancement());
+    if options.ssh.is_none() {
+        report["agents"] = serde_json::json!(doctor::declared_agents());
+    }
     report["configuration"] = serde_json::json!(&options.config_origins);
     let updates = upgrade::cached_report(
         install::home().ok().as_deref(),
@@ -1201,11 +1270,20 @@ fn call(options: &Options, method: &str, params: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
+/// The daemon that keeps the MCP servers: the Kernel's.
+fn mcp_daemon(options: &Options) -> Result<daemon::Daemon, String> {
+    let endpoint = endpoint(options)?;
+    if endpoint.kind() == install::HarnessKind::Bash {
+        return Err(mcp::none_under_bash().to_owned());
+    }
+    endpoint.start(|_| {})
+}
+
 /// `orcli mcp list`: the servers of the user's files and of the current folder.
 fn mcp_list(options: &Options) -> Result<(), String> {
     let folder = std::env::current_dir()
         .map_err(|e| trf!("current folder: {e}", "dossier courant : {e}"))?;
-    let daemon = start_daemon(options)?;
+    let daemon = mcp_daemon(options)?;
     let listing = daemon.call(
         "harness_mcp_servers",
         serde_json::json!({ "folders": [folder] }),
@@ -1231,15 +1309,27 @@ fn mcp_list(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_server_name(name: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    !name.is_empty() && name.len() <= 64 && name.chars().all(plain)
+}
+
 /// `orcli mcp add <name> …`: into the harness's own `mcp.json`.
 fn mcp_add(options: &Options, name: &str, command: &[String]) -> Result<(), String> {
+    if !valid_server_name(name) {
+        return Err(tr!(
+            "invalid server name: use 1 to 64 ASCII letters, digits, - or _",
+            "nom de serveur invalide : utilise 1 à 64 lettres sans accent, chiffres, - ou _"
+        )
+        .to_owned());
+    }
     let config = mcp::server_config(
         options.url.as_deref(),
         command,
         &options.headers,
         &options.env,
     )?;
-    let daemon = start_daemon(options)?;
+    let daemon = mcp_daemon(options)?;
     let params = serde_json::json!({ "name": name, "config": config });
     daemon.call("harness_mcp_add", params)?;
     let listing = daemon.call("harness_mcp_servers", serde_json::json!({}))?;
@@ -1260,13 +1350,27 @@ fn mcp_edit(options: &Options, name: &str, action: &str) -> Result<(), String> {
         ),
         _ => unreachable!("only MCP edit commands reach this handler"),
     };
-    start_daemon(options)?.call(method, params)?;
+    mcp_daemon(options)?.call(method, params)?;
+    say(match action {
+        "remove" => trf!(
+            "MCP server \"{name}\" removed",
+            "Serveur MCP « {name} » retiré"
+        ),
+        "enable" => trf!(
+            "MCP server \"{name}\" enabled",
+            "Serveur MCP « {name} » activé"
+        ),
+        _ => trf!(
+            "MCP server \"{name}\" disabled",
+            "Serveur MCP « {name} » désactivé"
+        ),
+    });
     Ok(())
 }
 
 fn mcp_test(options: &Options, name: &str) -> Result<(), String> {
     let params = mcp::server_ref(name, options.source.as_deref());
-    let probe = start_daemon(options)?.call("harness_mcp_probe", params)?;
+    let probe = mcp_daemon(options)?.call("harness_mcp_probe", params)?;
     let (status, error) = mcp::status_of(&probe);
     if status != "connected" {
         return Err(error.map_or_else(
@@ -1309,7 +1413,7 @@ fn enable_plugin_mcp(options: &Options, plugin: &str, server: &str) -> Result<()
     }
     let config = plugin::mcp(&install::user()?, plugin, server)?;
     let name = format!("{plugin}-{server}");
-    let daemon = start_daemon(options)?;
+    let daemon = mcp_daemon(options)?;
     daemon.call(
         "harness_mcp_add",
         serde_json::json!({ "name": name, "config": config }),
@@ -1323,7 +1427,7 @@ fn enable_plugin_mcp(options: &Options, plugin: &str, server: &str) -> Result<()
 
 /// `orcli mcp auth <name>`, `orcli mcp logout <name>`.
 fn mcp_auth(options: &Options, name: &str, logout: bool) -> Result<(), String> {
-    let daemon = start_daemon(options)?;
+    let daemon = mcp_daemon(options)?;
     if !logout {
         return mcp::auth(&daemon, name, options.source.as_deref());
     }
@@ -1344,7 +1448,11 @@ fn engine_id(kind: install::HarnessKind, engine: &str) -> String {
     }
 }
 
-fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), String> {
+fn interactive(
+    options: &Options,
+    resume: Option<tui::Resume>,
+    draft: Option<&str>,
+) -> Result<(), String> {
     let extra_directories = extra_directories(options)?;
     let endpoint = endpoint(options)?;
     let mode = session_mode(options, endpoint.kind())?;
@@ -1384,6 +1492,7 @@ fn interactive(options: &Options, resume: Option<tui::Resume>) -> Result<(), Str
         },
         options,
         extra_directories,
+        draft,
     )
 }
 
@@ -1419,7 +1528,7 @@ fn print_turn(options: &Options) -> Result<u8, String> {
     let mut stdin = std::io::stdin();
     let mut input = String::new();
     if !std::io::IsTerminal::is_terminal(&stdin) {
-        std::thread::scope(|scope| {
+        input = std::thread::scope(|scope| {
             let (done, reading) = std::sync::mpsc::channel::<()>();
             scope.spawn(move || {
                 if reading.recv_timeout(std::time::Duration::from_millis(500))
@@ -1434,9 +1543,30 @@ fn print_turn(options: &Options) -> Result<u8, String> {
                     );
                 }
             });
-            let read = std::io::Read::read_to_string(&mut stdin, &mut input);
+            let mut bytes = Vec::new();
+            let read = std::io::Read::read_to_end(&mut stdin, &mut bytes);
             let _ = done.send(());
-            read
+            // A diff may hold a file of another encoding; a program or an image is no prompt.
+            read?;
+            if bytes.contains(&0) {
+                return Err(std::io::Error::other(tr!(
+                    "it is not text",
+                    "ce n’est pas du texte"
+                )));
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(text),
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        tr!(
+                            "Standard input is not all UTF-8: what is not is replaced by \u{fffd}.",
+                            "L’entrée standard n’est pas entièrement en UTF-8 : le reste est remplacé par \u{fffd}."
+                        )
+                    );
+                    Ok(String::from_utf8_lossy(error.as_bytes()).into_owned())
+                }
+            }
         })
         .map_err(|e| trf!("standard input: {e}", "entrée standard : {e}"))?;
     }
@@ -1550,11 +1680,100 @@ fn run_turn(
     )
 }
 
+/// A confirmation must be visible before we accept even an already queued answer.
+fn confirmation_prompt(mut output: impl std::io::Write, question: &str) -> Result<(), String> {
+    writeln!(output, "{question}")
+        .and_then(|()| output.flush())
+        .map_err(|error| {
+            trf!(
+                "could not display confirmation: {error}",
+                "impossible d’afficher la demande de confirmation : {error}"
+            )
+        })
+}
+
+/// A turn runs: nothing ends orcli before it is stopped.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why standard output takes nothing more: the exit code this gives, and what is said of it.
+static OUTPUT_LOST: std::sync::Mutex<Option<(u8, String)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn hold_output() {
+    HELD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Standard output refused what was written there; the first failure is the one said.
+pub(crate) fn output_failed(error: &std::io::Error) {
+    let lost = match error.kind() {
+        // The code of a program that the closed pipe ends (SIGPIPE).
+        std::io::ErrorKind::BrokenPipe => (
+            141,
+            tr!(
+                "nothing reads the output any more",
+                "plus rien ne lit la sortie"
+            )
+            .to_owned(),
+        ),
+        _ => (
+            1,
+            trf!("standard output: {error}", "sortie standard : {error}"),
+        ),
+    };
+    let mut first = OUTPUT_LOST.lock().unwrap_or_else(|p| p.into_inner());
+    first.get_or_insert(lost);
+}
+
+// POLLHUP on a socket can mean only that the peer finished sending its input.
+#[cfg(unix)]
+fn is_pipe(fd: std::os::fd::RawFd) -> bool {
+    let mut status = std::mem::MaybeUninit::uninit();
+    // SAFETY: fstat initializes status on success.
+    unsafe {
+        libc::fstat(fd, status.as_mut_ptr()) == 0
+            && status.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO
+    }
+}
+
+/// A pipe tells that its reader is gone without a word written: a long command that says nothing
+/// is stopped too, where a failed write would only tell it once the command is over.
+fn look_at_output() {
+    #[cfg(unix)]
+    {
+        if !is_pipe(libc::STDOUT_FILENO) {
+            return;
+        }
+        let mut output = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            // Asked for by name: macOS tells it to nobody otherwise.
+            events: libc::POLLHUP,
+            revents: 0,
+        };
+        // SAFETY: one descriptor, which outlives the call; no wait.
+        let told = unsafe { libc::poll(&mut output, 1, 0) } > 0;
+        if told && output.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+            output_failed(&std::io::ErrorKind::BrokenPipe.into());
+        }
+    }
+}
+
+/// Why standard output takes nothing more, if it does not.
+pub(crate) fn output_lost() -> Option<(u8, String)> {
+    look_at_output();
+    OUTPUT_LOST
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
 /// A line on standard output. Read through a pipe that closed (`| head`), it ends
 /// orcli quietly, as a command line tool does, where `println!` panicked.
+///
+/// While a turn runs ([`hold_output`]) it only tells it: the turn is stopped first.
 pub fn say(text: impl std::fmt::Display) {
     use std::io::Write;
     if let Err(error) = writeln!(std::io::stdout(), "{text}") {
+        if HELD.load(std::sync::atomic::Ordering::Relaxed) {
+            return output_failed(&error);
+        }
         if error.kind() != std::io::ErrorKind::BrokenPipe {
             eprintln!(
                 "{}",
@@ -1572,6 +1791,20 @@ pub fn say(text: impl std::fmt::Display) {
 }
 
 fn main() -> ExitCode {
+    // Take the handoff before any child process can inherit it, even on a failed startup.
+    let draft = std::env::var_os(tui::restart::DRAFT);
+    std::env::remove_var(tui::restart::DRAFT);
+    let draft = draft.as_deref().map(|name| name.to_string_lossy());
+    let code = run(draft.as_deref());
+    if code != ExitCode::SUCCESS {
+        if let Some(name) = draft {
+            tui::restart::report_saved(&name);
+        }
+    }
+    code
+}
+
+fn run(draft: Option<&str>) -> ExitCode {
     // Choose the language from still-readable arguments before reporting a bad OS argument.
     let env = std::env::var("ORCLI_LANG").ok();
     i18n::set(i18n::chosen(None, env.as_deref()));
@@ -1603,7 +1836,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args == ["--version"] {
+    if version_asked(&args) {
         say(format_args!("orcli {}", env!("CARGO_PKG_VERSION")));
         return ExitCode::SUCCESS;
     }
@@ -1615,7 +1848,8 @@ fn main() -> ExitCode {
     let defaults = (|| {
         let profile = early_value(&args, "--profile")?
             .map(str::to_owned)
-            .or_else(|| std::env::var("ORCLI_PROFILE").ok());
+            .or_else(|| std::env::var("ORCLI_PROFILE").ok())
+            .filter(|profile| !profile.is_empty());
         let user = match config::path() {
             Ok(path) => Some(path),
             Err(error) if profile.is_some() => return Err(error),
@@ -1629,6 +1863,13 @@ fn main() -> ExitCode {
                         .map(|asked| asked.map_or(directory.clone(), |path| directory.join(path)))
                 })
                 .transpose()?;
+            if let Some(file) = folder.as_deref().filter(|folder| folder.is_file()) {
+                let file = file.display();
+                return Err(trf!(
+                    "--cd expects a folder, {file} is a file",
+                    "--cd attend un dossier, {file} est un fichier"
+                ));
+            }
             folder.as_deref().map(config::project_path)
         } else {
             None
@@ -1637,6 +1878,14 @@ fn main() -> ExitCode {
     })();
     let (defaults, mut config_origins) = match defaults {
         Ok(loaded) => loaded,
+        // What explains orcli does not need the settings that keep it from starting.
+        Err(_)
+            if help_asked(&args)
+                || parse(args.iter().cloned())
+                    .is_ok_and(|options| !options.print && options.positional == ["help"]) =>
+        {
+            Default::default()
+        }
         Err(error) => {
             eprintln!("{}", trf!("error: {error}", "erreur : {error}"));
             return ExitCode::from(2);
@@ -1649,18 +1898,22 @@ fn main() -> ExitCode {
     }
     let mut options = match parse(args) {
         Ok(options) => options,
+        // The whole help under it would push the reason off the screen.
         Err(error) => {
-            eprintln!("{error}\n\n{}", usage());
+            eprintln!("{error}\n{}", see_help());
             return ExitCode::from(2);
         }
     };
     if let Some(folder) = &options.folder {
         if let Err(error) = std::env::set_current_dir(folder) {
             let folder = folder.display();
-            return command_exit(Err(trf!(
-                "could not enter working folder {folder}: {error}",
-                "impossible d’entrer dans le dossier de travail {folder} : {error}"
-            )));
+            return command_result(
+                &options,
+                Err(trf!(
+                    "could not enter working folder {folder}: {error}",
+                    "impossible d’entrer dans le dossier de travail {folder} : {error}"
+                )),
+            );
         }
     }
     for (key, explicit) in [
@@ -1694,23 +1947,19 @@ fn main() -> ExitCode {
         return ExitCode::from(review::run(&options, target));
     }
     if options.print {
-        return command_exit(print_turn(&options));
+        return command_result(&options, print_turn(&options));
     }
     let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
+    let open = |resume| interactive(&options, resume, draft);
     let result = match positional.as_slice() {
-        [] if options.resume_id.is_some() => {
-            interactive(&options, options.resume_id.clone().map(tui::Resume::Id))
-        }
-        [] if options.last => interactive(&options, Some(tui::Resume::Last { all: options.all })),
-        [] => interactive(&options, None),
-        ["resume"] => interactive(
-            &options,
-            Some(match options.last {
-                true => tui::Resume::Last { all: options.all },
-                false => tui::Resume::Pick { all: options.all },
-            }),
-        ),
-        ["resume", id] => interactive(&options, Some(tui::Resume::Id((*id).to_owned()))),
+        [] if options.resume_id.is_some() => open(options.resume_id.clone().map(tui::Resume::Id)),
+        [] if options.last => open(Some(tui::Resume::Last { all: options.all })),
+        [] => open(None),
+        ["resume"] => open(Some(match options.last {
+            true => tui::Resume::Last { all: options.all },
+            false => tui::Resume::Pick { all: options.all },
+        })),
+        ["resume", id] => open(Some(tui::Resume::Id((*id).to_owned()))),
         ["status"] => status(&options),
         ["doctor"] => {
             doctor(&options).map_err(|error| format!("{error}\n{}", configuration_location()))
@@ -1791,11 +2040,62 @@ fn main() -> ExitCode {
             Ok(())
         }
         _ => {
-            eprintln!("{}", usage());
+            eprintln!("{}", unknown_command(&positional));
             return ExitCode::from(2);
         }
     };
     command_exit(result.map(|()| 0))
+}
+
+/// The program asked for. One that is not there did not start the daemon that answers.
+fn program_line(program: &Path) -> String {
+    let path = program.display();
+    match program.components().count() > 1 && !program.is_file() {
+        true => trf!(
+            "{path} (not found: the harness that answers was already running)",
+            "{path} (introuvable : le harness qui répond tournait déjà)"
+        ),
+        false => path.to_string(),
+    }
+}
+
+fn see_help() -> &'static str {
+    tr!(
+        "See orcli --help for the commands and the options.",
+        "Voir orcli --help pour les commandes et les options."
+    )
+}
+
+/// What a command that means nothing said, then the lines of the help about its first word.
+fn unknown_command(command: &[&str]) -> String {
+    // Only the command comes from the fixed vocabulary. Its arguments can contain secrets.
+    let said = command.first().copied().unwrap_or_default();
+    let mut lines = vec![trf!(
+        "error: unknown or incomplete command: orcli {said}",
+        "erreur : commande inconnue ou incomplète : orcli {said}"
+    )];
+    let mut about = false;
+    for line in usage().lines().take_while(|line| *line != "Options") {
+        // A command starts at the second column, what goes on about it further.
+        if let Some(start) = line
+            .strip_prefix("  ")
+            .filter(|rest| !rest.starts_with(' '))
+        {
+            about = start.split_whitespace().next() == Some(said);
+        }
+        if about && !line.is_empty() {
+            lines.push(line.to_owned());
+        }
+    }
+    lines.push(see_help().to_owned());
+    lines.join("\n")
+}
+
+fn command_result(options: &Options, result: Result<u8, String>) -> ExitCode {
+    if let (true, Err(error)) = (options.print, &result) {
+        print::report_unstarted(options, error);
+    }
+    command_exit(result)
 }
 
 fn command_exit(result: Result<u8, String>) -> ExitCode {
@@ -1947,10 +2247,26 @@ mod tests {
         assert_eq!(session_mode(&options, Bash), Ok("full".to_owned()));
     }
 
+    #[test]
+    fn mcp_accepts_a_leading_hyphen_in_the_server_name() {
+        for action in [
+            "add", "remove", "enable", "disable", "test", "auth", "logout",
+        ] {
+            let args = ["mcp", action, "-docs"];
+            assert_eq!(parse(args.map(String::from)).unwrap().positional, args);
+        }
+        assert!(parse(["mcp", "test", "docs", "-typo"].map(String::from)).is_err());
+        assert!(parse(["mcp", "list", "-typo"].map(String::from)).is_err());
+        assert!(parse(["-p", "mcp", "test", "-typo"].map(String::from)).is_err());
+    }
+
     /// `mcp add`: the words after `--` are the command, its own options included; the
     /// options of a server go with `mcp add` alone.
     #[test]
     fn mcp_add_takes_its_command_after_the_double_dash() {
+        let local = ["mcp", "add", "docs", "cmd", "-V"].map(String::from);
+        assert!(!version_asked(&local));
+        assert_eq!(parse(local).unwrap().positional.last().unwrap(), "-V");
         let args = [
             "mcp", "add", "docs", "--env", "KEY=a=b", "--data", "d", "--", "npx", "-y", "srv",
             "--stdio",
@@ -2168,10 +2484,40 @@ mod tests {
 
     #[test]
     fn an_unknown_option_value_or_a_missing_one_is_an_error() {
+        for flag in ["-c", "-s", "-p", "-o", "-i", "-h", "-V"] {
+            assert!(parse(["-p", "-o", flag, "hello"].map(String::from)).is_err());
+        }
         assert!(parse(["--nope".to_owned()]).is_err());
         assert!(parse(["--data".to_owned()]).is_err());
         assert!(parse(["--mode", "yolo"].map(String::from)).is_err());
         assert!(parse(["--placement", "cloud"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn confirmation_requires_a_successful_write() {
+        assert!(confirmation_prompt(&mut [0u8; 1][..], "Delete?").is_err());
+    }
+
+    #[test]
+    fn diagnostics_omit_rpc_parameters_and_invalid_server_names() {
+        let secret = "https://example.invalid/?access_token=EXAMPLE_ONLY";
+        let error = unknown_command(&["call", "harness_mcp_add", secret, "extra"]);
+        assert!(error.contains("orcli call") && !error.contains("EXAMPLE_ONLY"));
+        let options = parse(["mcp", "add", secret].map(String::from)).unwrap();
+        assert_eq!(traced_command(&options), ["mcp", "add"]);
+        let error = mcp_add(&options, secret, &[]).unwrap_err();
+        assert!(error.contains("64") && !error.contains("EXAMPLE_ONLY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_pipe_reports_reader_loss_on_hangup() {
+        use std::os::fd::AsRawFd;
+        let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!is_pipe(socket.as_raw_fd()));
+        let (_, writer) = std::io::pipe().unwrap();
+        assert!(is_pipe(writer.as_raw_fd()));
     }
 
     #[test]

@@ -190,7 +190,11 @@ impl App {
 
     pub(super) fn entry_for(&self, id: Option<&str>) -> Option<&Value> {
         match id {
-            Some(id) => self.models.iter().find(|m| m["id"] == id),
+            Some(id) => self
+                .models
+                .iter()
+                .find(|m| m["id"] == id)
+                .or_else(|| self.models.iter().find(|m| m["resolvedId"] == id)),
             None => self.models.first(),
         }
     }
@@ -242,21 +246,10 @@ impl App {
         {
             return;
         }
-        let Some(engine) = self.settings.engine.as_deref() else {
+        let Some(selection) = &self.session_selection else {
             return;
         };
-        let latest = self
-            .activity_events
-            .iter()
-            .filter(|e| {
-                e["kind"] == "task.engine_changed"
-                    || (e["kind"] == "task.model_selected" && e["payload"]["engine"] == engine)
-            })
-            .max_by_key(|e| e["seq"].as_u64().unwrap_or_default());
-        let Some(event) = latest.filter(|e| e["kind"] == "task.model_selected") else {
-            return;
-        };
-        let choice = &event["payload"];
+        let choice = &selection.choice;
         let Some(id) = choice["model"].as_str() else {
             return;
         };

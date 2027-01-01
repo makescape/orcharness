@@ -623,6 +623,7 @@ fn engine_label(id: &str) -> &str {
         "codex" => "ChatGPT",
         "openrouter" => "OpenRouter",
         "opencode" => "OpenCode",
+        "grok" => "Grok",
         id => id,
     }
 }
@@ -1251,9 +1252,27 @@ impl Transcript {
         }
     }
 
-    /// The current turn already shows `item` (its failure, said by the journal).
-    pub fn turn_shows(&self, item: &Item) -> bool {
-        self.items[self.turn_from.min(self.items.len())..].contains(item)
+    /// Bash leaves the journal path out of the persistent notice. Keep the
+    /// complete live diagnostic in its place, without merging unrelated errors.
+    pub fn turn_error(&mut self, error: String) {
+        let from = self.turn_from.min(self.items.len());
+        let turn = &self.items[from..];
+        if turn
+            .iter()
+            .any(|item| matches!(item, Item::Error(text) if text == &error))
+        {
+            return;
+        }
+        let notice = turn.iter().rposition(|item| {
+            matches!(item, Item::Error(text) if error.strip_prefix(text.as_str())
+                .is_some_and(|extra| extra.starts_with(" Journal: ")))
+        });
+        if let Some(at) = notice {
+            self.items[from + at] = Item::Error(error);
+            self.changed(from + at);
+        } else {
+            self.push(Item::Error(error));
+        }
     }
 
     pub fn turn_has_plan(&self) -> bool {
@@ -1413,12 +1432,23 @@ impl Transcript {
             return;
         }
         let reasoning = kind == "reasoning";
+        let last = self.items.len().wrapping_sub(1);
         let live = match self.items.last() {
-            Some(Item::Reasoning(Reasoning { live: true, .. })) => reasoning,
-            Some(Item::Assistant { live: true, .. }) => !reasoning,
-            _ => false,
+            Some(Item::Reasoning(r)) if reasoning && r.live && r.thinking() => Some(last),
+            Some(Item::Assistant { live: true, .. }) if !reasoning => Some(last),
+            // A thought in the middle of a message (Grok gives some between two words): the
+            // message is not committed yet, its text goes on where it was.
+            Some(Item::Reasoning(_)) if !reasoning => {
+                let thought = |item: &Item| matches!(item, Item::Reasoning(_));
+                let before = self.items.iter().rposition(|item| !thought(item));
+                before.filter(|&at| matches!(self.items[at], Item::Assistant { live: true, .. }))
+            }
+            _ => None,
         };
-        if !live {
+        if live.is_some_and(|at| at != last) {
+            self.close_thinking(now);
+        }
+        if live.is_none() {
             let text = String::new();
             let item = match reasoning {
                 true => Item::Reasoning(Reasoning {
@@ -1432,7 +1462,7 @@ impl Transcript {
             };
             self.add(item, now);
         }
-        let at = self.items.len() - 1;
+        let at = live.unwrap_or(self.items.len() - 1);
         let end = match &mut self.items[at] {
             Item::Reasoning(Reasoning { text: so_far, .. })
             | Item::Assistant { text: so_far, .. } => {
@@ -1971,11 +2001,13 @@ impl Transcript {
                 );
             }
             ("notice", _) if block["kind"] == "runtime.compaction_started" => {}
-            // A failed turn is a failure: red, the harness's text as received.
+            // A failed turn is a failure: red.
             ("notice", _) if block["kind"] == "turn.failed" => {
                 self.add(Item::Error(text("text")), now)
             }
-            ("notice", _) => self.add(Item::Notice(text("text")), now),
+            ("notice", _) => {
+                self.add(Item::Notice(text("text")), now)
+            }
             ("agent", _) => {
                 let what = [text("title"), text("text")]
                     .into_iter()
@@ -3728,6 +3760,47 @@ mod tests {
         );
     }
 
+    /// Grok thinks between two words of its answer, committed whole at the end: one message, not
+    /// its beginning and then all of it.
+    #[test]
+    fn a_thought_in_the_middle_of_a_message_does_not_show_it_twice() {
+        let mut transcript = Transcript::default();
+        transcript.delta("reasoning", "plan");
+        transcript.delta("text", "It holds ");
+        let start = Instant::now();
+        transcript.delta_at("reasoning", "check", start);
+        transcript.delta_at("text", "the word", start + Duration::from_secs(1));
+        let next = start + Duration::from_secs(2);
+        transcript.delta_at("reasoning", "verify", next);
+        assert!(matches!(&transcript.items[2], Item::Reasoning(r)
+            if r.text == "check" && r.took == Some(Duration::from_secs(1))));
+        assert!(matches!(&transcript.items[3], Item::Reasoning(r)
+            if r.text == "verify" && r.thinking() && r.since == Some(next)));
+        transcript.show_pending();
+        let live = rows(&transcript, 60, false);
+        assert!(live.iter().any(|row| row.contains("verify")), "{live:?}");
+        assert!(!live.iter().any(|row| row.contains("check")), "{live:?}");
+        transcript.delta_at("text", ".", next + Duration::from_secs(3));
+        assert!(matches!(&transcript.items[3], Item::Reasoning(r)
+            if r.took == Some(Duration::from_secs(3))));
+        let texts = |transcript: &Transcript| -> Vec<String> {
+            let text = |item: &Item| match item {
+                Item::Assistant { text, .. } => Some(text.clone()),
+                _ => None,
+            };
+            transcript.items.iter().filter_map(text).collect()
+        };
+        assert_eq!(texts(&transcript), ["It holds the word."]);
+        transcript.entries(&json!([
+            { "role": "assistant", "content": [{ "type": "text", "text": "It holds the word." }] },
+        ]));
+        assert_eq!(texts(&transcript), ["It holds the word."]);
+        // Committed, it is over: what comes next is another message.
+        transcript.delta("reasoning", "more");
+        transcript.delta("text", "Next");
+        assert_eq!(texts(&transcript), ["It holds the word.", "Next"]);
+    }
+
     /// The text of the item at `at` as the screen shows it now.
     fn shown_text(transcript: &Transcript, at: usize) -> String {
         let text = transcript.live_text(at).unwrap_or_default();
@@ -4816,6 +4889,35 @@ mod tests {
             t.restore_subtools(&json!(journal));
             t.restore_subtools(&json!(journal));
             assert_eq!(rows(t, 64, false), visible);
+        }
+    }
+
+    /// An MCP call says which tool of which server; a Kernel that does not tell it, or a name that
+    /// is none, leaves the plain label.
+    #[test]
+    fn tool_tree_names_the_server_and_the_tool_of_an_mcp_call() {
+        for (params, shown) in [
+            (
+                json!({"server":"browser","tool":"fill_form","arguments":{"x":"hidden"}}),
+                "browser · fill_form",
+            ),
+            (json!(null), "Outil MCP"),
+            (
+                json!({"server":"browser","tool":"see hidden/file"}),
+                "Outil MCP",
+            ),
+        ] {
+            let mut t = Transcript::default();
+            t.entries(&json!([{"seq":1,"role":"assistant","content":[
+                {"type":"tool_use","id":"cell","name":"run_code","input":{"title":"Shop","code":"x"}}
+            ]}]));
+            t.cell_activity(
+                &json!({"seq":2,"kind":"kernel.exec","payload":{"toolId":"cell","requestSeq":1}}),
+            );
+            t.cell_activity(
+                &json!({"seq":3,"kind":"host.call","payload":{"method":"mcp.call","params":params}}),
+            );
+            assert_eq!(rows(&t, 64, false)[1], format!("   └─ ● {shown}"));
         }
     }
 

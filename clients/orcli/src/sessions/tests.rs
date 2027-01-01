@@ -1,4 +1,6 @@
-use super::{read_sessions, write_transcript, Daemon, Export, HarnessKind};
+use super::{
+    deletion_asked, kept_copies, read_sessions, write_transcript, Daemon, Export, HarnessKind,
+};
 use crate::daemon::tests::stdio_daemon;
 use crate::i18n::{self, Lang};
 use serde_json::{json, Value};
@@ -27,6 +29,10 @@ fn fixture(dir: &Path, kind: HarnessKind) -> Daemon {
         json!({"tasks": tasks}).to_string(),
     )
     .unwrap();
+    let turns: Vec<_> = (2..=501).rev().map(|seq| {
+        json!({"seq": seq, "taskId":"desk-beta","tsMs":2500,"payload":{"consigne":"And then?"}})
+    }).collect();
+    fs::write(dir.join("turns.json"), json!(turns).to_string()).unwrap();
     let transcript = json!([
         {"role": "user", "content": [{"type": "text", "text": "Question from Beta"}]},
         {"role": "assistant", "content": [{"type": "text", "text": "Answer from Beta"}]}
@@ -46,6 +52,11 @@ while IFS= read -r line; do
         *'"method":"subscribe"'*) result=$(cat snapshot.json) || exit 1 ;;
         *'"method":"harness_transcript"'*'"taskId":"desk-beta"'*) result=$(cat transcript.json) ;;
         *'"method":"harness_transcript"'*) result='[]' ;;
+        *'"method":"harness_journal"'*'"beforeSeq":2,'*)
+            result='[{"seq":1,"taskId":"desk-beta","tsMs":2000,"payload":{"consigne":"First words\nof Beta"}}]' ;;
+        *'"method":"harness_journal"'*'"kinds":["turn.started"]'*) result=$(cat turns.json) ;;
+        *'"method":"harness_journal"'*'"kind":"task.created"'*'"taskId":"desk-copy"'*)
+            result=$(cat created.json) ;;
         *'"method":"harness_journal"'*'"kind":"task.created"'*'"taskId":"desk-empty"'*)
             result='[{"kind":"task.created","taskId":"desk-empty"}]' ;;
         *'"method":"harness_journal"'*'"kind":"task.created"'*'"taskId":"desk-unknown"'*) result='[]' ;;
@@ -73,6 +84,17 @@ fn current_and_all_folders_share_the_same_ids_and_report_live_and_closed_states(
     assert_eq!(list(Some(&alpha)), json!([running]));
     assert_eq!(list(Some(&beta)), json!([closed, empty]));
     assert_eq!(list(None), json!([closed, running, empty]));
+
+    let repo = dir.path().join("alpha.worktrees/other");
+    let row = json!({"taskId":"desk-copy", "repo":repo});
+    fs::write(dir.path().join("sessions.json"), json!([row]).to_string()).unwrap();
+    let mut created = json!({"taskId":"desk-copy","kind":"task.created","payload":{"repo":repo}});
+    let journal = dir.path().join("created.json");
+    fs::write(&journal, json!([created]).to_string()).unwrap();
+    assert_eq!(list(Some(&alpha)), json!([]));
+    created["payload"]["copy"] = json!({"root":repo,"folder":repo,"checkout":alpha});
+    fs::write(&journal, json!([created]).to_string()).unwrap();
+    assert_eq!(list(Some(&alpha))[0]["id"], "desk-copy");
 }
 
 #[test]
@@ -84,8 +106,9 @@ fn bash_history_and_state_come_from_the_snapshot() {
     assert_eq!(
         list,
         json!([
-            {"id": "desk-alpha", "folder": dir.path().join("alpha"), "status": "running", "title": null, "updatedAtMs": null, "archived": false},
-            {"id": "desk-beta", "folder": dir.path().join("beta"), "status": "closed", "title": null, "updatedAtMs": null, "archived": false}
+            // Named by its first message and dated by its last one, the newest first.
+            {"id": "desk-beta", "folder": dir.path().join("beta"), "status": "closed", "title": "First words", "updatedAtMs": 2500, "archived": false},
+            {"id": "desk-alpha", "folder": dir.path().join("alpha"), "status": "running", "title": null, "updatedAtMs": null, "archived": false}
         ])
     );
 }
@@ -159,4 +182,56 @@ fn named_exports_report_unknown_ids_and_destination_errors() {
     let path = Path::new("missing/out.md");
     assert!(export("desk-beta", path)
         .starts_with(&format!("Could not write {}", alpha.join(path).display())));
+}
+
+/// Bash names every worktree a deleted session leaves, the Kernel the only one.
+#[test]
+fn the_work_a_deleted_session_leaves_is_named() {
+    let first = json!({ "path": "/work/a" });
+    let copies = json!([{ "path": "/work/a" }, { "path": "/work/b" }]);
+    let bash = json!({ "keptCopy": first, "keptCopies": copies });
+    assert_eq!(kept_copies(&bash), ["/work/a", "/work/b"]);
+    assert_eq!(kept_copies(&json!({ "keptCopy": first })), ["/work/a"]);
+    assert!(kept_copies(&Value::Null).is_empty());
+}
+
+#[test]
+fn deletion_requires_preservation_and_the_same_creation() {
+    for version in [Value::Null, json!(1), json!("2")] {
+        let status = json!({"deleteProtocol":version, "keptCopiesProtocol":1});
+        assert!(super::require_preservation(&status).is_err());
+    }
+    assert!(super::require_preservation(&json!({"deleteProtocol":2})).is_err());
+    super::require_preservation(&json!({"deleteProtocol":2,"keptCopiesProtocol":1})).unwrap();
+    let created = json!({"seq":1,"tsMs":20});
+    super::check_creation("desk", &created, &created).unwrap();
+    for other in [
+        json!({"seq":2,"tsMs":20}),
+        json!({"seq":1,"tsMs":21}),
+        json!({}),
+    ] {
+        assert!(super::check_creation("desk", &created, &other).is_err());
+    }
+    assert!(super::check_creation("desk", &json!({}), &json!({})).is_err());
+}
+
+/// The question says what is lost, including files of a session without a project.
+#[test]
+fn the_question_of_a_deletion_says_what_goes_with_it() {
+    let asked =
+        |kind, created: Value| i18n::with(Lang::En, || deletion_asked("desk-1", kind, &created));
+    assert!(asked(HarnessKind::Bash, json!({"repo": ""})).contains("all files"));
+    assert!(asked(
+        HarnessKind::Kernel,
+        json!({"repo": "/data/sessions/desk-1", "inPlace":true})
+    )
+    .contains("loses all its files"));
+    let old = json!({ "inPlace": false, "worktree": "/data/w" });
+    let apart = json!({ "inPlace": true, "copy": { "folder": "/p.worktrees/1" } });
+    assert!(asked(HarnessKind::Kernel, old.clone()).contains("uncommitted changes"));
+    for unknown in [json!({"repo":"/p"}), json!({"truncated":"{"})] {
+        assert!(asked(HarnessKind::Kernel, unknown).contains("uncommitted changes"));
+    }
+    assert!(asked(HarnessKind::Kernel, apart).contains("unless it holds work"));
+    assert!(asked(HarnessKind::Bash, old).contains("unless it holds work"));
 }

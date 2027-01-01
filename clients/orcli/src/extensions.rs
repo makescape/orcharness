@@ -353,6 +353,12 @@ fn hook_lines(lines: &mut Vec<String>, contents: &Value) {
             _ => tr!("to decide", "à décider"),
         };
         lines.push(format!("    {state}"));
+        if let Some(why) = hook["notWithBash"].as_str() {
+            lines.push(trf!(
+                "    not in Bash sessions: {why}",
+                "    pas dans les sessions Bash : {why}"
+            ));
+        }
         if let Some(why) = hook["blocked"].as_str() {
             lines.push(trf!("    does not run: {why}", "    ne part pas : {why}"));
         }
@@ -484,7 +490,7 @@ fn agreed(options: &Options, question: &str) -> Result<bool, String> {
         )
         .to_owned());
     }
-    eprintln!("{question}");
+    crate::confirmation_prompt(std::io::stderr().lock(), question)?;
     let mut answer = String::new();
     stdin.read_line(&mut answer).map_err(|error| {
         trf!(
@@ -509,10 +515,15 @@ pub fn add(options: &Options, source: &str) -> Result<(), String> {
     let daemon = match service(options)? {
         Ok(daemon) => daemon,
         // The former format, as it was.
-        Err(_)
+        Err(off)
             if !is_address(source) && !options.extension.any() && !options.all && !options.yes =>
         {
-            let name = plugin::add(&install::user()?, Path::new(source))?;
+            // A folder of the present format: it is refused for the flag, not for a missing file.
+            let folder = Path::new(source);
+            if folder.is_dir() && !folder.join("plugin.json").exists() {
+                return Err(off);
+            }
+            let name = plugin::add(&install::user()?, folder)?;
             say(name);
             return Ok(());
         }
@@ -688,7 +699,10 @@ pub fn list(options: &Options) -> Result<(), String> {
     let daemon = match served {
         Ok(Ok(daemon)) => daemon,
         // Nothing to say of the Kernel's: the former ones alone, by name, as before.
-        Ok(Err(_)) => {
+        Ok(Err(off)) => {
+            if old.is_empty() {
+                eprintln!("{off}");
+            }
             old.iter().for_each(|package| say(&package.name));
             return Ok(());
         }
@@ -705,7 +719,19 @@ pub fn list(options: &Options) -> Result<(), String> {
         say(json!({ "extensions": answer["extensions"], "toReinstall": old.collect::<Vec<_>>() }));
         return Ok(());
     }
-    for entry in answer["extensions"].as_array().into_iter().flatten() {
+    let entries = answer["extensions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if entries.is_empty() && old.is_empty() {
+        eprintln!(
+            "{}",
+            tr!(
+                "No extension installed. orcli plugin add <folder or Git address> shows one, then asks.",
+                "Aucune extension installée. orcli plugin add <dossier ou adresse Git> en montre une, puis demande."
+            )
+        );
+    }
+    for entry in entries {
         say(format_args!(
             "{}  {}  {}  {}",
             titled(&entry["name"], &entry["version"]),
@@ -886,6 +912,7 @@ mod tests {
         for part in [
             "None runs before you allow it:\n  aaaaaaaaaaaa  before a tool runs, which it may refuse (Bash)\n",
             "    runs: python3 ${CLAUDE_PLUGIN_ROOT}/guard.py --all\n    allowed\n",
+            "    allowed\n    not in Bash sessions: no",
             "    to decide: you allowed it in another version",
             "    does not run: policy:hostCommands: Example",
             "Not loaded:\n  hooks hooks.json: of another form\n  hooks hooks/hooks.json Stop: no such event",

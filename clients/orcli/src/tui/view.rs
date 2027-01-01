@@ -1126,6 +1126,7 @@ fn radio_row(
 /// ones behind `┆`, and `·` where a line too long for the card goes on (the bars `HINT`),
 /// highlighted in `language` (plain `TEXT` when it is empty) on the surface.
 fn card_code(code: &str, language: &str, room: usize) -> Vec<Line<'static>> {
+    let code = super::wrap::revealed(code);
     let lines: Vec<&str> = code.lines().collect();
     let room = room.saturating_sub(2).max(1);
     let mut rows = Vec::new();
@@ -1143,6 +1144,50 @@ fn card_code(code: &str, language: &str, room: usize) -> Vec<Line<'static>> {
         }
     }
     rows
+}
+
+pub(super) fn connection(card: &Value) -> Option<(&str, u16)> {
+    if !matches!(card["name"].as_str(), Some("bash.https" | "net.connect")) {
+        return None;
+    }
+    let input = &card["input"];
+    let host = input["host"].as_str()?;
+    let port = u16::try_from(input["port"].as_u64()?).ok()?;
+    (!host.is_empty() && !host.contains(char::is_whitespace) && port > 0).then_some((host, port))
+}
+
+/// The question of a card the harness always words the same, in the language of the interface;
+/// none for the others, whose own words are shown.
+fn card_question_text(card: &Value) -> Option<String> {
+    let input = &card["input"];
+    let field = |name: &str| input[name].as_str();
+    Some(match card["name"].as_str()? {
+        "bash.https" | "net.connect" => {
+            let (host, port) = connection(card)?;
+            trf!(
+                "Connect to {host}:{port}? The code of this session can send project data there.",
+                "Se connecter à {host}:{port} ? Le code de cette session peut y envoyer des données du projet."
+            )
+        }
+        "bash.docker" => tr!(
+            "Let the agent use Docker?",
+            "Laisser l’agent utiliser Docker ?"
+        )
+        .to_owned(),
+        "bash.command" => tr!(
+            "Run this command? Claude Code's auto mode asks first.",
+            "Lancer cette commande ? Le mode auto de Claude Code demande d’abord."
+        )
+        .to_owned(),
+        "bash.mcp" => {
+            let (server, tool) = (field("server")?, field("tool")?);
+            trf!(
+                "Call {tool} on the MCP server {server}? It runs outside the sandbox.",
+                "Appeler {tool} sur le serveur MCP {server} ? Il tourne hors du bac à sable."
+            )
+        }
+        _ => return None,
+    })
 }
 
 /// What a card shows of its input, and the language to highlight it in: the code of a
@@ -1208,7 +1253,11 @@ fn card_lines(
         0 | 1 => String::new(),
         count => trf!("  ({count} waiting)", "  ({count} en attente)"),
     };
-    let question = match (text("summary").trim(), text("name")) {
+    let asked = card_question_text(card);
+    let question = match (
+        asked.as_deref().unwrap_or(text("summary")).trim(),
+        text("name"),
+    ) {
         ("", "") => tr!("Permission requested", "Autorisation demandée").to_owned(),
         ("", name) => trf!(
             "Permission requested: {name}",
@@ -1216,9 +1265,27 @@ fn card_lines(
         ),
         (summary, _) => summary.to_owned(),
     };
+    let question = super::wrap::revealed(&question);
     let question = truncate(&question, room.saturating_sub(3 + width(&more)).max(1));
     let mut lines = vec![card_question(&question, more)];
-    let (input, language) = card_input(&card["input"]);
+    let input = &card["input"];
+    let (input, language) = if let Some((host, port)) = connection(card) {
+        let destination = format!("{host}:{port}");
+        let clipped = !question.contains(super::wrap::revealed(&destination).as_ref());
+        let known = ["host", "port", "allowForTurn"];
+        if input.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| known.contains(&key.as_str()))
+                && fields.get("allowForTurn").is_none_or(Value::is_boolean)
+        }) {
+            (if clipped { destination } else { String::new() }, "")
+        } else if clipped {
+            (format!("{destination}\n{input}"), "")
+        } else {
+            (input.to_string(), "")
+        }
+    } else {
+        card_input(input)
+    };
     let payload = app.card_payload().and_then(|result| result.as_ref().ok());
     let daemon_cut = payload.is_some_and(|payload| {
         payload["truncated"] == true
@@ -1360,7 +1427,7 @@ fn card_lines(
         }
     }
     let left = complete - shown - placed;
-    let details = flagged || (protocol && left > 0);
+    let details = flagged || (left > 0 && (protocol || connection(card).is_some()));
     lines.extend(preview.into_iter().take(shown));
     if hint {
         let text = match (key.filter(|_| details), left) {
@@ -3075,10 +3142,14 @@ fn context_lines(app: &App, room: usize) -> Vec<Line<'static>> {
                         Span::styled(limit, theme::fg(BLUE)),
                     ]);
                 }
-                Line::styled(
-                    tr!("Awaiting next message", "En attente du prochain message"),
-                    theme::fg(HINT),
-                )
+                let hint = if app.busy {
+                    tr!("Known once the turn ends", "Connu à la fin du tour")
+                } else if app.bash_harness && app.previous_context.is_none() {
+                    tr!("No measurement yet", "Pas encore de mesure")
+                } else {
+                    tr!("Awaiting next message", "En attente du prochain message")
+                };
+                Line::styled(hint, theme::fg(HINT))
             }
         };
         lines.push(detail);
@@ -4987,6 +5058,13 @@ fn report_box(frame: &mut Frame, area: Rect, report: &Report, app: &App) -> usiz
             .min(REPORT_WIDTH)
             .saturating_sub(4),
     );
+    if let Some((title, text)) = &report.notice {
+        let rows = wrap(&super::wrap::revealed(text), room)
+            .into_iter()
+            .map(|line| Line::styled(line, theme::on_canvas(TEXT)))
+            .collect();
+        return scrollable_report(frame, area, title, rows, report.scroll, &app.keys);
+    }
     if report.card.is_some() {
         return scrollable_report(
             frame,
@@ -5150,22 +5228,30 @@ fn status_box(frame: &mut Frame, area: Rect, app: &App) -> Option<usize> {
 }
 
 fn card_payload_lines(app: &App, room: usize) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    if let Some((host, port)) = app.cards.front().and_then(connection) {
+        rows.extend(card_code(&format!("{host}:{port}"), "", room));
+    }
     let payload = match app.card_payload() {
         None => {
-            return vec![Line::styled(
-                tr!("asking the harness…", "interrogation du harness…"),
-                theme::on_canvas(MUTED),
-            )]
+            if app.supports("cardPayloadProtocol") {
+                rows.push(Line::styled(
+                    tr!("asking the harness…", "interrogation du harness…"),
+                    theme::on_canvas(MUTED),
+                ));
+            }
+            return rows;
         }
         Some(Err(error)) => {
-            return wrap(error, room)
-                .into_iter()
-                .map(|line| Line::styled(line, theme::on_canvas(RED)))
-                .collect()
+            rows.extend(
+                wrap(error, room)
+                    .into_iter()
+                    .map(|line| Line::styled(line, theme::on_canvas(RED))),
+            );
+            return rows;
         }
         Some(Ok(payload)) => payload,
     };
-    let mut rows = Vec::new();
     if let Some(diff) = card_write_diff(app, Some(payload)) {
         let card = app.cards.front();
         if let Some(card) = card {
@@ -5273,6 +5359,25 @@ fn scrollable_report(
 mod tests {
     use super::*;
     use crate::i18n::{with, Lang};
+    use serde_json::json;
+
+    /// Only a recognized connection can replace the daemon's question.
+    #[test]
+    fn a_connection_is_asked_in_words() {
+        let input = json!({ "host": "example.com", "port": 443, "allowForTurn": true });
+        for name in ["bash.https", "net.connect"] {
+            let card = json!({ "name": name, "summary": "In English.", "input": input });
+            let asked = card_question_text(&card).unwrap();
+            assert!(
+                asked.contains("example.com:443") && asked != "In English.",
+                "{asked}"
+            );
+            assert_eq!(connection(&card), Some(("example.com", 443)));
+        }
+        let other = json!({ "name": "web.fetch", "summary": "In English.", "input": { "host": "h", "body": "b" } });
+        assert_eq!(card_question_text(&other), None);
+        assert!(card_input(&other["input"]).0.contains("body"));
+    }
 
     #[test]
     fn keys_are_written_as_grok_writes_them() {

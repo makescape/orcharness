@@ -384,6 +384,58 @@ fn runtime_line(runtime: &Value) -> String {
     line
 }
 
+/// Why the agents the user declared are not among the engines: their file is no JSON. The harness
+/// only says it in its log.
+pub fn declared_agents() -> Option<String> {
+    let absolute = |name: &str| {
+        let path = std::env::var_os(name).map(std::path::PathBuf::from);
+        path.filter(|path| path.is_absolute())
+    };
+    let config = absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))?;
+    unreadable_agents(&config.join("orcharness/acp-agents.json"))
+}
+
+fn unreadable_agents(file: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let read = || {
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Opening a FIFO can block before we get to check the descriptor.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let input = options.open(file)?;
+        if !input.metadata()?.is_file() {
+            return Err(std::io::Error::other(tr!(
+                "expected a regular file",
+                "un fichier ordinaire est attendu"
+            )));
+        }
+        let mut bytes = Vec::new();
+        input.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(std::io::Error::other(tr!(
+                "file exceeds the 1 MiB diagnostic limit",
+                "le fichier dépasse la limite de diagnostic de 1 Mio"
+            )));
+        }
+        Ok(bytes)
+    };
+    let error = match read() {
+        Ok(content) => serde_json::from_slice::<Value>(&content).err()?.to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => error.to_string(),
+    };
+    let file = file.display();
+    Some(trf!(
+        "could not check {file}: {error}",
+        "impossible de vérifier {file} : {error}"
+    ))
+}
+
 /// The report as text, in the language of the interface: `head` rows first (what only
 /// the caller knows: the program, the data folder, the trace), then the harness, then
 /// one block per engine ending with its verdict.
@@ -419,6 +471,17 @@ pub fn render(report: &Value, head: &[(String, String)]) -> Vec<String> {
     // Why it confines partially, or not at all, as the harness said it.
     if let Some(reason) = sandbox_reason(&status["ok"]) {
         lines.push(row("", reason));
+    }
+    let aside = status["ok"]["unreadableSessions"].as_array();
+    for session in aside.into_iter().flatten() {
+        let (folder, error) = (text(&session["folder"]), text(&session["error"]));
+        lines.push(row(
+            tr!("set aside", "mise de côté"),
+            trf!("session {folder}: {error}", "session {folder} : {error}"),
+        ));
+    }
+    if let Some(error) = report["agents"].as_str() {
+        lines.push(row("agents", error.to_owned()));
     }
     let ours = orcharness_rpc::PROTOCOL_VERSION;
     lines.push(row(
@@ -934,6 +997,46 @@ mod tests {
         assert_eq!(lines[3], "               a b  [31mc");
         // With namespaces, no reason: Landlock alone in its name.
         assert_eq!(sandbox_line(&json!({ "sandbox": "landlock" })), "landlock");
+    }
+
+    /// What a damaged file keeps out is named with its place: a session, the agents of the user.
+    #[test]
+    fn doctor_names_the_session_set_aside_and_the_agents_file_it_cannot_read() {
+        let aside = json!([{ "folder": "/data/1", "error": "EOF" }]);
+        let report = json!({
+            "status": { "ok": { "rpcProtocol": 4, "unreadableSessions": aside } },
+            "agents": "none is read",
+        });
+        let lines = with(Lang::En, || render(&report, &[]));
+        assert!(
+            lines.contains(&"set aside      session /data/1: EOF".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"agents         none is read".to_owned()),
+            "{lines:?}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("acp-agents.json");
+        assert_eq!(unreadable_agents(&file), None);
+        std::fs::write(&file, r#"{"agents":{}}"#).unwrap();
+        assert_eq!(unreadable_agents(&file), None);
+        std::fs::write(&file, "{").unwrap();
+        assert!(unreadable_agents(&file)
+            .unwrap()
+            .contains("acp-agents.json"));
+        std::fs::write(&file, format!("{{}}{}", " ".repeat(1024 * 1024))).unwrap();
+        assert!(unreadable_agents(&file).unwrap().contains("1 Mio"));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&file).unwrap();
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success());
+            assert!(unreadable_agents(&file).unwrap().contains("ordinaire"));
+        }
     }
 
     /// Bash says whether its sandbox runs (`available`) and why not (`sandboxReason`):
