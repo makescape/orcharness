@@ -372,9 +372,50 @@ pub(super) fn marked(session: &Session) -> bool {
 }
 
 fn shared(state: &State, id: &str, task: &Session) -> bool {
-    state.sessions.iter().any(|(other, s)| {
-        other != id && (s.folder.starts_with(&task.folder) || task.folder.starts_with(&s.folder))
-    })
+    let overlaps =
+        |folder: &Path| folder.starts_with(&task.folder) || task.folder.starts_with(folder);
+    state
+        .sessions
+        .iter()
+        .any(|(other, s)| other != id && overlaps(&s.folder))
+        || state
+            .aside
+            .iter()
+            .any(|s| s.folder.as_deref().is_none_or(overlaps))
+}
+
+#[test]
+fn quarantine_cannot_grant_exclusive_access_to_a_checkout() {
+    let (mut owner, _guard) = fixture_session("shared-owner");
+    owner.managed = Some(json!({}));
+    let data = tempfile::tempdir().unwrap();
+    let runs = data.path().join("other");
+    fs::create_dir(&runs).unwrap();
+    fs::write(runs.join("1.jsonl"), "broken\n").unwrap();
+    let record = json!({"taskId":"other","created":2,"running":true,"turns":1,
+        "folder":owner.folder.join("src")});
+    let mut suspended = record.clone();
+    suspended["folder"] = json!(runs.join("session.json"));
+    suspended["managedWorktree"] = json!({"release":{"path":owner.folder}});
+    for contents in [record.to_string(), suspended.to_string(), "{".into()] {
+        fs::write(runs.join("session.json"), contents).unwrap();
+        let mut state = read_sessions(data.path()).unwrap();
+        assert!(shared(&state, "owner", &owner));
+        state.sessions.insert("owner".into(), owner);
+        assert_eq!(
+            before_delete(&state, "owner", data.path()).unwrap_err(),
+            refusal("shared")
+        );
+        owner = state.sessions.remove("owner").unwrap();
+    }
+    let mut other = record;
+    other["folder"] = json!(data.path().join("elsewhere"));
+    fs::write(runs.join("session.json"), other.to_string()).unwrap();
+    assert!(!shared(
+        &read_sessions(data.path()).unwrap(),
+        "owner",
+        &owner
+    ));
 }
 
 /// Only the existing explicit session deletion can take this path. Keep

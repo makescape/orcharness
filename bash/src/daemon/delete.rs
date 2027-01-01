@@ -14,6 +14,9 @@ impl Daemon {
         let task = task_id(params)?;
         let discard = Discard::asked(params)?;
         let state = self.unmade(self.state.lock().unwrap(), task);
+        if state.held_task(task) {
+            return Err("Cannot delete an unreadable Bash session".into());
+        }
         if !state.sessions.contains_key(task) {
             drop(state);
             return kept::settle(&self.data, task, discard);

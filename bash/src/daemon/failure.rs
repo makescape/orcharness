@@ -14,6 +14,8 @@ const ENGINE: &str =
     "Bash could not finish the turn. Check the engine connection with orcli doctor.";
 const CLAUDE_ERROR: &str =
     "Claude Code could not complete the turn. Check your account access and the service status.";
+const MODEL_ERROR: &str =
+    "The model did not finish the turn. Review the work already done before continuing.";
 const FAILED: &str = "Bash could not finish the turn. Check the session and the harness log.";
 
 /// A reason whose words are ours, and that its reader can act on: the thread shows it whole.
@@ -59,6 +61,7 @@ pub(super) fn runner(stderr: &[u8]) -> String {
 pub(super) fn from_stop(stop: &str, journal: &Path) -> String {
     match stop {
         "claude_error" => CLAUDE_ERROR.into(),
+        "model_error" => format!("{MODEL_ERROR} Journal: {}", journal.display()),
         _ => format!(
             "Bash turn ended with {stop}. Journal: {}",
             journal.display()
@@ -70,6 +73,8 @@ pub(super) fn entry(turn: usize, error: &str) -> Value {
     let text = match error {
         SEATBELT | BWRAP | ENGINE | CLAUDE_ERROR => error,
         error if stated(error) => error,
+        // Without the path of its journal: a transcript may be quoted to another engine.
+        error if error.starts_with(MODEL_ERROR) => MODEL_ERROR,
         _ => FAILED,
     };
     notice("turn.failed", turn, &json!(text))
@@ -136,7 +141,13 @@ mod tests {
 
     #[test]
     fn only_the_exact_summary_stop_identifies_a_claude_service_failure() {
-        for stop in ["model_error", "claude_error_extra", "tool_check"] {
+        let error = from_stop("model_error", Path::new("private/turn.jsonl"));
+        assert_eq!(error, format!("{MODEL_ERROR} Journal: private/turn.jsonl"));
+        assert_eq!(
+            entry(2, &error)["content"][0]["text"],
+            "The model did not finish the turn. Review the work already done before continuing."
+        );
+        for stop in ["claude_error_extra", "tool_check"] {
             let error = from_stop(stop, Path::new("private/turn.jsonl"));
             assert_eq!(
                 error,

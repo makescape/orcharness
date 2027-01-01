@@ -457,6 +457,59 @@ fn the_daemon_ends_with_its_standard_input_and_frees_its_data() {
     assert!(again.call("server_version", Value::Null).is_string());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn quarantine_reports_a_non_utf8_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let trial = Trial::new(json!({}));
+    let runs = trial.data().join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+    fs::create_dir_all(&runs).unwrap();
+    fs::write(trial.data().join("orcharness-bash.data"), "").unwrap();
+    fs::write(runs.join("session.json"), "{").unwrap();
+    let status = trial.start().call("harness_status", Value::Null);
+    let aside = &status["unreadableSessions"][0];
+    assert_eq!(aside["folder"], runs.to_string_lossy().as_ref());
+    assert!(aside["error"].is_string());
+}
+
+/// A record that a full disk or a crash left empty or cut closes its own session, not the others:
+/// the daemon opens, says which one and why, and leaves its files alone.
+#[test]
+fn a_damaged_session_does_not_close_the_others() {
+    let trial = Trial::new(json!({"steps": [{"text": "Done."}]}));
+    let mut daemon = trial.start();
+    daemon.call("subscribe", Value::Null);
+    start_turn(&mut daemon, &trial.project(), "sound");
+    daemon.finish_turn("sound");
+    daemon.close();
+    daemon.exit(Duration::from_secs(10));
+    let damaged = [("empty", ""), ("cut", "{\"taskId\": \"cu"), ("other", "[]")];
+    for (name, record) in damaged {
+        let folder = trial.data().join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("session.json"), record).unwrap();
+        fs::write(folder.join("1.jsonl"), "kept").unwrap();
+    }
+    let mut again = trial.start();
+    let status = again.call("harness_status", Value::Null);
+    let aside = status["unreadableSessions"].as_array().unwrap();
+    assert_eq!(aside.len(), 3, "{status}");
+    for (name, record) in damaged {
+        let folder = trial.data().join(name);
+        let said = aside.iter().find(|one| one["folder"] == json!(folder));
+        assert!(said.unwrap()["error"].is_string(), "{name}: {status}");
+        assert_eq!(
+            fs::read_to_string(folder.join("session.json")).unwrap(),
+            record
+        );
+        assert_eq!(fs::read_to_string(folder.join("1.jsonl")).unwrap(), "kept");
+    }
+    let listed = again.call("subscribe", Value::Null);
+    let tasks = listed["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{listed}");
+    assert_eq!(tasks[0]["taskId"], "sound");
+}
+
 #[test]
 fn closing_stdin_stops_the_running_turn_before_the_daemon_exits() {
     let trial = Trial::new(json!({"steps": [

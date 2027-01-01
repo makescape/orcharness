@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """A scripted `grok` (headless, one request per process). Next to it, optional:
 `grok-command`: the command it asks for first;
+`grok-replies.json`: what its first replies hold (`answer`, `command`), before the usual ones;
 `grok-auth.log`: the login each request was given (`GROK_AUTH_PATH`);
 `hang`: start a child, write both pids to `pids`, then hang (Stop must end both);
+`stop-after-result`: signal Stop between the result and process exit;
 `at-exit`: after its answer, append to `exits.jsonl` where it ran (process group,
 session, terminal, the runner's), run the user's Claude Code `SessionEnd` hooks as
 Grok does unless GROK_CLAUDE_HOOKS_ENABLED=0, then SIGTERM its own process group and
@@ -54,15 +56,23 @@ print(json.dumps({"type": "system", "apiKeySource": "oauth", "tools": [],
                   "mcp_servers": [], "model": "grok-fixture"}))
 command = here / "grok-command"
 command = command.read_text() if command.exists() else "printf 'GROK_OK\\n' > grok.txt"
-print(json.dumps({"type": "result", "uuid": "second" if continued else "first",
-    "usage": {"input_tokens": 7003 if continued else 1000, "output_tokens": 35},
-    "structured_output": {
+action = {
     "answer": "GROK_OK" if continued else "",
     "command": "" if continued else command,
     "description": "" if continued else "Write the witness",
-}}))
+}
+replies = here / "grok-replies.json"
+if replies.exists() and (scripted := json.loads(replies.read_text())):
+    action = {"answer": "", "command": "", "description": ""} | scripted[0]
+    replies.write_text(json.dumps(scripted[1:]))
+print(json.dumps({"type": "result", "uuid": "second" if continued else "first",
+    "usage": {"input_tokens": 7003 if continued else 1000, "output_tokens": 35},
+    "structured_output": action}))
 
 sys.stdout.flush()
+if (here / "stop-after-result").exists():
+    time.sleep(0.2)
+    (here / "stop").touch()
 if (here / "at-exit").exists():
     try:
         os.close(os.open("/dev/tty", os.O_RDWR))

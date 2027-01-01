@@ -56,11 +56,18 @@ impl Start {
         })
     }
 
+    fn loaded<'a>(&self, state: &'a State) -> Option<&'a Session> {
+        state
+            .sessions
+            .get(&self.task)
+            .filter(|session| session.runs.file_name() == Some(self.session.as_ref()))
+    }
+
     /// Whether its first message may have reached the engine.
-    fn sent(&self, data: &Path) -> bool {
+    fn sent(&self, data: &Path) -> Result<bool, String> {
         match self.deleted {
-            true => self.sent,
-            false => sent(&data.join(&self.session).join("1.jsonl")),
+            true => Ok(self.sent),
+            false => sent_evidence(&data.join(&self.session).join("1.jsonl")),
         }
     }
 }
@@ -88,7 +95,7 @@ impl Starts {
         let read = match fs::read(&file) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Err(error) = starts.save() {
-                    eprintln!("admitted starts not kept yet: {error}");
+                    let _ = writeln!(std::io::stderr(), "admitted starts not kept yet: {error}");
                 }
                 return starts;
             }
@@ -176,38 +183,59 @@ impl Starts {
         self.change(|starts| starts.list.retain(|start| start.session != session))
     }
 
-    /// The daemon stops, or stopped, before the first turn of `session` gave its message.
-    pub(super) fn cut(&mut self, session: &str) -> Result<(), String> {
-        let data = self.data.clone();
-        self.change(|starts| {
-            for start in &mut starts.list {
-                let own = start.session == session && !start.deleted;
-                start.interrupted |= own && !start.sent(&data);
-            }
-        })
+    pub(super) fn task(&self, runs: &Path) -> Option<String> {
+        let name = runs.file_name()?.to_str()?;
+        self.list
+            .iter()
+            .find(|s| !s.deleted && s.session == name)
+            .map(|s| s.task.clone())
     }
 
-    /// At start-up: `ran` says whether the first turn of a session was running, `None` when it is
-    /// not there. A start that got no further is over.
-    pub(super) fn recover(&mut self, ran: impl Fn(&str) -> Option<bool>) -> Result<(), String> {
-        let sessions: Vec<String> = (self.list.iter())
-            .filter(|start| ran(&start.session).unwrap_or(true))
-            .map(|start| start.session.clone())
-            .collect();
-        sessions.iter().try_for_each(|session| self.cut(session))
+    /// The daemon stops, or stopped, before the first turn of `session` gave its message.
+    pub(super) fn cut(&mut self, session: &str) -> Result<(), String> {
+        let Some(index) = self
+            .list
+            .iter()
+            .position(|s| s.session == session && !s.deleted)
+        else {
+            return Ok(());
+        };
+        self.cut_at(index)
+    }
+
+    fn cut_at(&mut self, index: usize) -> Result<(), String> {
+        if self.list[index].interrupted || self.list[index].sent(&self.data)? {
+            return Ok(());
+        }
+        self.change(|starts| starts.list[index].interrupted = true)
+    }
+
+    /// Only a missing session or one interrupted on its first turn needs a decision.
+    pub(super) fn recover(&mut self, skip: &HashSet<&std::ffi::OsStr>) {
+        for index in 0..self.list.len() {
+            let start = &self.list[index];
+            if start.deleted || skip.contains(std::ffi::OsStr::new(&start.session)) {
+                continue;
+            }
+            if let Err(error) = self.cut_at(index) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "admitted starts not brought up to date: {error}"
+                );
+            }
+        }
     }
 
     /// The deletion of `session`: its key stays known, with whether its message was sent and
     /// nothing else of it. Before its files go, since only they say so; `false`: they stayed.
     pub(super) fn retire(&mut self, session: &str, gone: bool) -> Result<(), String> {
-        let data = self.data.clone();
+        let Some(index) = self.list.iter().position(|s| s.session == session) else {
+            return self.unreadable.clone().map_or(Ok(()), Err);
+        };
+        let sent = self.list[index].sent(&self.data)?;
         self.change(|starts| {
-            for start in &mut starts.list {
-                if start.session == session {
-                    start.sent = start.sent(&data);
-                    start.deleted = gone;
-                }
-            }
+            starts.list[index].sent = sent;
+            starts.list[index].deleted = gone;
         })
     }
 }
@@ -227,7 +255,7 @@ impl State {
         if start.request != asked.request {
             return Err(admission::USED.into());
         }
-        match self.start_state(start).0 {
+        match self.start_state(start)?.0 {
             StartState::Interrupted => Err(
                 "this start was admitted, then stopped before its first turn: nothing was sent \
                  to the engine, and this idempotency key starts nothing more. Start again with \
@@ -239,17 +267,27 @@ impl State {
                  with a new key and a new task"
                     .into(),
             ),
+            // The journal proves the send, but only the original session can supply the receipt.
+            StartState::Started if start.loaded(self).is_none() => {
+                Err("Cannot replay the start of an unreadable Bash session".into())
+            }
             StartState::Starting | StartState::Started | StartState::Failed => Ok(true),
         }
     }
 
     /// Where a start stands, and whether its message may have reached the engine.
-    fn start_state(&self, start: &Start) -> (StartState, bool) {
-        let sent = start.sent(&self.starts.data);
-        let session = self.sessions.get(&start.task);
-        let session =
-            session.filter(|session| session.runs.file_name() == Some(start.session.as_ref()));
-        let state = match session {
+    fn start_state(&self, start: &Start) -> Result<(StartState, bool), String> {
+        let sent = start.sent(&self.starts.data)?;
+        if !sent
+            && !start.deleted
+            && self
+                .aside
+                .iter()
+                .any(|s| s.runs.file_name() == Some(start.session.as_ref()))
+        {
+            return Err("Cannot verify the first turn of an unreadable Bash session".into());
+        }
+        let state = match start.loaded(self) {
             _ if start.deleted => StartState::Deleted,
             _ if sent => StartState::Started,
             _ if start.interrupted => StartState::Interrupted,
@@ -267,7 +305,7 @@ impl State {
             }
             None => StartState::Interrupted,
         };
-        (state, sent)
+        Ok((state, sent))
     }
 
     /// `harness_start_admission`.
@@ -278,7 +316,7 @@ impl State {
             return Err(format!("the admitted starts cannot be read: {why}"));
         }
         let start = (self.starts.list.iter()).find(|start| start.key == asked.key);
-        let state = start.map(|start| self.start_state(start));
+        let state = start.map(|start| self.start_state(start)).transpose()?;
         let view = StartAdmissionView {
             admitted: start.is_some(),
             task_id: start.map(|start| start.task.clone()),
@@ -302,6 +340,74 @@ mod tests {
 
     fn keys(starts: &Starts) -> Vec<&str> {
         starts.list.iter().map(|start| &*start.session).collect()
+    }
+
+    #[test]
+    fn sent_evidence_distinguishes_a_cut_tail_from_a_broken_row() {
+        let data = tempfile::tempdir().unwrap();
+        let journal = data.path().join("1.jsonl");
+        for broken in ["", "{", "broken"] {
+            fs::write(&journal, format!("{broken}\n")).unwrap();
+            assert!(sent_evidence(&journal).is_err());
+            fs::write(&journal, format!("{broken}\n{{\"role\":\"sent\"}}\n")).unwrap();
+            assert!(sent_evidence(&journal).unwrap());
+        }
+        fs::write(&journal, "{\n{\"role\":\"se").unwrap();
+        assert!(sent_evidence(&journal).is_err());
+        fs::write(&journal, b"\xff\n{\"role\":\"sent\"}").unwrap();
+        assert!(sent_evidence(&journal).unwrap());
+    }
+
+    #[test]
+    fn quarantine_never_proves_a_key_was_not_sent() {
+        let data = tempfile::tempdir().unwrap();
+        let mut starts = Starts::open(data.path());
+        let params = json!({"taskId":"t","consigne":"go","idempotencyKey":"k",
+            "offline":true,"permissionMode":"plan","placement":"folder"});
+        let start = Asked::read("harness_start", &params).unwrap().unwrap();
+        starts.admit(&start, "t", "run").unwrap();
+        let runs = data.path().join("run");
+        fs::create_dir(&runs).unwrap();
+        fs::write(runs.join("session.json"), "{").unwrap();
+        let check = json!({"idempotencyKey":"k"});
+        let state = read_sessions(data.path()).unwrap();
+        assert!(state.held_task("t"));
+        assert!(state.start_admission(&check).is_err());
+        assert!(
+            state
+                .started(Some(&start))
+                .unwrap_err()
+                .contains("unreadable")
+        );
+        assert!(!Starts::open(data.path()).list[0].interrupted);
+
+        let journal = runs.join("1.jsonl");
+        fs::create_dir(&journal).unwrap();
+        assert!(state.start_admission(&check).is_err());
+        assert!(starts.cut("run").is_err());
+        assert!(starts.retire("run", true).is_err());
+        fs::remove_dir(&journal).unwrap();
+        // Cut while its rows were written: the message leaves after a whole one.
+        fs::write(&journal, "{\"role\":\"start\"}\n{\"role\":\"se").unwrap();
+        assert!(!sent_evidence(&journal).unwrap());
+        fs::write(&journal, "\n{\"role\":\"sent\"}\n").unwrap();
+        let state = read_sessions(data.path()).unwrap();
+        let admission = state.start_admission(&check).unwrap();
+        assert_eq!(admission["turnStarted"], true);
+        assert_eq!(admission["state"], "started");
+        let daemon = Arc::new(Daemon {
+            org: Default::default(),
+            data: data.path().into(),
+            state: Mutex::new(state),
+            settled: Condvar::new(),
+            ending: AtomicBool::new(false),
+        });
+        let replay = || daemon.start(&params, "harness_start");
+        assert!(replay().unwrap_err().contains("unreadable"));
+        let record = json!({"taskId":"t","folder":runs,"created":1,"turns":1,"offline":true});
+        fs::write(runs.join("session.json"), record.to_string()).unwrap();
+        *daemon.state.lock().unwrap() = read_sessions(data.path()).unwrap();
+        assert_eq!(replay().unwrap()["offline"], true);
     }
 
     #[test]

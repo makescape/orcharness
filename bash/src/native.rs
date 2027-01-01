@@ -1434,6 +1434,9 @@ fn grok_window(dir: &Path, model: &str) -> Option<u64> {
     .then_some(window)
 }
 
+/// Replies in a row with neither an answer nor a command that Grok may give: it is asked again.
+const GROK_EMPTY_REPLIES: usize = 2;
+
 fn grok_schema(cfg: &Config) -> (&'static str, Value) {
     let field = if cfg.code_mode { "code" } else { "command" };
     let mut schema = json!({"type": "object", "properties": {
@@ -1609,6 +1612,7 @@ impl Backend for Grok {
         let text = h.first_message(history.is_empty())?;
         history.push(json!({"role": "user", "text": h.redactor.apply(&text)}));
         let mut cost = None::<f64>;
+        let mut empty = 0;
         for _ in 0..h.cfg.max_turns {
             // Its last command was cut: nothing more is asked.
             if h.cfg.stopping() {
@@ -1736,6 +1740,10 @@ impl Backend for Grok {
                 .as_array()
                 .filter(|agents| !agents.is_empty());
             if let Some(agents) = agents.filter(|_| command.trim().is_empty()) {
+                if h.cfg.stopping() {
+                    return Ok("stopped".into());
+                }
+                empty = 0;
                 let (reports, error) = h.delegate(&json!({"agents": agents}))?;
                 history.push(json!({"role": "agents", "error": error, "reports": reports}));
                 save_grok_context(context.as_deref(), &history)?;
@@ -1751,7 +1759,19 @@ impl Backend for Grok {
                     h.write(json!({"role": "result", "text": answer, "total_cost_usd": cost}))?;
                     return Ok("end_turn".into());
                 }
-                (true, false) => {
+                // What it says beside a command announces it: the command runs, the words stay.
+                (silent, false) => {
+                    empty = 0;
+                    if !silent {
+                        h.write(json!({"role": "said", "turn": turn, "text": answer,
+                            "message_id": result["uuid"]}))?;
+                        history
+                            .push(json!({"role": "assistant", "text": h.redactor.apply(answer)}));
+                    }
+                    // Stop may have arrived while waiting for Grok to exit after its result.
+                    if h.cfg.stopping() {
+                        return Ok("stopped".into());
+                    }
                     let Some((mut output, error)) = h.bash(action, None)? else {
                         return Ok("max_tool_calls".into());
                     };
@@ -1760,7 +1780,15 @@ impl Backend for Grok {
                         "error": error, "output": output}));
                     save_grok_context(context.as_deref(), &history)?;
                 }
-                _ => return Err("Grok must return either an answer or one Bash command".into()),
+                (true, true) => {
+                    empty += 1;
+                    if empty > GROK_EMPTY_REPLIES {
+                        return Err("Grok must return either an answer or one Bash command".into());
+                    }
+                    history.push(json!({"role": "harness", "text": format!(
+                        "Your last reply held neither an answer nor a command: set answer or {action_key}."
+                    )}));
+                }
             }
         }
         Ok("max_turns".into())

@@ -106,6 +106,43 @@ fn managed_worktree_probe_is_explicit_and_never_reserves_a_folder() {
 }
 
 #[test]
+fn quarantine_reserves_suspended_paths_for_starts_and_readers() {
+    let f = Fixture::open();
+    let runs = f.daemon.data.join("released");
+    fs::create_dir(&runs).unwrap();
+    let file = runs.join("session.json");
+    let mut record = json!({"taskId":"old","folder":file,
+        "managedWorktree":{"release":{"path":f.repo}}});
+    fs::write(&file, record.to_string()).unwrap();
+    f.reload();
+    let start = json!({"taskId":"new","repo":f.repo,"consigne":"go","permissionMode":"plan"});
+    let attempt = f.daemon.request("harness_start", &start, &f.writer);
+    assert_eq!(attempt, Err(super::refusal("reserved")));
+    let other = f.repo.with_file_name("other");
+    {
+        let state = f.daemon.state.lock().unwrap();
+        assert!(state.held_task("old"));
+        assert!(state.check_reserved(&f.repo.join("src")).is_err());
+        assert!(state.check_reserved(f.repo.parent().unwrap()).is_err());
+        assert!(state.check_reserved(&other).is_ok());
+    }
+    let alias = f.repo.with_file_name("alias");
+    os::link(&f.repo, &alias).unwrap();
+    let access = f
+        .daemon
+        .copy_access("harness_catalog", &json!({"folder":alias}));
+    assert_eq!(access.err(), Some(super::refusal("reserved")));
+    record.as_object_mut().unwrap().remove("folder");
+    record["created"] = json!(1);
+    fs::write(&file, record.to_string()).unwrap();
+    f.reload();
+    let state = f.daemon.state.lock().unwrap();
+    assert!(state.held_task("old"));
+    assert!(state.check_reserved(&f.repo).is_err());
+    assert!(state.check_reserved(&other).is_ok());
+}
+
+#[test]
 fn managed_worktree_requires_the_dedicated_method_and_a_key() {
     let f = Fixture::open();
     let params = json!({"taskId":"fixture", "managedWorktree":{}, "placement":"worktree"});

@@ -33,6 +33,15 @@ fn key(record: &Value) -> Key {
     (text("provider"), text("externalId"))
 }
 
+/// A damaged session can have lost its import fields while the saved copy remains.
+pub(super) fn verifiable(runs: &Path, record: &Value) -> bool {
+    if record.is_null() {
+        return matches!(fs::symlink_metadata(runs.join(FILE)), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    }
+    let (provider, id) = key(record);
+    matches!(provider.as_str(), "claude" | "codex") && !id.is_empty()
+}
+
 fn refused<T>(code: Code, reason: impl Into<String>) -> Result<T, NativeImportRefused> {
     Err(NativeImportRefused::new(code, reason))
 }
@@ -151,25 +160,85 @@ fn project(params: &Value) -> Result<PathBuf, String> {
     fs::canonicalize(path).map_err(|error| error.to_string())
 }
 
+#[test]
+fn quarantine_keeps_the_import_until_its_record_says_it_was_lost() {
+    let (mut session, _guard) = fixture_session("import-held");
+    let data = session.runs.parent().unwrap();
+    session.state = "running";
+    session.turns = 1;
+    let receipt = json!({"provider":"codex","externalId":"thread"});
+    let key = key(&receipt);
+    session.import = Some(receipt);
+    session.save("owner").unwrap();
+    fs::write(session.runs.join(FILE), "{}\n").unwrap();
+    fs::write(session.runs.join("1.jsonl"), "broken\n").unwrap();
+    let state = read_sessions(data).unwrap();
+    assert!(state.sessions.is_empty());
+    assert_eq!(
+        state.import_holder(&key).unwrap(),
+        Some(("owner".into(), true))
+    );
+    assert_eq!(
+        state
+            .import_holder(&("codex".into(), "other".into()))
+            .unwrap(),
+        None
+    );
+    session.import.as_mut().unwrap()["lost"] = json!(true);
+    session.save("owner").unwrap();
+    assert_eq!(
+        read_sessions(data).unwrap().import_holder(&key).unwrap(),
+        None
+    );
+    fs::write(session.runs.join("session.json"), "{").unwrap();
+    assert!(read_sessions(data).unwrap().import_holder(&key).is_err());
+    write_test_journal(&session.runs.join("1.jsonl"), &[json!({"role":"sent"})]);
+    for damaged in ["{}", r#"{"nativeImport":{}}"#] {
+        fs::write(session.runs.join("session.json"), damaged).unwrap();
+        assert!(read_sessions(data).unwrap().import_holder(&key).is_err());
+    }
+    fs::remove_file(session.runs.join(FILE)).unwrap();
+    fs::write(session.runs.join("session.json"), "{}").unwrap();
+    assert_eq!(
+        read_sessions(data).unwrap().import_holder(&key).unwrap(),
+        None
+    );
+}
+
 impl State {
     /// The session that has this conversation, and whether it goes on in it: its first message may
     /// have left, or may still. Otherwise another one may take it.
-    fn import_holder(&self, key: &Key) -> Option<(String, bool)> {
+    fn import_holder(&self, key: &Key) -> Result<Option<(String, bool)>, String> {
+        for session in &self.aside {
+            let unknown = "Cannot verify imported conversations while a Bash session is unreadable";
+            let record = session.import.as_ref().ok_or(unknown)?;
+            if !record.is_null() && record["lost"] != true && self::key(record) == *key {
+                return Ok(Some((session.task.clone().ok_or(unknown)?, true)));
+            }
+        }
         let making = self
             .making
             .iter()
             .find(|(_, making)| making.import.as_ref() == Some(key));
         if let Some((task, _)) = making {
-            return Some((task.clone(), true));
+            return Ok(Some((task.clone(), true)));
         }
         let mut sessions = self.sessions.iter();
-        let (task, session) = sessions.find(|(_, session)| {
+        let Some((task, session)) = sessions.find(|(_, session)| {
             let record = session.import.as_ref();
             record.is_some_and(|record| record["lost"] != true && self::key(record) == *key)
-        })?;
-        let sent =
-            (1..=session.turns).any(|turn| sent(&session.runs.join(format!("{turn}.jsonl"))));
-        Some((task.clone(), sent || session.state == "running"))
+        }) else {
+            return Ok(None);
+        };
+        if session.state == "running" {
+            return Ok(Some((task.clone(), true)));
+        }
+        for turn in 1..=session.turns {
+            if sent_evidence(&session.runs.join(format!("{turn}.jsonl")))? {
+                return Ok(Some((task.clone(), true)));
+            }
+        }
+        Ok(Some((task.clone(), false)))
     }
 
     /// The start of `task`, under way, takes the conversation: the others are refused from then on.
@@ -179,7 +248,7 @@ impl State {
         import: &Import,
     ) -> Result<Option<NativeImportRefused>, String> {
         let key = key(&import.record);
-        match self.import_holder(&key) {
+        match self.import_holder(&key)? {
             Some((holder, true)) if holder != task => return Ok(Some(taken(holder))),
             Some((holder, false)) => {
                 // It never sent anything: it loses it for good, on the disk first.
@@ -208,7 +277,7 @@ impl Daemon {
             asked.provider.as_str().to_owned(),
             asked.external_id.clone(),
         );
-        if let Some((task, true)) = self.state.lock().unwrap().import_holder(&key) {
+        if let Some((task, true)) = self.state.lock().unwrap().import_holder(&key)? {
             return Ok(json!(NativeImportAnswer::Refused(taken(task))));
         }
         let engine = engine_name(Some(&call.engine))?;
@@ -259,7 +328,7 @@ impl Daemon {
                 asked.external_id.clone(),
             );
             // Its session to open instead, whatever became of the conversation or the account.
-            if let Some((holder, true)) = self.state.lock().unwrap().import_holder(&key) {
+            if let Some((holder, true)) = self.state.lock().unwrap().import_holder(&key)? {
                 return Ok(Err(taken(holder)));
             }
             let import = match verify(&asked, &project(params)?, engine, &login) {

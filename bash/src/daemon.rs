@@ -492,6 +492,12 @@ impl Session {
         let mut file = tempfile::NamedTempFile::new_in(&self.runs)?;
         serde_json::to_writer(&mut file, record)?;
         file.as_file().sync_all()?;
+        // Publish the global cursor first. An interrupted save can leave a gap, never a reuse.
+        let data = self
+            .runs
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Missing Bash data directory"))?;
+        keep_sequence(data, read_sequence(data)?, last_sequence(record))?;
         file.persist(self.runs.join("session.json"))?;
         Ok(())
     }
@@ -699,6 +705,47 @@ struct State {
     titles: HashMap<String, title::Job>,
     starts: starts::Starts,
     making: HashMap<String, Making>,
+    aside: Vec<Aside>,
+}
+
+/// A session can still own a task, a checkout and a conversation even when it cannot open.
+struct Aside {
+    runs: PathBuf,
+    task: Option<String>,
+    folder: Option<PathBuf>,
+    suspended: bool,
+    /// None when ownership cannot be verified, JSON null when there was no import.
+    import: Option<Value>,
+    error: String,
+}
+
+impl State {
+    fn held_task(&self, id: &str) -> bool {
+        self.aside.iter().any(|s| s.task.as_deref() == Some(id))
+    }
+
+    fn diagnostics(&self) -> Arc<[Value]> {
+        self.aside
+            .iter()
+            .map(|s| json!({"folder": s.runs.to_string_lossy(), "error": s.error}))
+            .collect()
+    }
+
+    fn set_aside(&mut self, mut session: Aside, mut log: impl Write) {
+        session.folder = session
+            .folder
+            .filter(|path| path.is_absolute() && *path != session.runs.join("session.json"));
+        session.import = session
+            .import
+            .filter(|record| import::verifiable(&session.runs, record));
+        let _ = writeln!(
+            log,
+            "session set aside, {}: {}",
+            session.runs.display(),
+            session.error
+        );
+        self.aside.push(session);
+    }
 }
 
 /// A message for a session, as its client sent it, read.
@@ -896,6 +943,11 @@ fn dedicated(data: &Path, stdio: bool) -> Result<bool, String> {
 /// `stdio`: serve the client on the standard streams instead of the socket.
 fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     let data = opened(folder)?;
+    if !stdio {
+        // Shared by every project, it outlives the folder it was started from: what it runs would
+        // fail there once that one is deleted.
+        std::env::set_current_dir("/").map_err(|error| error.to_string())?;
+    }
     let Some(_lock) = claimed(&data, stdio)? else {
         return Ok(());
     };
@@ -914,8 +966,10 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     if stdio {
         // Taken before any child starts: none can write into the RPC stream.
         let output = os::take_stdout().map_err(|error| error.to_string())?;
+        let state = read_sessions(&data)?;
+        let diagnostics = state.diagnostics();
         let daemon = Arc::new(Daemon {
-            state: Mutex::new(read_sessions(&data)?),
+            state: Mutex::new(state),
             data,
             org,
             settled: Condvar::new(),
@@ -923,7 +977,7 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
         });
         let writer = Arc::new(Writer::new(Output::Stdio(output)));
         daemon.schedule_turn_expiry(&mut daemon.state.lock().unwrap());
-        let served = Arc::clone(&daemon).connection(std::io::stdin().lock(), &writer);
+        let served = Arc::clone(&daemon).connection(std::io::stdin().lock(), &writer, &diagnostics);
         daemon.stop_titles();
         daemon.stop_turns();
         // The calls that wait (`WAITING`) hold the output until they are answered.
@@ -937,9 +991,21 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
     if fs::symlink_metadata(&socket).is_ok_and(|info| os::is_socket(&info.file_type())) {
         fs::remove_file(&socket).map_err(|error| error.to_string())?;
     }
-    let listener = UnixListener::bind(&socket).map_err(|error| error.to_string())?;
-    os::set_private_file(&socket).map_err(|error| error.to_string())?;
-    let state = read_sessions(&data)?;
+    let bind = |path: &Path| {
+        let listener = UnixListener::bind(path)?;
+        if let Err(error) = os::set_private_file(path) {
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(listener)
+    };
+    let (state, listener) = open_and_bind(
+        &socket,
+        Duration::from_secs(2),
+        || read_sessions(&data),
+        bind,
+    )?;
+    let diagnostics = state.diagnostics();
     let daemon = Arc::new(Daemon {
         data,
         org,
@@ -948,16 +1014,235 @@ fn serve(folder: &Path, stdio: bool) -> Result<(), String> {
         ending: AtomicBool::new(false),
     });
     daemon.schedule_turn_expiry(&mut daemon.state.lock().unwrap());
-    let outcome = listen(listener, Arc::clone(&daemon));
+    let outcome = listen(listener, Arc::clone(&daemon), diagnostics);
     daemon.stop_titles();
     let _ = fs::remove_file(socket);
     outcome
 }
 
+/// Give startup errors time to reach the launcher. During longer recovery, queue
+/// connections before its deadline, still under the data lock, without serving yet.
+fn open_and_bind<L: Send>(
+    socket: &Path,
+    grace: Duration,
+    open: impl FnOnce() -> Result<State, String>,
+    bind: impl FnOnce(&Path) -> std::io::Result<L> + Send,
+) -> Result<(State, L), String> {
+    thread::scope(|scope| {
+        let (done, wait) = channel();
+        let binding = thread::Builder::new()
+            .spawn_scoped(scope, move || match wait.recv_timeout(grace) {
+                Ok(true) | Err(RecvTimeoutError::Timeout) => Some(bind(socket)),
+                Ok(false) | Err(RecvTimeoutError::Disconnected) => None,
+            })
+            .map_err(|error| error.to_string())?;
+        let state = open();
+        let _ = done.send(state.is_ok());
+        let listener = binding
+            .join()
+            .map_err(|_| "socket binding thread panicked")?;
+        if state.is_err()
+            && matches!(listener, Some(Ok(_)))
+            && let Err(error) = fs::remove_file(socket)
+        {
+            let _ = writeln!(std::io::stderr(), "{}: {error}", socket.display());
+        }
+        let state = state?;
+        let listener = listener
+            .ok_or("socket binding cancelled during startup")?
+            .map_err(|error| error.to_string())?;
+        Ok((state, listener))
+    })
+}
+
+/// Check the type before opening (a pipe can wait forever), and the opened file before reading.
+fn regular(path: &Path) -> std::io::Result<File> {
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_file() {
+        return Err(std::io::Error::other("Expected a regular file"));
+    }
+    let file = os::nofollow(OpenOptions::new().read(true)).open(path)?;
+    if !os::same_file(&info, &file.metadata()?) {
+        return Err(std::io::Error::other("File changed while opening"));
+    }
+    Ok(file)
+}
+
+fn last_sequence(record: &Value) -> u64 {
+    ["usage", "turnEvents"]
+        .into_iter()
+        .filter_map(|field| record[field].as_array())
+        .flatten()
+        .filter_map(|event| event["seq"].as_u64())
+        .chain(record["created"].as_u64())
+        .max()
+        .unwrap_or(0)
+}
+
+fn read_sequence(data: &Path) -> std::io::Result<u64> {
+    // At most 19 digits, the newline and one byte to detect trailing data.
+    let mut bytes = Vec::new();
+    match regular(&data.join("journal-sequence")) {
+        Ok(file) => file.take(21).read_to_end(&mut bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let kept: u64 = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+    if kept >= i64::MAX as u64 || bytes != format!("{kept}\n").as_bytes() {
+        return Err(damaged());
+    }
+    Ok(kept)
+}
+
+fn damaged() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Invalid Bash journal sequence",
+    )
+}
+
+/// How far past every known event a cursor that was lost starts again: a gap is safe, a number
+/// given twice is not, and a session that does not open may hold later ones.
+const LOST_SEQUENCE: u64 = 1 << 32;
+
+/// Session writes are serialized under the daemon lock. An older session saved again
+/// (for example for its retention settings) must never lower the cursor.
+fn keep_sequence(data: &Path, kept: u64, sequence: u64) -> std::io::Result<()> {
+    if kept >= sequence {
+        return Ok(());
+    }
+    if sequence >= i64::MAX as u64 {
+        return Err(std::io::Error::other("Invalid Bash journal sequence"));
+    }
+    let mut next = tempfile::NamedTempFile::new_in(data)?;
+    writeln!(next, "{sequence}")?;
+    next.as_file().sync_all()?;
+    next.persist(data.join("journal-sequence"))?;
+    os::sync_dir(data)
+}
+
+/// One session as its record tells it, into `state`; into `recovered` when its turn was running.
+fn read_session(
+    runs: PathBuf,
+    record: &Value,
+    state: &mut State,
+    recovered: &mut HashMap<String, Finished>,
+) -> Result<(), String> {
+    let sequence = last_sequence(record);
+    if sequence >= i64::MAX as u64 {
+        return Err("Invalid Bash journal sequence".into());
+    }
+    state.sequence = state.sequence.max(sequence);
+    let id = task_id(record)?.to_owned();
+    if state.sessions.contains_key(&id) || state.held_task(&id) {
+        return Err("Duplicate Bash taskId".into());
+    }
+    let (folder, managed) = managed::release::read_folder(record, &runs)?;
+    let created = record["created"]
+        .as_u64()
+        .ok_or("Missing Bash session sequence")?;
+    let turn_events = record["turnEvents"].as_array().cloned().unwrap_or_default();
+    let turns = record["turns"].as_u64().unwrap_or(0) as usize;
+    if record["running"] == true {
+        let journal = runs.join(format!("{turns}.jsonl"));
+        let mut finished = Finished::default();
+        match regular(&journal) {
+            Ok(file) => {
+                finished.read_rows(file)?;
+                finished.recover_failure(&journal);
+            }
+            // The daemon died before the turn's process wrote anything.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        recovered.insert(id.clone(), finished);
+    }
+    let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
+    let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
+    let _ = fs::remove_file(runs.join(format!("{turns}.memory")));
+    let _ = fs::remove_file(runs.join(format!("{turns}.hooks")));
+    let _ = fs::remove_file(turn_stop_file(&runs, turns));
+    // Made again for the next turn: a killed daemon left those of an extension there.
+    let _ = fs::remove_dir_all(runs.join("skills"));
+    // Downloads, which the next turn makes again if it needs them.
+    let _ = fs::remove_dir_all(runs.join(CACHE));
+    let _ = fs::remove_file(approval_socket(&runs, turns));
+    let mcp = crate::mcp::socket(&approval_socket(&runs, turns));
+    let _ = fs::remove_file(hooks::socket(&mcp));
+    let _ = fs::remove_file(mcp);
+    let _ = fs::remove_file(steer::socket(&runs, turns));
+    let mut session = Session {
+        retention: files::turn_changes::Retention::open(&record["turnRetention"]),
+        code_mode: false,
+        folder: folder.into(),
+        folder_identity: record["folderIdentity"].as_str().map(str::to_owned),
+        managed,
+        origin: record["origin"].as_str().unwrap_or(folder).into(),
+        // An older session in its own worktree kept the commit of that; another one, nothing.
+        start: Start::recorded(&record["start"]).or_else(|| {
+            let created = record["createdMs"].as_u64().unwrap_or(0);
+            (record["base"].as_str()).map(|commit| Start::at(commit, created))
+        }),
+        base: record["base"].as_str().map(str::to_owned),
+        engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
+        native_id: record["nativeId"].as_str().map_or_else(
+            || {
+                runs.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+            str::to_owned,
+        ),
+        runs,
+        active_handoff: record["handoff"].as_str().map(str::to_owned),
+        history: history::History::default(),
+        model: record["model"].as_str().map(str::to_owned),
+        effort: record["effort"].as_str().map(str::to_owned),
+        fast: record["fast"].as_str().map(str::to_owned),
+        mode: record["mode"].as_str().map(str::to_owned),
+        login: Login {
+            account: record["account"].as_str().map(str::to_owned),
+            home: record["accountHome"].as_str().map(PathBuf::from),
+        },
+        title: record["title"].as_str().map(str::to_owned),
+        entries: record["entries"].as_array().cloned().unwrap_or_default(),
+        usage: Vec::new(),
+        turns,
+        created,
+        created_ms: record["createdMs"].as_u64().unwrap_or(0),
+        turn_events,
+        resumable: record["resumable"] == true,
+        state: "closed",
+        mcp_grants: Vec::new(),
+        stopping: Default::default(),
+        taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
+        import: Some(record["nativeImport"].clone()).filter(Value::is_object),
+        roots: roots::Root::recorded(record),
+        leaving: Some(record["memoryLeaving"].clone()).filter(Value::is_object),
+        // Anything there but a plain `false` keeps the session closed to the outside.
+        offline: !matches!(record["offline"], Value::Null | Value::Bool(false)),
+    };
+    session.history = history::History::open(&session, record);
+    session.load_usage(&record["usage"]);
+    state.sessions.insert(id, session);
+    Ok(())
+}
+
 fn read_sessions(data: &Path) -> Result<State, String> {
     let source = fs::read_dir(data).map_err(|error| error.to_string())?;
-    let mut state = State::default();
-    let mut recovered = Vec::new();
+    // A damaged cursor closes no session: it starts again further on.
+    let (kept, lost) = match read_sequence(data) {
+        Ok(kept) => (kept, false),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => (0, true),
+        Err(error) => return Err(format!("Bash journal sequence: {error}")),
+    };
+    let mut state = State {
+        sequence: kept,
+        starts: starts::Starts::open(data),
+        ..State::default()
+    };
+    let mut recovered = HashMap::new();
     for entry in source {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry
@@ -968,121 +1253,95 @@ fn read_sessions(data: &Path) -> Result<State, String> {
             continue;
         }
         let runs = entry.path();
-        let file = match File::open(runs.join("session.json")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let record = match regular(&runs.join("session.json")) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(fs::symlink_metadata(runs.join("1.jsonl")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 if let Err(error) = forget_unmade(data, &runs) {
-                    eprintln!("a session that never started left files: {error}");
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "a session that never started left files: {error}"
+                    );
                 }
                 continue;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => Err(error.to_string()),
         };
-        let record: Value = serde_json::from_reader(file).map_err(|error| error.to_string())?;
-        let id = task_id(&record)?.to_owned();
-        let (folder, managed) = managed::release::read_folder(&record, &runs)?;
-        let created = record["created"]
-            .as_u64()
-            .ok_or("Missing Bash session sequence")?;
-        let turn_events = record["turnEvents"].as_array().cloned().unwrap_or_default();
-        state.sequence = state.sequence.max(created).max(
-            record["usage"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(&turn_events)
-                .filter_map(|event| event["seq"].as_u64())
-                .max()
-                .unwrap_or(0),
-        );
-        let turns = record["turns"].as_u64().unwrap_or(0) as usize;
-        let _ = fs::remove_file(runs.join(format!("{turns}.txt")));
-        let _ = fs::remove_file(runs.join(format!("{turns}.handoff")));
-        let _ = fs::remove_file(runs.join(format!("{turns}.memory")));
-        let _ = fs::remove_file(runs.join(format!("{turns}.hooks")));
-        let _ = fs::remove_file(turn_stop_file(&runs, turns));
-        // Made again for the next turn: a killed daemon left those of an extension there.
-        let _ = fs::remove_dir_all(runs.join("skills"));
-        // Downloads, which the next turn makes again if it needs them.
-        let _ = fs::remove_dir_all(runs.join(CACHE));
-        let _ = fs::remove_file(approval_socket(&runs, turns));
-        let mcp = crate::mcp::socket(&approval_socket(&runs, turns));
-        let _ = fs::remove_file(hooks::socket(&mcp));
-        let _ = fs::remove_file(mcp);
-        let _ = fs::remove_file(steer::socket(&runs, turns));
-        if record["running"] == true {
-            let journal = runs.join(format!("{turns}.jsonl"));
-            let mut finished = Finished::default();
-            // None: the daemon died before the turn's process wrote anything.
-            if journal.is_file() {
-                finished.read_journal(&journal)?;
-                finished.recover_failure(&journal);
-            }
-            recovered.push((id.clone(), finished));
-        }
-        let mut session = Session {
-            retention: files::turn_changes::Retention::open(&record["turnRetention"]),
-            code_mode: false,
-            folder: folder.into(),
-            folder_identity: record["folderIdentity"].as_str().map(str::to_owned),
-            managed,
-            origin: record["origin"].as_str().unwrap_or(folder).into(),
-            // An older session in its own worktree kept the commit of that; another one, nothing.
-            start: Start::recorded(&record["start"]).or_else(|| {
-                let created = record["createdMs"].as_u64().unwrap_or(0);
-                (record["base"].as_str()).map(|commit| Start::at(commit, created))
-            }),
-            base: record["base"].as_str().map(str::to_owned),
-            engine: record["engine"].as_str().unwrap_or(ENGINE).to_owned(),
-            native_id: record["nativeId"].as_str().map_or_else(
-                || entry.file_name().to_string_lossy().into_owned(),
-                str::to_owned,
-            ),
-            runs,
-            active_handoff: record["handoff"].as_str().map(str::to_owned),
-            history: history::History::default(),
-            model: record["model"].as_str().map(str::to_owned),
-            effort: record["effort"].as_str().map(str::to_owned),
-            fast: record["fast"].as_str().map(str::to_owned),
-            mode: record["mode"].as_str().map(str::to_owned),
-            login: Login {
-                account: record["account"].as_str().map(str::to_owned),
-                home: record["accountHome"].as_str().map(PathBuf::from),
+        let (record, error) = match record {
+            Ok(record) => match read_session(runs.clone(), &record, &mut state, &mut recovered) {
+                Ok(()) => continue,
+                Err(error) => (record, error),
             },
-            title: record["title"].as_str().map(str::to_owned),
-            entries: record["entries"].as_array().cloned().unwrap_or_default(),
-            usage: Vec::new(),
-            turns,
-            created,
-            created_ms: record["createdMs"].as_u64().unwrap_or(0),
-            turn_events,
-            resumable: record["resumable"] == true,
-            state: "closed",
-            mcp_grants: Vec::new(),
-            stopping: Default::default(),
-            taken_ports: serde_json::from_value(record["takenPorts"].clone()).unwrap_or(None),
-            import: Some(record["nativeImport"].clone()).filter(Value::is_object),
-            roots: roots::Root::recorded(&record),
-            leaving: Some(record["memoryLeaving"].clone()).filter(Value::is_object),
-            // Anything there but a plain `false` keeps the session closed to the outside.
-            offline: !matches!(record["offline"], Value::Null | Value::Bool(false)),
+            Err(error) => (Value::Null, error),
         };
-        session.history = history::History::open(&session, &record);
-        session.load_usage(&record["usage"]);
-        state.sessions.insert(id, session);
+        let task = task_id(&record)
+            .ok()
+            .map(str::to_owned)
+            .or_else(|| state.starts.task(&runs))
+            .or_else(|| {
+                let events = record["turnEvents"].as_array()?;
+                let mut ids = events.iter().filter_map(|event| task_id(event).ok());
+                let id = ids.next()?;
+                ids.all(|other| other == id).then(|| id.to_owned())
+            });
+        // Neither record wins a duplicate. In particular, never replay the first
+        // journal against a different directory with the same task ID.
+        if let Some(id) = &task
+            && let Some(other) = state.sessions.remove(id)
+        {
+            recovered.remove(id);
+            state.set_aside(
+                Aside {
+                    task: task.clone(),
+                    suspended: managed::release::suspended(&other),
+                    runs: other.runs,
+                    folder: Some(other.folder),
+                    import: Some(other.import.unwrap_or(Value::Null)),
+                    error: "Duplicate Bash taskId".into(),
+                },
+                std::io::stderr(),
+            );
+        }
+        let folder = managed::release::read_folder(&record, &runs)
+            .ok()
+            .map(|(folder, _)| folder)
+            .or_else(|| record["managedWorktree"]["release"]["path"].as_str())
+            .map(PathBuf::from);
+        state.set_aside(
+            Aside {
+                task,
+                runs,
+                folder,
+                suspended: record["managedWorktree"].get("release").is_some(),
+                import: record.is_object().then(|| record["nativeImport"].clone()),
+                error,
+            },
+            std::io::stderr(),
+        );
     }
-    // Before the sessions say that they do not run any more.
-    state.starts = starts::Starts::open(data);
-    let ran: HashMap<String, bool> = (state.sessions.iter())
-        .filter_map(|(id, session)| {
-            let name = session.runs.file_name()?.to_str()?.to_owned();
-            let running = session.turns == 1 && recovered.iter().any(|(ran, _)| ran == id);
-            Some((name, running))
-        })
+    // On the first upgrade there is no cursor, and an unreadable record may be the newest.
+    if lost || (kept == 0 && !state.aside.is_empty()) {
+        state.sequence += LOST_SEQUENCE;
+    }
+    // Upgrade old data, even records set aside. A full disk need not prevent reading:
+    // every new event still has to advance the durable cursor before its record is published.
+    if let Err(error) = keep_sequence(data, kept, state.sequence) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Bash journal sequence not saved: {error}"
+        );
+    }
+    // Neither a completed first turn nor an unreadable one proves an interrupted start.
+    let skip = state
+        .sessions
+        .iter()
+        .filter(|(id, session)| session.turns != 1 || !recovered.contains_key(*id))
+        .filter_map(|(_, session)| session.runs.file_name())
+        .chain(state.aside.iter().filter_map(|s| s.runs.file_name()))
         .collect();
-    if let Err(error) = state.starts.recover(|name| ran.get(name).copied()) {
-        eprintln!("admitted starts not brought up to date: {error}");
-    }
+    state.starts.recover(&skip);
     for (id, finished) in recovered {
         let session = state.sessions.get_mut(&id).expect("recovered Bash session");
         // A killed daemon cannot confirm that its runner and every pending tool stopped.
@@ -1150,7 +1409,11 @@ fn forget_unmade(data: &Path, runs: &Path) -> Result<(), String> {
 
 pub(crate) use crate::os::watch_parent;
 
-fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
+fn listen(
+    listener: UnixListener,
+    daemon: Arc<Daemon>,
+    diagnostics: Arc<[Value]>,
+) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
@@ -1158,6 +1421,7 @@ fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
         match listener.accept() {
             Ok((socket, _)) => {
                 let daemon = Arc::clone(&daemon);
+                let diagnostics = Arc::clone(&diagnostics);
                 thread::spawn(move || {
                     let _ = (|| {
                         // Accepted as the daemon ends: closed unanswered, so that `attach`
@@ -1170,7 +1434,7 @@ fn listen(listener: UnixListener, daemon: Arc<Daemon>) -> Result<(), String> {
                         // A client that does not read is left. A slow link has the buffer of
                         // `attach`.
                         socket.set_write_timeout(Some(Duration::from_millis(500)))?;
-                        daemon.connection(BufReader::new(socket), &writer)
+                        daemon.connection(BufReader::new(socket), &writer, &diagnostics)
                     })();
                 });
             }
@@ -1190,6 +1454,7 @@ impl Daemon {
         self: Arc<Self>,
         input: impl BufRead,
         writer: &Arc<Writer>,
+        diagnostics: &[Value],
     ) -> std::io::Result<()> {
         for line in input.lines() {
             let Ok(request) = serde_json::from_str::<Request>(&line?) else {
@@ -1213,7 +1478,9 @@ impl Daemon {
             let mut own = starts && !task.is_empty() && self.reserve(&task, false);
             let held = || {
                 // Without one, answered whatever holds the sessions (`attach::answering`).
-                !task.is_empty() && self.state.lock().unwrap().making.contains_key(&task)
+                request.method != "harness_status"
+                    && !task.is_empty()
+                    && self.state.lock().unwrap().making.contains_key(&task)
             };
             if starts || probes || WAITING.contains(&request.method.as_str()) || held() {
                 let (daemon, writer) = (Arc::clone(&self), Arc::clone(writer));
@@ -1245,7 +1512,13 @@ impl Daemon {
                 });
                 continue;
             }
-            let outcome = self.request(&request.method, &request.params, writer);
+            let mut outcome = self.request(&request.method, &request.params, writer);
+            if request.method == "harness_status"
+                && !diagnostics.is_empty()
+                && let Ok(status) = &mut outcome
+            {
+                status["unreadableSessions"] = json!(diagnostics);
+            }
             if shutdown && outcome.is_ok() {
                 let mut state = self.state.lock().unwrap();
                 // Reserve shutdown before a second client can start a turn.
@@ -1583,7 +1856,7 @@ impl Daemon {
                 let _ = state.mcp.ask(json!({"op": "close", "session": task}));
                 Ok(Value::Null)
             }
-            "harness_delete" => self.delete(params),
+            "harness_delete" => self.delete_and_forget_hooks(params),
             "harness_kept_copies" => kept::list(&self.data),
             orcharness_rpc::methods::CONVERSATION_HISTORY
             | orcharness_rpc::methods::UNDO_CONVERSATION_TURN
@@ -1862,6 +2135,9 @@ impl Daemon {
             let state = self.state.lock().unwrap();
             if admitted(&state, asked.as_ref())? {
                 return Ok(ack(&state));
+            }
+            if first && state.held_task(&id) {
+                return Err("Bash session already exists".into());
             }
             if !first
                 && !resume
@@ -3233,15 +3509,39 @@ fn read_progress(
 /// Whether the turn of `journal` gave its message to the engine, or was about to
 /// (`Harness::first_message`): from there on, the engine may have it.
 fn sent(journal: &Path) -> bool {
-    let Ok(file) = File::open(journal) else {
-        return false;
+    matches!(sent_evidence(journal), Ok(true))
+}
+
+/// Admissions and imports need proof of non-execution before allowing another start.
+fn sent_evidence(journal: &Path) -> Result<bool, String> {
+    let file = match regular(journal) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Cannot read the Bash turn journal: {error}")),
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|line| line.contains("\"sent\""))
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .any(|row| row["role"] == "sent")
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut damage = None;
+    while reader
+        .read_until(b'\n', &mut line)
+        .map_err(|error| format!("Cannot read the Bash turn journal: {error}"))?
+        > 0
+    {
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(row) if row["role"] == "sent" => return Ok(true),
+            Ok(_) => {}
+            // Only a final, unterminated row can be a write cut before the message left.
+            Err(error) if error.is_eof() && !line.ends_with(b"\n") => break,
+            Err(error) => {
+                damage.get_or_insert(error);
+            }
+        }
+        line.clear();
+    }
+    match damage {
+        Some(error) => Err(format!("Cannot read the Bash turn journal: {error}")),
+        None => Ok(false),
+    }
 }
 
 /// The thread's entries of a journal row, at the time of the row: the app measures a turn on them.
@@ -3926,6 +4226,8 @@ fn fixture_session(tag: &str) -> (Session, crate::agent::RunDir) {
         .create(&runs)
         .unwrap();
     let cleanup = crate::agent::RunDir(runs.clone());
+    let runs = runs.join("session");
+    fs::create_dir(&runs).unwrap();
     let folder = runs.join("project");
     fs::create_dir(&folder).unwrap();
     let session = Session {
@@ -4006,6 +4308,220 @@ fn claude_cost_counts_only_the_native_session_increment_after_reopening() {
     session.native_id = "new-native-id".into();
     session.record_usage(id, &receipt(0.03, "provider-b"), &mut seq, 5);
     close_to(cost(session), 0.101);
+}
+
+#[test]
+fn slow_recovery_binds_early_and_removes_the_socket_on_failure() {
+    let data = tempfile::tempdir().unwrap();
+    let socket = data.path().join(SOCKET);
+    let quick = open_and_bind(
+        &socket,
+        Duration::from_secs(2),
+        || Err("cannot open".into()),
+        |_| -> std::io::Result<()> { panic!("bound before reporting startup failure") },
+    );
+    assert_eq!(quick.err().as_deref(), Some("cannot open"));
+    assert!(!socket.exists());
+    for fail in [true, false] {
+        let (bound, wait) = channel();
+        let result = open_and_bind(
+            &socket,
+            Duration::from_millis(10),
+            || {
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                if fail {
+                    return Err("cannot recover".into());
+                }
+                read_sessions(data.path())
+            },
+            |path| {
+                fs::write(path, [])?;
+                bound.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(socket.exists(), !fail);
+        assert_eq!(result.err().as_deref(), fail.then_some("cannot recover"));
+    }
+    let busy = open_and_bind(
+        &socket,
+        Duration::from_secs(2),
+        || Ok(State::default()),
+        |_| Err::<(), _>(std::io::Error::other("in use")),
+    );
+    assert_eq!(busy.err().as_deref(), Some("in use"));
+    assert!(socket.exists());
+}
+
+#[test]
+fn quarantine_keeps_its_diagnostic_when_the_log_is_full() {
+    let mut state = State::default();
+    let mut full = [0u8; 1];
+    state.set_aside(
+        Aside {
+            runs: "cut".into(),
+            task: None,
+            folder: None,
+            suspended: false,
+            import: None,
+            error: "empty".into(),
+        },
+        &mut full[..],
+    );
+    assert_eq!(
+        state.diagnostics()[0],
+        json!({"folder":"cut","error":"empty"})
+    );
+}
+
+#[test]
+fn quarantine_rejects_nonregular_records_and_stops_at_invalid_json() {
+    let data = tempfile::tempdir().unwrap();
+    let runs = data.path().join("run");
+    fs::create_dir(&runs).unwrap();
+    let path = runs.join("session.json");
+    let target = data.path().join("target");
+    fs::write(
+        &target,
+        json!({"taskId":"t","folder":runs,"created":3}).to_string(),
+    )
+    .unwrap();
+    os::link(&target, &path).unwrap();
+    let state = read_sessions(data.path()).unwrap();
+    assert!(state.sessions.is_empty());
+    assert!(state.aside[0].error.contains("regular file"));
+    fs::remove_file(&path).unwrap();
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"!").unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    let state = read_sessions(data.path()).unwrap();
+    assert!(state.aside[0].error.contains("line 1 column 1"));
+}
+
+#[test]
+fn quarantine_reserves_task_ids_and_replays_neither_duplicate() {
+    let (mut original, _guard) = fixture_session("duplicate");
+    original.runs = original.runs.canonicalize().unwrap();
+    let data = original.runs.parent().unwrap();
+    let path = original.runs.join("session.json");
+    let mut record = json!({"folder":original.folder,"created":1,
+        "turnEvents":[{"taskId":"t","seq":2},{"taskId":"t","seq":3}]});
+    fs::write(&path, record.to_string()).unwrap();
+    let state = read_sessions(data).unwrap();
+    assert!(state.held_task("t"));
+    assert!(state.sessions.is_empty());
+    record["turnEvents"][1]["taskId"] = json!("other");
+    fs::write(&path, record.to_string()).unwrap();
+    let state = read_sessions(data).unwrap();
+    assert!(!state.held_task("t") && !state.held_task("other"));
+    original.turns = 1;
+    original.state = "running";
+    original.save("t").unwrap();
+    let journal = original.runs.join("1.jsonl");
+    fs::write(&journal, "broken\n").unwrap();
+    let daemon = Arc::new(Daemon {
+        org: Default::default(),
+        data: data.into(),
+        state: Mutex::new(read_sessions(data).unwrap()),
+        settled: Condvar::new(),
+        ending: AtomicBool::new(false),
+    });
+    let params = json!({"taskId":"t","consigne":"again","idempotencyKey":"new"});
+    assert_eq!(
+        daemon.start(&params, "harness_start").unwrap_err(),
+        "Bash session already exists"
+    );
+    let error = daemon.delete(&json!({"taskId":"t"})).unwrap_err();
+    assert!(error.contains("unreadable"), "{error}");
+    assert!(original.runs.join("session.json").is_file());
+    assert_eq!(fs::read_to_string(&journal).unwrap(), "broken\n");
+    let absent = daemon.delete(&json!({"taskId":"absent"})).unwrap();
+    assert_eq!(absent, Value::Null);
+    write_test_journal(
+        &journal,
+        &[
+            json!({"role":"start"}),
+            json!({"role":"result","text":"old"}),
+        ],
+    );
+    let other = data.join("other");
+    fs::create_dir(&other).unwrap();
+    let replacement = json!({"taskId":"t","created":4,"folder":other});
+    fs::write(other.join("session.json"), replacement.to_string()).unwrap();
+    let state = read_sessions(data).unwrap();
+    assert!(state.sessions.is_empty());
+    assert_eq!(state.aside.len(), 2);
+    assert_eq!(
+        fs::read_to_string(other.join("session.json")).unwrap(),
+        replacement.to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(original.runs.join("session.json")).unwrap(),
+        original.record_for_save("t").to_string()
+    );
+}
+
+#[test]
+fn quarantine_preserves_the_global_journal_cursor_across_restarts() {
+    let (mut session, _guard) = fixture_session("journal-cursor");
+    let data = session.runs.parent().unwrap().to_owned();
+    session.created = 5;
+    session
+        .turn_events
+        .push(json!({"seq":6, "kind":"turn.started"}));
+    session.usage.push(json!({"seq":7, "kind":"budget.usage"}));
+    session.save("old").unwrap();
+    let path = session.runs.join("session.json");
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, "{").unwrap();
+    let state = read_sessions(&data).unwrap();
+    assert_eq!(state.sequence, 7);
+    session.runs = data.join("next");
+    fs::create_dir(&session.runs).unwrap();
+    session.turn_events.clear();
+    session.usage.clear();
+    session.created = state.sequence + 1;
+    session.save("next").unwrap();
+    fs::write(&path, saved).unwrap();
+    let state = read_sessions(&data).unwrap();
+    state.sessions["old"].save("old").unwrap();
+    let page = journal(&state, &json!({"limit":1})).unwrap();
+    assert_eq!(page[0]["seq"], 8);
+    let older = journal(&state, &json!({"limit":1, "beforeSeq":page[0]["seq"]})).unwrap();
+    assert_eq!(older[0]["seq"], 6);
+    fs::write(session.runs.join("session.json"), "{").unwrap();
+    assert_eq!(read_sessions(&data).unwrap().sequence, 8);
+    // A damaged cursor is not an empty one, and closes no session: the numbers start again far
+    // past those a session set aside may hold.
+    for damaged in [b"cut".as_slice(), b"", b"-1", b"12", b"12\n\n", b"\xff"] {
+        fs::write(data.join("journal-sequence"), damaged).unwrap();
+        assert_eq!(
+            session.save("next").unwrap_err().to_string(),
+            "Invalid Bash journal sequence"
+        );
+        assert_eq!(
+            fs::read_to_string(session.runs.join("session.json")).unwrap(),
+            "{"
+        );
+        let state = read_sessions(&data).unwrap();
+        assert!(state.sessions.contains_key("old"));
+        assert_eq!(state.sequence, 7 + LOST_SEQUENCE);
+        assert_eq!(read_sequence(&data).unwrap(), state.sequence);
+    }
+    // On the first upgrade the newest record is unreadable and no cursor exists yet.
+    fs::remove_file(data.join("journal-sequence")).unwrap();
+    let upgraded = read_sessions(&data).unwrap();
+    assert!(upgraded.sessions.contains_key("old"));
+    assert_eq!(upgraded.sequence, 7 + LOST_SEQUENCE);
+    assert_eq!(read_sessions(&data).unwrap().sequence, upgraded.sequence);
+    session.save("next").unwrap();
+    let restored = read_sessions(&data).unwrap();
+    let page = journal(
+        &restored,
+        &json!({"limit":1,"beforeSeq":upgraded.sequence+1}),
+    )
+    .unwrap();
+    assert_eq!(page[0]["seq"], 8);
 }
 
 #[test]
@@ -4818,6 +5334,10 @@ impl Finished {
 
     fn read_journal(&mut self, path: &Path) -> Result<(), String> {
         let journal = File::open(path).map_err(|error| error.to_string())?;
+        self.read_rows(journal)
+    }
+
+    fn read_rows(&mut self, journal: File) -> Result<(), String> {
         let mut requests = HashMap::new();
         let mut latest = Value::Null;
         let mut calls = 0;

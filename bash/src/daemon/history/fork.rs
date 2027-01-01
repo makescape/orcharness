@@ -264,6 +264,7 @@ impl Daemon {
             || state.is_making(source)
             || state.is_making(&id)
             || state.sessions.contains_key(&id)
+            || state.held_task(&id)
             || session.state == "running"
             || state.titles.get(source).is_some_and(title::Job::pending)
             || state
@@ -392,4 +393,44 @@ impl Daemon {
         let child = state.sessions.entry(id.clone()).or_insert(child);
         Ok(json!(ReplyOfFork::Done(origin.receipt(child, &id)?)))
     }
+}
+
+#[test]
+fn quarantine_checks_the_fork_reservation_before_the_destination() {
+    use orcharness_rpc::methods::FORK_CONVERSATION;
+
+    let (source, _guard) = fixture_session("fork-reservation");
+    let data = source.runs.parent().unwrap();
+    source.save("source").unwrap();
+    let child = data.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("session.json"), r#"{"taskId":"child"}"#).unwrap();
+    let mut call = json!({"taskId":"source","forkId":"child","idempotencyKey":"used",
+        "anchorTurn":1,"expectedTurn":1,"expectedRevision":0,"expectedCreated":1,
+        "expectedCreatedMs":1,"expectedFolderIdentity":"folder",
+        "responseDigest":"reply","files":"shared"});
+    let key = admission::Asked::read(FORK_CONVERSATION, &call)
+        .unwrap()
+        .unwrap();
+    let proof = json!({"scope":scope("source","child"),"request":key.request});
+    reserve(data, &key.key, &proof).unwrap();
+    let daemon = Arc::new(Daemon {
+        org: Default::default(),
+        data: data.into(),
+        state: Mutex::new(read_sessions(data).unwrap()),
+        settled: Condvar::new(),
+        ending: AtomicBool::new(false),
+    });
+    let writer = Arc::new(Writer::new(Output::Stdio(tempfile::tempfile().unwrap())));
+    let fork = |params: &Value| daemon.request(FORK_CONVERSATION, params, &writer);
+    let lookup = json!({"taskId":"source","forkId":"child","idempotencyKey":"used"});
+    let receipt = daemon
+        .request(CONVERSATION_FORK_RECEIPT, &lookup, &writer)
+        .unwrap();
+    assert_eq!(receipt["status"], "retired");
+    assert_eq!(fork(&call).unwrap(), receipt);
+    call["anchorTurn"] = json!(2);
+    assert_eq!(fork(&call).unwrap_err(), admission::USED);
+    call["idempotencyKey"] = json!("fresh");
+    assert_eq!(fork(&call).unwrap()["code"], "busy");
 }

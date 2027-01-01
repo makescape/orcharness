@@ -17,10 +17,14 @@ impl Registry {
 
 impl State {
     pub(in crate::daemon) fn check_reserved(&self, path: &Path) -> Result<(), String> {
+        let overlaps = |folder: &Path| path.starts_with(folder) || folder.starts_with(path);
         if self.sessions.iter().any(|(id, task)| {
-            (self.release.writers.contains(id) || suspended(task))
-                && (path.starts_with(&task.folder) || task.folder.starts_with(path))
-        }) {
+            (self.release.writers.contains(id) || suspended(task)) && overlaps(&task.folder)
+        }) || self
+            .aside
+            .iter()
+            .any(|s| s.suspended && s.folder.as_deref().is_some_and(overlaps))
+        {
             return Err(refusal("reserved"));
         }
         Ok(())
@@ -54,7 +58,9 @@ impl Daemon {
     fn by_path(&self, folder: &Path) -> Result<Vec<Access<'_>>, String> {
         {
             let state = self.state.lock().unwrap();
-            if !state.sessions.values().any(|task| task.managed.is_some()) {
+            if !state.sessions.values().any(|task| task.managed.is_some())
+                && !state.aside.iter().any(|s| s.suspended)
+            {
                 return Ok(Vec::new());
             }
             state.check_reserved(folder)?;

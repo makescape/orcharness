@@ -12,8 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::process::Child;
 
-/// How long a daemon gets to answer: longer than it waits for the directory of one that ends
-/// ([`LOCK_WAIT`]), so that it says first why it gave up.
+/// How long a daemon gets to answer, including recovery before binding its socket.
 const START_WAIT: Duration = Duration::from_secs(15);
 /// What may wait for the link, in bytes: many times the longest thread, which is one answer.
 /// Past it the daemon meets a client that does not read, and leaves it.
@@ -61,18 +60,18 @@ fn reach(data: &Path) -> Result<UnixStream, String> {
         return Ok(daemon);
     }
     let log = data.join(LOG);
-    let (mut child, before) =
+    let (mut child, before, started) =
         start(data, &log).map_err(|error| format!("could not start the Bash daemon: {error}"))?;
-    let deadline = Instant::now() + START_WAIT;
     loop {
         let ended = child.try_wait().map_err(|error| error.to_string())?;
-        let left = deadline.saturating_duration_since(Instant::now());
+        let elapsed = started.elapsed();
+        let left = START_WAIT.saturating_sub(elapsed);
         if !left.is_zero()
             && let Some(daemon) = answering(&socket, left)
         {
             return Ok(daemon);
         }
-        if ended.is_some_and(|status| !status.success()) {
+        if ended.is_some_and(|status| !status.success()) && !wait_for_peer(elapsed) {
             return Err(reason(&log, before));
         }
         if left.is_zero() {
@@ -86,8 +85,13 @@ fn reach(data: &Path) -> Result<UnixStream, String> {
     }
 }
 
-/// The daemon, and the length of its log before it.
-fn start(data: &Path, log: &Path) -> std::io::Result<(Child, u64)> {
+/// A child that exits after the lock timeout may have lost to a daemon still recovering.
+fn wait_for_peer(elapsed: Duration) -> bool {
+    (LOCK_WAIT..START_WAIT).contains(&elapsed)
+}
+
+/// The daemon, the length of its log before it and the start of its socket deadline.
+fn start(data: &Path, log: &Path) -> std::io::Result<(Child, u64, Instant)> {
     let output =
         os::nofollow(os::private(OpenOptions::new().create(true).append(true))).open(log)?;
     let before = output.metadata()?.len();
@@ -101,7 +105,8 @@ fn start(data: &Path, log: &Path) -> std::io::Result<(Child, u64)> {
     if let Some(path) = login_path() {
         command.env("PATH", path);
     }
-    Ok((os::new_session(&mut command).spawn()?, before))
+    let started = Instant::now();
+    Ok((os::new_session(&mut command).spawn()?, before, started))
 }
 
 /// Why a daemon ended as it started: its last word in the log, past `before`.
@@ -283,6 +288,46 @@ mod tests {
     }
 
     #[test]
+    fn a_launcher_that_lost_the_lock_can_still_reach_the_recovering_daemon() {
+        assert!(!wait_for_peer(Duration::ZERO));
+        assert!(wait_for_peer(LOCK_WAIT));
+        assert!(wait_for_peer(Duration::from_secs(12)));
+        assert!(!wait_for_peer(START_WAIT));
+    }
+
+    #[test]
+    fn status_reports_startup_errors_while_the_session_lock_is_held() {
+        let data = tempfile::tempdir().unwrap();
+        let daemon = Arc::new(Daemon {
+            org: Default::default(),
+            data: data.path().into(),
+            state: Mutex::default(),
+            settled: Condvar::new(),
+            ending: AtomicBool::new(false),
+        });
+        let served = Arc::clone(&daemon);
+        let mut output = tempfile::tempfile().unwrap();
+        let writer = Arc::new(Writer::new(Output::Stdio(output.try_clone().unwrap())));
+        let starting = daemon.state.lock().unwrap();
+        let (done, received) = channel();
+        let client = thread::spawn(move || {
+            let request = br#"{"id":1,"method":"harness_status"}"#;
+            served
+                .connection(&request[..], &writer, &[json!({"error":"cut"})])
+                .unwrap();
+            writer.settle(Duration::from_secs(1));
+            done.send(()).unwrap();
+        });
+        let ready = received.recv_timeout(Duration::from_secs(5));
+        drop(starting);
+        client.join().unwrap();
+        ready.unwrap();
+        output.rewind().unwrap();
+        let answer: Value = serde_json::from_reader(output).unwrap();
+        assert_eq!(answer["result"]["unreadableSessions"][0]["error"], "cut");
+    }
+
+    #[test]
     fn a_client_is_answered_while_a_session_that_starts_keeps_the_others_waiting() {
         let data = tempfile::tempdir().unwrap();
         let socket = data.path().join(SOCKET);
@@ -295,7 +340,7 @@ mod tests {
             ending: AtomicBool::new(false),
         });
         let served = Arc::clone(&daemon);
-        let listening = thread::spawn(move || listen(listener, served));
+        let listening = thread::spawn(move || listen(listener, served, Arc::from([])));
         // As `harness_start` does while Git makes a worktree.
         let starting = daemon.state.lock().unwrap();
         assert!(answering(&socket, Duration::from_secs(5)).is_some());

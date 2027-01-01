@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -37,6 +37,20 @@ fn a_program_just_copied_says_what_it_is_and_writes_nothing() {
     }
     assert!(!absent.exists());
     assert_eq!(fs::read_dir(home).unwrap().count(), 0);
+}
+
+/// The folder a running process works in.
+fn working_folder(pid: u32) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    }
+    let listed = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let folder = listed.lines().find_map(|line| line.strip_prefix('n'));
+    folder.expect("no working folder").into()
 }
 
 #[test]
@@ -69,6 +83,8 @@ fn clients_that_come_together_share_one_private_daemon_that_outlives_them() {
         .output();
     let group = String::from_utf8(group.unwrap().stdout).unwrap();
     assert_eq!(group.trim(), daemon.to_string());
+    // Nor does it work in the client's folder, which may be deleted while it serves others.
+    assert_eq!(working_folder(daemon), Path::new("/"));
     let last = links.pop().unwrap();
     links.into_iter().for_each(Link::close);
     last.cut();
@@ -520,13 +536,13 @@ fn a_folder_that_cannot_be_served_is_refused_with_the_reason() {
     assert!(said.contains("separate from Kernel"), "{said}");
     // A daemon that cannot start says why at the client's end.
     let broken = trial.data();
-    fs::create_dir_all(broken.join("session")).unwrap();
+    let taken = broken.join("orcharness-kerneld.sock");
+    fs::create_dir_all(&taken).unwrap();
     File::create(broken.join("orcharness-bash.data")).unwrap();
-    fs::write(broken.join("session/session.json"), "{").unwrap();
     let said = attach(&broken);
-    assert!(said.contains("EOF while parsing"), "{said}");
+    assert!(said.contains("in use"), "{said}");
     // One that serves the client of its standard streams answers no other.
-    fs::remove_dir_all(broken.join("session")).unwrap();
+    fs::remove_dir(&taken).unwrap();
     let mut only = trial
         .command(&["--stdio", "--data", broken.to_str().unwrap()])
         .stdin(Stdio::piped())

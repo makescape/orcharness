@@ -1278,6 +1278,71 @@ fn an_agent_of_codex_reads_no_result_of_a_command_that_the_stop_cut() {
     no_result_of_a_cut_command("codex", true);
 }
 
+/// Grok announces its command beside it, or replies with nothing: the turn goes on, and it is told.
+/// Only replies that stay empty end it.
+#[test]
+fn a_reply_of_grok_with_both_or_nothing_does_not_lose_the_turn() {
+    let trial = Trial::new("grok-replies");
+    let script = trial.bin().join("grok-replies.json");
+    let both = json!({"answer": "I will write it.", "command": "echo both > both.txt", "description": "Write both"});
+    fs::write(&script, json!([{}, both]).to_string()).unwrap();
+    let (out, journal) = trial.run("grok", &[], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(journal.last().unwrap()["stop"], "end_turn");
+    let both = fs::read_to_string(trial.work().join("both.txt"));
+    assert_eq!(both.unwrap(), "both\n");
+    let position = |role: &str| journal.iter().position(|row| row["role"] == role).unwrap();
+    assert!(position("said") < position("tool"));
+    assert_eq!(journal[position("said")]["text"], "I will write it.");
+    let prompts = trial.log("grok-prompts.jsonl");
+    let said = |at: usize, words: &str| prompts[at].as_str().unwrap().contains(words);
+    assert_eq!(prompts.len(), 3);
+    assert!(said(
+        1,
+        "neither an answer nor a command: set answer or command."
+    ));
+    assert!(said(2, "I will write it."));
+
+    let trial = Trial::new("grok-empty");
+    let script = trial.bin().join("grok-replies.json");
+    fs::write(&script, json!([{}, {}, {}, {}]).to_string()).unwrap();
+    let (out, _) = trial.run("grok", &[], &[]);
+    assert!(!out.status.success());
+    let words = "Grok must return either an answer or one Bash command";
+    assert!(stderr(&out).contains(words), "{}", stderr(&out));
+    assert_eq!(trial.log("grok-prompts.jsonl").len(), 3);
+}
+
+#[test]
+fn grok_can_reply_with_nothing_again_after_delegating() {
+    let trial = Trial::new("grok-delegate");
+    trial.codex_scenario(json!([{"answer": "Report ready."}]));
+    let delegate = json!({"agents": [{"engine":"codex","title":"Read","prompt":"Read it"}]});
+    let replies = json!([{}, {}, delegate, {}, {"answer": "Done."}]);
+    fs::write(trial.bin().join("grok-replies.json"), replies.to_string()).unwrap();
+    let (out, journal) = trial.run("grok", &["--delegate"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(journal.last().unwrap()["stop"], "end_turn");
+    let prompts = trial.log("grok-prompts.jsonl");
+    assert_eq!(prompts.len(), 5);
+    assert!(prompts[4].as_str().unwrap().contains("Report ready."));
+}
+
+#[test]
+fn stop_while_grok_exits_prevents_its_announced_command() {
+    let trial = Trial::new("grok-exit-stop");
+    let replies = json!([{"answer":"Writing.","command":"touch late","description":"Write"}]);
+    fs::write(trial.bin().join("grok-replies.json"), replies.to_string()).unwrap();
+    fs::write(trial.bin().join("stop-after-result"), "").unwrap();
+    let stop = trial.bin().join("stop");
+    let (out, journal) = trial.run("grok", &["--stop-file", stop.to_str().unwrap()], &[]);
+    assert!(!journal.is_empty(), "{}", stderr(&out));
+    assert_eq!(journal.last().unwrap()["stop"], "stopped");
+    assert!(journal.iter().any(|row| row["role"] == "said"));
+    assert!(!journal.iter().any(|row| row["role"] == "tool_start"));
+    assert!(!trial.work().join("late").exists());
+}
+
 #[test]
 fn grok_is_not_asked_again_after_a_command_that_the_stop_cut() {
     no_result_of_a_cut_command("grok", false);
