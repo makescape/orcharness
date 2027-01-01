@@ -2,9 +2,9 @@
 .SYNOPSIS
   Installs or updates prebuilt orcli and its harness on Windows x64, without Rust.
 .EXAMPLE
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.1.5
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.1.6
 .EXAMPLE
-  .\install.cmd -Version v0.1.5 -OrcliHome C:\orcli -NoPath
+  .\install.cmd -Version v0.1.6 -OrcliHome C:\orcli -NoPath
 #>
 param(
     [string]$Version,
@@ -54,7 +54,7 @@ if ($Version) {
 }
 $base = if ($env:ORCLI_RELEASE_URL) { $env:ORCLI_RELEASE_URL.TrimEnd('/') }
     elseif ($Version) { "$repo/download/$Version" }
-    else { throw (Localized 'Choose a version with -Version v0.1.X (for example -Version v0.1.5).' 'Choisis une version avec -Version v0.1.X (par exemple -Version v0.1.5).') }
+    else { throw (Localized 'Choose a version with -Version v0.1.X (for example -Version v0.1.6).' 'Choisis une version avec -Version v0.1.X (par exemple -Version v0.1.6).') }
 
 foreach ($tool in @('curl.exe', 'tar.exe')) {
     if (-not (Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
