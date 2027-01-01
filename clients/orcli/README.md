@@ -46,21 +46,21 @@ Both support permission cards and changing engines within the same task.
 
 ## Quick start
 
-To install [v0.1.6](https://github.com/makescape/orcharness/releases/tag/v0.1.6)
+To install [v0.1.7](https://github.com/makescape/orcharness/releases/tag/v0.1.7)
 on Linux x86_64 or Apple Silicon macOS, download its
-[install.sh](https://github.com/makescape/orcharness/releases/download/v0.1.6/install.sh)
+[install.sh](https://github.com/makescape/orcharness/releases/download/v0.1.7/install.sh)
 and run the following in the download directory.
 
 ```sh
-bash ./install.sh --version v0.1.6
+bash ./install.sh --version v0.1.7
 export PATH="$HOME/.local/bin:$PATH"
 orcli --version
 orcli doctor
 ```
 
-On Windows x64, put [install.cmd](https://github.com/makescape/orcharness/releases/download/v0.1.6/install.cmd)
-and [install.ps1](https://github.com/makescape/orcharness/releases/download/v0.1.6/install.ps1)
-from the same tag in one folder. Run `.\install.cmd -Version v0.1.6` there, then
+On Windows x64, put [install.cmd](https://github.com/makescape/orcharness/releases/download/v0.1.7/install.cmd)
+and [install.ps1](https://github.com/makescape/orcharness/releases/download/v0.1.7/install.ps1)
+from the same tag in one folder. Run `.\install.cmd -Version v0.1.7` there, then
 open a new terminal and run `orcli --version`.
 
 See [installation options](#install) to use another tag or a separate home and
@@ -590,7 +590,7 @@ installed versions and the public update policy. `orcli status` and `orcli docto
 also show local update information.
 
 To change versions, follow [Install](#install) again with the tag you want.
-For example, pass `--version v0.1.6` on Linux or macOS and `-Version v0.1.6`
+For example, pass `--version v0.1.7` on Linux or macOS and `-Version v0.1.7`
 on Windows. The installer checks the candidate CLI and its matching harness
 before switching them together. It preserves your previous installation if a check fails.
 For a source installation, rebuild both components from the same workspace.
@@ -630,7 +630,7 @@ The interface follows [DESIGN.md](DESIGN.md); the opening screen shows Bloub ([j
 
 Choose a published [Orcharness prerelease](https://github.com/makescape/orcharness/releases).
 Use the scripts attached to that tag and pass the same tag to the installer.
-The [quick start](#quick-start) uses `v0.1.6`. A clean machine needs no
+The [quick start](#quick-start) uses `v0.1.7`. A clean machine needs no
 configuration or mirror. GitHub's stable release shortcut is unavailable for previews.
 
 To keep a separate installation and leave PATH unchanged, run the following
@@ -638,7 +638,7 @@ in the folder containing the downloaded scripts.
 
 ```sh
 export ORCLI_HOME="$HOME/.orcli-preview"
-bash ./install.sh --version v0.1.6 --no-link
+bash ./install.sh --version v0.1.7 --no-link
 "$ORCLI_HOME/bin/orcli" --version
 ```
 
@@ -646,7 +646,7 @@ On Windows x64, run the equivalent from PowerShell.
 
 ```powershell
 $env:ORCLI_HOME = Join-Path $env:LOCALAPPDATA 'orcli-preview'
-.\install.cmd -Version v0.1.6 -NoPath
+.\install.cmd -Version v0.1.7 -NoPath
 & "$env:ORCLI_HOME\bin\orcli.exe" --version
 ```
 

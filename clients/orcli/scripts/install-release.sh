@@ -2,8 +2,8 @@
 # Installs or updates orcli and its harness from a published release, without Rust or the
 # sources, on Linux x86_64 or macOS arm64. On Windows x64, use install.ps1 from the release.
 #
-#   curl -fsSL https://github.com/makescape/orcharness/releases/download/v0.1.6/install.sh -o install.sh
-#   bash install.sh --version v0.1.6 [--home <dir>] [--no-link]
+#   curl -fsSL https://github.com/makescape/orcharness/releases/download/v0.1.7/install.sh -o install.sh
+#   bash install.sh --version v0.1.7 [--home <dir>] [--no-link]
 #
 # Downloads orcli-<target>.tar.gz and SHA256SUMS and checks the archive, then has the new
 # orcli verify and stage its harness from the releases of makescape/orcharness before activating
@@ -62,7 +62,7 @@ if [ -n "${ORCLI_RELEASE_URL:-}" ]; then
 elif [ -n "$tag" ]; then
     base="$repo/download/$tag"
 else
-    fail "$(t 'Choose a version with --version v0.1.X (for example --version v0.1.6).' 'Choisis une version avec --version v0.1.X (par exemple --version v0.1.6).')"
+    fail "$(t 'Choose a version with --version v0.1.X (for example --version v0.1.7).' 'Choisis une version avec --version v0.1.X (par exemple --version v0.1.7).')"
 fi
 
 case "$(uname -s)-$(uname -m)" in

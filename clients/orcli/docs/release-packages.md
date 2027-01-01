@@ -39,7 +39,7 @@ assembled assets and `ORCLI_HARNESS_RELEASES` to a `file://` URL for a JSON
 release list. Give the candidate its exact `tag_name` and `draft: false`.
 Include `name` and `browser_download_url` entries for the
 target's manifest, archive and `SHA256SUMS`. Use the actual candidate tag in
-place of `v0.1.6` in the commands below. The public installer needs neither
+place of `v0.1.7` in the commands below. The public installer needs neither
 mirror variable.
 
 For `orcli upgrade` and `orcli upgrade --check`, also set `ORCLI_RELEASES_LATEST`
@@ -51,7 +51,7 @@ Run the following on native macOS arm64 and Linux x86_64 from the assembled asse
 
 ```bash
 export ORCLI_HOME="$(mktemp -d)"
-bash ./install.sh --version v0.1.6 --no-link
+bash ./install.sh --version v0.1.7 --no-link
 cli="$ORCLI_HOME/bin/orcli"
 "$cli" --version
 "$cli" status
@@ -63,7 +63,7 @@ On a clean Windows x64 machine without Rust or the MSVC build tools, run the equ
 
 ```powershell
 $env:ORCLI_HOME = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
-.\install.cmd -Version v0.1.6 -NoPath
+.\install.cmd -Version v0.1.7 -NoPath
 if ($LASTEXITCODE -ne 0) { throw 'Install failed' }
 $cli = Join-Path $env:ORCLI_HOME 'bin\orcli.exe'
 & $cli --version
